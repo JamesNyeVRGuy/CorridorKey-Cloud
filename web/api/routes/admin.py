@@ -16,7 +16,7 @@ from ..audit import audit_from_request
 from ..auth import TIER_HIERARCHY, UserContext, get_current_user
 from ..orgs import get_org_store
 from ..tier_guard import require_admin
-from ..users import get_user_store
+from ..users import activate_user, get_user_store
 from .auth import heal_legacy_user_id
 
 logger = logging.getLogger(__name__)
@@ -71,6 +71,7 @@ def _clamp_limit(limit: int | None) -> int:
 def list_users(
     tier: str | None = None,
     q: str | None = None,
+    status: str | None = None,
     limit: int = _DEFAULT_USER_LIMIT,
     offset: int = 0,
 ):
@@ -80,6 +81,7 @@ def list_users(
         tier   - filter by tier (pending, member, contributor, org_admin,
                  platform_admin). Omit for all non-pending users.
         q      - case-insensitive substring match against email, name, company.
+        status - all (default), pending (email not confirmed), active, banned.
         limit  - page size (default 50, max 200).
         offset - page offset (default 0).
 
@@ -88,12 +90,15 @@ def list_users(
     """
     limit = _clamp_limit(limit)
     offset = max(0, int(offset or 0))
+    if status not in (None, "all", "pending", "active", "banned"):
+        raise HTTPException(status_code=400, detail="status must be one of: all, pending, active, banned")
+    status = None if status == "all" else status
 
     store = get_user_store()
     org_store = get_org_store()
 
-    total = store.count_users(tier_filter=tier, q=q)
-    users = store.list_users(tier_filter=tier, q=q, limit=limit, offset=offset)
+    total = store.count_users(tier_filter=tier, q=q, status=status)
+    users = store.list_users(tier_filter=tier, q=q, status=status, limit=limit, offset=offset)
 
     enriched = []
     for u in users:
@@ -127,86 +132,23 @@ def list_pending_users(
 
 @router.post("/users/{user_id}/approve")
 def approve_user(user_id: str, request: Request):
-    """Approve a pending user — sets tier to 'member' and creates personal org."""
+    """Deprecated alias: activates the user (pending -> member). Kept for the old admin UI."""
     admin = _get_admin(request)
     user_store = get_user_store()
-    user = user_store.get_user(user_id)
-    if not user:
+    if not user_store.get_user(user_id):
         raise HTTPException(status_code=404, detail="User not found")
-    if user.tier != "pending":
-        raise HTTPException(status_code=400, detail=f"User is already {user.tier}, not pending")
-
-    # Set tier to member. Once this succeeds, the user is logically
-    # approved — everything that follows is best-effort bookkeeping
-    # (personal org, starter credits, audit log, notification emails).
-    # Each of those steps gets its own try/except so a single failure
-    # doesn't crash the handler and leave the admin with a 500 for a
-    # user that was in fact approved.
-    updated = user_store.set_tier(user_id, "member", approved_by=admin.user_id)
-
     warnings: list[str] = []
-
-    org_store = get_org_store()
-    personal_org = None
-    try:
-        personal_org = org_store.ensure_personal_org(user_id, user.email, display_name=user.name)
-    except Exception:
-        logger.exception("approve_user: ensure_personal_org failed for %s", user_id)
-        warnings.append("personal_org_failed")
-
-    if personal_org is not None:
-        try:
-            from ..gpu_credits import STARTER_CREDITS, add_contributed
-
-            if STARTER_CREDITS > 0:
-                add_contributed(personal_org.org_id, STARTER_CREDITS)
-        except Exception:
-            logger.exception("approve_user: starter credit grant failed for %s", user_id)
-            warnings.append("starter_credits_failed")
-
-    try:
-        audit_from_request(
-            "user.approved", request, target_type="user", target_id=user_id, details={"email": user.email}
-        )
-    except Exception:
-        logger.exception("approve_user: audit log failed for %s", user_id)
-        warnings.append("audit_failed")
-
-    email_confirmed = _confirm_gotrue_email(user_id, user.email, warnings)
-
-    email_sent = False
-    try:
-        from ..email import send_approval_email
-
-        email_sent = send_approval_email(user.email, user.name)
-    except Exception:
-        logger.exception("approve_user: email send failed for %s", user_id)
-        warnings.append("email_failed")
-
-    return {
-        "status": "approved",
-        "email_sent": email_sent,
-        "otp_email_sent": False,  # deprecated, kept for API compatibility
-        "email_confirmed": email_confirmed,
-        "warnings": warnings,
-        "user": updated.to_dict() if updated else None,
-    }
+    updated = activate_user(user_id, actor=admin.user_id, warnings=warnings)
+    return {"status": "approved", "warnings": warnings, "user": updated.to_dict() if updated else None}
 
 
 @router.post("/users/{user_id}/reject")
 def reject_user(user_id: str, request: Request):
-    """Reject a pending user — marks as rejected."""
-    admin = _get_admin(request)
-    user_store = get_user_store()
-    user = user_store.get_user(user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    if user.tier != "pending":
-        raise HTTPException(status_code=400, detail=f"User is already {user.tier}, not pending")
+    """Deprecated alias: bans the user with reason "Rejected by admin"."""
+    from .admin_users import ban_user_by_admin
 
-    updated = user_store.set_tier(user_id, "rejected", approved_by=admin.user_id)
-    audit_from_request("user.rejected", request, target_type="user", target_id=user_id, details={"email": user.email})
-    return {"status": "rejected", "user": updated.to_dict() if updated else None}
+    user = ban_user_by_admin(user_id, "Rejected by admin", request)
+    return {"status": "rejected", "user": user}
 
 
 @router.post("/users/{user_id}/tier")
@@ -232,8 +174,7 @@ def set_user_tier(user_id: str, req: SetTierRequest, request: Request):
 
         if STARTER_CREDITS > 0:
             add_contributed(personal_org.org_id, STARTER_CREDITS)
-        if req.tier != "rejected":
-            _confirm_gotrue_email(user_id, user.email, [])
+        _confirm_gotrue_email(user_id, user.email, [])
 
     audit_from_request(
         "user.tier_changed",
@@ -427,7 +368,7 @@ def get_platform_stats():
     # how many tiers we track. Always report every known tier (including
     # zero-count ones) so the dashboard renders a stable list instead of
     # omitting rows silently.
-    _known_tiers = ["pending", "member", "contributor", "org_admin", "platform_admin", "rejected"]
+    _known_tiers = ["pending", "member", "contributor", "org_admin", "platform_admin"]
     by_tier: dict[str, int] = {t: 0 for t in _known_tiers}
     for u in all_users:
         if u.tier in by_tier:
@@ -494,6 +435,7 @@ def get_user_activity(user_id: str):
 
     return {
         "user": user.to_dict(),
+        "legacy_approval": user_store.get_legacy_approval(user_id),
         "orgs": [
             {"org_id": o.org_id, "name": o.name, "role": "owner" if o.owner_id == user_id else "member"}
             for o in user_orgs

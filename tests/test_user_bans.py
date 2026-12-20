@@ -1,0 +1,269 @@
+"""Tests for bans, the rejected -> banned migration, status filter and the admin overview."""
+
+import time
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from web.api import audit
+from web.api import auth as auth_mod
+from web.api.routes import admin as admin_routes
+from web.api.routes import admin_users
+from web.api.tier_guard import require_admin
+from web.api.users import UserStore
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    from web.api import database as db_mod
+    from web.api import persist
+
+    persist.init(str(tmp_path))
+    db_mod._backend = None
+    s = UserStore()
+    monkeypatch.setattr("web.api.users.get_user_store", lambda: s)
+    monkeypatch.setattr(admin_routes, "get_user_store", lambda: s)
+    yield s
+    db_mod._backend = None
+
+
+@pytest.fixture
+def api(store, monkeypatch):
+    events = []
+    monkeypatch.setattr(audit, "audit_from_request", lambda action, request, **k: events.append((action, k)))
+    monkeypatch.setattr(admin_routes, "get_current_user", lambda request: SimpleNamespace(user_id="admin-1"))
+    monkeypatch.setattr(admin_routes, "get_org_store", lambda: SimpleNamespace(list_user_orgs=lambda uid: []))
+    app = FastAPI()
+    app.include_router(admin_users.router)
+    app.include_router(admin_routes.router)
+    app.dependency_overrides[require_admin] = lambda: None
+    return TestClient(app), store, events
+
+
+def _member(store, uid, email="x@example.com", tier="member", at=None):
+    store.record_signup(uid, email, name=uid)
+    if tier != "pending":
+        store.set_tier(uid, tier, approved_by="admin-0")
+    if at is not None:
+        users = store._blob_load()
+        users[uid]["signed_up_at"] = at
+        store._blob_save(users)
+
+
+class TestBanStore:
+    def test_ban_unban_keeps_tier_and_approval(self, store):
+        _member(store, "u1", tier="member")
+        before = store.get_user("u1")
+        banned = store.ban_user("u1", "admin-1", "spam")
+        assert banned.banned and banned.banned_by == "admin-1" and banned.tier == "member"
+        assert banned.approved_at == before.approved_at and banned.approved_by == "admin-0"
+        un = store.unban_user("u1")
+        assert not un.banned and un.ban_reason == "" and un.tier == "member"
+        assert un.approved_at == before.approved_at and un.approved_by == "admin-0"
+
+    def test_unknown_user(self, store):
+        assert store.ban_user("ghost", "a", "r") is None
+        assert store.unban_user("ghost") is None
+
+    def test_userdict_fields(self, store):
+        _member(store, "u1")
+        d = store.ban_user("u1", "admin-1", "why").to_dict()
+        assert d["banned"] is True and d["banned_at"] > 0 and d["banned_by"] == "admin-1" and d["ban_reason"] == "why"
+        # to_dict output round-trips through the blob
+        assert store.get_user("u1").banned
+
+    def test_status_filter(self, store):
+        _member(store, "p", tier="pending")
+        _member(store, "m", tier="member")
+        _member(store, "b", tier="member")
+        _member(store, "bp", tier="pending")
+        store.ban_user("b", "a", "r")
+        store.ban_user("bp", "a", "r")
+        ids = lambda **k: {u.user_id for u in store.list_users(**k)}  # noqa: E731
+        assert ids(status="pending") == {"p"}
+        assert ids(status="active") == {"m"}
+        assert ids(status="banned") == {"b", "bp"}
+        assert len(ids()) == 4
+        assert store.count_users(status="banned") == 2
+        assert store.count_users(status="pending") == 1
+
+    def test_is_banned_for_login(self, store):
+        _member(store, "u1")
+        assert auth_mod.is_banned("u1") is False
+        store.ban_user("u1", "a", "r")
+        assert auth_mod.is_banned("u1") is True
+
+
+class TestLegacyMigration:
+    def _seed(self, store):
+        store._storage.set_setting(
+            "users",
+            {
+                "r1": {
+                    "user_id": "r1",
+                    "email": "r@x.com",
+                    "tier": "rejected",
+                    "signed_up_at": 5.0,
+                    "approved_by": "old",
+                },
+                "m1": {"user_id": "m1", "email": "m@x.com", "tier": "member", "approved_at": 9.0, "approved_by": "adm"},
+                "p1": {"user_id": "p1", "email": "p@x.com", "tier": "pending"},
+            },
+        )
+
+    def test_rejected_becomes_banned_pending(self, store):
+        self._seed(store)
+        r = store.get_user("r1")
+        assert r.tier == "pending" and r.banned and r.banned_by == "migration"
+        assert r.ban_reason == "Rejected in legacy approval queue"
+        assert r.approved_by == "old"  # approval data is never cleared
+
+    def test_idempotent_run_twice(self, store):
+        self._seed(store)
+        first = store.get_user("r1")
+        snap1 = store.get_legacy_approval("r1")
+        # Change the live record between runs; the snapshot must not move.
+        store.set_tier("r1", "member", approved_by="someone")
+        again = store.get_user("r1")
+        assert again.banned_at == first.banned_at and again.banned_by == "migration"
+        assert store.get_legacy_approval("r1") == snap1
+        assert store.get_legacy_approval("r1")["legacy_tier"] == "rejected"
+
+    def test_snapshot_created(self, store):
+        self._seed(store)
+        store.list_users()
+        m = store.get_legacy_approval("m1")
+        assert m["legacy_tier"] == "member" and m["approved_at"] == 9.0 and m["approved_by"] == "adm"
+        assert store.get_legacy_approval("p1")["legacy_tier"] == "pending"
+        assert store.get_legacy_approval("nobody") is None
+
+    def test_activity_exposes_legacy_approval(self, api):
+        client, store, _ = api
+        self._seed(store)
+        r = client.get("/api/admin/users/m1/activity")
+        assert r.status_code == 200
+        assert r.json()["legacy_approval"]["approved_by"] == "adm"
+
+
+class TestBanRoutes:
+    def test_ban_and_unban_with_audit(self, api):
+        client, store, events = api
+        _member(store, "u1")
+        r = client.post("/api/admin/users/u1/ban", json={"reason": "spam"})
+        assert r.status_code == 200
+        u = r.json()["user"]
+        assert u["banned"] and u["ban_reason"] == "spam" and u["banned_by"] == "admin-1"
+        r = client.post("/api/admin/users/u1/unban")
+        assert r.status_code == 200 and r.json()["user"]["banned"] is False
+        assert [e[0] for e in events] == ["user.banned", "user.unbanned"]
+        assert events[0][1]["target_id"] == "u1" and events[0][1]["details"]["reason"] == "spam"
+
+    def test_cannot_ban_self(self, api):
+        client, store, events = api
+        _member(store, "admin-1", tier="org_admin")
+        assert client.post("/api/admin/users/admin-1/ban", json={"reason": "x"}).status_code == 400
+        assert not store.get_user("admin-1").banned and events == []
+
+    def test_cannot_ban_platform_admin(self, api):
+        client, store, _ = api
+        _member(store, "pa", tier="platform_admin")
+        assert client.post("/api/admin/users/pa/ban", json={"reason": "x"}).status_code == 400
+        assert not store.get_user("pa").banned
+
+    def test_404(self, api):
+        client, _, _ = api
+        assert client.post("/api/admin/users/ghost/ban", json={"reason": "x"}).status_code == 404
+        assert client.post("/api/admin/users/ghost/unban").status_code == 404
+
+    def test_reject_alias_bans(self, api):
+        client, store, events = api
+        _member(store, "u1", tier="pending")
+        r = client.post("/api/admin/users/u1/reject")
+        assert r.status_code == 200
+        assert store.get_user("u1").ban_reason == "Rejected by admin"
+        assert events[0][0] == "user.banned"
+
+    def test_approve_alias_calls_activate_user(self, api, monkeypatch):
+        client, store, _ = api
+        _member(store, "u1", tier="pending")
+        calls = []
+
+        def fake_activate(user_id, *, actor="", warnings=None):
+            calls.append((user_id, actor))
+            return store.activate(user_id, activated_by=actor)
+
+        monkeypatch.setattr(admin_routes, "activate_user", fake_activate)
+        r = client.post("/api/admin/users/u1/approve")
+        assert r.status_code == 200 and r.json()["status"] == "approved"
+        assert [c[0] for c in calls] == ["u1"] and store.get_user("u1").tier == "member"
+        assert client.post("/api/admin/users/ghost/approve").status_code == 404
+
+    def test_list_status_filter(self, api):
+        client, store, _ = api
+        _member(store, "u1")
+        _member(store, "u2")
+        store.ban_user("u2", "a", "r")
+        r = client.get("/api/admin/users?status=banned")
+        assert [u["user_id"] for u in r.json()["users"]] == ["u2"] and r.json()["total"] == 1
+        assert client.get("/api/admin/users?status=bogus").status_code == 400
+
+
+class _Job:
+    def __init__(self, by, started, completed, frames, status="completed"):
+        self.submitted_by = by
+        self.started_at = started
+        self.completed_at = completed
+        self.total_frames = frames
+        self.current_frame = frames
+        self.status = SimpleNamespace(value=status)
+
+
+class TestOverview:
+    def test_shape_and_content(self, api, monkeypatch):
+        client, store, _ = api
+        now = time.time()
+        _member(store, "old", "old@example.com", at=now - 20 * 86400)
+        _member(store, "new", "new@example.com", at=now - 3600)
+        _member(store, "pend", "pend@example.com", tier="pending", at=now - 7200)
+        _member(store, "bad", "bad@example.com", at=now - 600)
+        store.ban_user("bad", "admin-1", "spam")
+
+        queue = SimpleNamespace(
+            running_jobs=[],
+            history_snapshot=[
+                _Job("old", now - 500, now - 400, 10),
+                _Job("old", now - 300, now - 200, 5),
+                _Job("new", now - 100, now - 90, 3),
+                _Job("old", now - 90 * 86400, now - 90 * 86400 + 5, 99),  # outside window
+                _Job("ghost", now - 100, now - 50, 1),  # unknown user
+            ],
+        )
+        monkeypatch.setattr("web.api.deps.get_queue", lambda: queue)
+
+        seen = {}
+
+        def fake_flags(accounts, *, now=None):
+            seen["ids"] = {a.user_id for a in accounts}
+            from web.api.account_flags import Flag
+
+            return {"new": [Flag("similar_email", "dup", ("old",))]}
+
+        monkeypatch.setattr(admin_users, "flag_accounts", fake_flags)
+
+        body = client.get("/api/admin/users/overview?days=30").json()
+        assert set(body) == {"counts", "top_users", "new_accounts", "flagged"}
+        assert body["counts"] == {"total": 4, "pending": 1, "banned": 1, "new_7d": 3}
+        assert [t["user"]["user_id"] for t in body["top_users"]] == ["old", "new"]
+        assert body["top_users"][0]["jobs"] == 2 and body["top_users"][0]["frames"] == 15
+        assert body["top_users"][0]["credits_used"] == 200.0
+        assert [u["user_id"] for u in body["new_accounts"]] == ["bad", "new", "pend"]
+        assert seen["ids"] == {"old", "new", "pend"}  # banned excluded
+        assert body["flagged"] == [
+            {
+                "user": body["flagged"][0]["user"],
+                "reasons": [{"code": "similar_email", "detail": "dup", "related_user_ids": ["old"]}],
+            }
+        ]
+        assert body["flagged"][0]["user"]["user_id"] == "new"

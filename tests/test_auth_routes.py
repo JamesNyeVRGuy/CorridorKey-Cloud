@@ -218,25 +218,19 @@ def test_login_overlays_local_tier(env):
     assert r.json()["user"]["app_metadata"]["tier"] == "member"
 
 
-def test_approve_calls_confirm_email(env, monkeypatch):
+def test_approve_alias_activates_without_overwriting_approval(env):
     client, fake, store = env
     store.record_signup(UID, "a@example.com")
-    monkeypatch.setattr("web.api.email.send_approval_email", lambda *a: False)
     r = client.post(f"/api/admin/users/{UID}/approve")
     assert r.status_code == 200, r.text
     body = r.json()
-    assert ("confirm_email", UID) in fake.calls
-    assert body["email_confirmed"] is True and body["otp_email_sent"] is False
+    assert body["status"] == "approved" and body["user"]["tier"] == "member"
+    assert store.get_user(UID).tier == "member"
 
 
-def test_approve_confirm_failure_is_warning(env, monkeypatch):
-    client, fake, store = env
-    store.record_signup(UID, "a@example.com")
-    fake.confirm_exc = GoTrueError(500, "x")
-    monkeypatch.setattr("web.api.email.send_approval_email", lambda *a: False)
-    body = client.post(f"/api/admin/users/{UID}/approve").json()
-    assert body["status"] == "approved"
-    assert "email_confirm_failed" in body["warnings"] and body["email_confirmed"] is False
+def test_approve_alias_unknown_user_404(env):
+    client, _, _ = env
+    assert client.post("/api/admin/users/ghost/approve").status_code == 404
 
 
 # --- Legacy email-keyed records (pre-fix invite signups stored user_id = email) ---
@@ -282,31 +276,6 @@ def test_login_self_heal_store_error_is_generic_401(env, monkeypatch):
     fake.grants = [UNCONFIRMED]
     r = client.post("/api/auth/login", json=LOGIN)
     assert r.status_code == 401 and r.json()["detail"] == "Invalid email or password."
-
-
-def test_approve_email_keyed_record_confirms_uuid(env, monkeypatch):
-    client, fake, store = env
-    _legacy_record(store)
-    fake.lookup = {LEGACY_EMAIL: UID}
-    monkeypatch.setattr("web.api.email.send_approval_email", lambda *a: False)
-    r = client.post(f"/api/admin/users/{LEGACY_EMAIL}/approve")
-    assert r.status_code == 200, r.text
-    assert r.json()["email_confirmed"] is True
-    assert ("confirm_email", UID) in fake.calls
-    assert ("confirm_email", LEGACY_EMAIL) not in fake.calls
-    rec = store.get_user(UID)
-    assert rec is not None and rec.tier == "member"
-    assert store.get_user(LEGACY_EMAIL) is None
-
-
-def test_approve_email_keyed_unresolvable_is_warning(env, monkeypatch):
-    client, fake, store = env
-    _legacy_record(store)
-    monkeypatch.setattr("web.api.email.send_approval_email", lambda *a: False)
-    body = client.post(f"/api/admin/users/{LEGACY_EMAIL}/approve").json()
-    assert body["status"] == "approved"
-    assert body["email_confirmed"] is False and "email_confirm_failed" in body["warnings"]
-    assert "confirm_email" not in fake.names()
 
 
 def test_set_tier_email_keyed_record_confirms_uuid(env, monkeypatch):

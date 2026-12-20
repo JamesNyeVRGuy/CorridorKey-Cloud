@@ -168,7 +168,29 @@ check(
     f"wrong-pw {wrong_pw[0]} {str(wrong_pw[1])[:80]} vs unknown {s} {str(d.get('detail'))[:80]}",
 )
 
-# 6. optional invite signup: still consumed, user_id is the GoTrue UUID
+# 7. banned user is blocked (bans are separate from tier; admin ban route)
+rej_email = f"rej-{tag}@example.com"
+s, d = req("POST", f"{BASE}/api/auth/signup", {"email": rej_email, "password": pw, "name": "Ban User"})
+check("ban-test signup accepted", s == 201, f"{s} {str(d)[:200]}")
+s, d = req("GET", f"{BASE}/api/admin/users?q={rej_email}", headers=bearer(admin_tok or ""))
+rec = next((u for u in d.get("users", []) if u.get("email") == rej_email), None)
+check("ban-test user listed", rec is not None, str(d)[:200])
+ban_tok = None
+if not confirm_required:
+    s, d = req("POST", f"{BASE}/api/auth/login", {"email": rej_email, "password": pw})
+    ban_tok = d.get("access_token")
+    check("ban-test user can log in before ban", s == 200 and ban_tok, f"{s} {str(d)[:200]}")
+if rec:
+    uid = rec.get("user_id")
+    s, d = req("POST", f"{BASE}/api/admin/users/{uid}/ban", {"reason": "e2e"}, headers=bearer(admin_tok))
+    check("admin ban", s == 200 and (d.get("user") or {}).get("banned") is True, f"{s} {str(d)[:200]}")
+    s, d = req("POST", f"{BASE}/api/auth/login", {"email": rej_email, "password": pw})
+    check("banned login -> 403 banned", s == 403 and d.get("code") == "banned", f"{s} {str(d)[:200]}")
+    if ban_tok:
+        s, d = req("GET", f"{BASE}/api/jobs", headers=bearer(ban_tok))
+        check("banned user is blocked", s == 403 and "suspended" in json.dumps(d).lower(), f"{s} {str(d)[:200]}")
+
+# 8. optional invite signup: still consumed, user_id is the GoTrue UUID
 s, d = req("POST", f"{BASE}/api/auth/invite/generate", {}, headers=bearer(admin_tok or ""))
 inv = d.get("token") or d.get("invite_token")
 check("generate invite", s == 200 and inv, f"{s} {str(d)[:200]}")
