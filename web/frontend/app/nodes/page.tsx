@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import Link from 'next/link';
 import { useNodes, refreshNodes, type NodeInfo } from '@/lib/stores/nodes';
 import { api } from '@/lib/api';
@@ -18,6 +18,10 @@ const ALL_JOB_TYPES = [
 	{ value: 'gvm_alpha', label: 'GVM Alpha' },
 	{ value: 'videomama_alpha', label: 'VideoMaMa' },
 ];
+
+const noopSubscribe = () => () => {};
+const getIsAdmin = () => getStoredUser()?.tier === 'platform_admin';
+const getIsAdminServer = () => false;
 
 function cx(...parts: (string | false | null | undefined)[]): string {
 	return parts.filter(Boolean).join(' ');
@@ -77,7 +81,8 @@ function vramPct(total: number, free: number): number {
 
 export default function NodesPage() {
 	const nodes = useNodes((s) => s.nodes);
-	const [isAdmin] = useState(() => typeof window !== 'undefined' && getStoredUser()?.tier === 'platform_admin');
+	// useSyncExternalStore keeps the first client render equal to the server's (false)
+	const isAdmin = useSyncExternalStore(noopSubscribe, getIsAdmin, getIsAdminServer);
 
 	const [localGpus, setLocalGpus] = useState<LocalGpu[]>([]);
 	const [localCpu, setLocalCpu] = useState<LocalCpu | null>(null);
