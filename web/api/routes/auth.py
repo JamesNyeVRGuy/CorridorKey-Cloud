@@ -16,6 +16,7 @@ import os
 import secrets
 import time
 import uuid
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -493,13 +494,16 @@ def _smtp_required() -> None:
         raise AuthError(503, "Email is not configured on this server. Ask an administrator.", "smtp_not_configured")
 
 
-def _mail_link(link_type: str, email: str, redirect_to: str) -> str | None:
-    """Fetch a GoTrue action link. None when GoTrue says no (unknown/confirmed user).
+def _mail_link(link_type: str, email: str) -> str | None:
+    """Build a CorridorKey site link carrying a GoTrue token hash.
+
+    None when GoTrue says no (unknown/confirmed user). The link never points at GoTrue.
 
     Raises AuthError 502 when GoTrue is down or errors.
     """
     try:
-        return gotrue_admin.generate_link(link_type, email, redirect_to=redirect_to)
+        token_hash = gotrue_admin.generate_token_hash(link_type, email)
+        return f"{site_url()}/auth/confirm?token_hash={quote(token_hash, safe='')}&type={link_type}"
     except GoTrueError as e:
         if e.status == 0 or e.status >= 500:
             logger.error("GoTrue generate_link(%s) error: %s", link_type, e)
@@ -521,7 +525,7 @@ def forgot_password(req: ForgotPasswordRequest):
     if not req.email:
         raise HTTPException(status_code=400, detail="Email required")
     _smtp_required()
-    link = _mail_link("recovery", req.email, f"{site_url()}/login?reset=1")
+    link = _mail_link("recovery", req.email)
     if link and not send_password_reset_email(req.email, link):
         raise AuthError(502, "Could not send the reset email. Try again later.", "mail_failed")
     return {"status": "sent"}
@@ -540,7 +544,7 @@ def resend_confirmation(req: ResendRequest, request: Request):
         _verify_captcha(req.captcha_token, request.client.host if request.client else None)
     rec = get_user_store().get_user_by_email(req.email)
     if rec is not None and rec.tier == "pending" and not is_banned(rec):
-        link = _mail_link("signup", req.email, f"{site_url()}/auth/confirm")
+        link = _mail_link("signup", req.email)
         if link and not send_confirmation_email(req.email, link):
             raise AuthError(502, "Could not send the confirmation email. Try again later.", "mail_failed")
     return {"status": "sent"}
@@ -703,8 +707,8 @@ def _do_signup(
     from ..email import send_confirmation_email
 
     try:
-        link = gotrue_admin.generate_link("signup", email, redirect_to=f"{site_url()}/auth/confirm")
-        sent = send_confirmation_email(email, link)
+        link = _mail_link("signup", email)
+        sent = bool(link) and send_confirmation_email(email, link)
     except Exception:
         logger.exception("signup: could not build/send confirmation mail for %s", email)
         sent = False
@@ -739,6 +743,55 @@ def _signup_from_request(req: SignupRequest, request: Request):
         invite_token=req.invite_token,
         profile=fields,
     )
+
+
+class VerifyRequest(BaseModel):
+    token_hash: str
+    type: str
+
+
+_VERIFY_TYPES = ("signup", "recovery")
+
+
+@router.post("/verify")
+@_auth_errors
+def verify_link(req: VerifyRequest):
+    """Redeem the token hash from a mailed link (the /auth/confirm page calls this).
+
+    Calls GoTrue POST /verify over the internal network, activates the user
+    for ``signup`` and returns the session. For ``recovery`` the session's
+    access_token goes to /reset-password.
+    """
+    invalid = AuthError(401, "This link is invalid or has expired.", "invalid_or_expired_link")
+    if req.type not in _VERIFY_TYPES or not req.token_hash:
+        raise invalid
+    try:
+        data = gotrue_admin.verify_token_hash(req.type, req.token_hash)
+    except GoTrueError as e:
+        if e.status == 0 or e.status >= 500:
+            logger.error("GoTrue verify error: %s", e)
+            raise AuthError(502, "Could not verify the link. Try again later.", "gotrue_unavailable") from e
+        raise invalid from e
+    user = data.get("user") if isinstance(data, dict) else None
+    uid = user.get("id") if isinstance(user, dict) else None
+    if not data.get("access_token") or not uid:
+        raise invalid
+    store = get_user_store()
+    rec = store.get_user(uid)
+    if rec is None:
+        raise AuthError(404, "User not found", "user_not_found")
+    if is_banned(rec):
+        raise AuthError(403, "This account has been suspended.", "banned")
+    if req.type == "signup":
+        activate_user(uid)
+        rec = store.get_user(uid) or rec
+    return {
+        "access_token": data["access_token"],
+        "refresh_token": data.get("refresh_token", ""),
+        "expires_in": data.get("expires_in"),
+        "user": _user_dict(rec),
+        "type": req.type,
+    }
 
 
 class ResetPasswordRequest(BaseModel):

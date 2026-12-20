@@ -56,6 +56,7 @@ _AUTH_RATE_PREFIXES = (
     "/api/auth/signup",
     "/api/auth/register",
     "/api/auth/resend-confirmation",
+    "/api/auth/verify",
     "/api/auth/login",
     "/api/auth/invite/consume",
     "/api/auth/invite/validate",

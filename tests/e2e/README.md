@@ -30,7 +30,9 @@ Against a running dev stack with auth enabled:
 - `POST /api/auth/invite/consume` is deprecated (401 without auth / 410 with auth).
 - `forgot-password` returns 200 when SMTP is configured, 503 when not (the script
   reads `SMTP_HOST` from the deploy directory's `.env`); `reset-password` rejects an
-  invalid token with 401 `invalid_or_expired_link`.
+  invalid token with 401 `invalid_or_expired_link`. `POST /api/auth/verify`
+  (redeems the `token_hash` from mail links) rejects bad hashes and unsupported types
+  the same way; the happy path needs a real mailbox and is covered by unit tests.
 
 Admin approval and rejection are gone from this flow (see the auth v2 notes: bans
 and the user overview are covered by their own tests).

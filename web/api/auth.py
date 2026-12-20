@@ -45,6 +45,7 @@ PUBLIC_PATHS = {
     "/api/auth/forgot-password",
     "/api/auth/resend-confirmation",
     "/api/auth/reset-password",
+    "/api/auth/verify",
     "/api/auth/confirmed",  # bearer token is validated by the route itself
     "/api/auth/status",
     "/api/status",

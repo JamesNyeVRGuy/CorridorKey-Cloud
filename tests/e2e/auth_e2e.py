@@ -198,6 +198,12 @@ expected_fp = 200 if smtp_configured else 503
 s, d = req("POST", f"{BASE}/api/auth/forgot-password", {"email": admin_email})
 check("forgot-password", s == expected_fp, f"{s} expected {expected_fp} {str(d)[:200]}")
 s, d = req("POST", f"{BASE}/api/auth/reset-password", {"access_token": "not-a-real-token", "new_password": pw})
+s, d = req("POST", f"{BASE}/api/auth/verify", {"token_hash": "not-a-real-hash", "type": "signup"})
+check("verify rejects a bad token hash", s == 401 and d.get("code") == "invalid_or_expired_link", f"{s} {str(d)[:200]}")
+s, d = req("POST", f"{BASE}/api/auth/verify", {"token_hash": "x", "type": "magiclink"})
+check(
+    "verify rejects an unsupported type", s == 401 and d.get("code") == "invalid_or_expired_link", f"{s} {str(d)[:200]}"
+)
 check(
     "reset-password rejects a bad token",
     s == 401 and d.get("code") == "invalid_or_expired_link",

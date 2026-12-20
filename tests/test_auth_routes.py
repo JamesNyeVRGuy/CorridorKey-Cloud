@@ -24,6 +24,7 @@ class FakeGoTrue:
         self.create_exc = None
         self.grants = []  # queue of dicts or exceptions
         self.link_exc = None
+        self.verify_exc = None
         self.link_calls = []
         self.confirmed = True
         self.password_exc = None
@@ -58,12 +59,18 @@ class FakeGoTrue:
             raise r
         return r
 
-    def generate_link(self, link_type, email, *, redirect_to=""):
+    def generate_token_hash(self, link_type, email):
         self.calls.append(("generate_link", link_type, email))
-        self.link_calls.append((link_type, email, redirect_to))
+        self.link_calls.append((link_type, email))
         if self.link_exc:
             raise self.link_exc
-        return f"https://gotrue.test/verify?type={link_type}"
+        return "HASH123"
+
+    def verify_token_hash(self, link_type, token_hash):
+        self.calls.append(("verify", link_type, token_hash))
+        if self.verify_exc:
+            raise self.verify_exc
+        return {"access_token": "AT", "refresh_token": "RT", "expires_in": 3600, "user": {"id": UID}}
 
     def email_confirmed(self, uid):
         self.calls.append(("email_confirmed", uid))
@@ -92,7 +99,8 @@ def env(tmp_path, monkeypatch):
         "delete_user",
         "confirm_email",
         "password_grant",
-        "generate_link",
+        "generate_token_hash",
+        "verify_token_hash",
         "email_confirmed",
         "set_password",
         "find_user_id_by_email",
@@ -374,8 +382,9 @@ def test_signup_flag_on_creates_unconfirmed_pending_and_mails(env, mail, monkeyp
     assert r.json() == {"status": "confirmation_required", "email": "a@example.com"}
     assert ("create_user", "a@example.com", False) in fake.calls
     assert store.get_user(UID).tier == "pending"
-    assert fake.link_calls == [("signup", "a@example.com", "https://ck.test/auth/confirm")]
-    assert len(mail) == 1 and mail[0][0] == "a@example.com" and "gotrue.test/verify" in mail[0][2]
+    assert fake.link_calls == [("signup", "a@example.com")]
+    link = "https://ck.test/auth/confirm?token_hash=HASH123&type=signup"
+    assert len(mail) == 1 and mail[0][0] == "a@example.com" and link in mail[0][2]
 
 
 def test_signup_flag_on_without_smtp_refused(env, monkeypatch):
@@ -612,8 +621,9 @@ def test_forgot_password_sends_recovery_link(env, mail, monkeypatch):
     client, fake, _ = env
     monkeypatch.setenv("CK_SITE_URL", "https://ck.test")
     assert client.post("/api/auth/forgot-password", json={"email": "a@b.com"}).json() == {"status": "sent"}
-    assert fake.link_calls == [("recovery", "a@b.com", "https://ck.test/login?reset=1")]
-    assert len(mail) == 1 and "type=recovery" in mail[0][2]
+    assert fake.link_calls == [("recovery", "a@b.com")]
+    assert "https://ck.test/auth/confirm?token_hash=HASH123&type=recovery" in mail[0][2]
+    assert "gotrue" not in mail[0][2].lower()
 
 
 def test_forgot_password_errors(env, mail):
@@ -672,11 +682,9 @@ def test_startup_check(monkeypatch):
     email_mod.validate_startup_config()
 
 
-def test_generate_link_request_shape(monkeypatch):
+def _fake_urlopen_factory(seen, payload):
     import io
     import json as _json
-
-    seen = {}
 
     class Resp(io.BytesIO):
         def __enter__(self):
@@ -687,12 +695,77 @@ def test_generate_link_request_shape(monkeypatch):
 
     def fake_urlopen(req, timeout=None):
         seen["url"], seen["body"], seen["auth"] = req.full_url, _json.loads(req.data), req.get_header("Authorization")
-        return Resp(b'{"action_link": "https://x/verify?token=1"}')
+        return Resp(_json.dumps(payload).encode())
 
-    monkeypatch.setattr(gotrue_admin, "_urlopen", fake_urlopen)
+    return fake_urlopen
+
+
+def test_generate_token_hash_request_shape(monkeypatch):
+    seen = {}
+    payload = {"action_link": "https://gotrue/verify?token=1", "hashed_token": "H1"}
+    monkeypatch.setattr(gotrue_admin, "_urlopen", _fake_urlopen_factory(seen, payload))
     monkeypatch.setattr(gotrue_admin, "service_key", lambda: "svc")
-    link = gotrue_admin.generate_link("signup", "a@b.com", redirect_to="https://s/auth/confirm")
-    assert link == "https://x/verify?token=1"
+    assert gotrue_admin.generate_token_hash("signup", "a@b.com") == "H1"
     assert seen["url"].endswith("/admin/generate_link")
-    assert seen["body"] == {"type": "signup", "email": "a@b.com", "redirect_to": "https://s/auth/confirm"}
+    assert seen["body"] == {"type": "signup", "email": "a@b.com"}
     assert seen["auth"] == "Bearer svc"
+    monkeypatch.setattr(gotrue_admin, "_urlopen", _fake_urlopen_factory(seen, {"action_link": "x"}))
+    with pytest.raises(GoTrueError):
+        gotrue_admin.generate_token_hash("signup", "a@b.com")
+
+
+def test_verify_token_hash_request_shape(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(gotrue_admin, "_urlopen", _fake_urlopen_factory(seen, {"access_token": "AT"}))
+    assert gotrue_admin.verify_token_hash("recovery", "H1") == {"access_token": "AT"}
+    assert seen["url"].endswith("/verify")
+    assert seen["body"] == {"type": "recovery", "token_hash": "H1"}
+    assert seen["auth"] is None
+
+
+def test_verify_signup_activates_and_returns_session(env):
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    r = client.post("/api/auth/verify", json={"token_hash": "H", "type": "signup"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["type"] == "signup" and body["access_token"] == "AT" and body["refresh_token"] == "RT"
+    assert body["expires_in"] == 3600 and body["user"]["tier"] == "member" and body["user"]["banned"] is False
+    assert ("verify", "signup", "H") in fake.calls
+    assert store.get_user(UID).tier == "member"
+
+
+def test_verify_recovery_returns_session_without_activation(env):
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    r = client.post("/api/auth/verify", json={"token_hash": "H", "type": "recovery"})
+    assert r.status_code == 200 and r.json()["type"] == "recovery" and r.json()["access_token"] == "AT"
+    assert store.get_user(UID).tier == "pending"
+
+
+def test_verify_expired_and_bad_type(env):
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    fake.verify_exc = GoTrueError(403, '{"error_code":"otp_expired","msg":"Email link is invalid or has expired"}')
+    r = client.post("/api/auth/verify", json={"token_hash": "H", "type": "signup"})
+    assert r.status_code == 401 and r.json()["code"] == "invalid_or_expired_link"
+    assert store.get_user(UID).tier == "pending"
+    fake.verify_exc = None
+    for bad in ("magiclink", "invite", ""):
+        r = client.post("/api/auth/verify", json={"token_hash": "H", "type": bad})
+        assert r.status_code == 401 and r.json()["code"] == "invalid_or_expired_link"
+    assert [c for c in fake.calls if c[0] == "verify"] == [("verify", "signup", "H")]
+    fake.verify_exc = GoTrueError(500, "boom")
+    assert client.post("/api/auth/verify", json={"token_hash": "H", "type": "signup"}).status_code == 502
+
+
+def test_verify_banned_403(env):
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    rec = store.get_user(UID)
+    rec.banned_at = 1.0
+    store.get_user = lambda uid: rec
+    for t in ("signup", "recovery"):
+        r = client.post("/api/auth/verify", json={"token_hash": "H", "type": t})
+        assert r.status_code == 403 and r.json()["code"] == "banned"
+    assert rec.tier == "pending"

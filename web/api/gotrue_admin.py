@@ -141,25 +141,35 @@ def email_confirmed(uid: str) -> bool:
     return bool(isinstance(data, dict) and (data.get("email_confirmed_at") or data.get("confirmed_at")))
 
 
-def generate_link(link_type: str, email: str, *, redirect_to: str = "") -> str:
-    """Ask GoTrue for an action link without letting it send any mail.
+def generate_token_hash(link_type: str, email: str) -> str:
+    """Ask GoTrue for a one-time token hash without letting it send any mail.
 
     ``POST /admin/generate_link`` (GoTrue v2.143.0, internal/api/mail.go) takes
-    ``{type, email, password, data, redirect_to}``. ``type: "signup"`` needs no
-    password when the user already exists unconfirmed (it only reads a password
-    to create a missing user); a confirmed user gets 422, an unknown user for
-    ``recovery`` gets 404. The API creates users itself first, so no password
-    is sent. ``redirect_to`` is honoured only if it matches GoTrue's site URL or
-    URI allow list. Returns the ``action_link`` from the response.
+    ``{type, email, password, data, redirect_to}`` and answers with
+    ``{action_link, email_otp, hashed_token, verification_type, redirect_to, ...}``.
+    ``type: "signup"`` needs no password when the user already exists
+    unconfirmed (a password is only read to create a missing user); a confirmed
+    user gets 422, and an unknown user for ``recovery`` gets 404. The API
+    creates users itself first, so no password is sent. Only ``hashed_token``
+    is used: the mail link points at the CorridorKey site, never at GoTrue
+    (``action_link`` is ignored), and /api/auth/verify redeems the hash.
     """
-    payload: dict[str, Any] = {"type": link_type, "email": email}
-    if redirect_to:
-        payload["redirect_to"] = redirect_to
-    data = _request("POST", "/admin/generate_link", payload, admin=True)
-    link = data.get("action_link") if isinstance(data, dict) else None
-    if not link or not isinstance(link, str):
-        raise GoTrueError(502, "GoTrue generate_link response had no action_link")
-    return link
+    data = _request("POST", "/admin/generate_link", {"type": link_type, "email": email}, admin=True)
+    token_hash = data.get("hashed_token") if isinstance(data, dict) else None
+    if not token_hash or not isinstance(token_hash, str):
+        raise GoTrueError(502, "GoTrue generate_link response had no hashed_token")
+    return token_hash
+
+
+def verify_token_hash(link_type: str, token_hash: str) -> dict:
+    """Redeem a token hash: ``POST /verify {type, token_hash}`` returns a session.
+
+    GoTrue v2.143.0 (internal/api/verify.go, VerifyParams) accepts ``token_hash``
+    with ``type`` on POST; ``email``, ``phone`` and ``redirect_to`` must not be
+    sent with it. The user is confirmed as a side effect. Public endpoint, no
+    service key needed.
+    """
+    return _request("POST", "/verify", {"type": link_type, "token_hash": token_hash})
 
 
 _LIST_EMAIL_PER_PAGE = 100
