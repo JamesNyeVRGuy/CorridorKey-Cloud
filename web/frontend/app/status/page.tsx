@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import styles from './page.module.css';
 
@@ -28,6 +28,11 @@ interface HistorySnapshot {
 }
 
 type SparkKey = 'nodes_online' | 'queue_depth' | 'jobs_running';
+
+const noopSubscribe = () => () => {};
+const BADGE_PATH = '/api/status/badge';
+const getBadgeUrl = () => `${window.location.origin}${BADGE_PATH}`;
+const getBadgeUrlServer = () => BADGE_PATH;
 
 function formatUptime(seconds: number): string {
 	const d = Math.floor(seconds / 86400);
@@ -100,10 +105,8 @@ export default function StatusPage() {
 	const [error, setError] = useState('');
 	const [lastFetch, setLastFetch] = useState(0);
 	// Ticks every second so the "last updated" display re-renders
-	const [now, setNow] = useState(() => Date.now());
-	const [badgeUrl] = useState(() =>
-		typeof window !== 'undefined' ? `${window.location.origin}/api/status/badge` : '/api/status/badge',
-	);
+	const [now, setNow] = useState(0);
+	const badgeUrl = useSyncExternalStore(noopSubscribe, getBadgeUrl, getBadgeUrlServer);
 
 	useEffect(() => {
 		async function fetchStatus() {
@@ -115,7 +118,9 @@ export default function StatusPage() {
 				setStatus(statusRes);
 				setHistory(historyRes.snapshots ?? []);
 				setError('');
-				setLastFetch(Date.now());
+				const t = Date.now();
+				setLastFetch(t);
+				setNow(t);
 			} catch (e) {
 				setError(e instanceof Error ? e.message : 'Failed to fetch status');
 			}
