@@ -1,41 +1,40 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
-import { logout, refreshToken } from '@/lib/auth';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { hasSession, logout, refreshToken } from '@/lib/auth';
 import styles from './page.module.css';
 
-type Status = 'pending' | 'approved' | 'rejected' | 'checking';
+type Status = 'pending' | 'confirmed' | 'banned';
 
-export default function PendingPage() {
+const RESEND_COOLDOWN = 60;
+const SUSPENDED = 'This account has been suspended.';
+
+function PendingView() {
 	const router = useRouter();
-	const [checking, setChecking] = useState(false);
-	const [lastChecked, setLastChecked] = useState('');
+	const email = useSearchParams().get('email') ?? '';
 	const [status, setStatus] = useState<Status>('pending');
-	const [queuePosition, setQueuePosition] = useState(0);
-	const [queueTotal, setQueueTotal] = useState(0);
 	const [serverOverloaded, setServerOverloaded] = useState(false);
+	const [cooldown, setCooldown] = useState(0);
+	const [resendState, setResendState] = useState<'idle' | 'sending' | 'sent'>('idle');
+	const [resendError, setResendError] = useState('');
 
 	useEffect(() => {
 		let redirectTimer: ReturnType<typeof setTimeout> | undefined;
 		const timers: { poll?: ReturnType<typeof setInterval> } = {};
 
-		async function checkApproval() {
-			setChecking(true);
+		// Only poll when a session is stored; otherwise the user just waits for the email link.
+		if (!hasSession()) return;
+
+		async function checkTier() {
 			try {
 				// Refresh the token first to get updated app_metadata
 				const session = await refreshToken();
-				if (!session) {
-					// No refresh token — user needs to log in
-					setStatus('pending');
-					return;
-				}
+				if (!session) return;
 
-				// Check the fresh token's tier
-				const token = session.access_token;
 				const res = await fetch('/api/auth/me', {
-					headers: { Authorization: `Bearer ${token}` },
+					headers: { Authorization: `Bearer ${session.access_token}` },
 				});
 
 				if (res.status === 503 || res.status === 502) {
@@ -44,48 +43,81 @@ export default function PendingPage() {
 				}
 				setServerOverloaded(false);
 
-				if (!res.ok) return;
-
-				const data = await res.json();
-				if (data.queue_position) setQueuePosition(data.queue_position);
-				if (data.queue_total) setQueueTotal(data.queue_total);
-
-				if (data.tier === 'rejected') {
-					setStatus('rejected');
-					// Terminal state: stop polling (the session is cleared below).
+				const data = await res.json().catch(() => ({}));
+				const user = data.user ?? data;
+				if (res.status === 403 && data.code === 'banned') user.banned = true;
+				if (user.banned) {
+					setStatus('banned');
+					// Terminal state: stop polling and drop the session.
 					clearInterval(timers.poll);
 					logout();
-				} else if (data.tier && data.tier !== 'pending') {
-					setStatus('approved');
-					// Update stored user with new tier
+					return;
+				}
+				if (!res.ok) return;
+
+				if (user.tier && user.tier !== 'pending') {
+					setStatus('confirmed');
+					clearInterval(timers.poll);
 					const stored = localStorage.getItem('ck:auth_user');
 					if (stored) {
-						const user = JSON.parse(stored);
-						user.tier = data.tier;
-						localStorage.setItem('ck:auth_user', JSON.stringify(user));
+						const u = JSON.parse(stored);
+						u.tier = user.tier;
+						localStorage.setItem('ck:auth_user', JSON.stringify(u));
 					}
 					redirectTimer = setTimeout(() => router.push('/clips'), 1000);
 				}
 			} catch {
 				// Network error — might be overloaded
 				setServerOverloaded(true);
-			} finally {
-				setChecking(false);
-				setLastChecked(new Date().toLocaleTimeString());
 			}
 		}
 
-		checkApproval();
-		timers.poll = setInterval(checkApproval, 8000);
+		checkTier();
+		timers.poll = setInterval(checkTier, 8000);
 		return () => {
 			clearInterval(timers.poll);
 			if (redirectTimer) clearTimeout(redirectTimer);
 		};
 	}, [router]);
 
+	// Resend cooldown countdown.
+	useEffect(() => {
+		if (cooldown <= 0) return;
+		const t = setTimeout(() => setCooldown((c) => c - 1), 1000);
+		return () => clearTimeout(t);
+	}, [cooldown]);
+
+	async function handleResend() {
+		if (!email || cooldown > 0 || resendState === 'sending') return;
+		setResendState('sending');
+		setResendError('');
+		try {
+			const res = await fetch('/api/auth/resend-confirmation', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ email }),
+			});
+			if (!res.ok) {
+				const data = await res.json().catch(() => ({}));
+				setResendError(
+					data.code === 'smtp_not_configured'
+						? 'Email sending is not configured on this server.'
+						: (data.detail ?? 'Could not resend the email.'),
+				);
+				setResendState('idle');
+				return;
+			}
+			setResendState('sent');
+			setCooldown(RESEND_COOLDOWN);
+		} catch {
+			setResendError('Could not resend the email.');
+			setResendState('idle');
+		}
+	}
+
 	return (
 		<>
-			<title>Pending Approval — CorridorKey</title>
+			<title>Confirm Your Email — CorridorKey</title>
 			<div className={styles['auth-page']}>
 				<div className={styles['auth-card']}>
 					{/* eslint-disable-next-line @next/next/no-img-element -- static SVG logo */}
@@ -95,22 +127,23 @@ export default function PendingPage() {
 						<span className={`${styles['beta-badge']} mono`}>BETA</span>
 					</div>
 
-					{serverOverloaded ? (
+					{status === 'banned' ? (
 						<>
-							<div className={`${styles['status-icon']} ${styles.overloaded}`}>
+							<div className={`${styles['status-icon']} ${styles.rejected}`}>
 								<svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-									<circle cx="24" cy="24" r="20" stroke="var(--accent)" strokeWidth="2" />
-									<path d="M24 16v10" stroke="var(--accent)" strokeWidth="2.5" strokeLinecap="round" />
-									<circle cx="24" cy="32" r="1.5" fill="var(--accent)" />
+									<circle cx="24" cy="24" r="20" stroke="var(--state-error)" strokeWidth="2" />
+									<path
+										d="M18 18l12 12M30 18l-12 12"
+										stroke="var(--state-error)"
+										strokeWidth="2.5"
+										strokeLinecap="round"
+									/>
 								</svg>
 							</div>
-							<h2 className={styles['pending-title']}>High Demand</h2>
-							<p className={styles['pending-text']}>
-								We&apos;re experiencing high traffic right now. The server is temporarily busy — your account is
-								safe. We&apos;ll keep checking automatically.
-							</p>
+							<h2 className={styles['pending-title']}>Account Suspended</h2>
+							<p className={styles['pending-text']}>{SUSPENDED}</p>
 						</>
-					) : status === 'approved' ? (
+					) : status === 'confirmed' ? (
 						<>
 							<div className={`${styles['status-icon']} ${styles.approved}`}>
 								<svg width="48" height="48" viewBox="0 0 48 48" fill="none">
@@ -124,24 +157,8 @@ export default function PendingPage() {
 									/>
 								</svg>
 							</div>
-							<h2 className={styles['pending-title']}>Account Approved</h2>
+							<h2 className={styles['pending-title']}>Email Confirmed</h2>
 							<p className={styles['pending-text']}>Redirecting to dashboard...</p>
-						</>
-					) : status === 'rejected' ? (
-						<>
-							<div className={`${styles['status-icon']} ${styles.rejected}`}>
-								<svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-									<circle cx="24" cy="24" r="20" stroke="var(--state-error)" strokeWidth="2" />
-									<path
-										d="M18 18l12 12M30 18l-12 12"
-										stroke="var(--state-error)"
-										strokeWidth="2.5"
-										strokeLinecap="round"
-									/>
-								</svg>
-							</div>
-							<h2 className={styles['pending-title']}>Account Not Approved</h2>
-							<p className={styles['pending-text']}>Your account was not approved. Contact an administrator.</p>
 						</>
 					) : (
 						<>
@@ -158,20 +175,36 @@ export default function PendingPage() {
 									<path d="M24 14v12l8 4" stroke="var(--state-queued)" strokeWidth="2" strokeLinecap="round" />
 								</svg>
 							</div>
-							<h2 className={styles['pending-title']}>Account Pending Approval</h2>
+							<h2 className={styles['pending-title']}>Confirm Your Email</h2>
 							<p className={styles['pending-text']}>
-								Your account has been created. An admin will review and approve your access. Once approved you will
-								receive a confirmation email.
+								{email ? (
+									<>
+										We sent a confirmation link to <strong>{email}</strong>. Click it to activate your account.
+									</>
+								) : (
+									'We sent you a confirmation link. Click it to activate your account.'
+								)}
 							</p>
-							{queuePosition > 0 && queueTotal > 0 && (
-								<div className={`${styles['queue-info']} mono`}>
-									You are <span className={styles['queue-highlight']}>#{queuePosition}</span> of {queueTotal} in the
-									approval queue
-								</div>
+							{serverOverloaded && (
+								<p className={styles['pending-text']}>
+									The server is busy right now. We&apos;ll keep checking automatically.
+								</p>
 							)}
-							<div className={`${styles['check-status']} mono`}>
-								{checking ? 'Checking...' : lastChecked ? `Last checked: ${lastChecked}` : null}
-							</div>
+							{email && (
+								<button
+									className={styles['resend-btn']}
+									onClick={handleResend}
+									disabled={cooldown > 0 || resendState === 'sending'}
+								>
+									{resendState === 'sending'
+										? 'Sending...'
+										: cooldown > 0
+											? `Resend in ${cooldown}s`
+											: 'Resend confirmation email'}
+								</button>
+							)}
+							{resendState === 'sent' && <div className={`${styles['resend-sent']} mono`}>Confirmation email sent</div>}
+							{resendError && <div className={`${styles['resend-error']} mono`}>{resendError}</div>}
 						</>
 					)}
 
@@ -192,5 +225,13 @@ export default function PendingPage() {
 				</div>
 			</div>
 		</>
+	);
+}
+
+export default function PendingPage() {
+	return (
+		<Suspense>
+			<PendingView />
+		</Suspense>
 	);
 }

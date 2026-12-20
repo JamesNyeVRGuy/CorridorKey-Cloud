@@ -1,13 +1,28 @@
 'use client';
 
-import { useState, type KeyboardEvent } from 'react';
+import { Suspense, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
-import { login, logout } from '@/lib/auth';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { AuthError, login } from '@/lib/auth';
 import styles from './page.module.css';
 
-export default function LoginPage() {
+const SUSPENDED = 'This account has been suspended.';
+
+function subscribeHash(cb: () => void) {
+	window.addEventListener('hashchange', cb);
+	return () => window.removeEventListener('hashchange', cb);
+}
+
+function hasRecoveryHash() {
+	const params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+	return params.get('type') === 'recovery' && !!params.get('access_token');
+}
+
+function LoginForm() {
 	const router = useRouter();
+	const isReset = useSearchParams().get('reset') === '1';
+	// The URL hash is client-only: the server snapshot is always false.
+	const recoveryLink = useSyncExternalStore(subscribeHash, hasRecoveryHash, () => false);
 	const [email, setEmail] = useState('');
 	const [password, setPassword] = useState('');
 	const [error, setError] = useState('');
@@ -24,15 +39,20 @@ export default function LoginPage() {
 		setError('');
 		try {
 			const session = await login(email, password);
-			if (session.user.tier === 'rejected') {
-				setError('Your account has been rejected. Contact an administrator.');
-				logout();
-			} else if (session.user.tier === 'pending') {
-				router.push('/pending');
+			if (session.user.tier === 'pending') {
+				router.push(`/pending?email=${encodeURIComponent(email)}`);
 			} else {
 				router.push('/clips');
 			}
 		} catch (e) {
+			if (e instanceof AuthError && e.code === 'email_not_confirmed') {
+				router.push(`/pending?email=${encodeURIComponent(e.email || email)}`);
+				return;
+			}
+			if (e instanceof AuthError && e.code === 'banned') {
+				setError(SUSPENDED);
+				return;
+			}
 			setError(e instanceof Error ? e.message : 'Login failed');
 		} finally {
 			setLoading(false);
@@ -82,6 +102,14 @@ export default function LoginPage() {
 					</div>
 					<p className={styles['auth-subtitle']}>Sign in to your account</p>
 
+					{isReset && (
+						<div className={`${styles['auth-note']} mono`}>
+							{recoveryLink
+								? 'Your reset link was accepted, but setting a new password from this page is not available yet. Please contact an administrator to finish the reset.'
+								: 'Password reset links open here after you click them in your email. Request a new link below if yours has expired.'}
+						</div>
+					)}
+
 					{error && <div className={`${styles['auth-error']} mono`}>{error}</div>}
 
 					<div className={styles['auth-form']}>
@@ -121,11 +149,19 @@ export default function LoginPage() {
 
 					<div className={styles['auth-footer']}>
 						<span>
-							Have an invite? <Link href="/signup">Sign up</Link>
+							Need an account? <Link href="/signup">Sign up</Link>
 						</span>
 					</div>
 				</div>
 			</div>
 		</>
+	);
+}
+
+export default function LoginPage() {
+	return (
+		<Suspense>
+			<LoginForm />
+		</Suspense>
 	);
 }

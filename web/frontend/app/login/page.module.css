@@ -92,3 +92,14 @@
 
 	.auth-footer { font-size: 13px; color: var(--text-tertiary); }
 	.auth-footer a { color: var(--accent); }
+
+	.auth-note {
+		font-size: 12px;
+		line-height: 1.5;
+		color: var(--text-secondary);
+		background: var(--surface-2);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-sm);
+		padding: var(--sp-2) var(--sp-3);
+		text-align: left;
+	}

@@ -24,6 +24,18 @@ export interface AuthSession {
 	user: AuthUser;
 }
 
+/** Error from the auth API carrying the machine-readable `code` (auth v2). */
+export class AuthError extends Error {
+	code: string;
+	email: string;
+	constructor(message: string, code = '', email = '') {
+		super(message);
+		this.name = 'AuthError';
+		this.code = code;
+		this.email = email;
+	}
+}
+
 /** Initialize auth — check if auth is enabled on the server. */
 export async function initAuth(): Promise<{ enabled: boolean }> {
 	const res = await fetch('/api/auth/status');
@@ -41,7 +53,11 @@ export async function login(email: string, password: string): Promise<AuthSessio
 
 	if (!res.ok) {
 		const err = await res.json().catch(() => ({ msg: res.statusText }));
-		throw new Error(err.error_description || err.msg || err.detail || 'Login failed');
+		throw new AuthError(
+			err.error_description || err.msg || err.detail || 'Login failed',
+			typeof err.code === 'string' ? err.code : '',
+			typeof err.email === 'string' ? err.email : ''
+		);
 	}
 
 	const data = await res.json();
@@ -130,6 +146,22 @@ export function setActiveOrgId(orgId: string): void {
 /** Check if a session exists (not necessarily valid). */
 export function hasSession(): boolean {
 	return !!localStorage.getItem(TOKEN_KEY);
+}
+
+/** Store raw tokens (e.g. from the email-confirmation redirect hash) plus the user. */
+export function storeTokens(accessToken: string, refreshTokenValue: string, user?: Partial<AuthUser>): void {
+	localStorage.setItem(TOKEN_KEY, accessToken);
+	localStorage.setItem(REFRESH_KEY, refreshTokenValue);
+	if (user) {
+		const u: AuthUser = {
+			id: user.id ?? '',
+			email: user.email ?? '',
+			name: user.name ?? '',
+			tier: user.tier ?? 'member',
+			org_ids: user.org_ids ?? []
+		};
+		localStorage.setItem(USER_KEY, JSON.stringify(u));
+	}
 }
 
 function parseSession(data: Record<string, unknown>): AuthSession {

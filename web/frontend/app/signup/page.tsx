@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { login, logout } from '@/lib/auth';
+import { login } from '@/lib/auth';
 import styles from './page.module.css';
 
 interface TurnstileApi {
@@ -16,15 +16,19 @@ function getTurnstile(): TurnstileApi | undefined {
 	return (window as unknown as { turnstile?: TurnstileApi }).turnstile;
 }
 
+const ERROR_TEXT: Record<string, string> = {
+	email_taken: 'An account with this email already exists. Try signing in instead.',
+	captcha_failed: 'CAPTCHA verification failed. Please try again.',
+	weak_password: 'That password is too weak. Use a longer, harder-to-guess password.',
+	rate_limited: 'Too many attempts. Please wait a minute and try again.',
+};
+
 function SignupForm() {
 	const router = useRouter();
 	const inviteToken = useSearchParams().get('invite') ?? '';
 	const [email, setEmail] = useState('');
 	const [password, setPassword] = useState('');
 	const [name, setName] = useState('');
-	const [company, setCompany] = useState('');
-	const [role, setRole] = useState('');
-	const [useCase, setUseCase] = useState('');
 	const [error, setError] = useState('');
 	const [loading, setLoading] = useState(false);
 	const [tosAccepted, setTosAccepted] = useState(false);
@@ -96,17 +100,16 @@ function SignupForm() {
 		setLoading(true);
 		setError('');
 		try {
-			const payload = inviteToken
-				? { email, password, name, invite_token: inviteToken, captcha_token: captchaToken }
-				: { email, password, name, company, role, use_case: useCase, captcha_token: captchaToken };
-			const res = await fetch(inviteToken ? '/api/auth/signup' : '/api/auth/register', {
+			const payload: Record<string, string> = { email, password, name, captcha_token: captchaToken };
+			if (inviteToken) payload.invite_token = inviteToken;
+			const res = await fetch('/api/auth/signup', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(payload),
 			});
 			if (!res.ok) {
-				const data = await res.json().catch(() => ({ detail: 'Signup failed' }));
-				setError(data.detail ?? 'Signup failed');
+				const data = await res.json().catch(() => ({}));
+				setError(ERROR_TEXT[data.code] ?? data.detail ?? 'Signup failed');
 				// Reset the Turnstile widget so the user can retry.
 				if (turnstileWidgetId.current !== null) {
 					try {
@@ -119,18 +122,15 @@ function SignupForm() {
 				return;
 			}
 
-			// Account is created and confirmed; sign in right away. The pending
-			// page shows the awaiting-admin-approval state.
+			const data = await res.json().catch(() => ({}));
+			if (data.status === 'confirmation_required') {
+				router.push(`/pending?email=${encodeURIComponent(data.email || email)}`);
+				return;
+			}
+			// status "active": the account is confirmed, sign in right away.
 			try {
-				const session = await login(email, password);
-				if (session.user.tier === 'rejected') {
-					setError('Your account has been rejected. Contact an administrator.');
-					logout();
-				} else if (session.user.tier === 'pending') {
-					router.push('/pending');
-				} else {
-					router.push('/clips');
-				}
+				await login(email, password);
+				router.push('/clips');
 			} catch {
 				router.push('/login');
 			}
@@ -191,40 +191,6 @@ function SignupForm() {
 								onKeyDown={onKeyDown}
 							/>
 						</label>
-
-						<div className={styles['profile-section']}>
-							<span className={styles['section-hint']}>Optional — helps us review your application faster</span>
-							<label className={styles['auth-field']}>
-								<span className={`${styles['field-label']} mono`}>COMPANY / STUDIO</span>
-								<input
-									type="text"
-									value={company}
-									onChange={(e) => setCompany(e.target.value)}
-									placeholder="e.g. Corridor Digital"
-									onKeyDown={onKeyDown}
-								/>
-							</label>
-							<label className={styles['auth-field']}>
-								<span className={`${styles['field-label']} mono`}>ROLE</span>
-								<input
-									type="text"
-									value={role}
-									onChange={(e) => setRole(e.target.value)}
-									placeholder="e.g. VFX Artist, Producer, Editor"
-									onKeyDown={onKeyDown}
-								/>
-							</label>
-							<label className={styles['auth-field']}>
-								<span className={`${styles['field-label']} mono`}>HOW WILL YOU USE CORRIDORKEY?</span>
-								<input
-									type="text"
-									value={useCase}
-									onChange={(e) => setUseCase(e.target.value)}
-									placeholder="e.g. Green screen compositing for short films"
-									onKeyDown={onKeyDown}
-								/>
-							</label>
-						</div>
 
 						<label className={styles['tos-check']}>
 							<input type="checkbox" checked={tosAccepted} onChange={(e) => setTosAccepted(e.target.checked)} />

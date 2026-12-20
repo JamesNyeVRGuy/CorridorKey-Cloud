@@ -116,3 +116,29 @@
   .auth-footer a {
     color: var(--accent);
   }
+
+  .resend-btn {
+    padding: var(--sp-2) var(--sp-4);
+    background: var(--surface-2);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .resend-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .resend-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .resend-sent {
+    font-size: 12px;
+    color: var(--state-complete);
+  }
+  .resend-error {
+    font-size: 12px;
+    color: var(--state-error);
+  }
