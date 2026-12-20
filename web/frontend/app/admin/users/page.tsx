@@ -116,7 +116,12 @@ export default function AdminUsersPage() {
 		[],
 	);
 
-	const current = () => ({ page, pageSize, tier: tierFilter, q: searchQuery });
+	// Latest filter values, so the debounced search never acts on stale ones.
+	const filtersRef = useRef({ page, pageSize, tier: tierFilter, q: searchQuery });
+	useEffect(() => {
+		filtersRef.current = { page, pageSize, tier: tierFilter, q: searchQuery };
+	}, [page, pageSize, tierFilter, searchQuery]);
+	const current = () => filtersRef.current;
 	const reload = () => loadUsers(current());
 
 	useEffect(() => {
@@ -194,9 +199,9 @@ export default function AdminUsersPage() {
 	function onFiltersChanged(next: { pageSize?: number; tier?: string; q?: string }) {
 		const p = {
 			page: 1,
-			pageSize: next.pageSize ?? pageSize,
-			tier: next.tier ?? tierFilter,
-			q: next.q ?? searchQuery,
+			pageSize: next.pageSize ?? filtersRef.current.pageSize,
+			tier: next.tier ?? filtersRef.current.tier,
+			q: next.q ?? filtersRef.current.q,
 		};
 		setPage(1);
 		setSelectedUsers(new Set());

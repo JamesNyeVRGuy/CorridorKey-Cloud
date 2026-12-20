@@ -15,7 +15,7 @@ export default function AdminSystemPage() {
 	const [maintenanceReason, setMaintenanceReason] = useState('');
 	const [maintenanceActive, setMaintenanceActive] = useState(false);
 	const [retentionEnabled, setRetentionEnabled] = useState(true);
-	const [retentionDays, setRetentionDays] = useState<Record<string, number>>({});
+	const [retentionDays, setRetentionDays] = useState<Record<string, number | null>>({});
 	const [deleteMode, setDeleteMode] = useState('outputs_only');
 	const [loading, setLoading] = useState(true);
 
@@ -225,15 +225,15 @@ export default function AdminSystemPage() {
 									</span>
 									<input
 										type="number"
-										value={days}
+										value={days ?? ''}
 										min="-1"
 										onChange={(e) =>
-											setRetentionDays((prev) => ({ ...prev, [tier]: e.target.valueAsNumber }))
+											setRetentionDays((prev) => ({ ...prev, [tier]: e.target.value === '' ? null : Number(e.target.value) }))
 										}
 										className={`${styles['input-sm']} mono`}
 									/>
 									<span className={`${styles['retention-hint']} mono`}>
-										{days < 0 ? 'never' : `${days}d`}
+										{days !== null && days < 0 ? 'never' : `${days}d`}
 									</span>
 								</label>
 							))}
