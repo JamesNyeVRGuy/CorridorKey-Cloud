@@ -18,7 +18,7 @@ export default function AdminOverviewPage() {
 	useEffect(() => {
 		(async () => {
 			try {
-				// /api/admin/users and /api/admin/users/pending are paginated
+				// /api/admin/users is paginated
 				// (CRKY-179) and return {users, total, limit, offset}. We want
 				// the real count, not the size of the first page, so read total.
 				// /api/admin/stats already walks every user server-side for the
@@ -27,12 +27,12 @@ export default function AdminOverviewPage() {
 				const [statsRes, usersRes, pendingRes, orgsRes] = await Promise.all([
 					adminFetch('/api/admin/stats'),
 					adminFetch('/api/admin/users?limit=1'),
-					adminFetch('/api/admin/users/pending?limit=1'),
+					adminFetch('/api/admin/users/overview'),
 					adminFetch('/api/admin/orgs'),
 				]);
 				setStats(statsRes);
-				setUserCount(statsRes?.users?.total ?? usersRes.total ?? usersRes.users?.length ?? 0);
-				setPendingCount(pendingRes.total ?? pendingRes.users?.length ?? 0);
+				setUserCount(statsRes?.users?.total ?? pendingRes?.counts?.total ?? usersRes.total ?? usersRes.users?.length ?? 0);
+				setPendingCount(pendingRes?.counts?.pending ?? 0);
 				setOrgCount(statsRes?.orgs?.total ?? orgsRes.orgs?.length ?? 0);
 			} catch {
 				/* ignore */
@@ -59,7 +59,7 @@ export default function AdminOverviewPage() {
 			<div className={styles['stat-grid']}>
 				<button className={styles['stat-card']} onClick={() => router.push('/admin/users')}>
 					<span className={styles['stat-value']}>{pendingCount}</span>
-					<span className={`${styles['stat-label']} mono`}>PENDING APPROVAL</span>
+					<span className={`${styles['stat-label']} mono`}>PENDING CONFIRMATION</span>
 					{pendingCount > 0 && <span className={styles['stat-alert']}></span>}
 				</button>
 				<button className={styles['stat-card']} onClick={() => router.push('/admin/users')}>

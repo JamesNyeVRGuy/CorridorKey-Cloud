@@ -58,7 +58,6 @@ button.stat-card:hover { border-color: var(--accent); background: var(--surface-
 .tier-badge[data-tier="contributor"] { background: rgba(93, 216, 121, 0.12); color: var(--state-complete); }
 .tier-badge[data-tier="org_admin"] { background: rgba(206, 147, 216, 0.12); color: var(--state-masked); }
 .tier-badge[data-tier="platform_admin"] { background: rgba(255, 82, 82, 0.12); color: var(--state-error); }
-.tier-badge[data-tier="rejected"] { background: rgba(117, 117, 117, 0.12); color: var(--state-cancelled); }
 
 .credit-stats { display: flex; flex-direction: column; gap: var(--sp-2); }
 .credit-row { display: flex; justify-content: space-between; font-size: 13px; color: var(--text-secondary); }

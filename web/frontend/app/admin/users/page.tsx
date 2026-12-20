@@ -2,23 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState, Fragment } from 'react';
 import { adminFetch } from '../adminFetch';
+import { getStoredUser } from '@/lib/auth';
+import UserOverview from './UserOverview';
+import BanDialog from './BanDialog';
+import { displayName, timeAgo, type Overview, type UserRecord } from './types';
 import styles from './page.module.css';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-
-interface UserRecord {
-	user_id: string;
-	email: string;
-	tier: string;
-	name: string;
-	company: string;
-	role: string;
-	use_case: string;
-	signed_up_at: number;
-	approved_at: number;
-	approved_by: string;
-	orgs?: { org_id: string; name: string }[];
-}
 
 interface GrantResult {
 	msg: string;
@@ -26,25 +16,18 @@ interface GrantResult {
 	failures?: { org_id: string; error: string }[];
 }
 
-const TIERS = ['pending', 'member', 'contributor', 'org_admin', 'platform_admin', 'rejected'];
+const TIERS = ['pending', 'member', 'contributor', 'org_admin', 'platform_admin'];
 const PAGE_SIZES = [25, 50, 100, 200];
+const STATUS_TABS = [
+	{ value: 'all', label: 'All' },
+	{ value: 'active', label: 'Active' },
+	{ value: 'pending', label: 'Pending confirmation' },
+	{ value: 'banned', label: 'Banned' },
+];
 
-function displayName(u: { name?: string; email: string }): string {
-	return u.name?.trim() || u.email;
-}
-
-function formatDate(ts: number): string {
+function formatDate(ts: number | null | undefined): string {
 	if (!ts) return '—';
 	return new Date(ts * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-}
-
-function timeAgo(ts: number): string {
-	if (!ts) return '—';
-	const seconds = Math.floor(Date.now() / 1000 - ts);
-	if (seconds < 60) return 'just now';
-	if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
-	if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
-	return `${Math.floor(seconds / 86400)}d ago`;
 }
 
 export default function AdminUsersPage() {
@@ -52,7 +35,11 @@ export default function AdminUsersPage() {
 	const [loading, setLoading] = useState(true);
 	const [actionInProgress, setActionInProgress] = useState<string | null>(null);
 	const [searchQuery, setSearchQuery] = useState('');
-	const [tierFilter, setTierFilter] = useState('all');
+	const [status, setStatus] = useState('all');
+	const [overview, setOverview] = useState<Overview | null>(null);
+	const [banTarget, setBanTarget] = useState<UserRecord | null>(null);
+	const [myId, setMyId] = useState<string | null>(null);
+	const listRef = useRef<HTMLDivElement>(null);
 	const [inviteUrl, setInviteUrl] = useState('');
 	const [inviteError, setInviteError] = useState('');
 	const [inviteGenerating, setInviteGenerating] = useState(false);
@@ -61,7 +48,6 @@ export default function AdminUsersPage() {
 	const [page, setPage] = useState(1);
 	const [pageSize, setPageSize] = useState(50);
 	const [total, setTotal] = useState(0);
-	const [pendingTotal, setPendingTotal] = useState(0);
 	const [listLoading, setListLoading] = useState(false);
 	const searchDebounce = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -91,24 +77,17 @@ export default function AdminUsersPage() {
 	// The list query takes explicit params so callers can load with just-changed
 	// values (Svelte's synchronous state assignment has no React equivalent).
 	const loadUsers = useCallback(
-		async (p: { page: number; pageSize: number; tier: string; q: string }) => {
+		async (p: { page: number; pageSize: number; status: string; q: string }) => {
 			setListLoading(true);
 			try {
 				const params = new URLSearchParams();
-				params.set('limit', String(p.pageSize));
-				params.set('offset', String((p.page - 1) * p.pageSize));
-				if (p.tier !== 'all') params.set('tier', p.tier);
+				params.set('status', p.status);
+				params.set('page', String(p.page));
+				params.set('page_size', String(p.pageSize));
 				if (p.q.trim()) params.set('q', p.q.trim());
-				// Main list (paginated, filtered) + a cheap count-only probe so
-				// the "Pending (N)" chip stays fresh regardless of the active
-				// tier filter. limit=1 gives us total without fetching the rows.
-				const [allRes, pendingRes] = await Promise.all([
-					adminFetch(`/api/admin/users?${params.toString()}`),
-					adminFetch('/api/admin/users/pending?limit=1'),
-				]);
-				setUsers(allRes.users);
-				setTotal(allRes.total ?? allRes.users.length);
-				setPendingTotal(pendingRes.total ?? pendingRes.users.length);
+				const res = await adminFetch(`/api/admin/users?${params.toString()}`);
+				setUsers(res.users);
+				setTotal(res.total ?? res.users.length);
 			} finally {
 				setListLoading(false);
 			}
@@ -116,25 +95,31 @@ export default function AdminUsersPage() {
 		[],
 	);
 
+	const loadOverview = useCallback(async () => {
+		setOverview(await adminFetch('/api/admin/users/overview'));
+	}, []);
+
 	// Latest filter values, so the debounced search never acts on stale ones.
-	const filtersRef = useRef({ page, pageSize, tier: tierFilter, q: searchQuery });
+	const filtersRef = useRef({ page, pageSize, status, q: searchQuery });
 	useEffect(() => {
-		filtersRef.current = { page, pageSize, tier: tierFilter, q: searchQuery };
-	}, [page, pageSize, tierFilter, searchQuery]);
+		filtersRef.current = { page, pageSize, status, q: searchQuery };
+	}, [page, pageSize, status, searchQuery]);
 	const current = () => filtersRef.current;
 	const reload = () => loadUsers(current());
+	const refreshAll = () => Promise.all([reload(), loadOverview()]).catch(() => {});
 
 	useEffect(() => {
 		(async () => {
 			try {
-				await loadUsers({ page: 1, pageSize: 50, tier: 'all', q: '' });
-			} catch {
-				/* ignore */
+				setMyId(getStoredUser()?.id ?? null);
+				await Promise.all([loadUsers({ page: 1, pageSize: 50, status: 'all', q: '' }), loadOverview()]);
+			} catch (e) {
+				setActionError(e instanceof Error ? e.message : String(e));
 			} finally {
 				setLoading(false);
 			}
 		})();
-	}, [loadUsers]);
+	}, [loadUsers, loadOverview]);
 
 	function toggleSelect(userId: string, e: React.SyntheticEvent) {
 		e.stopPropagation();
@@ -196,16 +181,16 @@ export default function AdminUsersPage() {
 		setBulkInProgress(false);
 	}
 
-	function onFiltersChanged(next: { pageSize?: number; tier?: string; q?: string }) {
+	function onFiltersChanged(next: { pageSize?: number; status?: string; q?: string }) {
 		const p = {
 			page: 1,
 			pageSize: next.pageSize ?? filtersRef.current.pageSize,
-			tier: next.tier ?? filtersRef.current.tier,
+			status: next.status ?? filtersRef.current.status,
 			q: next.q ?? filtersRef.current.q,
 		};
 		setPage(1);
 		setSelectedUsers(new Set());
-		loadUsers(p).catch(() => {});
+		loadUsers(p).catch((e) => setActionError(e instanceof Error ? e.message : String(e)));
 	}
 
 	function onSearchInput(value: string) {
@@ -224,42 +209,50 @@ export default function AdminUsersPage() {
 		loadUsers({ ...current(), page: nextPage }).catch(() => {});
 	}
 
-	async function approveUser(userId: string) {
-		setActionInProgress(userId);
-		setActionError(null);
-		try {
-			await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}/approve`, { method: 'POST' });
-		} catch (e) {
-			// Most common: 400 "User is already member, not pending" from
-			// clicking a stale row after someone else approved them first.
-			// Don't throw an uncaught promise rejection — show the error
-			// and refresh so the list drops the stale row.
-			setActionError(e instanceof Error ? e.message : String(e));
-		} finally {
-			setActionInProgress(null);
-		}
-		try {
-			await reload();
-		} catch {
-			/* ignore reload failures */
-		}
+	function canBan(u: UserRecord): boolean {
+		return !u.banned && u.tier !== 'platform_admin' && u.user_id !== myId;
 	}
 
-	async function rejectUser(userId: string) {
-		setActionInProgress(userId);
+	async function banUser(u: UserRecord, reason: string) {
+		await adminFetch(`/api/admin/users/${encodeURIComponent(u.user_id)}/ban`, {
+			method: 'POST',
+			body: JSON.stringify({ reason }),
+		});
+		setBanTarget(null);
+		setActionError(null);
+		await refreshAll();
+	}
+
+	async function unbanUser(u: UserRecord) {
+		setActionInProgress(u.user_id);
 		setActionError(null);
 		try {
-			await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}/reject`, { method: 'POST' });
+			await adminFetch(`/api/admin/users/${encodeURIComponent(u.user_id)}/unban`, { method: 'POST' });
 		} catch (e) {
 			setActionError(e instanceof Error ? e.message : String(e));
 		} finally {
 			setActionInProgress(null);
 		}
-		try {
-			await reload();
-		} catch {
-			/* ignore reload failures */
-		}
+		await refreshAll();
+	}
+
+	function focusUser(u: { user_id: string; email?: string }) {
+		if (!u.email) return;
+		if (searchDebounce.current) clearTimeout(searchDebounce.current);
+		setSearchQuery(u.email);
+		setStatus('all');
+		onFiltersChanged({ status: 'all', q: u.email });
+		listRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+	}
+
+	function lookupUser(id: string): UserRecord | undefined {
+		if (!overview) return undefined;
+		return (
+			overview.flagged.find((f) => f.user.user_id === id)?.user ??
+			overview.new_accounts.find((x) => x.user_id === id) ??
+			overview.top_users.find((t) => t.user.user_id === id)?.user ??
+			users.find((x) => x.user_id === id)
+		);
 	}
 
 	async function setTier(userId: string, tier: string) {
@@ -269,7 +262,7 @@ export default function AdminUsersPage() {
 				method: 'POST',
 				body: JSON.stringify({ tier }),
 			});
-			await reload();
+			await refreshAll();
 		} finally {
 			setActionInProgress(null);
 		}
@@ -356,22 +349,18 @@ export default function AdminUsersPage() {
 				</div>
 			)}
 
-			{/* Pending filter chip */}
-			{pendingTotal > 0 && (
-				<button
-					className={`${styles['pending-chip']} mono${tierFilter === 'pending' ? ` ${styles.active}` : ''}`}
-					onClick={() => {
-						const tier = tierFilter === 'pending' ? 'all' : 'pending';
-						setTierFilter(tier);
-						onFiltersChanged({ tier });
-					}}
-				>
-					<span className={styles['chip-dot']}></span>
-					<span>{pendingTotal} PENDING APPROVAL</span>
-					<span className={styles['chip-hint']}>
-						{tierFilter === 'pending' ? 'Click to clear' : 'Click to filter'}
-					</span>
-				</button>
+			{overview && (
+				<UserOverview
+					overview={overview}
+					canBan={canBan}
+					onBan={setBanTarget}
+					onFocusUser={focusUser}
+					lookup={lookupUser}
+				/>
+			)}
+
+			{banTarget && (
+				<BanDialog user={banTarget} onCancel={() => setBanTarget(null)} onConfirm={(r) => banUser(banTarget, r)} />
 			)}
 
 			{/* Invite link generator */}
@@ -399,6 +388,23 @@ export default function AdminUsersPage() {
 				</div>
 			</div>
 
+			<div className={styles['status-tabs']} role="tablist" ref={listRef}>
+				{STATUS_TABS.map((t) => (
+					<button
+						key={t.value}
+						role="tab"
+						aria-selected={status === t.value}
+						className={`${styles['status-tab']} mono${status === t.value ? ` ${styles.active}` : ''}`}
+						onClick={() => {
+							setStatus(t.value);
+							onFiltersChanged({ status: t.value });
+						}}
+					>
+						{t.label}
+					</button>
+				))}
+			</div>
+
 			{/* Filter bar */}
 			<div className={styles['filter-bar']}>
 				<input
@@ -408,21 +414,6 @@ export default function AdminUsersPage() {
 					value={searchQuery}
 					onChange={(e) => onSearchInput(e.target.value)}
 				/>
-				<select
-					className={`${styles['filter-select']} mono`}
-					value={tierFilter}
-					onChange={(e) => {
-						setTierFilter(e.target.value);
-						onFiltersChanged({ tier: e.target.value });
-					}}
-				>
-					<option value="all">All tiers</option>
-					{TIERS.filter((t) => t !== 'pending').map((t) => (
-						<option key={t} value={t}>
-							{t}
-						</option>
-					))}
-				</select>
 				<label className={`${styles['toggle-label']} mono`}>
 					<input
 						type="checkbox"
@@ -495,7 +486,7 @@ export default function AdminUsersPage() {
 						styles['user-row'],
 						expandedUser === u.user_id ? styles.expanded : '',
 						selectedUsers.has(u.user_id) ? styles.selected : '',
-						u.tier === 'pending' ? styles.pending : '',
+						u.banned ? styles.banned : u.tier === 'pending' ? styles.pending : '',
 					]
 						.filter(Boolean)
 						.join(' ');
@@ -525,34 +516,42 @@ export default function AdminUsersPage() {
 								<span className={`${styles['user-email']} mono`}>{u.email}</span>
 								{u.company && <span className={`${styles['user-company']} mono`}>{u.company}</span>}
 								<span className={`${styles['tier-badge']} mono`} data-tier={u.tier}>
-									{u.tier}
+									{u.tier === 'pending' ? 'pending confirmation' : u.tier}
 								</span>
+								{u.banned && (
+									<span
+										className={`${styles['banned-badge']} mono`}
+										title={u.ban_reason ?? undefined}
+									>
+										BANNED{u.ban_reason ? `: ${u.ban_reason}` : ''}
+									</span>
+								)}
 								<span className={styles['row-actions']}>
-									{u.tier === 'pending' && (
-										<>
+									{u.banned ? (
+										<button
+											className={`${styles['btn-unban-sm']} mono`}
+											title="Unban this user"
+											onClick={(e) => {
+												e.stopPropagation();
+												unbanUser(u);
+											}}
+											disabled={actionInProgress === u.user_id}
+										>
+											UNBAN
+										</button>
+									) : (
+										canBan(u) && (
 											<button
-												className={`${styles['btn-approve-sm']} mono`}
-												title="Approve this user"
+												className={`${styles['btn-ban-sm']} mono`}
+												title="Ban this user"
 												onClick={(e) => {
 													e.stopPropagation();
-													approveUser(u.user_id);
+													setBanTarget(u);
 												}}
-												disabled={actionInProgress === u.user_id}
 											>
-												APPROVE
+												BAN
 											</button>
-											<button
-												className={`${styles['btn-reject-sm']} mono`}
-												title="Reject this user"
-												onClick={(e) => {
-													e.stopPropagation();
-													rejectUser(u.user_id);
-												}}
-												disabled={actionInProgress === u.user_id}
-											>
-												REJECT
-											</button>
-										</>
+										)
 									)}
 								</span>
 								<span className={`${styles['user-date']} mono`}>{timeAgo(u.signed_up_at)}</span>
@@ -591,10 +590,13 @@ export default function AdminUsersPage() {
 													<span className={styles['detail-label']}>Signed up</span>
 													<span className="mono">{formatDate(u.signed_up_at)}</span>
 												</div>
-												{u.approved_at ? (
+												{u.banned ? (
 													<div className={styles['detail-row']}>
-														<span className={styles['detail-label']}>Approved</span>
-														<span className="mono">{formatDate(u.approved_at)}</span>
+														<span className={styles['detail-label']}>Banned</span>
+														<span className="mono">
+															{formatDate(u.banned_at)}
+															{u.banned_by ? ` by ${u.banned_by}` : ''}
+														</span>
 													</div>
 												) : null}
 											</div>
