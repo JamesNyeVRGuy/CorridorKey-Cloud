@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr
 
 from .. import gotrue_admin
-from ..auth import AUTH_ENABLED, effective_tier
+from ..auth import AUTH_ENABLED, effective_tier, is_banned
 from ..database import get_storage
 from ..email import email_confirmation_required, site_url, smtp_host_configured
 from ..gotrue_admin import GoTrueError
@@ -54,11 +54,6 @@ def _auth_errors(fn):
             return JSONResponse(status_code=e.status, content={"detail": e.detail, "code": e.code, **e.extra})
 
     return wrapper
-
-
-def is_banned(rec) -> bool:
-    """True when the user record carries a ban (works before the ban columns exist)."""
-    return bool(getattr(rec, "banned_at", None))
 
 
 def _user_dict(rec) -> dict:

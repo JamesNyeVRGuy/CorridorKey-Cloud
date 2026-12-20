@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from web.api import gotrue_admin
+from web.api.auth import is_banned
 from web.api.gotrue_admin import GoTrueError
 from web.api.routes import admin as admin_routes
 from web.api.routes import auth as auth_routes
@@ -174,6 +175,16 @@ def test_login_self_heal_confirms_and_retries(env):
     r = client.post("/api/auth/login", json=LOGIN)
     assert r.status_code == 200
     assert fake.names() == ["password_grant", "confirm_email", "password_grant"]
+
+
+def test_login_no_self_heal_for_banned(env):
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    store.ban_user(UID, "admin-1", "spam")
+    fake.grants = [UNCONFIRMED]
+    r = client.post("/api/auth/login", json=LOGIN)
+    assert r.status_code == 403 and r.json()["code"] == "banned"
+    assert "confirm_email" not in fake.names()
 
 
 def test_login_no_self_heal_for_unknown(env):
@@ -510,16 +521,16 @@ def test_login_activates_pending_confirmed_user(env, monkeypatch):
     assert store.get_user(UID).tier == "member"
 
 
-def test_is_banned_helper():
+def test_is_banned_accepts_record():
     class R:
         pass
 
     r = R()
-    assert auth_routes.is_banned(r) is False
+    assert is_banned(r) is False
     r.banned_at = 5.0
-    assert auth_routes.is_banned(r) is True
+    assert is_banned(r) is True
     r.banned_at = None
-    assert auth_routes.is_banned(r) is False
+    assert is_banned(r) is False
 
 
 def _as_user(monkeypatch, uid=UID):

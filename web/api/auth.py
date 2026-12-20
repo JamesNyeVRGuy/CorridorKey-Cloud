@@ -155,13 +155,13 @@ def require_tier(request: Request, min_tier: str) -> UserContext:
     return user
 
 
-def effective_tier(user_id: str, claims: dict) -> str:
-    """Resolve a user's tier. The single source of truth for middleware, /me, WS and docs.
+def account_state(user_id: str, claims: dict) -> tuple[str, bool]:
+    """Resolve ``(tier, banned)`` with a single local-store lookup.
 
-    The local user store is authoritative (including "rejected"). The JWT
-    app_metadata tier only bootstraps users with no local record (e.g. created
-    via create-admin.sh). If the store raises, fall back to the JWT tier so
-    admins are never locked out.
+    The local user store is authoritative. The JWT app_metadata tier only
+    bootstraps users with no local record (e.g. created via create-admin.sh).
+    If the store raises, fall back to the JWT tier (not banned) so admins are
+    never locked out.
     """
     jwt_tier = (claims.get("app_metadata") or {}).get("tier", "pending")
     try:
@@ -169,10 +169,38 @@ def effective_tier(user_id: str, claims: dict) -> str:
 
         local_user = get_user_store().get_user(user_id) if user_id else None
     except Exception:
-        return jwt_tier
-    if local_user is not None and local_user.tier:
-        return local_user.tier
-    return jwt_tier
+        return jwt_tier, False
+    if local_user is None:
+        return jwt_tier, False
+    banned = bool(getattr(local_user, "banned_at", 0))
+    return (local_user.tier or jwt_tier), banned
+
+
+def effective_tier(user_id: str, claims: dict) -> str:
+    """Resolve a user's tier. The single source of truth for middleware, /me, WS and docs.
+
+    Bans are separate from tier, see ``is_banned`` / ``account_state``.
+    """
+    return account_state(user_id, claims)[0]
+
+
+def is_banned(user: Any) -> bool:
+    """True if the user carries a ban.
+
+    ``user`` is either a user record (checked directly) or a user id (looked
+    up in the local store; fails open on store errors).
+    """
+    if user is None or user == "":
+        return False
+    if not isinstance(user, str):
+        return bool(getattr(user, "banned_at", None))
+    try:
+        from .users import get_user_store
+
+        record = get_user_store().get_user(user)
+    except Exception:
+        return False
+    return bool(record is not None and getattr(record, "banned_at", 0))
 
 
 def _link_legacy_record(user_id: str, email: str) -> None:
@@ -313,7 +341,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # local tier instead of the JWT one.
         _link_legacy_record(user_id, email)
 
-        tier = effective_tier(user_id, claims)
+        tier, banned = account_state(user_id, claims)
 
         request.state.user = UserContext(
             user_id=user_id,
@@ -323,9 +351,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
             raw_claims=claims,
         )
 
-        # Block rejected users at the middleware level
-        if request.state.user.tier == "rejected":
-            return JSONResponse(status_code=403, content={"detail": "Account rejected"})
+        # Block banned users at the middleware level (tier is untouched)
+        if banned:
+            return JSONResponse(status_code=403, content={"detail": "Account suspended", "code": "banned"})
 
         # Auto-register user in local store on first auth.
         # Handles users created via create-admin.sh or GoTrue admin API

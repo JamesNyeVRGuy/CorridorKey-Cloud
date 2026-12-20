@@ -290,7 +290,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     When CK_AUTH_ENABLED=true, requires ?token=<JWT> query parameter.
     When disabled, accepts all connections.
     """
-    from .auth import AUTH_ENABLED, effective_tier
+    from .auth import AUTH_ENABLED, account_state
 
     user_id = ""
     org_ids: list[str] = []
@@ -314,9 +314,9 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             return
         expires_at = claims.get("exp", 0)
         app_metadata = claims.get("app_metadata", {})
-        tier = effective_tier(user_id, claims)
-        if tier == "rejected":
-            await ws.close(code=4003, reason="Account rejected")
+        tier, banned = account_state(user_id, claims)
+        if banned:
+            await ws.close(code=4003, reason="Account suspended")
             return
 
         # Look up org_ids from org store (JWT org_ids may be stale)

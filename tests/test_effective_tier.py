@@ -30,18 +30,22 @@ def _token(tier: str | None, sub: str = "u1") -> str:
 class _FakeStore:
     def __init__(self, tiers: dict[str, str] | None = None, raises: bool = False):
         self.tiers = tiers or {}
+        self.banned: set[str] = set()
         self.raises = raises
 
     def get_user(self, uid):
         if self.raises:
             raise RuntimeError("store down")
         if uid in self.tiers:
-            return SimpleNamespace(tier=self.tiers[uid], name="")
+            return SimpleNamespace(tier=self.tiers[uid], name="", banned_at=1.0 if uid in self.banned else 0.0)
         return None
 
     def link_uuid(self, email, real_uuid):
         if email in self.tiers and real_uuid not in self.tiers:
             self.tiers[real_uuid] = self.tiers.pop(email)
+            if email in self.banned:
+                self.banned.discard(email)
+                self.banned.add(real_uuid)
 
     def record_signup(self, *a, **k):
         pass
@@ -58,9 +62,13 @@ def store(monkeypatch):
 
 
 class TestEffectiveTier:
-    def test_local_rejected_beats_jwt_member(self, store):
-        store.tiers["u1"] = "rejected"
-        assert effective_tier("u1", {"app_metadata": {"tier": "member"}}) == "rejected"
+    def test_banned_keeps_tier(self, store):
+        store.tiers["u1"] = "member"
+        store.banned.add("u1")
+        assert effective_tier("u1", {"app_metadata": {"tier": "pending"}}) == "member"
+        assert auth.account_state("u1", {}) == ("member", True)
+        assert auth.is_banned("u1") is True
+        assert auth.is_banned("ghost") is False
 
     def test_local_member_beats_jwt_pending(self, store):
         store.tiers["u1"] = "member"
@@ -97,11 +105,12 @@ def _get(client, tier):
 
 
 class TestMiddleware:
-    def test_local_rejected_blocks_despite_jwt_member(self, client, store):
-        store.tiers["u1"] = "rejected"
+    def test_local_banned_blocks_despite_jwt_member(self, client, store):
+        store.tiers["u1"] = "member"
+        store.banned.add("u1")
         r = _get(client, "member")
         assert r.status_code == 403
-        assert r.json()["detail"] == "Account rejected"
+        assert r.json()["code"] == "banned"
 
     def test_local_member_allowed_despite_jwt_pending(self, client, store):
         store.tiers["u1"] = "member"
@@ -131,11 +140,12 @@ class TestMiddleware:
         assert r.json()["tier"] == "member"
         assert "u1" in store.tiers and "u@example.com" not in store.tiers
 
-    def test_email_keyed_rejected_blocked_on_first_request(self, client, store):
-        store.tiers["u@example.com"] = "rejected"
+    def test_email_keyed_banned_blocked_on_first_request(self, client, store):
+        store.tiers["u@example.com"] = "member"
+        store.banned.add("u@example.com")
         r = _get(client, "member")
         assert r.status_code == 403
-        assert r.json()["detail"] == "Account rejected"
+        assert r.json()["code"] == "banned"
 
     def test_invite_consume_not_public(self, client):
         assert client.post("/api/auth/invite/consume").status_code == 401
@@ -151,15 +161,16 @@ class _FakeWS:
 
 
 class TestWebSocket:
-    def test_rejected_user_closed(self, monkeypatch, store):
+    def test_banned_user_closed(self, monkeypatch, store):
         from web.api import ws
 
         monkeypatch.setattr(auth, "AUTH_ENABLED", True)
         monkeypatch.setattr(auth, "JWT_SECRET", SECRET)
-        store.tiers["u1"] = "rejected"
+        store.tiers["u1"] = "member"
+        store.banned.add("u1")
         sock = _FakeWS(_token("member"))
         asyncio.run(ws.websocket_endpoint(sock))
-        assert sock.closed == (4003, "Account rejected")
+        assert sock.closed == (4003, "Account suspended")
 
 
 class TestRateLimit:
