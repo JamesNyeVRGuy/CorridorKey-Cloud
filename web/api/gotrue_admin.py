@@ -110,8 +110,56 @@ def password_grant(email: str, password: str) -> dict:
     return _request("POST", "/token?grant_type=password", {"email": email, "password": password})
 
 
-def recover(email: str) -> None:
-    _request("POST", "/recover", {"email": email})
+def set_password(access_token: str, new_password: str) -> None:
+    """PUT /user with the user's own (recovery) access token."""
+    req = urllib.request.Request(
+        f"{gotrue_url()}/user",
+        data=json.dumps({"password": new_password}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {access_token}"},
+        method="PUT",
+    )
+    try:
+        with _urlopen(req, timeout=_TIMEOUT) as resp:
+            resp.read()
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        raise GoTrueError(e.code, body) from e
+    except Exception as e:
+        raise GoTrueError(0, str(e)) from e
+
+
+def get_user(uid: str) -> dict:
+    return _request("GET", f"/admin/users/{uid}", admin=True)
+
+
+def email_confirmed(uid: str) -> bool:
+    """True when GoTrue reports the user's email as confirmed."""
+    data = get_user(uid)
+    return bool(isinstance(data, dict) and (data.get("email_confirmed_at") or data.get("confirmed_at")))
+
+
+def generate_link(link_type: str, email: str, *, redirect_to: str = "") -> str:
+    """Ask GoTrue for an action link without letting it send any mail.
+
+    ``POST /admin/generate_link`` (GoTrue v2.143.0, internal/api/mail.go) takes
+    ``{type, email, password, data, redirect_to}``. ``type: "signup"`` needs no
+    password when the user already exists unconfirmed (it only reads a password
+    to create a missing user); a confirmed user gets 422, an unknown user for
+    ``recovery`` gets 404. The API creates users itself first, so no password
+    is sent. ``redirect_to`` is honoured only if it matches GoTrue's site URL or
+    URI allow list. Returns the ``action_link`` from the response.
+    """
+    payload: dict[str, Any] = {"type": link_type, "email": email}
+    if redirect_to:
+        payload["redirect_to"] = redirect_to
+    data = _request("POST", "/admin/generate_link", payload, admin=True)
+    link = data.get("action_link") if isinstance(data, dict) else None
+    if not link or not isinstance(link, str):
+        raise GoTrueError(502, "GoTrue generate_link response had no action_link")
+    return link
 
 
 _LIST_EMAIL_PER_PAGE = 100

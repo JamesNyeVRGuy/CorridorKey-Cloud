@@ -14,6 +14,7 @@ from web.api.tier_guard import require_admin
 from web.api.users import UserStore
 
 UID = str(uuid.uuid4())
+AUDIT: list = []
 
 
 class FakeGoTrue:
@@ -22,7 +23,10 @@ class FakeGoTrue:
         self.create_result = {"id": UID}
         self.create_exc = None
         self.grants = []  # queue of dicts or exceptions
-        self.recover_exc = None
+        self.link_exc = None
+        self.link_calls = []
+        self.confirmed = True
+        self.password_exc = None
         self.confirm_exc = None
         self.delete_exc = None
         self.lookup = {}  # email -> GoTrue UUID for find_user_id_by_email
@@ -54,10 +58,21 @@ class FakeGoTrue:
             raise r
         return r
 
-    def recover(self, email):
-        self.calls.append(("recover", email))
-        if self.recover_exc:
-            raise self.recover_exc
+    def generate_link(self, link_type, email, *, redirect_to=""):
+        self.calls.append(("generate_link", link_type, email))
+        self.link_calls.append((link_type, email, redirect_to))
+        if self.link_exc:
+            raise self.link_exc
+        return f"https://gotrue.test/verify?type={link_type}"
+
+    def email_confirmed(self, uid):
+        self.calls.append(("email_confirmed", uid))
+        return self.confirmed
+
+    def set_password(self, token, pw):
+        self.calls.append(("set_password", token))
+        if self.password_exc:
+            raise self.password_exc
 
     def names(self):
         return [c[0] for c in self.calls]
@@ -72,7 +87,16 @@ def env(tmp_path, monkeypatch):
     db_mod._backend = None
     store = UserStore()
     fake = FakeGoTrue()
-    for name in ("create_user", "delete_user", "confirm_email", "password_grant", "recover", "find_user_id_by_email"):
+    for name in (
+        "create_user",
+        "delete_user",
+        "confirm_email",
+        "password_grant",
+        "generate_link",
+        "email_confirmed",
+        "set_password",
+        "find_user_id_by_email",
+    ):
         monkeypatch.setattr(gotrue_admin, name, getattr(fake, name))
     monkeypatch.setattr(gotrue_admin, "service_key", lambda: "svc")
     monkeypatch.setattr(auth_routes, "AUTH_ENABLED", True)
@@ -91,6 +115,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(admin_routes, "get_current_user", lambda request: Admin())
     monkeypatch.setattr(admin_routes, "audit_from_request", lambda *a, **k: None)
     monkeypatch.setattr(admin_routes, "get_org_store", lambda: _FakeOrgs())
+    monkeypatch.setattr("web.api.orgs.get_org_store", lambda: _FakeOrgs())
+    monkeypatch.setattr("web.api.audit.audit_log", lambda *a, **k: AUDIT.append((a, k)))
+    AUDIT.clear()
+    monkeypatch.delenv("CK_REQUIRE_EMAIL_CONFIRMATION", raising=False)
     yield TestClient(app), fake, store
     db_mod._backend = None
 
@@ -106,50 +134,6 @@ class _FakeOrgs:
 REG = {"email": "a@example.com", "password": "pw-123456", "name": "A"}
 
 
-def test_register_creates_confirmed_and_local_pending(env):
-    client, fake, store = env
-    r = client.post("/api/auth/register", json=REG)
-    assert r.status_code == 200
-    assert "sign in" in r.json()["message"]
-    assert ("create_user", "a@example.com", True) in fake.calls
-    rec = store.get_user(UID)
-    assert rec is not None and rec.tier == "pending"
-    assert "delete_user" not in fake.names()
-
-
-def test_register_record_signup_failure_deletes_gotrue_user(env, monkeypatch):
-    client, fake, store = env
-
-    def boom(*a, **k):
-        raise RuntimeError("db down")
-
-    monkeypatch.setattr(store, "record_signup", boom)
-    r = client.post("/api/auth/register", json=REG)
-    assert r.status_code == 502
-    assert ("delete_user", UID) in fake.calls
-
-
-def test_register_missing_id_never_falls_back_to_email(env):
-    client, fake, store = env
-    fake.create_result = {}
-    r = client.post("/api/auth/register", json=REG)
-    assert r.status_code == 502
-    assert store.get_user_by_email("a@example.com") is None
-
-
-def test_register_duplicate_is_generic(env):
-    client, fake, store = env
-    fake.create_exc = GoTrueError(422, '{"msg":"A user with this email address has already been registered"}')
-    r = client.post("/api/auth/register", json=REG)
-    assert r.status_code == 200 and r.json()["status"] == "created"
-
-
-def test_register_without_service_key(env, monkeypatch):
-    client, fake, store = env
-    monkeypatch.setattr(gotrue_admin, "service_key", lambda: "")
-    assert client.post("/api/auth/register", json=REG).status_code == 500
-
-
 def _make_invite(token="tok"):
     from web.api.database import get_storage
 
@@ -159,38 +143,6 @@ def _make_invite(token="tok"):
 
 
 SIGNUP = {**REG, "invite_token": "tok"}
-
-
-def test_invite_signup_no_otp_and_uuid(env):
-    client, fake, store = env
-    _make_invite()
-    r = client.post("/api/auth/signup", json=SIGNUP)
-    assert r.status_code == 200
-    assert r.json()["user_id"] == UID
-    uuid.UUID(r.json()["user_id"])
-    assert store.get_user(UID).tier == "pending"
-    assert fake.names() == ["create_user"]
-
-
-def test_invite_signup_failure_deletes_user_and_reverts_invite(env, monkeypatch):
-    client, fake, store = env
-    storage = _make_invite()
-
-    def boom(*a, **k):
-        raise RuntimeError("db down")
-
-    monkeypatch.setattr(store, "record_signup", boom)
-    r = client.post("/api/auth/signup", json=SIGNUP)
-    assert r.status_code == 502
-    assert ("delete_user", UID) in fake.calls
-    assert storage.get_invite_tokens()["tok"]["used"] is False
-
-
-def test_signup_without_service_key_500(env, monkeypatch):
-    client, fake, store = env
-    _make_invite()
-    monkeypatch.setattr(gotrue_admin, "service_key", lambda: "")
-    assert client.post("/api/auth/signup", json=SIGNUP).status_code == 500
 
 
 def test_invite_consume_gone(env):
@@ -214,16 +166,6 @@ def test_login_self_heal_confirms_and_retries(env):
     r = client.post("/api/auth/login", json=LOGIN)
     assert r.status_code == 200
     assert fake.names() == ["password_grant", "confirm_email", "password_grant"]
-
-
-def test_login_no_self_heal_for_rejected(env):
-    client, fake, store = env
-    store.record_signup(UID, "a@example.com")
-    store.set_tier(UID, "rejected")
-    fake.grants = [UNCONFIRMED]
-    r = client.post("/api/auth/login", json=LOGIN)
-    assert r.status_code == 401 and r.json()["detail"] == "Invalid email or password."
-    assert "confirm_email" not in fake.names()
 
 
 def test_login_no_self_heal_for_unknown(env):
@@ -255,28 +197,6 @@ def test_login_overlays_local_tier(env):
     fake.grants = [_grant("pending")]
     r = client.post("/api/auth/login", json=LOGIN)
     assert r.json()["user"]["app_metadata"]["tier"] == "member"
-
-
-def test_forgot_password_503_without_smtp(env, monkeypatch):
-    client, *_ = env
-    monkeypatch.setattr("web.api.email._SMTP_HOST", "")
-    r = client.post("/api/auth/forgot-password", json={"email": "a@b.com"})
-    assert r.status_code == 503
-
-
-def test_forgot_password_502_on_gotrue_5xx(env, monkeypatch):
-    client, fake, _ = env
-    monkeypatch.setattr("web.api.email._SMTP_HOST", "smtp.test")
-    fake.recover_exc = GoTrueError(500, "boom")
-    assert client.post("/api/auth/forgot-password", json={"email": "a@b.com"}).status_code == 502
-
-
-def test_forgot_password_generic_200(env, monkeypatch):
-    client, fake, _ = env
-    monkeypatch.setattr("web.api.email._SMTP_HOST", "smtp.test")
-    assert client.post("/api/auth/forgot-password", json={"email": "a@b.com"}).json() == {"status": "sent"}
-    fake.recover_exc = GoTrueError(404, "not found")
-    assert client.post("/api/auth/forgot-password", json={"email": "x@b.com"}).status_code == 200
 
 
 def test_approve_calls_confirm_email(env, monkeypatch):
@@ -388,38 +308,6 @@ def _boom(*a, **k):
     raise RuntimeError("db down")
 
 
-def test_invite_signup_rollback_delete_user_raises(env, monkeypatch):
-    client, fake, store = env
-    storage = _make_invite()
-    monkeypatch.setattr(store, "record_signup", _boom)
-    fake.delete_exc = GoTrueError(500, "x")
-    r = client.post("/api/auth/signup", json=SIGNUP)
-    assert r.status_code == 502
-    assert ("delete_user", UID) in fake.calls
-    assert storage.get_invite_tokens()["tok"]["used"] is False
-
-
-def test_invite_signup_rollback_invite_revert_raises(env, monkeypatch):
-    client, fake, store = env
-    storage = _make_invite()
-    monkeypatch.setattr(store, "record_signup", _boom)
-    real_save = storage.save_invite_token
-    saves = []
-
-    def flaky_save(token, data):
-        saves.append(dict(data))
-        if len(saves) > 1:  # the consume succeeds, the revert fails
-            raise RuntimeError("storage down")
-        real_save(token, data)
-
-    monkeypatch.setattr(storage, "save_invite_token", flaky_save)
-    monkeypatch.setattr(auth_routes, "get_storage", lambda: storage)
-    r = client.post("/api/auth/signup", json=SIGNUP)
-    assert r.status_code == 502
-    assert ("delete_user", UID) in fake.calls
-    assert len(saves) == 2 and saves[1]["used"] is False
-
-
 def test_find_user_id_by_email_pages_and_ignores_case(monkeypatch):
     import io
     import json as _json
@@ -447,3 +335,364 @@ def test_find_user_id_by_email_pages_and_ignores_case(monkeypatch):
     assert gotrue_admin.find_user_id_by_email("a@example.com") == UID
     assert seen == [("GET", 1), ("GET", 2)]
     assert gotrue_admin.find_user_id_by_email("nobody@example.com") is None
+
+
+# --- auth v2: open signup, email confirmation, reset ---
+
+
+@pytest.fixture
+def mail(monkeypatch):
+    sent = []
+    monkeypatch.setattr("web.api.email._SMTP_HOST", "smtp.test")
+    monkeypatch.setattr("web.api.email._FROM_EMAIL", "noreply@test")
+    monkeypatch.setattr(
+        "web.api.email.send_email", lambda to, subj, html, text=None: sent.append((to, subj, text)) or True
+    )
+    return sent
+
+
+def _confirm_on(monkeypatch):
+    monkeypatch.setenv("CK_REQUIRE_EMAIL_CONFIRMATION", "true")
+
+
+def test_signup_flag_off_activates_immediately(env):
+    client, fake, store = env
+    r = client.post("/api/auth/signup", json=REG)
+    assert r.status_code == 201 and r.json() == {"status": "active"}
+    assert ("create_user", "a@example.com", True) in fake.calls
+    rec = store.get_user(UID)
+    assert rec.tier == "member"
+    assert any(a[0] == "user.activated" for a, _ in AUDIT)
+
+
+def test_signup_flag_on_creates_unconfirmed_pending_and_mails(env, mail, monkeypatch):
+    client, fake, store = env
+    _confirm_on(monkeypatch)
+    monkeypatch.setenv("CK_SITE_URL", "https://ck.test/")
+    r = client.post("/api/auth/signup", json=REG)
+    assert r.status_code == 201
+    assert r.json() == {"status": "confirmation_required", "email": "a@example.com"}
+    assert ("create_user", "a@example.com", False) in fake.calls
+    assert store.get_user(UID).tier == "pending"
+    assert fake.link_calls == [("signup", "a@example.com", "https://ck.test/auth/confirm")]
+    assert len(mail) == 1 and mail[0][0] == "a@example.com" and "gotrue.test/verify" in mail[0][2]
+
+
+def test_signup_flag_on_without_smtp_refused(env, monkeypatch):
+    client, fake, store = env
+    _confirm_on(monkeypatch)
+    monkeypatch.setattr("web.api.email._SMTP_HOST", "")
+    r = client.post("/api/auth/signup", json=REG)
+    assert r.status_code == 503 and r.json()["code"] == "smtp_not_configured"
+    assert "create_user" not in fake.names()
+
+
+def test_signup_without_invite_ok_and_profile_fields_stored(env):
+    client, fake, store = env
+    r = client.post("/api/auth/signup", json={**REG, "company": "<b>Acme</b>", "role": "vfx", "use_case": "keys"})
+    assert r.status_code == 201
+    rec = store.get_user(UID)
+    assert (rec.company, rec.role, rec.use_case) == ("Acme", "vfx", "keys")
+
+
+def test_register_is_alias(env):
+    client, fake, store = env
+    r = client.post("/api/auth/register", json=REG)
+    assert r.status_code == 201 and r.json() == {"status": "active"}
+
+
+def test_signup_email_taken_locally_and_in_gotrue(env):
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    r = client.post("/api/auth/signup", json=REG)
+    assert r.status_code == 409 and r.json()["code"] == "email_taken"
+    store.delete_user(UID)
+    fake.create_exc = GoTrueError(422, '{"msg":"A user with this email address has already been registered"}')
+    r = client.post("/api/auth/signup", json=REG)
+    assert r.status_code == 409 and r.json()["code"] == "email_taken"
+
+
+def test_signup_weak_password(env):
+    client, fake, _ = env
+    r = client.post("/api/auth/signup", json={**REG, "password": "short"})
+    assert r.status_code == 400 and r.json()["code"] == "weak_password"
+    fake.create_exc = GoTrueError(422, '{"error_code":"weak_password","msg":"Password is too weak"}')
+    r = client.post("/api/auth/signup", json=REG)
+    assert r.status_code == 400 and r.json()["code"] == "weak_password"
+
+
+def test_signup_captcha_failed_code(env, monkeypatch):
+    client, fake, _ = env
+    monkeypatch.setattr(auth_routes, "_TURNSTILE_SECRET", "s")
+    r = client.post("/api/auth/signup", json=REG)
+    assert r.status_code == 400 and r.json()["code"] == "captcha_failed"
+    assert "create_user" not in fake.names()
+
+
+def test_signup_without_service_key_500(env, monkeypatch):
+    client, *_ = env
+    monkeypatch.setattr(gotrue_admin, "service_key", lambda: "")
+    assert client.post("/api/auth/signup", json=REG).status_code == 500
+
+
+def test_signup_optional_invite_consumed_and_reverted(env, monkeypatch):
+    client, fake, store = env
+    storage = _make_invite()
+    assert client.post("/api/auth/signup", json=SIGNUP).status_code == 201
+    assert storage.get_invite_tokens()["tok"]["used"] is True
+    assert client.post("/api/auth/signup", json={**SIGNUP, "email": "b@example.com"}).json()["code"] == "invalid_invite"
+
+    storage2 = _make_invite("tok2")
+    monkeypatch.setattr(store, "record_signup", _boom)
+    r = client.post("/api/auth/signup", json={**SIGNUP, "email": "c@example.com", "invite_token": "tok2"})
+    assert r.status_code == 502
+    assert ("delete_user", UID) in fake.calls
+    assert storage2.get_invite_tokens()["tok2"]["used"] is False
+
+
+def test_signup_record_failure_deletes_gotrue_user(env, monkeypatch):
+    client, fake, store = env
+    monkeypatch.setattr(store, "record_signup", _boom)
+    assert client.post("/api/auth/signup", json=REG).status_code == 502
+    assert ("delete_user", UID) in fake.calls
+
+
+def test_login_unconfirmed_flag_on_403_no_self_heal(env, monkeypatch):
+    client, fake, store = env
+    _confirm_on(monkeypatch)
+    store.record_signup(UID, "a@example.com")
+    fake.grants = [UNCONFIRMED]
+    r = client.post("/api/auth/login", json=LOGIN)
+    assert r.status_code == 403
+    assert r.json() == {
+        "detail": "Please confirm your email address.",
+        "code": "email_not_confirmed",
+        "email": "a@example.com",
+    }
+    assert "confirm_email" not in fake.names()
+
+
+def test_login_wrong_password_flag_on_stays_401(env, monkeypatch):
+    client, fake, store = env
+    _confirm_on(monkeypatch)
+    store.record_signup(UID, "a@example.com")
+    fake.grants = [BAD_PW]
+    assert client.post("/api/auth/login", json=LOGIN).status_code == 401
+
+
+def test_login_banned_refused(env):
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    rec = store.get_user(UID)
+    rec.banned_at = 1.0
+    store.get_user = lambda uid: rec if uid == UID else None
+    fake.grants = [_grant("member")]
+    r = client.post("/api/auth/login", json=LOGIN)
+    assert r.status_code == 403 and r.json() == {"detail": "This account has been suspended.", "code": "banned"}
+
+
+def test_login_activates_pending_confirmed_user(env, monkeypatch):
+    client, fake, store = env
+    _confirm_on(monkeypatch)
+    store.record_signup(UID, "a@example.com")
+    fake.grants = [_grant("pending")]
+    r = client.post("/api/auth/login", json=LOGIN)
+    assert r.status_code == 200 and r.json()["user"]["app_metadata"]["tier"] == "member"
+    assert store.get_user(UID).tier == "member"
+
+
+def test_is_banned_helper():
+    class R:
+        pass
+
+    r = R()
+    assert auth_routes.is_banned(r) is False
+    r.banned_at = 5.0
+    assert auth_routes.is_banned(r) is True
+    r.banned_at = None
+    assert auth_routes.is_banned(r) is False
+
+
+def _as_user(monkeypatch, uid=UID):
+    monkeypatch.setattr("web.api.auth._decode_jwt", lambda t: {"sub": uid, "email": "a@example.com"})
+    return {"Authorization": "Bearer t"}
+
+
+def test_confirmed_activates(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    r = client.post("/api/auth/confirmed", headers=_as_user(monkeypatch))
+    assert r.status_code == 200
+    assert r.json()["user"]["tier"] == "member" and r.json()["user"]["banned"] is False
+    # idempotent: second call does not re-run side effects
+    n = len(AUDIT)
+    assert client.post("/api/auth/confirmed", headers=_as_user(monkeypatch)).status_code == 200
+    assert len(AUDIT) == n
+
+
+def test_confirmed_not_confirmed_409_and_requires_bearer(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    fake.confirmed = False
+    r = client.post("/api/auth/confirmed", headers=_as_user(monkeypatch))
+    assert r.status_code == 409 and r.json()["code"] == "email_not_confirmed"
+    assert store.get_user(UID).tier == "pending"
+    assert client.post("/api/auth/confirmed").status_code == 401
+
+
+def test_me_activates_confirmed_pending_and_reports_banned(env, monkeypatch):
+    client, fake, store = env
+    _confirm_on(monkeypatch)
+    store.record_signup(UID, "a@example.com")
+    r = client.get("/api/auth/me", headers=_as_user(monkeypatch))
+    body = r.json()
+    assert body["tier"] == "member" and body["banned"] is False and "queue_position" not in body
+
+
+def test_activate_user_idempotent_preserves_approval_data(env):
+    from web.api.users import activate_user
+
+    _, _, store = env
+    store.record_signup(UID, "a@example.com")
+    store.set_tier(UID, "pending")
+    rec = activate_user(UID)
+    assert rec.tier == "member" and rec.approved_at > 0
+    assert sum(1 for a, _ in AUDIT if a[0] == "user.activated") == 1
+    first = rec.approved_at
+    activate_user(UID)
+    assert store.get_user(UID).approved_at == first
+    assert sum(1 for a, _ in AUDIT if a[0] == "user.activated") == 1
+    assert activate_user("nope") is None
+
+
+def test_activate_user_keeps_existing_approved_fields(env):
+    from web.api.users import activate_user
+
+    _, _, store = env
+    store.record_signup(UID, "a@example.com")
+    store.set_tier(UID, "member", approved_by="old-admin")
+    store.set_tier(UID, "pending")
+    old = store.get_user(UID)
+    activate_user(UID, actor="x")
+    new = store.get_user(UID)
+    assert new.tier == "member" and new.approved_at == old.approved_at and new.approved_by == "old-admin"
+
+
+def test_resend_confirmation(env, mail):
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    r = client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
+    assert r.status_code == 200 and r.json() == {"status": "sent"}
+    assert len(mail) == 1
+    # unknown and already-confirmed (GoTrue 422) emails get the same answer, no mail
+    assert client.post("/api/auth/resend-confirmation", json={"email": "x@example.com"}).json() == {"status": "sent"}
+    fake.link_exc = GoTrueError(422, "email_exists")
+    assert client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"}).json() == {"status": "sent"}
+    assert len(mail) == 1
+    store.set_tier(UID, "member")
+    fake.link_exc = None
+    client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
+    assert len(mail) == 1
+
+
+def test_resend_confirmation_503_without_smtp(env, monkeypatch):
+    client, *_ = env
+    monkeypatch.setattr("web.api.email._SMTP_HOST", "")
+    r = client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
+    assert r.status_code == 503 and r.json()["code"] == "smtp_not_configured"
+
+
+def test_forgot_password_503_without_smtp(env, monkeypatch):
+    client, *_ = env
+    monkeypatch.setattr("web.api.email._SMTP_HOST", "")
+    assert client.post("/api/auth/forgot-password", json={"email": "a@b.com"}).status_code == 503
+
+
+def test_forgot_password_sends_recovery_link(env, mail, monkeypatch):
+    client, fake, _ = env
+    monkeypatch.setenv("CK_SITE_URL", "https://ck.test")
+    assert client.post("/api/auth/forgot-password", json={"email": "a@b.com"}).json() == {"status": "sent"}
+    assert fake.link_calls == [("recovery", "a@b.com", "https://ck.test/login?reset=1")]
+    assert len(mail) == 1 and "type=recovery" in mail[0][2]
+
+
+def test_forgot_password_errors(env, mail):
+    client, fake, _ = env
+    fake.link_exc = GoTrueError(500, "boom")
+    assert client.post("/api/auth/forgot-password", json={"email": "a@b.com"}).status_code == 502
+    fake.link_exc = GoTrueError(404, "not found")
+    r = client.post("/api/auth/forgot-password", json={"email": "x@b.com"})
+    assert r.status_code == 200 and not mail
+
+
+def test_forgot_password_smtp_failure_502(env, monkeypatch):
+    client, *_ = env
+    monkeypatch.setattr("web.api.email._SMTP_HOST", "smtp.test")
+    monkeypatch.setattr("web.api.email.send_email", lambda *a, **k: False)
+    assert client.post("/api/auth/forgot-password", json={"email": "a@b.com"}).status_code == 502
+
+
+def test_reset_password(env):
+    client, fake, _ = env
+    r = client.post("/api/auth/reset-password", json={"access_token": "tok", "new_password": "new-pw-1234"})
+    assert r.status_code == 200 and r.json() == {"status": "ok"}
+    assert ("set_password", "tok") in fake.calls
+
+
+def test_reset_password_errors(env):
+    client, fake, _ = env
+    body = {"access_token": "tok", "new_password": "new-pw-1234"}
+    r = client.post("/api/auth/reset-password", json={**body, "new_password": "x"})
+    assert r.status_code == 400 and r.json()["code"] == "weak_password"
+    fake.password_exc = GoTrueError(422, '{"error_code":"weak_password","msg":"Password is too weak"}')
+    assert client.post("/api/auth/reset-password", json=body).json()["code"] == "weak_password"
+    fake.password_exc = GoTrueError(401, '{"msg":"invalid JWT"}')
+    r = client.post("/api/auth/reset-password", json=body)
+    assert r.status_code == 401 and r.json()["code"] == "invalid_or_expired_link"
+
+
+def test_status_reports_confirmation_flag(env, monkeypatch):
+    client, *_ = env
+    assert client.get("/api/auth/status").json()["email_confirmation_required"] is False
+    _confirm_on(monkeypatch)
+    assert client.get("/api/auth/status").json()["email_confirmation_required"] is True
+
+
+def test_startup_check(monkeypatch):
+    from web.api import email as email_mod
+
+    monkeypatch.setenv("CK_REQUIRE_EMAIL_CONFIRMATION", "true")
+    monkeypatch.setattr(email_mod, "_SMTP_HOST", "")
+    with pytest.raises(RuntimeError, match="SMTP_HOST"):
+        email_mod.validate_startup_config()
+    monkeypatch.setattr(email_mod, "_SMTP_HOST", "smtp.test")
+    email_mod.validate_startup_config()
+    monkeypatch.setattr(email_mod, "_SMTP_HOST", "")
+    monkeypatch.setenv("CK_REQUIRE_EMAIL_CONFIRMATION", "false")
+    email_mod.validate_startup_config()
+
+
+def test_generate_link_request_shape(monkeypatch):
+    import io
+    import json as _json
+
+    seen = {}
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        seen["url"], seen["body"], seen["auth"] = req.full_url, _json.loads(req.data), req.get_header("Authorization")
+        return Resp(b'{"action_link": "https://x/verify?token=1"}')
+
+    monkeypatch.setattr(gotrue_admin, "_urlopen", fake_urlopen)
+    monkeypatch.setattr(gotrue_admin, "service_key", lambda: "svc")
+    link = gotrue_admin.generate_link("signup", "a@b.com", redirect_to="https://s/auth/confirm")
+    assert link == "https://x/verify?token=1"
+    assert seen["url"].endswith("/admin/generate_link")
+    assert seen["body"] == {"type": "signup", "email": "a@b.com", "redirect_to": "https://s/auth/confirm"}
+    assert seen["auth"] == "Bearer svc"

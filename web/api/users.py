@@ -542,6 +542,46 @@ class UserStore:
         _update_supabase_tier(user_id, tier)
         return result
 
+    def activate(self, user_id: str, activated_by: str = "") -> UserRecord | None:
+        """Move a user to tier 'member' without disturbing legacy approval data.
+
+        approved_at / approved_by are only filled in when they are still empty;
+        an existing value is never overwritten.
+        """
+        self._ensure_migrated()
+        result: UserRecord | None = None
+        if self._use_pg:
+            from .database import get_pg_conn
+
+            with get_pg_conn() as conn:
+                if conn is not None:
+                    cur = conn.cursor()
+                    cur.execute(
+                        f"""UPDATE ck.users
+                            SET tier = 'member',
+                                approved_at = CASE WHEN COALESCE(approved_at, 0) = 0 THEN %s ELSE approved_at END,
+                                approved_by = CASE WHEN COALESCE(approved_by, '') = '' THEN %s ELSE approved_by END
+                            WHERE user_id = %s
+                            RETURNING {_COLS}""",
+                        (time.time(), activated_by, user_id),
+                    )
+                    row = cur.fetchone()
+                    cur.close()
+                    result = _row_to_record(row) if row else None
+        else:
+            users = self._blob_load()
+            if user_id in users:
+                users[user_id]["tier"] = "member"
+                if not users[user_id].get("approved_at"):
+                    users[user_id]["approved_at"] = time.time()
+                if not users[user_id].get("approved_by"):
+                    users[user_id]["approved_by"] = activated_by
+                self._blob_save(users)
+                result = UserRecord(**users[user_id])
+
+        _update_supabase_tier(user_id, "member")
+        return result
+
     def update_name(self, user_id: str, name: str) -> UserRecord | None:
         self._ensure_migrated()
         if self._use_pg:
@@ -621,6 +661,49 @@ def _update_supabase_tier(user_id: str, tier: str) -> None:
                 logger.warning(f"No Supabase auth.users row found for {user_id}")
     except Exception as e:
         logger.warning(f"Failed to update Supabase tier for {user_id}: {e}")
+
+
+def activate_user(user_id: str, *, actor: str = "", warnings: list[str] | None = None) -> UserRecord | None:
+    """Promote a pending user to member. Idempotent.
+
+    Side effects (once, on the pending -> member move): personal org, starter
+    credits, audit entry ``user.activated``. Returns the current record, or None
+    for an unknown user. Users that are not pending are returned untouched.
+    Existing approved_at / approved_by values are preserved. Bookkeeping
+    failures after the tier change are logged and appended to ``warnings``.
+    """
+    warnings = warnings if warnings is not None else []
+    store = get_user_store()
+    user = store.get_user(user_id)
+    if user is None or user.tier != "pending":
+        return user
+    updated = store.activate(user_id, activated_by=actor or "system") or user
+
+    personal_org = None
+    try:
+        from .orgs import get_org_store
+
+        personal_org = get_org_store().ensure_personal_org(user_id, user.email, display_name=user.name)
+    except Exception:
+        logger.exception("activate_user: ensure_personal_org failed for %s", user_id)
+        warnings.append("personal_org_failed")
+    if personal_org is not None:
+        try:
+            from .gpu_credits import STARTER_CREDITS, add_contributed
+
+            if STARTER_CREDITS > 0:
+                add_contributed(personal_org.org_id, STARTER_CREDITS)
+        except Exception:
+            logger.exception("activate_user: starter credit grant failed for %s", user_id)
+            warnings.append("starter_credits_failed")
+    try:
+        from .audit import audit_log
+
+        audit_log("user.activated", actor=actor, target_type="user", target_id=user_id, details={"email": user.email})
+    except Exception:
+        logger.exception("activate_user: audit log failed for %s", user_id)
+        warnings.append("audit_failed")
+    return updated
 
 
 # Singleton

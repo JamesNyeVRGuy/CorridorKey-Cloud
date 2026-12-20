@@ -1,10 +1,11 @@
 """Email sending for CorridorKey notifications.
 
-Uses SMTP directly (not GoTrue). Reads config from environment:
+Uses SMTP directly. GoTrue sends no mail: the API asks GoTrue for action
+links (``/admin/generate_link``) and mails them itself. Reads config from
+environment:
     CK_SMTP_HOST, CK_SMTP_PORT, CK_SMTP_USER, CK_SMTP_PASS,
     CK_SMTP_FROM_EMAIL, CK_SMTP_FROM_NAME
 
-Falls back to GoTrue's SMTP vars if CK_ variants aren't set.
 No-op if SMTP is not configured.
 """
 
@@ -18,14 +19,35 @@ from email.mime.text import MIMEText
 
 logger = logging.getLogger(__name__)
 
-_SMTP_HOST = os.environ.get("CK_SMTP_HOST", os.environ.get("GOTRUE_SMTP_HOST", "")).strip()
-_SMTP_PORT = int(os.environ.get("CK_SMTP_PORT", os.environ.get("GOTRUE_SMTP_PORT", "587")).strip())
-_SMTP_USER = os.environ.get("CK_SMTP_USER", os.environ.get("GOTRUE_SMTP_USER", "")).strip()
-_SMTP_PASS = os.environ.get("CK_SMTP_PASS", os.environ.get("GOTRUE_SMTP_PASS", "")).strip()
-_FROM_EMAIL = os.environ.get("CK_SMTP_FROM_EMAIL", os.environ.get("GOTRUE_SMTP_FROM_EMAIL", "")).strip()
-_FROM_NAME = os.environ.get("CK_SMTP_FROM_NAME", os.environ.get("GOTRUE_SMTP_FROM_NAME", "CorridorKey")).strip()
+_SMTP_HOST = os.environ.get("CK_SMTP_HOST", "").strip()
+_SMTP_PORT = int(os.environ.get("CK_SMTP_PORT", "587").strip())
+_SMTP_USER = os.environ.get("CK_SMTP_USER", "").strip()
+_SMTP_PASS = os.environ.get("CK_SMTP_PASS", "").strip()
+_FROM_EMAIL = os.environ.get("CK_SMTP_FROM_EMAIL", "").strip()
+_FROM_NAME = os.environ.get("CK_SMTP_FROM_NAME", "CorridorKey").strip()
 
-_SITE_URL = os.environ.get("CK_SITE_URL", os.environ.get("SITE_URL", "https://corridorkey.cloud")).strip()
+
+def site_url() -> str:
+    """Public site URL (no trailing slash), read at call time."""
+    return (
+        (os.environ.get("CK_SITE_URL") or os.environ.get("SITE_URL") or "https://corridorkey.cloud").strip().rstrip("/")
+    )
+
+
+def email_confirmation_required() -> bool:
+    """CK_REQUIRE_EMAIL_CONFIRMATION (default false), read at call time."""
+    return os.environ.get("CK_REQUIRE_EMAIL_CONFIRMATION", "false").strip().lower() in ("true", "1", "yes")
+
+
+def validate_startup_config() -> None:
+    """Refuse to start when confirmation is required but SMTP is not set up."""
+    if email_confirmation_required() and not smtp_host_configured():
+        raise RuntimeError(
+            "CK_REQUIRE_EMAIL_CONFIRMATION=true needs SMTP to send confirmation mail, but SMTP_HOST "
+            "(CK_SMTP_HOST) is empty. Configure SMTP_HOST/SMTP_ADMIN_EMAIL, or set "
+            "CK_REQUIRE_EMAIL_CONFIRMATION=false."
+        )
+
 
 logger.info(f"SMTP Config: host={_SMTP_HOST}, port={_SMTP_PORT}, user={_SMTP_USER}, has_pass={bool(_SMTP_PASS)}")
 
@@ -35,7 +57,7 @@ def is_smtp_configured() -> bool:
 
 
 def smtp_host_configured() -> bool:
-    """True if an SMTP host is set (GoTrue uses the same GOTRUE_SMTP_HOST)."""
+    """True if an SMTP host is set."""
     return bool(_SMTP_HOST)
 
 
@@ -104,7 +126,7 @@ def send_approval_email(to: str, name: str) -> bool:
         <p style="color: #9d9c93; line-height: 1.6;">
             Your CorridorKey account has been approved. You can now sign in and start processing your footage.
         </p>
-        <a href="{_SITE_URL}/login"
+        <a href="{site_url()}/login"
            style="display: inline-block; margin-top: 16px; padding: 12px 24px;
                   background: #fff203; color: #000; text-decoration: none;
                   border-radius: 6px; font-weight: 600; font-size: 14px;">
@@ -115,5 +137,51 @@ def send_approval_email(to: str, name: str) -> bool:
         </p>
     </div>
     """
-    text = f"Hi{(' ' + name) if name else ''}, your CorridorKey account has been approved. Sign in at {_SITE_URL}/login"
+    text = (
+        f"Hi{(' ' + name) if name else ''}, your CorridorKey account has been approved. Sign in at {site_url()}/login"
+    )
     return send_email(to, subject, html, text)
+
+
+def _button_mail(title: str, intro: str, button: str, link: str, outro: str) -> tuple[str, str]:
+    import html as _html
+
+    safe_link = _html.escape(link, quote=True)
+    body = f"""
+    <div style="font-family: -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
+        <h2 style="color: #f0efe8; margin-bottom: 16px;">{_html.escape(title)}</h2>
+        <p style="color: #9d9c93; line-height: 1.6;">{_html.escape(intro)}</p>
+        <a href="{safe_link}"
+           style="display: inline-block; margin-top: 16px; padding: 12px 24px;
+                  background: #fff203; color: #000; text-decoration: none;
+                  border-radius: 6px; font-weight: 600; font-size: 14px;">
+            {_html.escape(button)}
+        </a>
+        <p style="color: #605f56; font-size: 12px; margin-top: 24px;">{_html.escape(outro)}</p>
+    </div>
+    """
+    return body, f"{intro}\n\n{link}\n\n{outro}"
+
+
+def send_confirmation_email(to: str, link: str) -> bool:
+    """Send the email-confirmation link (a GoTrue action link)."""
+    html, text = _button_mail(
+        "Confirm your email",
+        "Welcome to CorridorKey. Confirm your email address to activate your account.",
+        "Confirm email",
+        link,
+        "If you did not sign up, you can ignore this message.",
+    )
+    return send_email(to, "Confirm your CorridorKey email address", html, text)
+
+
+def send_password_reset_email(to: str, link: str) -> bool:
+    """Send the password-reset link (a GoTrue action link)."""
+    html, text = _button_mail(
+        "Reset your password",
+        "We received a request to reset your CorridorKey password.",
+        "Reset password",
+        link,
+        "If you did not request this, you can ignore this message.",
+    )
+    return send_email(to, "Reset your CorridorKey password", html, text)

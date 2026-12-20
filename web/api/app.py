@@ -136,6 +136,10 @@ async def lifespan(app: FastAPI):
     """Startup: detect device, start worker. Shutdown: stop worker."""
     import time as _time
 
+    from .email import validate_startup_config
+
+    validate_startup_config()
+
     global _app_start_time
     _app_start_time = _time.time()
     clips_dir = _resolve_clips_dir()

@@ -1,14 +1,15 @@
-"""Authentication endpoints — login, signup, invite tokens.
+"""Authentication endpoints: signup, login, email confirmation, password reset.
 
-These routes are always public (no JWT required). They handle
-the auth flow between the frontend and Supabase GoTrue.
-
-MVP flow: invite-link based signup. Admin generates tokens,
-shares via Discord/DM. Users sign up at /signup?invite=TOKEN.
+These routes are public (no JWT required, /confirmed validates its own bearer
+token). Signup is open and goes through this API (GoTrue's own /signup stays
+disabled). With CK_REQUIRE_EMAIL_CONFIRMATION=true accounts start unconfirmed
+in tier ``pending`` and become ``member`` once the emailed link is used; with
+it off they are members immediately. Invite tokens are optional.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -17,17 +18,50 @@ import time
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr
 
 from .. import gotrue_admin
 from ..auth import AUTH_ENABLED, effective_tier
 from ..database import get_storage
+from ..email import email_confirmation_required, site_url, smtp_host_configured
 from ..gotrue_admin import GoTrueError
 from ..tier_guard import require_admin
-from ..users import get_user_store
+from ..users import activate_user, get_user_store
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+MIN_PASSWORD_LENGTH = 8
+
+
+class AuthError(Exception):
+    """Error rendered as ``{"detail", "code", **extra}`` with the given status."""
+
+    def __init__(self, status: int, detail: str, code: str, **extra):
+        super().__init__(detail)
+        self.status, self.detail, self.code, self.extra = status, detail, code, extra
+
+
+def _auth_errors(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except AuthError as e:
+            return JSONResponse(status_code=e.status, content={"detail": e.detail, "code": e.code, **e.extra})
+
+    return wrapper
+
+
+def is_banned(rec) -> bool:
+    """True when the user record carries a ban (works before the ban columns exist)."""
+    return bool(getattr(rec, "banned_at", None))
+
+
+def _user_dict(rec) -> dict:
+    return {**rec.to_dict(), "banned": is_banned(rec)}
 
 
 class LoginRequest(BaseModel):
@@ -53,21 +87,9 @@ class SignupRequest(BaseModel):
     name: str = ""
     invite_token: str = ""
     captcha_token: str = ""
-
-    def sanitized_name(self) -> str:
-        return _strip_html(self.name)
-
-
-class RegisterRequest(BaseModel):
-    """Open registration — no invite token required (CRKY-103)."""
-
-    email: EmailStr
-    password: str
-    name: str = ""
     company: str = ""
     role: str = ""
     use_case: str = ""
-    captcha_token: str = ""
 
     def sanitized_fields(self) -> dict[str, str]:
         return {
@@ -78,6 +100,10 @@ class RegisterRequest(BaseModel):
         }
 
 
+class RegisterRequest(SignupRequest):
+    """Deprecated /register payload: same as SignupRequest."""
+
+
 # Cloudflare Turnstile verification. When CK_TURNSTILE_SECRET_KEY is
 # set, signup/register endpoints require a valid captcha_token from
 # the frontend widget. When unset, captcha is disabled (self-hosted
@@ -86,7 +112,7 @@ _TURNSTILE_SECRET = os.environ.get("CK_TURNSTILE_SECRET_KEY", "").strip()
 
 
 def _verify_captcha(token: str, remote_ip: str | None = None) -> None:
-    """Verify a Cloudflare Turnstile token. Raises HTTPException on failure.
+    """Verify a Cloudflare Turnstile token. Raises AuthError on failure.
 
     No-op when CK_TURNSTILE_SECRET_KEY is not configured, so
     self-hosted deployments work without a Cloudflare account.
@@ -94,7 +120,7 @@ def _verify_captcha(token: str, remote_ip: str | None = None) -> None:
     if not _TURNSTILE_SECRET:
         return
     if not token:
-        raise HTTPException(status_code=400, detail="CAPTCHA verification required")
+        raise AuthError(400, "CAPTCHA verification required", "captcha_failed")
 
     import urllib.request
 
@@ -116,8 +142,8 @@ def _verify_captcha(token: str, remote_ip: str | None = None) -> None:
             result = json.loads(resp.read())
         if not result.get("success"):
             logger.warning("Turnstile verification failed: %s", result.get("error-codes", []))
-            raise HTTPException(status_code=400, detail="CAPTCHA verification failed")
-    except HTTPException:
+            raise AuthError(400, "CAPTCHA verification failed", "captcha_failed")
+    except AuthError:
         raise
     except Exception as e:
         # Turnstile API unreachable. Fail open so signups don't break
@@ -131,52 +157,82 @@ class InviteTokenResponse(BaseModel):
     used: bool = False
 
 
-@router.get("/me")
-def get_current_user_info(request: Request):
-    """Return the current user's tier from their JWT.
+def _gotrue_confirmed(user_id: str) -> bool:
+    try:
+        return gotrue_admin.email_confirmed(user_id)
+    except Exception:
+        logger.warning("could not read GoTrue confirmation state for %s", user_id, exc_info=True)
+        return False
 
-    Used by the /pending page to poll for approval. Decodes the JWT
-    from the Authorization header without requiring it to go through
-    the full middleware (this path is in PUBLIC_PREFIXES).
-    """
+
+def _bearer_claims(request: Request) -> dict:
     from ..auth import _decode_jwt
 
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
-        return {"authenticated": False, "tier": None}
+        raise AuthError(401, "Authentication required", "unauthenticated")
     try:
-        claims = _decode_jwt(auth_header[7:])
+        return _decode_jwt(auth_header[7:])
+    except Exception:
+        raise AuthError(401, "Invalid token", "unauthenticated") from None
+
+
+@router.get("/me")
+def get_current_user_info(request: Request):
+    """Return the current user's tier (local store first, JWT as fallback).
+
+    Pending users whose email GoTrue reports as confirmed are activated here
+    (covers users who were waiting in the old approval queue).
+    """
+    try:
+        claims = _bearer_claims(request)
         user_id = claims.get("sub", "")
-        # Read tier and name from user store (not JWT) — the user store
-        # is updated immediately on approval, while the JWT may be stale
-        # until the next token refresh from GoTrue.
         name = ""
-        tier = effective_tier(user_id, claims)
-        if user_id:
-            user_store = get_user_store()
-            user_record = user_store.get_user(user_id)
-            if user_record:
-                name = user_record.name
-        result = {
+        banned = False
+        user_store = get_user_store()
+        user_record = user_store.get_user(user_id) if user_id else None
+        if user_record is not None and user_record.tier == "pending":
+            if (not email_confirmation_required() or _gotrue_confirmed(user_id)) and activate_user(user_id):
+                user_record = user_store.get_user(user_id)
+        if user_record is not None:
+            name = user_record.name
+            banned = is_banned(user_record)
+        return {
             "authenticated": True,
-            "tier": tier,
+            "tier": effective_tier(user_id, claims),
             "email": claims.get("email", ""),
             "user_id": user_id,
             "name": name,
+            "banned": banned,
         }
-        # Add queue position for pending users (CRKY-134)
-        if tier == "pending" and user_id:
-            try:
-                pending = user_store.list_users(tier_filter="pending")
-                pending.sort(key=lambda u: u.signed_up_at)
-                position = next((i + 1 for i, u in enumerate(pending) if u.user_id == user_id), 0)
-                result["queue_position"] = position
-                result["queue_total"] = len(pending)
-            except Exception:
-                pass
-        return result
     except Exception:
         return {"authenticated": False, "tier": None}
+
+
+@router.post("/confirmed")
+@_auth_errors
+def email_confirmed(request: Request):
+    """Called by the /auth/confirm page after GoTrue's verify redirect.
+
+    Activates the user if GoTrue reports the email as confirmed.
+    """
+    claims = _bearer_claims(request)
+    user_id = claims.get("sub", "")
+    store = get_user_store()
+    rec = store.get_user(user_id) if user_id else None
+    if rec is None:
+        raise AuthError(404, "User not found", "user_not_found")
+    if is_banned(rec):
+        raise AuthError(403, "This account has been suspended.", "banned")
+    try:
+        confirmed = gotrue_admin.email_confirmed(user_id)
+    except GoTrueError as e:
+        logger.error("confirmed: GoTrue lookup failed: %s", e)
+        raise AuthError(502, "Could not verify email status. Try again later.", "gotrue_unavailable") from e
+    if not confirmed:
+        raise AuthError(409, "Email address is not confirmed yet.", "email_not_confirmed")
+    activate_user(user_id)
+    return {"user": _user_dict(store.get_user(user_id) or rec)}
 
 
 class UpdateProfileRequest(BaseModel):
@@ -277,42 +333,66 @@ def heal_legacy_user_id(user_id: str, email: str) -> str | None:
     return real
 
 
+def _login_refused(rec) -> None:
+    if rec is not None and is_banned(rec):
+        raise AuthError(403, "This account has been suspended.", "banned")
+
+
 @router.post("/login")
+@_auth_errors
 def login_proxy(req: LoginRequest):
     """Proxy login through the server so external users don't need direct GoTrue access.
 
-    Wrong-email vs wrong-password both map to the same generic 401 to avoid
-    email enumeration. If GoTrue reports "email not confirmed" for an account
-    that exists locally and is not rejected (legacy accounts created before
-    registration confirmed emails), the record is healed to the real GoTrue
-    UUID, the email is confirmed via the admin API, and the password grant is
-    retried once. Store/lookup failures also map to the generic 401.
+    Wrong email and wrong password give the same generic 401. GoTrue only
+    reports "email not confirmed" after the password checked out, so the 403
+    below does not enumerate accounts. With CK_REQUIRE_EMAIL_CONFIRMATION off
+    legacy unconfirmed accounts are healed (confirmed and retried once); with
+    it on, they must confirm through the emailed link.
     """
     generic = HTTPException(status_code=401, detail="Invalid email or password.")
+    store = get_user_store()
     try:
         try:
-            return _login_response(gotrue_admin.password_grant(req.email, req.password))
+            data = gotrue_admin.password_grant(req.email, req.password)
         except GoTrueError as e:
             if "email not confirmed" not in e.description:
                 raise generic from e
             try:
-                record = get_user_store().get_user_by_email(req.email)
-                if record is None or record.tier == "rejected":
+                record = store.get_user_by_email(req.email)
+            except Exception as e2:
+                logger.warning("login: user lookup failed for %s: %s", req.email, e2)
+                raise generic from e2
+            _login_refused(record)
+            if email_confirmation_required():
+                raise AuthError(
+                    403, "Please confirm your email address.", "email_not_confirmed", email=req.email
+                ) from e
+            try:
+                if record is None:
                     raise generic from e
                 healed_id = heal_legacy_user_id(record.user_id, req.email)
                 if healed_id is None:
                     raise generic from e
                 gotrue_admin.confirm_email(healed_id)
-                return _login_response(gotrue_admin.password_grant(req.email, req.password))
-            except GoTrueError as e2:
-                logger.warning("login self-heal failed for %s: %s", req.email, e2)
-                raise generic from e2
+                data = gotrue_admin.password_grant(req.email, req.password)
             except HTTPException:
                 raise
             except Exception as e2:
                 logger.warning("login self-heal failed for %s: %s", req.email, e2)
                 raise generic from e2
-    except HTTPException:
+
+        user = data.get("user") if isinstance(data, dict) else None
+        uid = user.get("id") if isinstance(user, dict) else None
+        record = (store.get_user(uid) if uid else None) or store.get_user_by_email(req.email)
+        _login_refused(record)
+        if record is not None and record.tier == "pending":
+            # GoTrue issued a token, so the email is confirmed (or confirmation is off).
+            try:
+                activate_user(record.user_id)
+            except Exception:
+                logger.exception("login: activation failed for %s", record.user_id)
+        return _login_response(data)
+    except (HTTPException, AuthError):
         raise
     except Exception as e:
         logger.error(f"GoTrue login proxy error: {e}")
@@ -403,43 +483,80 @@ class ForgotPasswordRequest(BaseModel):
     email: str
 
 
-@router.post("/forgot-password")
-def forgot_password(req: ForgotPasswordRequest):
-    """Proxy password recovery to GoTrue. Sends a reset email.
+class ResendRequest(BaseModel):
+    email: str
+    captcha_token: str = ""
 
-    Needs SMTP: 503 if none is configured, 502 if GoTrue itself fails.
-    Unknown emails get the same generic 200 (anti-enumeration).
+
+def _smtp_required() -> None:
+    if not smtp_host_configured():
+        raise AuthError(503, "Email is not configured on this server. Ask an administrator.", "smtp_not_configured")
+
+
+def _mail_link(link_type: str, email: str, redirect_to: str) -> str | None:
+    """Fetch a GoTrue action link. None when GoTrue says no (unknown/confirmed user).
+
+    Raises AuthError 502 when GoTrue is down or errors.
     """
-    from ..email import smtp_host_configured
+    try:
+        return gotrue_admin.generate_link(link_type, email, redirect_to=redirect_to)
+    except GoTrueError as e:
+        if e.status == 0 or e.status >= 500:
+            logger.error("GoTrue generate_link(%s) error: %s", link_type, e)
+            raise AuthError(502, "Could not send the email. Try again later.", "mail_failed") from e
+        logger.info("GoTrue generate_link(%s) rejected (%s); returning generic 200", link_type, e.status)
+        return None
+
+
+@router.post("/forgot-password")
+@_auth_errors
+def forgot_password(req: ForgotPasswordRequest):
+    """Email a password-reset link (generated by GoTrue, sent by this API).
+
+    503 without SMTP, 502 when GoTrue or SMTP fails, generic 200 otherwise
+    (unknown emails look the same).
+    """
+    from ..email import send_password_reset_email
 
     if not req.email:
         raise HTTPException(status_code=400, detail="Email required")
-    if not smtp_host_configured():
-        raise HTTPException(
-            status_code=503,
-            detail="Password reset email is not configured on this server. Ask an administrator.",
-        )
-    try:
-        gotrue_admin.recover(req.email)
-    except GoTrueError as e:
-        if e.status == 0 or e.status >= 500:
-            logger.error(f"GoTrue password recovery error: {e}")
-            raise HTTPException(status_code=502, detail="Could not send the reset email. Try again later.") from e
-        logger.info("GoTrue password recovery rejected (%s); returning generic 200", e.status)
+    _smtp_required()
+    link = _mail_link("recovery", req.email, f"{site_url()}/login?reset=1")
+    if link and not send_password_reset_email(req.email, link):
+        raise AuthError(502, "Could not send the reset email. Try again later.", "mail_failed")
+    return {"status": "sent"}
+
+
+@router.post("/resend-confirmation")
+@_auth_errors
+def resend_confirmation(req: ResendRequest, request: Request):
+    """Re-send the confirmation mail. Same 200 for unknown or already confirmed emails."""
+    from ..email import send_confirmation_email
+
+    if not req.email:
+        raise HTTPException(status_code=400, detail="Email required")
+    _smtp_required()
+    if req.captcha_token:
+        _verify_captcha(req.captcha_token, request.client.host if request.client else None)
+    rec = get_user_store().get_user_by_email(req.email)
+    if rec is not None and rec.tier == "pending" and not is_banned(rec):
+        link = _mail_link("signup", req.email, f"{site_url()}/auth/confirm")
+        if link and not send_confirmation_email(req.email, link):
+            raise AuthError(502, "Could not send the confirmation email. Try again later.", "mail_failed")
     return {"status": "sent"}
 
 
 @router.get("/status")
 def auth_status():
-    """Check if auth is enabled and return configuration hints.
+    """Auth configuration hints for the frontend.
 
-    The turnstile_site_key is included so the frontend can render
-    the Turnstile widget without hardcoding the key. When empty,
-    the frontend skips the widget entirely.
+    The turnstile_site_key lets the frontend render the Turnstile widget
+    without hardcoding the key. When empty, the frontend skips the widget.
     """
     return {
         "auth_enabled": AUTH_ENABLED,
         "turnstile_site_key": os.environ.get("CK_TURNSTILE_SITE_KEY", "").strip(),
+        "email_confirmation_required": email_confirmation_required(),
     }
 
 
@@ -478,12 +595,12 @@ def consume_invite_token(token: str = "", email: str = ""):
     raise HTTPException(status_code=410, detail="Deprecated: invites are consumed by /api/auth/signup")
 
 
-def _create_gotrue_user(email: str, password: str, user_metadata: dict) -> str:
-    """Create a confirmed GoTrue user (admin approval is the gate). Returns its UUID."""
+def _create_gotrue_user(email: str, password: str, user_metadata: dict, *, confirmed: bool) -> str:
+    """Create the GoTrue user (confirmed only when email confirmation is off). Returns its UUID."""
     data = gotrue_admin.create_user(
         email,
         password,
-        confirmed=True,
+        confirmed=confirmed,
         app_metadata={"tier": "pending"},
         user_metadata=user_metadata,
     )
@@ -510,109 +627,145 @@ def _require_service_key() -> None:
         )
 
 
-@router.post("/signup")
-def signup_with_invite(req: SignupRequest, request: Request):
-    """Server-side signup: validate invite, create GoTrue user, consume invite.
+def _is_duplicate(e: GoTrueError) -> bool:
+    text = f"{e.body} {e.description}".lower()
+    return "already been registered" in text or "email_exists" in text or "duplicate" in text
 
-    The user is created confirmed but stays tier=pending until an admin approves.
-    """
+
+def _is_weak_password(e: GoTrueError) -> bool:
+    return "weak_password" in e.body.lower() or "password" in e.description and e.status == 422
+
+
+def _do_signup(
+    request: Request,
+    *,
+    email: str,
+    password: str,
+    name: str,
+    captcha_token: str,
+    invite_token: str = "",
+    profile: dict | None = None,
+):
     if not AUTH_ENABLED:
         raise HTTPException(status_code=400, detail="Auth is not enabled")
-    if not req.email or not req.password:
+    if not email or not password:
         raise HTTPException(status_code=400, detail="Email and password required")
-    if not req.invite_token:
-        raise HTTPException(status_code=400, detail="Invite token required")
-
-    _verify_captcha(req.captcha_token, request.client.host if request.client else None)
+    _verify_captcha(captcha_token, request.client.host if request.client else None)
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise AuthError(400, f"Password must be at least {MIN_PASSWORD_LENGTH} characters.", "weak_password")
     _require_service_key()
 
-    # Validate and consume invite atomically BEFORE calling GoTrue.
-    storage = get_storage()
-    invites = storage.get_invite_tokens()
-    invite = invites.get(req.invite_token)
-    if not invite or invite.get("used"):
-        raise HTTPException(status_code=400, detail="Invalid or expired invite token")
+    user_store = get_user_store()
+    if user_store.get_user_by_email(email):
+        raise AuthError(409, "An account with this email already exists.", "email_taken")
+    confirmation = email_confirmation_required()
+    if confirmation:
+        _smtp_required()
 
-    # Mark consumed before GoTrue call — revert on failure
-    invite["used"] = True
-    invite["used_by"] = req.email
-    invite["used_at"] = time.time()
-    storage.save_invite_token(req.invite_token, invite)
+    # Optional invite: validate and consume before GoTrue, revert on failure.
+    storage = invite = None
+    if invite_token:
+        storage = get_storage()
+        invite = storage.get_invite_tokens().get(invite_token)
+        if not invite or invite.get("used"):
+            raise AuthError(400, "Invalid or expired invite token", "invalid_invite")
+        invite.update(used=True, used_by=email, used_at=time.time())
+        storage.save_invite_token(invite_token, invite)
 
+    profile = profile or {}
     user_id: str | None = None
     try:
-        user_id = _create_gotrue_user(req.email, req.password, {"name": req.sanitized_name()})
-        get_user_store().record_signup(user_id=user_id, email=req.email, name=req.sanitized_name())
+        user_id = _create_gotrue_user(email, password, {"name": name, **profile}, confirmed=not confirmation)
+        user_store.record_signup(user_id=user_id, email=email, name=name, **profile)
+        if not confirmation:
+            activate_user(user_id)
     except Exception as e:
         _rollback_gotrue_user(user_id)
-        try:
-            invite["used"] = False
-            invite.pop("used_by", None)
-            invite.pop("used_at", None)
-            storage.save_invite_token(req.invite_token, invite)
-        except Exception:
-            logger.exception("signup rollback: failed to revert invite %s", req.invite_token)
+        if invite is not None:
+            try:
+                for k in ("used_by", "used_at"):
+                    invite.pop(k, None)
+                invite["used"] = False
+                storage.save_invite_token(invite_token, invite)
+            except Exception:
+                logger.exception("signup rollback: failed to revert invite %s", invite_token)
+        if isinstance(e, GoTrueError):
+            if _is_duplicate(e):
+                raise AuthError(409, "An account with this email already exists.", "email_taken") from e
+            if _is_weak_password(e):
+                raise AuthError(400, "Password is too weak.", "weak_password") from e
         logger.error(f"Signup error: {e}")
         raise HTTPException(status_code=502, detail="Failed to create user account") from e
 
-    return {"status": "created", "user_id": user_id}
+    if not confirmation:
+        return JSONResponse(status_code=201, content={"status": "active"})
+
+    from ..email import send_confirmation_email
+
+    try:
+        link = gotrue_admin.generate_link("signup", email, redirect_to=f"{site_url()}/auth/confirm")
+        sent = send_confirmation_email(email, link)
+    except Exception:
+        logger.exception("signup: could not build/send confirmation mail for %s", email)
+        sent = False
+    if not sent:
+        logger.warning("signup: confirmation mail not sent to %s; user can use resend-confirmation", email)
+    return JSONResponse(status_code=201, content={"status": "confirmation_required", "email": email})
 
 
-@router.post("/register")
+@router.post("/signup", status_code=201)
+@_auth_errors
+def signup(req: SignupRequest, request: Request):
+    """Open signup. ``invite_token`` is optional (validated and consumed if present)."""
+    return _signup_from_request(req, request)
+
+
+@router.post("/register", status_code=201, deprecated=True)
+@_auth_errors
 def open_register(req: RegisterRequest, request: Request):
-    """Open registration — no invite token required (CRKY-103).
+    """Deprecated alias of /signup."""
+    return _signup_from_request(req, request)
 
-    Creates a confirmed GoTrue user with tier=pending. Users must wait for
-    admin approval before accessing the platform. Optional profile fields
-    (company, role, use_case) are stored for admin review.
-    """
-    if not AUTH_ENABLED:
-        raise HTTPException(status_code=400, detail="Auth is not enabled")
-    if not req.email or not req.password:
-        raise HTTPException(status_code=400, detail="Email and password required")
 
-    _verify_captcha(req.captcha_token, request.client.host if request.client else None)
+def _signup_from_request(req: SignupRequest, request: Request):
+    fields = req.sanitized_fields()
+    name = fields.pop("name")
+    return _do_signup(
+        request,
+        email=req.email,
+        password=req.password,
+        name=name,
+        captcha_token=req.captcha_token,
+        invite_token=req.invite_token,
+        profile=fields,
+    )
 
-    # Anti-enumeration: same 200 response whether or not the email exists.
-    _generic_response = {"status": "created", "message": "Account created; you can sign in and wait for approval"}
 
-    user_store = get_user_store()
-    if user_store.get_user_by_email(req.email):
-        logger.debug("Registration attempt for existing email (anti-enum: returning generic 200)")
-        return _generic_response
+class ResetPasswordRequest(BaseModel):
+    access_token: str
+    new_password: str
 
-    _require_service_key()
 
-    safe = req.sanitized_fields()
-    user_id: str | None = None
+@router.post("/reset-password")
+@_auth_errors
+def reset_password(req: ResetPasswordRequest):
+    """Set a new password using the access token from the recovery-link redirect."""
+    if not req.access_token:
+        raise AuthError(401, "Reset link is invalid or has expired.", "invalid_or_expired_link")
+    if len(req.new_password) < MIN_PASSWORD_LENGTH:
+        raise AuthError(400, f"Password must be at least {MIN_PASSWORD_LENGTH} characters.", "weak_password")
     try:
-        user_id = _create_gotrue_user(req.email, req.password, safe)
+        gotrue_admin.set_password(req.access_token, req.new_password)
     except GoTrueError as e:
-        if "already been registered" in e.body.lower() or "duplicate" in e.body.lower():
-            logger.debug("GoTrue rejected duplicate email (anti-enum: returning generic 200)")
-            return _generic_response
-        logger.error(f"GoTrue registration error: {e}")
-        raise HTTPException(status_code=502, detail="Failed to create user account") from e
-    except Exception as e:
-        logger.error(f"GoTrue registration error: {e}")
-        raise HTTPException(status_code=502, detail="Failed to create user account") from e
-
-    try:
-        user_store.record_signup(
-            user_id=user_id,
-            email=req.email,
-            name=safe["name"],
-            company=safe["company"],
-            role=safe["role"],
-            use_case=safe["use_case"],
-        )
-    except Exception as e:
-        _rollback_gotrue_user(user_id)
-        logger.error(f"Registration record_signup failed: {e}")
-        raise HTTPException(status_code=502, detail="Failed to create user account") from e
-    logger.info(f"Open registration: {req.email} → pending (company={safe['company']!r})")
-
-    return _generic_response
+        if e.status in (401, 403):
+            raise AuthError(401, "Reset link is invalid or has expired.", "invalid_or_expired_link") from e
+        if e.status in (400, 422):
+            if _is_weak_password(e) or "password" in e.description:
+                raise AuthError(400, "Password is too weak.", "weak_password") from e
+            raise AuthError(401, "Reset link is invalid or has expired.", "invalid_or_expired_link") from e
+        logger.error("GoTrue reset-password error: %s", e)
+        raise AuthError(502, "Could not reset the password. Try again later.", "gotrue_unavailable") from e
+    return {"status": "ok"}
 
 
 @router.get("/invites", dependencies=[Depends(require_admin)])

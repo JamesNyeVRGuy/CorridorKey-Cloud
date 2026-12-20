@@ -55,6 +55,7 @@ def _auth_rate_limit() -> int:
 _AUTH_RATE_PREFIXES = (
     "/api/auth/signup",
     "/api/auth/register",
+    "/api/auth/resend-confirmation",
     "/api/auth/login",
     "/api/auth/invite/consume",
     "/api/auth/invite/validate",
@@ -169,7 +170,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             if not auth_allowed:
                 return JSONResponse(
                     status_code=429,
-                    content={"detail": "Too many attempts. Try again shortly."},
+                    content={"detail": "Too many attempts. Try again shortly.", "code": "rate_limited"},
                     headers={"Retry-After": "60", "X-RateLimit-Remaining": "0"},
                 )
 
