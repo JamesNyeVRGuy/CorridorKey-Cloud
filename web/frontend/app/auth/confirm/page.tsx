@@ -1,57 +1,70 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
-import { logout, storeTokens } from '@/lib/auth';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { storeTokens } from '@/lib/auth';
+import ResetPasswordForm from './ResetPasswordForm';
 import styles from './page.module.css';
 
 const ERROR_TEXT: Record<string, string> = {
-	email_not_confirmed: 'Your email address has not been confirmed yet. The link may have expired.',
+	invalid_or_expired_link: 'This link is invalid or has expired.',
 	banned: 'This account has been suspended.',
 };
 
-export default function ConfirmPage() {
+type Mode = 'working' | 'recovery' | 'error';
+
+function ConfirmView() {
 	const router = useRouter();
+	const params = useSearchParams();
+	const tokenHash = params.get('token_hash') ?? '';
+	const type = params.get('type') ?? '';
 	const started = useRef(false);
+	const [mode, setMode] = useState<Mode>('working');
 	const [error, setError] = useState('');
+	const [errorCode, setErrorCode] = useState('');
+	const [recoveryToken, setRecoveryToken] = useState('');
 
 	useEffect(() => {
+		// token_hash is single use: never verify twice (StrictMode re-runs effects).
 		if (started.current) return;
 		started.current = true;
 
-		async function confirm() {
-			const params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-			const accessToken = params.get('access_token');
-			const refresh = params.get('refresh_token');
-			// Drop the tokens from the address bar and history.
-			window.history.replaceState(null, '', window.location.pathname);
+		function fail(code: string, fallback: string) {
+			setErrorCode(code);
+			setError(ERROR_TEXT[code] ?? fallback);
+			setMode('error');
+		}
 
-			if (!accessToken || !refresh) {
-				setError(params.get('error_description') ?? 'This confirmation link is invalid or has expired.');
+		async function verify() {
+			if (!tokenHash || (type !== 'signup' && type !== 'recovery')) {
+				fail('invalid_or_expired_link', 'This link is invalid or has expired.');
 				return;
 			}
 			try {
-				storeTokens(accessToken, refresh);
-				const res = await fetch('/api/auth/confirmed', {
+				const res = await fetch('/api/auth/verify', {
 					method: 'POST',
-					headers: { Authorization: `Bearer ${accessToken}` },
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ token_hash: tokenHash, type }),
 				});
 				const data = await res.json().catch(() => ({}));
 				if (!res.ok) {
-					logout();
-					setError(ERROR_TEXT[data.code] ?? data.detail ?? 'We could not confirm your email.');
+					fail(data.code ?? '', data.detail ?? 'We could not verify this link.');
 					return;
 				}
-				storeTokens(accessToken, refresh, data.user);
+				if (type === 'recovery') {
+					setRecoveryToken(data.access_token);
+					setMode('recovery');
+					return;
+				}
+				storeTokens(data.access_token, data.refresh_token, data.user);
 				router.replace('/clips');
 			} catch {
-				logout();
-				setError('We could not confirm your email. Please try again.');
+				fail('', 'We could not verify this link. Please try again.');
 			}
 		}
-		confirm();
-	}, [router]);
+		verify();
+	}, [router, tokenHash, type]);
 
 	return (
 		<>
@@ -64,18 +77,30 @@ export default function ConfirmPage() {
 						<h1 className={`${styles['auth-title']} mono`}>CORRIDORKEY</h1>
 						<span className={`${styles['beta-badge']} mono`}>BETA</span>
 					</div>
-					{error ? (
+					{mode === 'error' ? (
 						<>
-							<h2 className={styles['pending-title']}>Confirmation Failed</h2>
+							<h2 className={styles['pending-title']}>
+								{type === 'recovery' ? 'Reset Link Problem' : 'Confirmation Failed'}
+							</h2>
 							<p className={styles['pending-text']}>{error}</p>
-							<Link href="/pending" className={styles['resend-btn']}>
-								Resend confirmation email
-							</Link>
+							{errorCode !== 'banned' && (
+								<Link href={type === 'recovery' ? '/login' : '/pending'} className={styles['resend-btn']}>
+									{type === 'recovery' ? 'Request a new reset link' : 'Resend confirmation email'}
+								</Link>
+							)}
+						</>
+					) : mode === 'recovery' ? (
+						<>
+							<h2 className={styles['pending-title']}>Set a New Password</h2>
+							<ResetPasswordForm
+								accessToken={recoveryToken}
+								onSuccess={() => router.replace('/login?reset=done')}
+							/>
 						</>
 					) : (
 						<>
-							<h2 className={styles['pending-title']}>Confirming your email...</h2>
-							<p className={styles['pending-text']}>One moment while we activate your account.</p>
+							<h2 className={styles['pending-title']}>Verifying your link...</h2>
+							<p className={styles['pending-text']}>One moment please.</p>
 						</>
 					)}
 					<div className={styles['auth-footer']}>
@@ -84,5 +109,13 @@ export default function ConfirmPage() {
 				</div>
 			</div>
 		</>
+	);
+}
+
+export default function ConfirmPage() {
+	return (
+		<Suspense>
+			<ConfirmView />
+		</Suspense>
 	);
 }
