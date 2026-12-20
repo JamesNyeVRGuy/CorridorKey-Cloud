@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { getStoredUser } from '@/lib/auth';
 import { loadUserOrgs } from '@/lib/stores/orgs';
@@ -45,6 +45,10 @@ interface Webhook {
 	format: string;
 }
 
+const subscribeNoop = () => () => {};
+const getUserIdSnapshot = () => getStoredUser()?.id ?? '';
+const getUserIdServerSnapshot = () => '';
+
 async function authFetch<T>(path: string, opts?: RequestInit): Promise<T> {
 	const token = localStorage.getItem('ck:auth_token');
 	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -81,9 +85,7 @@ export default function OrgDetailPage() {
 	);
 	const [newWebhookFormat, setNewWebhookFormat] = useState('json');
 
-	const [userId] = useState(() =>
-		typeof window !== 'undefined' ? getStoredUser()?.id ?? '' : '',
-	);
+	const userId = useSyncExternalStore(subscribeNoop, getUserIdSnapshot, getUserIdServerSnapshot);
 
 	const loadAll = useCallback(async () => {
 		const [orgRes, membersRes, creditsRes, storageRes, alRes, prefsRes, hooksRes] =

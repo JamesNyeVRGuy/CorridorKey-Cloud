@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { getStoredUser } from '@/lib/auth';
 import { loadUserOrgs } from '@/lib/stores/orgs';
 import styles from './page.module.css';
@@ -28,6 +28,10 @@ interface OrgMembers {
 	members?: { user_id: string }[];
 }
 
+const subscribeNoop = () => () => {};
+const getUserIdSnapshot = () => getStoredUser()?.id ?? '';
+const getUserIdServerSnapshot = () => '';
+
 async function authFetch<T>(path: string, opts?: RequestInit): Promise<T> {
 	const token = localStorage.getItem('ck:auth_token');
 	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -51,9 +55,7 @@ export default function OrgsPage() {
 	const [orgStorage, setOrgStorage] = useState<Map<string, OrgStorage>>(new Map());
 	const [orgMembers, setOrgMembers] = useState<Map<string, number>>(new Map());
 
-	const [userId] = useState(() =>
-		typeof window !== 'undefined' ? getStoredUser()?.id ?? '' : '',
-	);
+	const userId = useSyncExternalStore(subscribeNoop, getUserIdSnapshot, getUserIdServerSnapshot);
 
 	const loadOrgs = useCallback(async () => {
 		try {
