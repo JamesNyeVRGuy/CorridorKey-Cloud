@@ -120,7 +120,7 @@ After the stack is up:
 ./create-admin.sh
 ```
 
-This creates the first `platform_admin` user via GoTrue's admin API, bypassing the `DISABLE_SIGNUP=true` restriction.
+This creates the first `platform_admin` user via GoTrue's admin API, bypassing GoTrue's disabled public signup.
 
 ### 3. Invite Users
 
@@ -401,7 +401,7 @@ services:
       GOTRUE_JWT_AUD: authenticated
       GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
       GOTRUE_DISABLE_SIGNUP: "true"
-      GOTRUE_MAILER_AUTOCONFIRM: "true"
+      GOTRUE_MAILER_AUTOCONFIRM: "false"
       GOTRUE_SITE_URL: ${SITE_URL:-http://localhost:3000}
     deploy:
       restart_policy:
