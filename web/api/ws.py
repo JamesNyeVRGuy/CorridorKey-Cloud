@@ -290,7 +290,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     When CK_AUTH_ENABLED=true, requires ?token=<JWT> query parameter.
     When disabled, accepts all connections.
     """
-    from .auth import AUTH_ENABLED, TIER_HIERARCHY
+    from .auth import AUTH_ENABLED, effective_tier
 
     user_id = ""
     org_ids: list[str] = []
@@ -314,17 +314,10 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             return
         expires_at = claims.get("exp", 0)
         app_metadata = claims.get("app_metadata", {})
-        tier = app_metadata.get("tier", "pending")
-
-        # Cross-check tier against local store — local store is authoritative
-        try:
-            from .users import get_user_store
-
-            local_user = get_user_store().get_user(user_id)
-            if local_user and local_user.tier in TIER_HIERARCHY and local_user.tier != tier:
-                tier = local_user.tier
-        except Exception:
-            pass
+        tier = effective_tier(user_id, claims)
+        if tier == "rejected":
+            await ws.close(code=4003, reason="Account rejected")
+            return
 
         # Look up org_ids from org store (JWT org_ids may be stale)
         try:

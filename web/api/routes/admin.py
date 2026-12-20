@@ -11,11 +11,13 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
+from .. import gotrue_admin
 from ..audit import audit_from_request
 from ..auth import TIER_HIERARCHY, UserContext, get_current_user
 from ..orgs import get_org_store
 from ..tier_guard import require_admin
 from ..users import get_user_store
+from .auth import heal_legacy_user_id
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -31,6 +33,25 @@ def _get_admin(request: Request) -> UserContext:
     if user is None:
         raise HTTPException(status_code=401, detail="Authentication required")
     return user
+
+
+def _confirm_gotrue_email(user_id: str, email: str, warnings: list[str]) -> bool:
+    """Best-effort: mark the GoTrue email confirmed so the user can log in.
+
+    Legacy records keyed by email are first resolved to the GoTrue UUID and
+    re-keyed locally (GoTrue rejects non-UUID ids on its admin endpoints).
+    """
+    gotrue_id = heal_legacy_user_id(user_id, email)
+    if gotrue_id is None:
+        warnings.append("email_confirm_failed")
+        return False
+    try:
+        gotrue_admin.confirm_email(gotrue_id)
+        return True
+    except Exception:
+        logger.exception("confirm_email failed for %s", user_id)
+        warnings.append("email_confirm_failed")
+        return False
 
 
 # --- User management ---
@@ -151,13 +172,13 @@ def approve_user(user_id: str, request: Request):
         logger.exception("approve_user: audit log failed for %s", user_id)
         warnings.append("audit_failed")
 
+    email_confirmed = _confirm_gotrue_email(user_id, user.email, warnings)
+
     email_sent = False
-    otp_email_sent = False
     try:
-        from ..email import send_approval_email, send_approval_otp_email
+        from ..email import send_approval_email
 
         email_sent = send_approval_email(user.email, user.name)
-        otp_email_sent = send_approval_otp_email(user.email)
     except Exception:
         logger.exception("approve_user: email send failed for %s", user_id)
         warnings.append("email_failed")
@@ -165,7 +186,8 @@ def approve_user(user_id: str, request: Request):
     return {
         "status": "approved",
         "email_sent": email_sent,
-        "otp_email_sent": otp_email_sent,
+        "otp_email_sent": False,  # deprecated, kept for API compatibility
+        "email_confirmed": email_confirmed,
         "warnings": warnings,
         "user": updated.to_dict() if updated else None,
     }
@@ -210,6 +232,8 @@ def set_user_tier(user_id: str, req: SetTierRequest, request: Request):
 
         if STARTER_CREDITS > 0:
             add_contributed(personal_org.org_id, STARTER_CREDITS)
+        if req.tier != "rejected":
+            _confirm_gotrue_email(user_id, user.email, [])
 
     audit_from_request(
         "user.tier_changed",

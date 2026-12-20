@@ -78,7 +78,6 @@ PUBLIC_PREFIXES = (
     "/_app/",  # SvelteKit static assets
     "/ws",  # WebSocket (has its own auth, CRKY-13)
     "/api/auth/invite/validate",  # Invite validation (pre-signup, unauthenticated)
-    "/api/auth/invite/consume",  # Invite consumption (post-signup, unauthenticated)
     "/api/nodes/",  # Nodes use CK_AUTH_TOKEN, not JWT
     "/api/system/weights/",  # Weight sync for nodes
 )
@@ -150,6 +149,40 @@ def require_tier(request: Request, min_tier: str) -> UserContext:
             detail=f"Insufficient permissions. Requires {min_tier} tier or higher.",
         )
     return user
+
+
+def effective_tier(user_id: str, claims: dict) -> str:
+    """Resolve a user's tier. The single source of truth for middleware, /me, WS and docs.
+
+    The local user store is authoritative (including "rejected"). The JWT
+    app_metadata tier only bootstraps users with no local record (e.g. created
+    via create-admin.sh). If the store raises, fall back to the JWT tier so
+    admins are never locked out.
+    """
+    jwt_tier = (claims.get("app_metadata") or {}).get("tier", "pending")
+    try:
+        from .users import get_user_store
+
+        local_user = get_user_store().get_user(user_id) if user_id else None
+    except Exception:
+        return jwt_tier
+    if local_user is not None and local_user.tier:
+        return local_user.tier
+    return jwt_tier
+
+
+def _link_legacy_record(user_id: str, email: str) -> None:
+    """Re-key an email-keyed local record to the GoTrue UUID (best effort)."""
+    if not user_id or not email or user_id == email:
+        return
+    try:
+        from .users import get_user_store
+
+        store = get_user_store()
+        if store.get_user(email) and not store.get_user(user_id):
+            store.link_uuid(email, user_id)
+    except Exception:
+        logger.warning("link_uuid failed for %s", email, exc_info=True)
 
 
 def _decode_jwt(token: str) -> dict[str, Any]:
@@ -230,7 +263,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     request.state.user = UserContext(
                         user_id=claims.get("sub", ""),
                         email=claims.get("email", ""),
-                        tier=app_metadata.get("tier", "pending"),
+                        tier=effective_tier(claims.get("sub", ""), claims),
                         org_ids=app_metadata.get("org_ids", []),
                         raw_claims=claims,
                     )
@@ -271,28 +304,20 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse(status_code=401, content={"detail": "Invalid token: missing subject"})
         email = claims.get("email", "")
 
-        jwt_tier = app_metadata.get("tier", "pending")
+        # Re-key a legacy email-keyed signup record to the real UUID (CRKY-61)
+        # BEFORE resolving the tier, so the first request already sees the
+        # local tier instead of the JWT one.
+        _link_legacy_record(user_id, email)
+
+        tier = effective_tier(user_id, claims)
 
         request.state.user = UserContext(
             user_id=user_id,
             email=email,
-            tier=jwt_tier,
+            tier=tier,
             org_ids=app_metadata.get("org_ids", []),
             raw_claims=claims,
         )
-
-        # Cross-check tier against local store — use the LOCAL store as authoritative.
-        # This ensures both promotions and demotions take effect immediately,
-        # without waiting for JWT refresh from GoTrue.
-        if user_id:
-            try:
-                from .users import get_user_store as _get_user_store
-
-                local_user = _get_user_store().get_user(user_id)
-                if local_user and local_user.tier in TIER_HIERARCHY and local_user.tier != jwt_tier:
-                    request.state.user.tier = local_user.tier
-            except Exception:
-                pass  # Local store unavailable — fall back to JWT tier
 
         # Block rejected users at the middleware level
         if request.state.user.tier == "rejected":
@@ -306,12 +331,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 from .users import get_user_store
 
                 store = get_user_store()
-                # Link email-based signup record to real UUID (CRKY-61)
-                if store.get_user(email) and not store.get_user(user_id):
-                    store.link_uuid(email, user_id)
                 # Auto-register if not in local store at all
                 if not store.get_user(user_id):
-                    tier = app_metadata.get("tier", "pending")
                     store.record_signup(user_id=user_id, email=email)
                     if tier != "pending":
                         store.set_tier(user_id, tier)
@@ -321,7 +342,6 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
                 org_store = get_org_store()
                 if not org_store.get_personal_org(user_id):
-                    tier = app_metadata.get("tier", "pending")
                     if tier != "pending":
                         # Use display name from user store if available
                         user_record = store.get_user(user_id)
