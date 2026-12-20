@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { refreshToken } from '@/lib/auth';
+import { logout, refreshToken } from '@/lib/auth';
 import styles from './page.module.css';
 
 type Status = 'pending' | 'approved' | 'rejected' | 'checking';
@@ -19,6 +19,7 @@ export default function PendingPage() {
 
 	useEffect(() => {
 		let redirectTimer: ReturnType<typeof setTimeout> | undefined;
+		const timers: { poll?: ReturnType<typeof setInterval> } = {};
 
 		async function checkApproval() {
 			setChecking(true);
@@ -49,7 +50,12 @@ export default function PendingPage() {
 				if (data.queue_position) setQueuePosition(data.queue_position);
 				if (data.queue_total) setQueueTotal(data.queue_total);
 
-				if (data.tier && data.tier !== 'pending') {
+				if (data.tier === 'rejected') {
+					setStatus('rejected');
+					// Terminal state: stop polling (the session is cleared below).
+					clearInterval(timers.poll);
+					logout();
+				} else if (data.tier && data.tier !== 'pending') {
 					setStatus('approved');
 					// Update stored user with new tier
 					const stored = localStorage.getItem('ck:auth_user');
@@ -59,8 +65,6 @@ export default function PendingPage() {
 						localStorage.setItem('ck:auth_user', JSON.stringify(user));
 					}
 					redirectTimer = setTimeout(() => router.push('/clips'), 1000);
-				} else if (data.tier === 'rejected') {
-					setStatus('rejected');
 				}
 			} catch {
 				// Network error — might be overloaded
@@ -72,9 +76,9 @@ export default function PendingPage() {
 		}
 
 		checkApproval();
-		const interval = setInterval(checkApproval, 8000);
+		timers.poll = setInterval(checkApproval, 8000);
 		return () => {
-			clearInterval(interval);
+			clearInterval(timers.poll);
 			if (redirectTimer) clearTimeout(redirectTimer);
 		};
 	}, [router]);

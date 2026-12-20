@@ -47,11 +47,16 @@ export default function LoginPage() {
 		setResetLoading(true);
 		setError('');
 		try {
-			await fetch('/api/auth/forgot-password', {
+			const res = await fetch('/api/auth/forgot-password', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ email }),
 			});
+			if (!res.ok) {
+				const data = await res.json().catch(() => ({}));
+				setError(data.detail ?? 'Failed to send reset email');
+				return;
+			}
 			setResetSent(true);
 		} catch {
 			setError('Failed to send reset email');

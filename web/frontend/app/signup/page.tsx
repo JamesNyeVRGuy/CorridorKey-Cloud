@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { Suspense, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { login, logout } from '@/lib/auth';
 import styles from './page.module.css';
 
 interface TurnstileApi {
@@ -15,8 +16,9 @@ function getTurnstile(): TurnstileApi | undefined {
 	return (window as unknown as { turnstile?: TurnstileApi }).turnstile;
 }
 
-export default function SignupPage() {
+function SignupForm() {
 	const router = useRouter();
+	const inviteToken = useSearchParams().get('invite') ?? '';
 	const [email, setEmail] = useState('');
 	const [password, setPassword] = useState('');
 	const [name, setName] = useState('');
@@ -32,7 +34,6 @@ export default function SignupPage() {
 	const [captchaToken, setCaptchaToken] = useState('');
 	const [turnstileContainer, setTurnstileContainer] = useState<HTMLDivElement | null>(null);
 	const turnstileWidgetId = useRef<string | null>(null);
-	const redirectTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
 	// Override body overflow:hidden from globals.css while on this page.
 	useEffect(() => {
@@ -55,7 +56,6 @@ export default function SignupPage() {
 				/* ignore */
 			}
 		})();
-		return () => clearTimeout(redirectTimer.current);
 	}, []);
 
 	// Render the Turnstile widget once we have the site key AND the container.
@@ -96,18 +96,13 @@ export default function SignupPage() {
 		setLoading(true);
 		setError('');
 		try {
-			const res = await fetch('/api/auth/register', {
+			const payload = inviteToken
+				? { email, password, name, invite_token: inviteToken, captcha_token: captchaToken }
+				: { email, password, name, company, role, use_case: useCase, captcha_token: captchaToken };
+			const res = await fetch(inviteToken ? '/api/auth/signup' : '/api/auth/register', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					email,
-					password,
-					name,
-					company,
-					role,
-					use_case: useCase,
-					captcha_token: captchaToken,
-				}),
+				body: JSON.stringify(payload),
 			});
 			if (!res.ok) {
 				const data = await res.json().catch(() => ({ detail: 'Signup failed' }));
@@ -124,8 +119,21 @@ export default function SignupPage() {
 				return;
 			}
 
-			// Redirect to pending page instead of showing confirmation card
-			redirectTimer.current = setTimeout(() => router.push('/pending'), 500);
+			// Account is created and confirmed; sign in right away. The pending
+			// page shows the awaiting-admin-approval state.
+			try {
+				const session = await login(email, password);
+				if (session.user.tier === 'rejected') {
+					setError('Your account has been rejected. Contact an administrator.');
+					logout();
+				} else if (session.user.tier === 'pending') {
+					router.push('/pending');
+				} else {
+					router.push('/clips');
+				}
+			} catch {
+				router.push('/login');
+			}
 		} catch (e) {
 			setError(e instanceof Error ? e.message : 'Signup failed');
 		} finally {
@@ -240,5 +248,13 @@ export default function SignupPage() {
 				</div>
 			</div>
 		</>
+	);
+}
+
+export default function SignupPage() {
+	return (
+		<Suspense>
+			<SignupForm />
+		</Suspense>
 	);
 }
