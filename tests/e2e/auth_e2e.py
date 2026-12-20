@@ -92,20 +92,71 @@ rt = d.get("refresh_token")
 s, d = req("POST", f"{BASE}/api/auth/refresh", headers={"X-Refresh-Token": rt or ""})
 check("refresh token", s == 200 and d.get("access_token"), f"{s} {str(d)[:200]}")
 
-# 5. open registration -> confirmed user, can log in immediately as "pending"
+# 5. open signup. Behaviour depends on CK_REQUIRE_EMAIL_CONFIRMATION (reported by /status).
+s, d = req("GET", f"{BASE}/api/auth/status")
+confirm_required = bool(d.get("email_confirmation_required"))
+check("status reports email_confirmation_required", s == 200 and "email_confirmation_required" in d, str(d)[:200])
+print(f"  (email confirmation required: {confirm_required})", flush=True)
+
 reg_email = f"reg-{tag}@example.com"
-s, d = req("POST", f"{BASE}/api/auth/register", {"email": reg_email, "password": pw, "name": "Reg User"})
-check("open register accepted", s == 200, f"{s} {str(d)[:200]}")
+s, d = req("POST", f"{BASE}/api/auth/signup", {"email": reg_email, "password": pw, "name": "Reg User"})
+want = "confirmation_required" if confirm_required else "active"
+check("open signup (no invite) returns 201", s == 201 and d.get("status") == want, f"{s} want {want} {str(d)[:200]}")
+
+s, d = req("POST", f"{BASE}/api/auth/signup", {"email": reg_email, "password": pw, "name": "Reg User"})
+check("duplicate signup -> 409 email_taken", s == 409 and d.get("code") == "email_taken", f"{s} {str(d)[:200]}")
+s, d = req("POST", f"{BASE}/api/auth/signup", {"email": f"weak-{tag}@example.com", "password": "x", "name": "W"})
+check("weak password -> 400 weak_password", s == 400 and d.get("code") == "weak_password", f"{s} {str(d)[:200]}")
+
+# the deprecated alias behaves the same way
+alias_email = f"alias-{tag}@example.com"
+s, d = req("POST", f"{BASE}/api/auth/register", {"email": alias_email, "password": pw, "name": "Alias"})
+check("deprecated /register alias works", s == 201 and d.get("status") == want, f"{s} {str(d)[:200]}")
+
+reg_uid = None
+if confirm_required:
+    # Login is refused until the email is confirmed. We cannot read the mail here, so after
+    # checking the refusal we confirm through the GoTrue admin API, as the emailed link would.
+    s, d = req("POST", f"{BASE}/api/auth/login", {"email": reg_email, "password": pw})
+    check(
+        "unconfirmed login -> 403 email_not_confirmed",
+        s == 403 and d.get("code") == "email_not_confirmed" and d.get("email") == reg_email,
+        f"{s} {str(d)[:200]}",
+    )
+    s, d = req("GET", f"{BASE}/api/admin/users?q={reg_email}", headers=bearer(admin_tok or ""))
+    rec = next((u for u in d.get("users", []) if u.get("email") == reg_email), None)
+    check("unconfirmed user is listed as pending", rec is not None and rec.get("tier") == "pending", str(d)[:200])
+    reg_uid = (rec or {}).get("user_id")
+    smtp_on = bool(env.get("SMTP_HOST", "").strip().strip("\"'"))
+    s, d = req("POST", f"{BASE}/api/auth/resend-confirmation", {"email": reg_email})
+    check("resend-confirmation", s == (200 if smtp_on else 503), f"{s} {str(d)[:200]}")
+    s, d = req("POST", f"{BASE}/api/auth/resend-confirmation", {"email": f"nobody-{tag}@example.com"})
+    check("resend-confirmation unknown email is generic", s == (200 if smtp_on else 503), f"{s} {str(d)[:200]}")
+    if reg_uid:
+        s, d = req(
+            "PUT",
+            f"{GOTRUE}/admin/users/{reg_uid}",
+            {"email_confirm": True},
+            {"Authorization": f"Bearer {SRK}", "apikey": SRK},
+        )
+        check("confirm email via GoTrue admin (stands in for the emailed link)", s == 200, f"{s} {str(d)[:200]}")
+
 s, d = req("POST", f"{BASE}/api/auth/login", {"email": reg_email, "password": pw})
 reg_tok = d.get("access_token")
-check("registered user can log in immediately", s == 200 and reg_tok, f"{s} {str(d)[:250]}")
+check("signed-up user can log in", s == 200 and reg_tok, f"{s} {str(d)[:250]}")
 if reg_tok:
     s, d = req("GET", f"{BASE}/api/auth/me", headers=bearer(reg_tok))
+    check("user is a member after login/activation", s == 200 and d.get("tier") == "member", str(d)[:250])
+    s, d = req("POST", f"{BASE}/api/auth/confirmed", {}, headers=bearer(reg_tok))
     check(
-        "register leaves user pending with a queue position",
-        s == 200 and d.get("tier") == "pending" and (d.get("queue_position") or 0) >= 1,
-        str(d)[:250],
+        "POST /confirmed is idempotent for a confirmed user",
+        s == 200 and (d.get("user") or {}).get("tier") == "member",
+        f"{s} {str(d)[:200]}",
     )
+    s, d = req("GET", f"{BASE}/api/jobs", headers=bearer(reg_tok))
+    check("member can use the API", s == 200, f"{s} {str(d)[:200]}")
+s, d = req("POST", f"{BASE}/api/auth/confirmed", {})
+check("POST /confirmed without a token is rejected", s == 401, f"{s} {str(d)[:200]}")
 
 # wrong password and unknown email must return the identical generic 401
 s, d = req("POST", f"{BASE}/api/auth/login", {"email": reg_email, "password": "definitely-wrong!"})
@@ -117,44 +168,7 @@ check(
     f"wrong-pw {wrong_pw[0]} {str(wrong_pw[1])[:80]} vs unknown {s} {str(d.get('detail'))[:80]}",
 )
 
-# 6. approval flow: admin approves -> new logins carry the member tier
-s, d = req("GET", f"{BASE}/api/admin/users/pending", headers=bearer(admin_tok or ""))
-pend = d.get("users", d if isinstance(d, list) else [])
-rec = next((u for u in pend if u.get("email") == reg_email), None)
-check("registered user appears in pending list", rec is not None, str(d)[:200])
-if rec:
-    uid = rec.get("user_id") or rec.get("id")
-    s, d = req("POST", f"{BASE}/api/admin/users/{uid}/approve", {}, headers=bearer(admin_tok))
-    check("admin approve", s == 200, f"{s} {str(d)[:200]}")
-    if reg_tok:
-        s, d = req("GET", f"{BASE}/api/auth/me", headers=bearer(reg_tok))
-        check("approved user /me shows member without re-login", d.get("tier") not in (None, "pending"), str(d)[:200])
-        s, d = req("GET", f"{BASE}/api/jobs", headers=bearer(reg_tok))
-        check("approved user can use API with existing token", s == 200, f"{s} {str(d)[:200]}")
-s, d = req("POST", f"{BASE}/api/auth/login", {"email": reg_email, "password": pw})
-tier = ((d.get("user") or {}).get("app_metadata") or {}).get("tier")
-check("fresh login after approval carries member tier", tier == "member", f"{s} tier={tier!r} {str(d)[:200]}")
-
-# 7. rejected user is blocked
-rej_email = f"rej-{tag}@example.com"
-s, d = req("POST", f"{BASE}/api/auth/register", {"email": rej_email, "password": pw, "name": "Reject User"})
-check("second registration accepted", s == 200, f"{s} {str(d)[:200]}")
-s, d = req("POST", f"{BASE}/api/auth/login", {"email": rej_email, "password": pw})
-rej_tok = d.get("access_token")
-check("second user can log in before rejection", s == 200 and rej_tok, f"{s} {str(d)[:200]}")
-s, d = req("GET", f"{BASE}/api/admin/users/pending", headers=bearer(admin_tok or ""))
-pend = d.get("users", d if isinstance(d, list) else [])
-rec = next((u for u in pend if u.get("email") == rej_email), None)
-check("second user appears in pending list", rec is not None, str(d)[:200])
-if rec:
-    uid = rec.get("user_id") or rec.get("id")
-    s, d = req("POST", f"{BASE}/api/admin/users/{uid}/reject", headers=bearer(admin_tok))
-    check("admin reject", s == 200, f"{s} {str(d)[:200]}")
-if rej_tok:
-    s, d = req("GET", f"{BASE}/api/jobs", headers=bearer(rej_tok))
-    check("rejected user is blocked", s == 403 and "rejected" in json.dumps(d).lower(), f"{s} {str(d)[:200]}")
-
-# 8. invite signup: is the local record keyed by the GoTrue user id?
+# 6. optional invite signup: still consumed, user_id is the GoTrue UUID
 s, d = req("POST", f"{BASE}/api/auth/invite/generate", {}, headers=bearer(admin_tok or ""))
 inv = d.get("token") or d.get("invite_token")
 check("generate invite", s == 200 and inv, f"{s} {str(d)[:200]}")
@@ -163,17 +177,17 @@ if inv:
     s, d = req(
         "POST", f"{BASE}/api/auth/signup", {"email": inv_email, "password": pw, "name": "Inv User", "invite_token": inv}
     )
-    check("invite signup", s == 200, f"{s} {str(d)[:250]}")
-    if s == 200:
-        uid = d.get("user_id", "")
-        try:
-            uuid.UUID(uid)
-            is_uuid = True
-        except Exception:
-            is_uuid = False
-        check("invite signup records GoTrue UUID (not email) as user_id", is_uuid, f"user_id={uid!r}")
-    s, d = req("POST", f"{BASE}/api/auth/login", {"email": inv_email, "password": pw})
-    check("invite user can log in", s == 200 and d.get("access_token"), f"{s} {str(d)[:200]}")
+    check("invite signup", s == 201, f"{s} {str(d)[:250]}")
+    s, d = req("POST", f"{BASE}/api/auth/invite/validate?token={inv}", {})
+    check("used invite is no longer valid", s == 400, f"{s} {str(d)[:200]}")
+    s, d = req("GET", f"{BASE}/api/admin/users?q={inv_email}", headers=bearer(admin_tok or ""))
+    rec = next((u for u in d.get("users", []) if u.get("email") == inv_email), None)
+    try:
+        uuid.UUID((rec or {}).get("user_id", ""))
+        is_uuid = True
+    except Exception:
+        is_uuid = False
+    check("invite signup records GoTrue UUID (not email) as user_id", is_uuid, f"rec={str(rec)[:200]}")
 
 # 9. deprecated invite endpoint and password reset
 s, d = req("POST", f"{BASE}/api/auth/invite/consume", {})
@@ -183,6 +197,12 @@ smtp_configured = bool(env.get("SMTP_HOST", "").strip().strip("\"'"))
 expected_fp = 200 if smtp_configured else 503
 s, d = req("POST", f"{BASE}/api/auth/forgot-password", {"email": admin_email})
 check("forgot-password", s == expected_fp, f"{s} expected {expected_fp} {str(d)[:200]}")
+s, d = req("POST", f"{BASE}/api/auth/reset-password", {"access_token": "not-a-real-token", "new_password": pw})
+check(
+    "reset-password rejects a bad token",
+    s == 401 and d.get("code") == "invalid_or_expired_link",
+    f"{s} {str(d)[:200]}",
+)
 
 print(f"\n{fails} failure(s)")
 sys.exit(fails)
