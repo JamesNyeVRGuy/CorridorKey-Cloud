@@ -13,16 +13,25 @@ function subscribeHash(cb: () => void) {
 	return () => window.removeEventListener('hashchange', cb);
 }
 
-function hasRecoveryHash() {
+function getRecoveryToken(): string {
 	const params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-	return params.get('type') === 'recovery' && !!params.get('access_token');
+	return params.get('type') === 'recovery' ? (params.get('access_token') ?? '') : '';
 }
+
+const RESET_ERRORS: Record<string, string> = {
+	weak_password: 'That password is too weak. Use a longer, harder-to-guess password.',
+	invalid_or_expired_link: 'This reset link is invalid or has expired. Request a new one below.',
+};
 
 function LoginForm() {
 	const router = useRouter();
 	const isReset = useSearchParams().get('reset') === '1';
 	// The URL hash is client-only: the server snapshot is always false.
-	const recoveryLink = useSyncExternalStore(subscribeHash, hasRecoveryHash, () => false);
+	const recoveryToken = useSyncExternalStore(subscribeHash, getRecoveryToken, () => '');
+	const [newPassword, setNewPassword] = useState('');
+	const [confirmPassword, setConfirmPassword] = useState('');
+	const [resetBusy, setResetBusy] = useState(false);
+	const [resetDone, setResetDone] = useState(false);
 	const [email, setEmail] = useState('');
 	const [password, setPassword] = useState('');
 	const [error, setError] = useState('');
@@ -56,6 +65,41 @@ function LoginForm() {
 			setError(e instanceof Error ? e.message : 'Login failed');
 		} finally {
 			setLoading(false);
+		}
+	}
+
+	async function handleResetPassword() {
+		if (newPassword.length === 0) {
+			setError('Enter a new password');
+			return;
+		}
+		if (newPassword !== confirmPassword) {
+			setError('Passwords do not match');
+			return;
+		}
+		setResetBusy(true);
+		setError('');
+		try {
+			const res = await fetch('/api/auth/reset-password', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ access_token: recoveryToken, new_password: newPassword }),
+			});
+			if (!res.ok) {
+				const data = await res.json().catch(() => ({}));
+				setError(RESET_ERRORS[data.code] ?? data.detail ?? 'Could not update password');
+				return;
+			}
+			// Clear the recovery token from the URL (fires hashchange -> form hides).
+			window.history.replaceState(null, '', window.location.pathname);
+			window.dispatchEvent(new HashChangeEvent('hashchange'));
+			setNewPassword('');
+			setConfirmPassword('');
+			setResetDone(true);
+		} catch {
+			setError('Could not update password');
+		} finally {
+			setResetBusy(false);
 		}
 	}
 
@@ -102,16 +146,36 @@ function LoginForm() {
 					</div>
 					<p className={styles['auth-subtitle']}>Sign in to your account</p>
 
-					{isReset && (
+					{resetDone && <div className={`${styles['auth-note']} mono`}>Password updated, please sign in.</div>}
+					{isReset && !resetDone && !recoveryToken && (
 						<div className={`${styles['auth-note']} mono`}>
-							{recoveryLink
-								? 'Your reset link was accepted, but setting a new password from this page is not available yet. Please contact an administrator to finish the reset.'
-								: 'Password reset links open here after you click them in your email. Request a new link below if yours has expired.'}
+							Password reset links open here after you click them in your email. Request a new link below if yours has expired.
 						</div>
 					)}
 
 					{error && <div className={`${styles['auth-error']} mono`}>{error}</div>}
 
+					{recoveryToken ? (
+						<div className={styles['auth-form']}>
+							<label className={styles['auth-field']}>
+								<span className={`${styles['field-label']} mono`}>NEW PASSWORD</span>
+								<input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="••••••••" />
+							</label>
+							<label className={styles['auth-field']}>
+								<span className={`${styles['field-label']} mono`}>CONFIRM PASSWORD</span>
+								<input
+									type="password"
+									value={confirmPassword}
+									onChange={(e) => setConfirmPassword(e.target.value)}
+									placeholder="••••••••"
+									onKeyDown={(e) => e.key === 'Enter' && handleResetPassword()}
+								/>
+							</label>
+							<button className={styles['auth-btn']} onClick={handleResetPassword} disabled={resetBusy}>
+								{resetBusy ? 'Updating...' : 'Set New Password'}
+							</button>
+						</div>
+					) : (
 					<div className={styles['auth-form']}>
 						<label className={styles['auth-field']}>
 							<span className={`${styles['field-label']} mono`}>EMAIL</span>
@@ -146,6 +210,7 @@ function LoginForm() {
 							{loading ? 'Signing in...' : 'Sign In'}
 						</button>
 					</div>
+					)}
 
 					<div className={styles['auth-footer']}>
 						<span>

@@ -1,9 +1,9 @@
 'use client';
 
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { hasSession, logout, refreshToken } from '@/lib/auth';
+import { getStoredUser, hasSession, logout, refreshToken } from '@/lib/auth';
 import styles from './page.module.css';
 
 type Status = 'pending' | 'confirmed' | 'banned';
@@ -13,7 +13,15 @@ const SUSPENDED = 'This account has been suspended.';
 
 function PendingView() {
 	const router = useRouter();
-	const email = useSearchParams().get('email') ?? '';
+	const queryEmail = useSearchParams().get('email') ?? '';
+	const storedEmail = useSyncExternalStore(
+		() => () => {},
+		() => getStoredUser()?.email ?? '',
+		() => '',
+	);
+	const [typedEmail, setTypedEmail] = useState('');
+	const needsEmail = !queryEmail && !storedEmail;
+	const email = queryEmail || storedEmail || typedEmail.trim();
 	const [status, setStatus] = useState<Status>('pending');
 	const [serverOverloaded, setServerOverloaded] = useState(false);
 	const [cooldown, setCooldown] = useState(0);
@@ -177,7 +185,7 @@ function PendingView() {
 							</div>
 							<h2 className={styles['pending-title']}>Confirm Your Email</h2>
 							<p className={styles['pending-text']}>
-								{email ? (
+								{!needsEmail ? (
 									<>
 										We sent a confirmation link to <strong>{email}</strong>. Click it to activate your account.
 									</>
@@ -190,11 +198,20 @@ function PendingView() {
 									The server is busy right now. We&apos;ll keep checking automatically.
 								</p>
 							)}
-							{email && (
+							{needsEmail && (
+								<input
+									type="email"
+									className={styles['email-input']}
+									value={typedEmail}
+									onChange={(e) => setTypedEmail(e.target.value)}
+									placeholder="you@studio.com"
+								/>
+							)}
+							{(email || needsEmail) && (
 								<button
 									className={styles['resend-btn']}
 									onClick={handleResend}
-									disabled={cooldown > 0 || resendState === 'sending'}
+									disabled={!email || cooldown > 0 || resendState === 'sending'}
 								>
 									{resendState === 'sending'
 										? 'Sending...'

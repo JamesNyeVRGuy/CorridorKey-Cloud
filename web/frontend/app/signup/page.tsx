@@ -29,6 +29,9 @@ function SignupForm() {
 	const [email, setEmail] = useState('');
 	const [password, setPassword] = useState('');
 	const [name, setName] = useState('');
+	const [company, setCompany] = useState('');
+	const [role, setRole] = useState('');
+	const [useCase, setUseCase] = useState('');
 	const [error, setError] = useState('');
 	const [loading, setLoading] = useState(false);
 	const [tosAccepted, setTosAccepted] = useState(false);
@@ -102,6 +105,9 @@ function SignupForm() {
 		try {
 			const payload: Record<string, string> = { email, password, name, captcha_token: captchaToken };
 			if (inviteToken) payload.invite_token = inviteToken;
+			if (company) payload.company = company;
+			if (role) payload.role = role;
+			if (useCase) payload.use_case = useCase;
 			const res = await fetch('/api/auth/signup', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
@@ -191,6 +197,40 @@ function SignupForm() {
 								onKeyDown={onKeyDown}
 							/>
 						</label>
+
+						<div className={styles['profile-section']}>
+							<span className={styles['section-hint']}>Optional — tell us a bit about yourself</span>
+							<label className={styles['auth-field']}>
+								<span className={`${styles['field-label']} mono`}>COMPANY / STUDIO</span>
+								<input
+									type="text"
+									value={company}
+									onChange={(e) => setCompany(e.target.value)}
+									placeholder="e.g. Corridor Digital"
+									onKeyDown={onKeyDown}
+								/>
+							</label>
+							<label className={styles['auth-field']}>
+								<span className={`${styles['field-label']} mono`}>ROLE</span>
+								<input
+									type="text"
+									value={role}
+									onChange={(e) => setRole(e.target.value)}
+									placeholder="e.g. VFX Artist, Producer, Editor"
+									onKeyDown={onKeyDown}
+								/>
+							</label>
+							<label className={styles['auth-field']}>
+								<span className={`${styles['field-label']} mono`}>HOW WILL YOU USE CORRIDORKEY?</span>
+								<input
+									type="text"
+									value={useCase}
+									onChange={(e) => setUseCase(e.target.value)}
+									placeholder="e.g. Green screen compositing for short films"
+									onKeyDown={onKeyDown}
+								/>
+							</label>
+						</div>
 
 						<label className={styles['tos-check']}>
 							<input type="checkbox" checked={tosAccepted} onChange={(e) => setTosAccepted(e.target.checked)} />

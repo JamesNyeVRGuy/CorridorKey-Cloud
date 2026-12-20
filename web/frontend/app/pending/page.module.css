@@ -142,3 +142,13 @@
     font-size: 12px;
     color: var(--state-error);
   }
+
+  .email-input {
+    width: 100%;
+    padding: var(--sp-2) var(--sp-3);
+    background: var(--surface-2);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+  }
