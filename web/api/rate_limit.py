@@ -12,6 +12,7 @@ with Redis or a shared database.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import defaultdict
@@ -41,7 +42,16 @@ DEFAULT_LIMIT = (120, 10)
 # down enumeration, credential stuffing, and automated signups.
 # 10 req/min is enough for a human to make a few typos; not enough
 # for bulk probing.
-_AUTH_RATE_LIMIT = 10  # requests per minute per IP
+_AUTH_RATE_LIMIT = 10  # requests per minute per IP (override: CK_AUTH_RATE_LIMIT)
+
+
+def _auth_rate_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("CK_AUTH_RATE_LIMIT", "")))
+    except ValueError:
+        return _AUTH_RATE_LIMIT
+
+
 _AUTH_RATE_PREFIXES = (
     "/api/auth/signup",
     "/api/auth/register",
@@ -49,6 +59,7 @@ _AUTH_RATE_PREFIXES = (
     "/api/auth/invite/consume",
     "/api/auth/invite/validate",
     "/api/auth/reset-password",
+    "/api/auth/forgot-password",
 )
 
 # Paths that are never rate-limited (high-frequency or critical)
@@ -154,7 +165,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # so enumeration bots hit the wall fast.
         if request.method == "POST" and any(path.startswith(p) for p in _AUTH_RATE_PREFIXES):
             ip = request.client.host if request.client else "unknown"
-            auth_allowed, _ = _auth_counter.check_and_record(f"ip:{ip}:auth", _AUTH_RATE_LIMIT, 60.0)
+            auth_allowed, _ = _auth_counter.check_and_record(f"ip:{ip}:auth", _auth_rate_limit(), 60.0)
             if not auth_allowed:
                 return JSONResponse(
                     status_code=429,

@@ -44,6 +44,7 @@ services:
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
       - CK_CLIPS_DIR=/app/Projects
       - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
+      - CK_AUTH_RATE_LIMIT=${CK_AUTH_RATE_LIMIT:-10}
       - CK_METRICS_ENABLED=${CK_METRICS_ENABLED:-false}
       - CK_LOG_FORMAT=${CK_LOG_FORMAT:-text}
       - CK_DOCS_PUBLIC=${CK_DOCS_PUBLIC:-}

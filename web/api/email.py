@@ -34,6 +34,11 @@ def is_smtp_configured() -> bool:
     return bool(_SMTP_HOST and _FROM_EMAIL)
 
 
+def smtp_host_configured() -> bool:
+    """True if an SMTP host is set (GoTrue uses the same GOTRUE_SMTP_HOST)."""
+    return bool(_SMTP_HOST)
+
+
 def send_email(to: str, subject: str, html_body: str, text_body: str | None = None) -> bool:
     """Send an email. Returns True on success, False on failure. Never raises."""
     if not is_smtp_configured():
@@ -50,54 +55,37 @@ def send_email(to: str, subject: str, html_body: str, text_body: str | None = No
             msg.attach(MIMEText(text_body, "plain"))
         msg.attach(MIMEText(html_body, "html"))
 
-        with smtplib.SMTP(_SMTP_HOST, _SMTP_PORT, timeout=20) as server:
+        if _SMTP_PORT == 465:
+            server_cm = smtplib.SMTP_SSL(_SMTP_HOST, _SMTP_PORT, timeout=20)
+        else:
+            server_cm = smtplib.SMTP(_SMTP_HOST, _SMTP_PORT, timeout=20)
+        has_credentials = bool(_SMTP_USER and _SMTP_PASS)
+        with server_cm as server:
             server.ehlo()
-            # Try STARTTLS on port 25 too (it's available)
-            # Only auth if NOT on port 25 - DC
-            if _SMTP_PORT != 25:
-                if _SMTP_PORT == 587:
+            tls_active = _SMTP_PORT == 465
+            if not tls_active and (server.has_extn("starttls") or has_credentials):
+                # Upgrade whenever the server offers it, and always try when we
+                # have credentials.
+                try:
                     server.starttls()
                     server.ehlo()
-                if _SMTP_USER and _SMTP_PASS:
-                    server.login(_SMTP_USER, _SMTP_PASS)
-
+                    tls_active = True
+                except smtplib.SMTPNotSupportedError:
+                    tls_active = False
+            if has_credentials:
+                if not tls_active:
+                    # Never send credentials in plaintext.
+                    logger.error(f"MAIL:Refusing to send credentials to {_SMTP_HOST}:{_SMTP_PORT} without TLS")
+                    return False
+                server.login(_SMTP_USER, _SMTP_PASS)
+            # Without credentials a plain connection is allowed (local dev relays
+            # such as Mailpit/MailHog).
             server.sendmail(_FROM_EMAIL, to, msg.as_string())
 
         logger.info(f"MAIL:Email sent to {to}: {subject}")
         return True
     except Exception:
         logger.warning(f"MAIL:Failed to send email to {to}", exc_info=True)
-        return False
-
-
-def send_approval_otp_email(to: str) -> bool:
-    """Send a GoTrue OTP/magic-link email so the user can confirm their address post-approval."""
-    import json
-    import urllib.request
-
-    anon_key = os.environ.get("ANON_KEY", "").strip()
-    gotrue_url = os.environ.get(
-        "CK_GOTRUE_INTERNAL_URL", os.environ.get("CK_GOTRUE_URL", "http://localhost:54324")
-    ).strip()
-
-    if not anon_key or not gotrue_url:
-        logger.warning("GoTrue URL or ANON_KEY not configured — cannot send OTP email")
-        return False
-
-    try:
-        body = json.dumps({"email": to}).encode()
-        req = urllib.request.Request(
-            f"{gotrue_url}/otp",
-            data=body,
-            headers={"Content-Type": "application/json", "apikey": anon_key},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=10):
-            pass
-        logger.info(f"OTP confirmation email sent to {to}")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to send OTP email to {to}: {e}")
         return False
 
 

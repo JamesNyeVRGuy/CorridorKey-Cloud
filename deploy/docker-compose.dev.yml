@@ -173,6 +173,7 @@ services:
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
       - CK_CLIPS_DIR=/app/Projects
       - CK_AUTH_ENABLED=${CK_AUTH_ENABLED:-false}
+      - CK_AUTH_RATE_LIMIT=${CK_AUTH_RATE_LIMIT:-10}
       - CK_JWT_SECRET=${JWT_SECRET:-}
       - CK_SUPABASE_URL=http://supabase-rest:3000
       - CK_SUPABASE_SERVICE_KEY=${SERVICE_ROLE_KEY:-}
