@@ -538,6 +538,16 @@ def test_me_activates_confirmed_pending_and_reports_banned(env, monkeypatch):
     assert body["tier"] == "member" and body["banned"] is False and "queue_position" not in body
 
 
+def test_me_refuses_banned(env, monkeypatch):
+    client, _, store = env
+    _confirm_on(monkeypatch)
+    store.record_signup(UID, "a@example.com")
+    store.ban_user(UID, "admin-1", "spam")
+    r = client.get("/api/auth/me", headers=_as_user(monkeypatch))
+    assert r.status_code == 403 and r.json()["code"] == "banned"
+    assert store.get_user(UID).tier == "pending"
+
+
 def test_activate_user_idempotent_preserves_approval_data(env):
     from web.api.users import activate_user
 

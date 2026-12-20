@@ -184,22 +184,24 @@ def get_current_user_info(request: Request):
         claims = _bearer_claims(request)
         user_id = claims.get("sub", "")
         name = ""
-        banned = False
         user_store = get_user_store()
         user_record = user_store.get_user(user_id) if user_id else None
+        if is_banned(user_record):
+            return JSONResponse(
+                status_code=403, content={"detail": "This account has been suspended.", "code": "banned"}
+            )
         if user_record is not None and user_record.tier == "pending":
             if (not email_confirmation_required() or _gotrue_confirmed(user_id)) and activate_user(user_id):
                 user_record = user_store.get_user(user_id)
         if user_record is not None:
             name = user_record.name
-            banned = is_banned(user_record)
         return {
             "authenticated": True,
             "tier": effective_tier(user_id, claims),
             "email": claims.get("email", ""),
             "user_id": user_id,
             "name": name,
-            "banned": banned,
+            "banned": False,
         }
     except Exception:
         return {"authenticated": False, "tier": None}
