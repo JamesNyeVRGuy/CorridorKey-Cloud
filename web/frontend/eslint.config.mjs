@@ -18,6 +18,14 @@ const config = [
 	},
 	...coreWebVitals,
 	...typescript,
+	{
+		// Legal/prose pages contain typographic apostrophes and quotes verbatim
+		// from the source copy; escaping each one would hurt readability and
+		// the rendered output is identical either way.
+		rules: {
+			'react/no-unescaped-entities': 'off',
+		},
+	},
 ];
 
 export default config;
