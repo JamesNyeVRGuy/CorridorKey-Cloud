@@ -67,7 +67,7 @@ def population(size: int, now: float) -> list[AccountInfo]:
         )
     if size > 2:
         rows[-2] = AccountInfo("planted-a", "johnny.appleseed@gmail.com", "Johnny Appleseed", now - 3600)
-        rows[-1] = AccountInfo("planted-b", "johnny.appleseeb@gmail.com", "Johnny Appleseeb", now - 60)
+        rows[-1] = AccountInfo("planted-b", "johnnyapple.seed+signup@gmail.com", "Johnny Appleseed", now - 60)
     return rows
 
 
@@ -78,10 +78,7 @@ def main() -> None:
         started = time.perf_counter()
         flags, coverage = flag_accounts(rows, now=now, with_metadata=True)
         elapsed = time.perf_counter() - started
-        planted = all(
-            any(f.code in ("similar_email", "similar_name") for f in flags.get(uid, ()))
-            for uid in ("planted-a", "planted-b")
-        )
+        planted = all(any(f.code == "similar_email" for f in flags.get(uid, ())) for uid in ("planted-a", "planted-b"))
         print(f"{size} users: {elapsed:.3f}s; {len(flags)} flagged; planted pair={planted}; coverage={coverage}")
 
 

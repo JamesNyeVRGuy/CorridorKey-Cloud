@@ -11,11 +11,40 @@ from web.api.auth import is_banned
 from web.api.gotrue_admin import GoTrueError
 from web.api.routes import admin as admin_routes
 from web.api.routes import auth as auth_routes
+from web.api.routes.auth import AuthError
 from web.api.tier_guard import require_admin
 from web.api.users import UserStore
 
 UID = str(uuid.uuid4())
 AUDIT: list = []
+
+
+def test_turnstile_rejects_missing_token_when_configured(monkeypatch):
+    monkeypatch.setattr(auth_routes, "_TURNSTILE_SECRET", "test-secret")
+    with pytest.raises(AuthError, match="CAPTCHA verification required"):
+        auth_routes._verify_captcha("")
+
+
+def test_turnstile_rejects_invalid_token_when_configured(monkeypatch):
+    from contextlib import contextmanager
+    from unittest.mock import patch
+
+    @contextmanager
+    def rejected(*_args, **_kwargs):
+        class Response:
+            def read(self):
+                return b'{"success": false, "error-codes": ["invalid-input-response"]}'
+
+        yield Response()
+
+    monkeypatch.setattr(auth_routes, "_TURNSTILE_SECRET", "test-secret")
+    with patch("urllib.request.urlopen", rejected), pytest.raises(AuthError, match="CAPTCHA verification failed"):
+        auth_routes._verify_captcha("invalid")
+
+
+def test_turnstile_is_skipped_when_secret_is_unset(monkeypatch):
+    monkeypatch.setattr(auth_routes, "_TURNSTILE_SECRET", "")
+    auth_routes._verify_captcha("")
 
 
 class FakeGoTrue:
