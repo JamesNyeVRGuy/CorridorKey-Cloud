@@ -1,11 +1,563 @@
 'use client';
 
+import Link from 'next/link';
+import { usePathname, useRouter } from 'next/navigation';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { connect, disconnect, onMessage, isConnected, type WSMessage } from '@/lib/ws';
+import { refreshClips } from '@/lib/stores/clips';
+import { refreshJobs, updateJobFromWS, useJobs } from '@/lib/stores/jobs';
+import { refreshDevice, refreshVRAM, useSystem } from '@/lib/stores/system';
+import { refreshNodes, useNodes } from '@/lib/stores/nodes';
+import { useOrgs, switchOrg, loadUserOrgs } from '@/lib/stores/orgs';
+import { toast } from '@/lib/stores/toasts';
+import { logout, getStoredUser, initAuth, getActiveOrgId } from '@/lib/auth';
+import GuidedTour from '@/components/GuidedTour';
+import VramMeter from '@/components/VramMeter';
+import ToastContainer from '@/components/ToastContainer';
+import KeyboardHelp from '@/components/KeyboardHelp';
+import styles from './AppShell.module.css';
 
-/**
- * TEMPORARY STUB — replaced by the real port of src/routes/+layout.svelte.
- * Just renders children so `next build` can validate the toolchain.
- */
+const publicPaths = [
+	'/login',
+	'/signup',
+	'/pending',
+	'/status',
+	'/terms',
+	'/privacy',
+];
+
+function hasToken(): boolean {
+	return typeof window !== 'undefined' && !!window.localStorage.getItem('ck:auth_token');
+}
+
+// No cx/clsx helper exists in this codebase (see ContextMenu.tsx) — module-local
+// conditional className joiner, same idiom.
+function cx(...names: (string | false | null | undefined)[]): string {
+	return names.filter(Boolean).join(' ');
+}
+
+interface NavItem {
+	href: string;
+	label: string;
+	icon: string;
+}
+
+function NavIcon({ icon }: { icon: string }) {
+	switch (icon) {
+		case 'film':
+			return (
+				<svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+					<rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" strokeWidth="1.2" />
+					<path
+						d="M5 3v10M11 3v10M2 6.5h3M11 6.5h3M2 9.5h3M11 9.5h3"
+						stroke="currentColor"
+						strokeWidth="1.0"
+					/>
+				</svg>
+			);
+		case 'layers':
+			return (
+				<svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+					<path
+						d="M2 8l6 3.5L14 8M2 10.5l6 3.5 6-3.5M2 5.5L8 9l6-3.5L8 2 2 5.5z"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinejoin="round"
+					/>
+				</svg>
+			);
+		case 'server':
+			return (
+				<svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+					<rect x="2" y="2" width="12" height="4" rx="1" stroke="currentColor" strokeWidth="1.2" />
+					<rect x="2" y="10" width="12" height="4" rx="1" stroke="currentColor" strokeWidth="1.2" />
+					<path d="M2 8h12" stroke="currentColor" strokeWidth="1.0" strokeDasharray="2 1.5" />
+					<circle cx="5" cy="4" r="0.8" fill="currentColor" />
+					<circle cx="5" cy="12" r="0.8" fill="currentColor" />
+				</svg>
+			);
+		case 'sliders':
+			return (
+				<svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+					<line x1="2" y1="4" x2="14" y2="4" stroke="currentColor" strokeWidth="1.2" />
+					<line x1="2" y1="8" x2="14" y2="8" stroke="currentColor" strokeWidth="1.2" />
+					<line x1="2" y1="12" x2="14" y2="12" stroke="currentColor" strokeWidth="1.2" />
+					<circle cx="5" cy="4" r="1.5" fill="var(--surface-2)" stroke="currentColor" strokeWidth="1.2" />
+					<circle cx="10" cy="8" r="1.5" fill="var(--surface-2)" stroke="currentColor" strokeWidth="1.2" />
+					<circle cx="7" cy="12" r="1.5" fill="var(--surface-2)" stroke="currentColor" strokeWidth="1.2" />
+				</svg>
+			);
+		case 'org':
+			return (
+				<svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+					<circle cx="8" cy="5" r="2.5" stroke="currentColor" strokeWidth="1.2" />
+					<path d="M3 14c0-2.8 2.2-5 5-5s5 2.2 5 5" stroke="currentColor" strokeWidth="1.2" />
+				</svg>
+			);
+		case 'shield':
+			return (
+				<svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+					<path
+						d="M8 1.5L3 3.5v4c0 3.5 2.5 5.5 5 6.5 2.5-1 5-3 5-6.5v-4L8 1.5z"
+						stroke="currentColor"
+						strokeWidth="1.2"
+						strokeLinejoin="round"
+					/>
+				</svg>
+			);
+		default:
+			return null;
+	}
+}
+
 export default function AppShell({ children }: { children: ReactNode }) {
-	return <>{children}</>;
+	const pathname = usePathname();
+	const router = useRouter();
+
+	const [mounted, setMounted] = useState(false);
+	const [authChecked, setAuthChecked] = useState(false);
+	const [authEnabled, setAuthEnabled] = useState(false);
+	const [creditBalance, setCreditBalance] = useState<{ hours: string; positive: boolean } | null>(null);
+	const [banner, setBanner] = useState<{ message: string; level: string } | null>(null);
+	const [connected, setConnected] = useState(false);
+
+	const storesInitialized = useRef(false);
+
+	const userOrgs = useOrgs((s) => s.userOrgs);
+	const activeOrgId = useOrgs((s) => s.activeOrgId);
+	const runningJobs = useJobs((s) => s.runningJobs);
+	const activeJobCount = useJobs((s) => s.runningJobs.length + s.queuedJobs.length);
+	const nodes = useNodes((s) => s.nodes);
+	const device = useSystem((s) => s.device);
+
+	// The original app was client-rendered only (adapter-static fallback). In Next.js
+	// "/" is prerendered, so gate every render-path read of localStorage behind
+	// `mounted` to avoid a hydration mismatch.
+	useEffect(() => {
+		setMounted(true);
+	}, []);
+
+	const tokenPresent = mounted && hasToken();
+	const user = mounted ? getStoredUser() : null;
+
+	const isPublicPage =
+		(pathname === '/' && !tokenPresent) || publicPaths.some((p) => pathname.startsWith(p));
+
+	const navItems: NavItem[] = [
+		{ href: '/clips', label: 'Clips', icon: 'film' },
+		{ href: '/jobs', label: 'Jobs', icon: 'layers' },
+		{ href: '/nodes', label: 'Nodes', icon: 'server' },
+		{ href: '/settings', label: 'Settings', icon: 'sliders' },
+	];
+	if (authEnabled) navItems.push({ href: '/orgs', label: 'Orgs', icon: 'org' });
+	if (authEnabled && user?.tier === 'platform_admin')
+		navItems.push({ href: '/admin', label: 'Admin', icon: 'shield' });
+
+	function isActive(href: string): boolean {
+		return pathname === href || pathname.startsWith(href + '/');
+	}
+
+	const fetchBanner = useCallback(async () => {
+		try {
+			const res = await fetch('/api/banner');
+			if (res.ok) {
+				const data = await res.json();
+				setBanner(data.message ? data : null);
+			}
+		} catch {
+			/* ignore */
+		}
+	}, []);
+
+	const refreshCredits = useCallback(async () => {
+		try {
+			const token = window.localStorage.getItem('ck:auth_token');
+			const headers: Record<string, string> = {};
+			if (token) headers['Authorization'] = `Bearer ${token}`;
+			// Use active org (from store or localStorage), not hardcoded first org
+			const orgId = getActiveOrgId();
+			if (orgId) {
+				const credits = await fetch(`/api/orgs/${orgId}/credits`, { headers }).then((r) => r.json());
+				const hrs = (credits.balance_seconds / 3600).toFixed(1);
+				setCreditBalance({ hours: hrs, positive: credits.balance_seconds >= 0 });
+			}
+		} catch {
+			/* ignore */
+		}
+	}, []);
+
+	const handleMessage = useCallback(
+		(msg: WSMessage) => {
+			if (msg.type === 'job:progress') {
+				const d = msg.data as { job_id: string; clip_name: string; current: number; total: number };
+				const found = updateJobFromWS(d.job_id, {
+					current_frame: d.current,
+					total_frames: d.total,
+					status: 'running',
+				});
+				// Job not in stores yet — fetch it
+				if (!found) refreshJobs();
+			} else if (msg.type === 'job:status') {
+				const d = msg.data as { job_id: string; status: string; error?: string };
+				updateJobFromWS(d.job_id, { status: d.status, error_message: d.error ?? null });
+				if (d.status === 'completed') {
+					toast.success(`Job completed: ${d.job_id}`);
+				} else if (d.status === 'failed') {
+					toast.error(`Job failed: ${d.error ?? d.job_id}`);
+				} else if (d.status === 'cancelled') {
+					toast.warning(`Job cancelled: ${d.job_id}`);
+				}
+				refreshJobs();
+				refreshClips();
+				if (d.status === 'completed' || d.status === 'failed') refreshCredits();
+			} else if (msg.type === 'job:upload_progress') {
+				const d = msg.data as { job_id: string; pass_name: string };
+				updateJobFromWS(d.job_id, { upload_pass: d.pass_name });
+			} else if (msg.type === 'job:warning') {
+				const d = msg.data as { message: string };
+				toast.warning(d.message);
+			} else if (msg.type === 'vram:update') {
+				const d = msg.data as {
+					total: number;
+					allocated: number;
+					free: number;
+					reserved: number;
+					name: string;
+				};
+				useSystem.setState({ vram: { ...d, available: true } });
+			} else if (msg.type === 'clip:state_changed') {
+				refreshClips();
+			} else if (msg.type === 'node:update' || msg.type === 'node:offline') {
+				// Re-fetch from /api/farm which applies org filtering,
+				// instead of blindly pushing unfiltered WS data into the store
+				refreshNodes();
+			}
+		},
+		[refreshCredits],
+	);
+
+	const initAppStores = useCallback(() => {
+		// connect() is idempotent (doConnect() early-returns while OPEN/CONNECTING)
+		// and lives outside the flag guard so the socket is re-established after a
+		// StrictMode remount, whose cleanup called disconnect().
+		connect();
+		if (storesInitialized.current) return;
+		storesInitialized.current = true;
+		refreshDevice();
+		refreshVRAM();
+		refreshClips();
+		refreshJobs();
+		refreshNodes();
+		loadUserOrgs();
+		refreshCredits();
+		fetchBanner();
+	}, [refreshCredits, fetchBanner]);
+
+	// Re-check when navigating from public page (login/signup) to app page
+	useEffect(() => {
+		const isPublic =
+			(pathname === '/' && !hasToken()) || publicPaths.some((p) => pathname.startsWith(p));
+		if (!isPublic && hasToken() && authChecked && !storesInitialized.current) {
+			initAppStores();
+		}
+	}, [pathname, authChecked, initAppStores]);
+
+	useEffect(() => {
+		let cancelled = false;
+		let unsubWs: (() => void) | null = null;
+		let connectionCheck: ReturnType<typeof setInterval> | null = null;
+		let vramInterval: ReturnType<typeof setInterval> | null = null;
+
+		const currentPath = window.location.pathname;
+		const token = !!window.localStorage.getItem('ck:auth_token');
+		const isPublic =
+			(currentPath === '/' && !token) || publicPaths.some((p) => currentPath.startsWith(p));
+
+		// Quick path: if we have a token and we're on app pages, show the shell
+		// immediately without waiting for the auth status check. The API interceptor
+		// handles 401s if the token turns out to be invalid.
+		if (token && !isPublic) {
+			setAuthChecked(true);
+		}
+
+		// Check auth status and persist GoTrue URL (CRKY-63)
+		void (async () => {
+			try {
+				const { enabled } = await initAuth();
+				if (cancelled) return;
+				setAuthEnabled(enabled);
+				if (enabled) {
+					if (!token && !isPublic) {
+						// No token on an app page — redirect to login
+						window.location.href = '/login';
+						return;
+					}
+					if (
+						token &&
+						isPublic &&
+						currentPath !== '/pending' &&
+						!currentPath.startsWith('/status') &&
+						!currentPath.startsWith('/terms') &&
+						!currentPath.startsWith('/privacy') &&
+						currentPath !== '/'
+					) {
+						// Already logged in but on login/signup — redirect to home
+						router.push('/');
+						return;
+					}
+				}
+			} catch {
+				// Auth endpoint not available — assume auth disabled
+			}
+			if (cancelled) return;
+
+			setAuthChecked(true);
+
+			// Fetch banner on all pages (public API, no auth needed)
+			fetchBanner();
+
+			// Only connect and refresh stores on app pages, not login/signup/pending
+			if (isPublic) return;
+
+			initAppStores();
+
+			unsubWs = onMessage(handleMessage);
+
+			connectionCheck = setInterval(() => {
+				const c = isConnected();
+				setConnected(c);
+				useSystem.setState({ wsConnected: c });
+			}, 1000);
+
+			vramInterval = setInterval(refreshVRAM, 10000);
+		})();
+
+		return () => {
+			cancelled = true;
+			unsubWs?.();
+			if (connectionCheck) clearInterval(connectionCheck);
+			if (vramInterval) clearInterval(vramInterval);
+			disconnect();
+		};
+	}, [router, initAppStores, fetchBanner, handleMessage]);
+
+	function handleLogout() {
+		logout();
+		window.location.href = '/login';
+	}
+
+	function handleOrgSwitch(orgId: string) {
+		switchOrg(orgId);
+		// Refresh all data-dependent stores for the new org context
+		refreshClips();
+		refreshJobs();
+		if (authEnabled) refreshCredits();
+	}
+
+	if (isPublicPage) {
+		return (
+			<>
+				{children}
+				<ToastContainer />
+				<KeyboardHelp />
+			</>
+		);
+	}
+
+	return (
+		<>
+			{authChecked && (
+				<div className={styles['layout-root']}>
+					<div className={styles['mobile-banner']}>
+						<span>CorridorKey is best experienced on desktop.</span>
+					</div>
+					{banner?.message && (
+						<div
+							className={cx(
+								styles['site-banner'],
+								banner.level === 'warning' ? styles['banner-warning'] : '',
+								banner.level === 'critical' ? styles['banner-critical'] : '',
+							)}
+						>
+							<span className={styles['banner-text']}>{banner.message}</span>
+						</div>
+					)}
+					<div className={styles.shell}>
+						<nav className={styles.sidebar}>
+							<div className={styles['sidebar-top']}>
+								<Link href="/clips" className={styles.logo}>
+									<img
+										className={styles['logo-img']}
+										src="/Corridor_Digital_Logo.svg"
+										alt="Corridor Digital"
+									/>
+									<span className={`${styles['logo-product']} mono`}>CORRIDORKEY</span>
+									<span className={`${styles['beta-badge']} mono`}>BETA</span>
+								</Link>
+
+								{authEnabled && userOrgs.length > 1 ? (
+									<div className={styles['org-switcher']}>
+										<select
+											className={`${styles['org-select']} mono`}
+											value={activeOrgId}
+											onChange={(e) => handleOrgSwitch(e.currentTarget.value)}
+											aria-label="Switch workspace"
+										>
+											{userOrgs.map((org) => (
+												<option key={org.org_id} value={org.org_id}>
+													{org.name}
+												</option>
+											))}
+										</select>
+									</div>
+								) : (
+									authEnabled &&
+									userOrgs.length === 1 && (
+										<div className={`${styles['org-label']} mono`}>{userOrgs[0]?.name}</div>
+									)
+								)}
+
+								<div className={styles['nav-links']}>
+									{navItems.map((item) => (
+										<Link
+											key={item.href}
+											href={item.href}
+											className={cx(styles['nav-link'], isActive(item.href) && styles.active)}
+										>
+											<span className={styles['nav-icon']}>
+												<NavIcon icon={item.icon} />
+											</span>
+											<span className="nav-label">{item.label}</span>
+											{item.href === '/jobs' && activeJobCount > 0 && (
+												<span className={`${styles['nav-badge']} mono`}>{activeJobCount}</span>
+											)}
+											{item.href === '/nodes' && nodes.length > 0 && (
+												<span className={`${styles['nav-badge']} mono`}>{nodes.length}</span>
+											)}
+										</Link>
+									))}
+								</div>
+							</div>
+
+							<div className={styles['sidebar-bottom']}>
+								{!authEnabled || user?.tier === 'platform_admin' ? (
+									<>
+										<VramMeter />
+										<div className={styles['device-row']}>
+											<span className={cx(styles['device-dot'], connected && styles.online)} />
+											<span className={`${styles['device-label']} mono`}>{device}</span>
+											<span
+												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+											>
+												{connected ? 'LIVE' : 'OFFLINE'}
+											</span>
+										</div>
+									</>
+								) : (
+									<>
+										{creditBalance && (
+											<div
+												className={cx(
+													styles['credit-indicator'],
+													creditBalance.positive ? styles.positive : '',
+													!creditBalance.positive ? styles.negative : '',
+												)}
+											>
+												<span className={`${styles['credit-icon']} mono`}>GPU</span>
+												<span className={`${styles['credit-amt']} mono`}>
+													{creditBalance.positive ? '+' : ''}
+													{creditBalance.hours}h
+												</span>
+											</div>
+										)}
+										<div className={styles['device-row']}>
+											<span className={cx(styles['device-dot'], connected && styles.online)} />
+											<span
+												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+											>
+												{connected ? 'CONNECTED' : 'OFFLINE'}
+											</span>
+										</div>
+									</>
+								)}
+								<div className={styles['external-links']}>
+									<a
+										href="https://discord.gg/nzz5ecPwCM"
+										target="_blank"
+										rel="noopener"
+										className={`${styles['external-link']} mono`}
+									>
+										<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+											<path d="M13.5 3.2A12.3 12.3 0 0 0 10.3 2a8 8 0 0 0-.4.8 11.5 11.5 0 0 0-3.8 0A8 8 0 0 0 5.7 2 12.3 12.3 0 0 0 2.5 3.2 13.7 13.7 0 0 0 .1 12.5a12.4 12.4 0 0 0 3.8 2 9 9 0 0 0 .8-1.3 8 8 0 0 1-1.3-.6l.3-.2a8.8 8.8 0 0 0 7.6 0l.3.2a8 8 0 0 1-1.3.6 9 9 0 0 0 .8 1.3 12.4 12.4 0 0 0 3.8-2A13.7 13.7 0 0 0 13.5 3.2ZM5.3 10.7c-.8 0-1.5-.8-1.5-1.7s.7-1.7 1.5-1.7 1.5.8 1.5 1.7-.7 1.7-1.5 1.7Zm5.4 0c-.8 0-1.5-.8-1.5-1.7s.7-1.7 1.5-1.7 1.5.8 1.5 1.7-.7 1.7-1.5 1.7Z" />
+										</svg>
+										Discord
+									</a>
+									<a
+										href="https://buymeacoffee.com/dcrepublic"
+										target="_blank"
+										rel="noopener"
+										className={`${styles['external-link']} ${styles['support-link']} mono`}
+									>
+										<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+											<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h7A1.5 1.5 0 0 1 12 4.5v.5h.5A1.5 1.5 0 0 1 14 6.5v1A1.5 1.5 0 0 1 12.5 9H12v.5A1.5 1.5 0 0 1 10.5 11h-7A1.5 1.5 0 0 1 2 9.5v-5Zm10 1v3h.5a.5.5 0 0 0 .5-.5v-1a.5.5 0 0 0-.5-.5H12ZM3 12.5a.5.5 0 0 1 .5-.5h7a.5.5 0 0 1 0 1h-7a.5.5 0 0 1-.5-.5Z" />
+										</svg>
+										Support
+									</a>
+								</div>
+								{authEnabled && (
+									<div className={styles['user-row']}>
+										<Link href="/profile" className={`${styles['user-email']} mono`}>
+											{user?.name || user?.email || ''}
+										</Link>
+										<button className={`${styles['logout-btn']} mono`} onClick={handleLogout}>
+											LOGOUT
+										</button>
+									</div>
+								)}
+							</div>
+						</nav>
+
+						<main className={styles.content}>
+							{runningJobs.map((rJob) => (
+								<div key={rJob.id} className={styles['activity-bar']}>
+									<div className={`${styles['activity-info']} mono`}>
+										<span className={styles['activity-type']}>
+											{rJob.job_type.replace('_', ' ')}
+										</span>
+										<span className={styles['activity-clip']}>{rJob.clip_name}</span>
+										{rJob.total_frames > 0 && rJob.current_frame >= rJob.total_frames ? (
+											<span className={cx(styles['activity-pct'], styles.uploading)}>
+												Uploading{rJob.upload_pass ? ` ${rJob.upload_pass.toUpperCase()}` : ''}...
+											</span>
+										) : rJob.total_frames > 0 ? (
+											<span className={styles['activity-pct']}>
+												{Math.round((rJob.current_frame / rJob.total_frames) * 100)}%
+											</span>
+										) : null}
+									</div>
+									<div className={styles['activity-track']}>
+										<div
+											className={styles['activity-fill']}
+											style={{
+												width: `${
+													rJob.total_frames > 0
+														? (rJob.current_frame / rJob.total_frames) * 100
+														: 0
+												}%`,
+											}}
+										/>
+									</div>
+								</div>
+							))}
+							{children}
+						</main>
+					</div>
+				</div>
+			)}
+			{authChecked && <GuidedTour />}
+			<ToastContainer />
+			<KeyboardHelp />
+		</>
+	);
 }
