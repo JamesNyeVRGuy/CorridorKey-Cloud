@@ -69,6 +69,24 @@ function loadDismissed(): Set<string> {
 	}
 }
 
+function findVisibleTarget(selector: string): HTMLElement | null {
+	const candidates = Array.from(document.querySelectorAll(selector));
+	for (const candidate of candidates) {
+		const rect = candidate.getBoundingClientRect();
+		if (
+			rect.width > 0 &&
+			rect.height > 0 &&
+			rect.right > 0 &&
+			rect.left < window.innerWidth &&
+			rect.bottom > 0 &&
+			rect.top < window.innerHeight
+		) {
+			return candidate as HTMLElement;
+		}
+	}
+	return null;
+}
+
 export default function GuidedTour({ ref }: { ref?: Ref<GuidedTourHandle> }) {
 	const pathname = usePathname();
 	const [currentStep, setCurrentStep] = useState<TourStep | null>(null);
@@ -113,11 +131,11 @@ export default function GuidedTour({ ref }: { ref?: Ref<GuidedTourHandle> }) {
 			if (dismissedRef.current.has(step.id)) continue;
 			if (step.page && !currentPath.startsWith(step.page)) continue;
 
-			const el = document.querySelector(step.selector);
+			const el = findVisibleTarget(step.selector);
 			if (!el) continue;
 
 			setCurrentStep(step);
-			positionTooltip(el as HTMLElement, step.position);
+			positionTooltip(el, step.position);
 			return;
 		}
 		setCurrentStep(null);
