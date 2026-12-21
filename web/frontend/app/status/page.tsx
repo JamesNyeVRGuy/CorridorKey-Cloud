@@ -296,7 +296,6 @@ export default function StatusPage() {
 						<section className={styles.badgeSection}>
 							<div className={`${styles.sectionLabel} mono`}>STATUS BADGE</div>
 							<div className={styles.badgePreview}>
-								{/* eslint-disable-next-line @next/next/no-img-element -- dynamic SVG badge served by the API */}
 								<img src="/api/status/badge" alt="Status badge" className={styles.badgeImg} />
 							</div>
 							<div className={styles.badgeCode}>

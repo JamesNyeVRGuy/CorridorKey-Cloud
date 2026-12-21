@@ -19,7 +19,6 @@ export default function AdminShell({ children }: { children: ReactNode }) {
 	const [checked, setChecked] = useState(false);
 
 	useEffect(() => {
-		const user = getStoredUser();
 		// eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage is only readable on the client
 		setAuthorized(user?.tier === 'platform_admin');
 		setChecked(true);

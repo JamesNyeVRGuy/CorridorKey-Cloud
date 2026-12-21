@@ -127,7 +127,6 @@ function PendingView() {
 		<>
 			<div className={styles['auth-page']}>
 				<div className={styles['auth-card']}>
-					{/* eslint-disable-next-line @next/next/no-img-element -- static SVG logo */}
 					<img src="/Corridor_Digital_Logo.svg" alt="Corridor Digital" className={styles['auth-logo']} />
 					<div className={styles['logo-row']}>
 						<h1 className={`${styles['auth-title']} mono`}>CORRIDORKEY</h1>

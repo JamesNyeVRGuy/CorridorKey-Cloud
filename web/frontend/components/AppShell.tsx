@@ -290,7 +290,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 				if (enabled) {
 					if (!token && !isPublic) {
 						// No token on an app page — redirect to login
-						window.location.href = '/login';
+						router.replace('/login');
 						return;
 					}
 					if (
@@ -344,6 +344,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 	function handleLogout() {
 		logout();
+		// Full reload on purpose: it drops every in-memory store (jobs, clips, orgs) and the websocket.
+		// eslint-disable-next-line @next/next/no-location-assign-relative-destination
 		window.location.href = '/login';
 	}
 
