@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { useParams, useRouter } from 'next/navigation';
+import { LoadError, LoadingState } from '@/components/AsyncState';
 import { getStoredUser } from '@/lib/auth';
 import { loadUserOrgs } from '@/lib/stores/orgs';
 import styles from './page.module.css';
@@ -74,6 +75,7 @@ export default function OrgDetailPage() {
 	const [preferences, setPreferences] = useState<Preferences>({ allow_shared_nodes: true });
 	const [webhooks, setWebhooks] = useState<Webhook[]>([]);
 	const [loading, setLoading] = useState(true);
+	const [error, setError] = useState<string | null>(null);
 
 	const [addEmail, setAddEmail] = useState('');
 	const [addRole, setAddRole] = useState('member');
@@ -112,6 +114,15 @@ export default function OrgDetailPage() {
 		setPreferences(prefsRes);
 		setWebhooks(hooksRes.webhooks || []);
 	}, [orgId]);
+
+	const retryLoad = useCallback(async () => {
+		setError(null);
+		try {
+			await loadAll();
+		} catch (e) {
+			setError(e instanceof Error ? e.message : 'Failed to load organization');
+		}
+	}, [loadAll]);
 
 	const addMember = async () => {
 		if (!addEmail.trim()) return;
@@ -219,8 +230,8 @@ export default function OrgDetailPage() {
 		void (async () => {
 			try {
 				await loadAll();
-			} catch {
-				/* ignore */
+			} catch (e) {
+				setError(e instanceof Error ? e.message : 'Failed to load organization');
 			} finally {
 				setLoading(false);
 			}
@@ -230,7 +241,9 @@ export default function OrgDetailPage() {
 	return (
 		<div className={styles.page}>
 			{loading ? (
-				<div className={`${styles.loading} mono`}>Loading...</div>
+				<LoadingState label="Loading organization" />
+			) : error ? (
+				<LoadError title="Could not load organization" message={error} onRetry={retryLoad} />
 			) : org ? (
 				<>
 					<div className={styles['page-header']}>

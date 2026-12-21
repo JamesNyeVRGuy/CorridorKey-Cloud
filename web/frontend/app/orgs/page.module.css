@@ -72,13 +72,6 @@
 	color: var(--state-error);
 }
 
-.loading {
-	text-align: center;
-	padding: var(--sp-8);
-	color: var(--text-tertiary);
-	font-size: 12px;
-}
-
 .empty-state {
 	display: flex;
 	flex-direction: column;
