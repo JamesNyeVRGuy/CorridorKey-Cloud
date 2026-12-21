@@ -67,8 +67,9 @@ def test_similar_email_three_accounts_same_canonical_each_lists_others():
     result = flag_accounts(accounts)
     assert set(result) == {"u1", "u2", "u3"}
     for user_id, others in (("u1", ("u2", "u3")), ("u2", ("u1", "u3")), ("u3", ("u1", "u2"))):
-        related = {r for flag in result[user_id] for r in flag.related_user_ids}
-        assert related == set(others)
+        # exactly one flag per code, listing every other account
+        assert _codes(result, user_id) == ["similar_email"]
+        assert set(result[user_id][0].related_user_ids) == set(others)
 
 
 def test_similar_email_trailing_digits_flagged():
@@ -352,3 +353,90 @@ def test_flag_dataclass_is_frozen_with_default_related_ids():
     assert flag.related_user_ids == ()
     with pytest.raises(FrozenInstanceError):
         flag.code = "z"
+
+
+# --- review fixes -------------------------------------------------------------
+
+
+def test_related_ids_are_symmetric_and_exclude_self():
+    accounts = [
+        _account("u1", "jsmith@gmail.com", name="Alice Green", signed_up_at=T0),
+        _account("u2", "j.smith@gmail.com", name="Alice Green", signed_up_at=T0 + 10),
+        _account("u3", "j.smith+x@gmail.com", name="Carol Gold", signed_up_at=T0 + 20),
+        _account("u4", "a@newco.io", name="Ann Alpha", signed_up_at=T0),
+        _account("u5", "b@newco.io", name="Bob Beta", signed_up_at=T0 + 5),
+        _account("u6", "c@newco.io", name="Carol Gamma", signed_up_at=T0 + 9),
+    ]
+    result = flag_accounts(accounts)
+    for user_id, flags in result.items():
+        codes = [f.code for f in flags]
+        assert len(codes) == len(set(codes)), "at most one flag per code per user"
+        for flag in flags:
+            assert user_id not in flag.related_user_ids
+            for other in flag.related_user_ids:
+                assert user_id in {r for f in result[other] if f.code == flag.code for r in f.related_user_ids}
+
+
+def test_duplicate_user_id_records_do_not_relate_to_self():
+    account = _account("u1", "jsmith@gmail.com", name="Alice Green")
+    assert flag_accounts([account, account]) == {}
+
+
+def test_similar_name_many_shared_names_get_single_flag():
+    accounts = [_account(f"u{i}", f"person{i}x@acme{i}.com", name="Maria Garcia") for i in range(4)]
+    result = flag_accounts(accounts)
+    assert set(result) == {"u0", "u1", "u2", "u3"}
+    for user_id in result:
+        assert _codes(result, user_id) == ["similar_name"]
+        assert len(result[user_id][0].related_user_ids) == 3
+
+
+def test_similar_name_placeholder_names_ignored():
+    accounts = [
+        _account("u1", "a@one.com", name="Test User"),
+        _account("u2", "b@two.com", name="test user"),
+        _account("u3", "c@three.com", name="Admin"),
+        _account("u4", "d@four.com", name="admin"),
+    ]
+    assert flag_accounts(accounts) == {}
+
+
+def test_similar_name_skipped_above_account_cap(monkeypatch):
+    monkeypatch.setattr("web.api.account_flags._MAX_SIMILAR_NAME_ACCOUNTS", 1)
+    accounts = [
+        _account("u1", "alice@one.com", name="Alice Johnson"),
+        _account("u2", "bob@two.com", name="Alice Johnson"),
+    ]
+    assert flag_accounts(accounts) == {}
+
+
+def test_similar_name_non_latin_names_compared():
+    accounts = [
+        _account("u1", "a@one.com", name="\u738b\u5c0f\u660e\u5f3a\u674e\u534e"),
+        _account("u2", "b@two.com", name="\u738b\u5c0f\u660e\u5f3a\u674e\u534e"),
+    ]
+    assert _codes(flag_accounts(accounts), "u1") == ["similar_name"]
+
+
+def test_disposable_subdomain_flagged():
+    result = flag_accounts([_account("u1", "user@inbox.mailinator.com")])
+    assert _codes(result, "u1") == ["disposable_domain"]
+
+
+def test_disposable_lookalike_suffix_not_flagged():
+    assert flag_accounts([_account("u1", "user@notmailinator.com")]) == {}
+
+
+def test_random_local_part_non_latin_not_flagged_as_no_vowels():
+    assert flag_accounts([_account("u1", "\u5f20\u4e09\u674e\u56db\u738b\u4e94\u8d75\u516d\u5b59\u4e03@corp.cn")]) == {}
+
+
+def test_similar_email_large_bucket_skips_fuzzy_but_keeps_exact(monkeypatch):
+    monkeypatch.setattr("web.api.account_flags._MAX_FUZZY_BUCKET", 1)
+    accounts = [
+        _account("u1", "michael@acme.com", name="Michael Scott"),
+        _account("u2", "michale@acme.com", name="Dwight Schrute", signed_up_at=T0 + 7200),
+        _account("u3", "michael+x@acme.com", name="Pam Beesly", signed_up_at=T0 + 14400),
+    ]
+    result = flag_accounts(accounts)
+    assert set(result) == {"u1", "u3"}

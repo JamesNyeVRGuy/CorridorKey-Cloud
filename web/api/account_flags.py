@@ -5,8 +5,9 @@ of ``AccountInfo`` records and returns per-user flags for suspicious
 signups: look-alike emails and names, disposable domains, signup bursts and
 random-looking local parts.
 
-The pairwise comparisons are O(n^2) in the worst case, which is fine up to a
-few thousand users; email rules are bucketed by domain first.
+Email rules are bucketed by domain first. The remaining pairwise comparisons
+(fuzzy emails within one domain, similar_name across all accounts) are O(n^2)
+and are skipped above 5000 accounts.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import combinations
 
 __all__ = ["AccountInfo", "Flag", "canonical_email", "flag_accounts"]
 
@@ -144,13 +146,19 @@ _BURST_WINDOW_SECONDS = 3600.0
 _BURST_MIN_ACCOUNTS = 3
 _SIMILAR_EMAIL_MAX_DISTANCE = 2
 _SIMILAR_EMAIL_MIN_LOCAL_LEN = 6
+_SIMILAR_EMAIL_MIN_STRIPPED_LEN = 4
+_MAX_FUZZY_BUCKET = 5000  # per-domain cap for pairwise Levenshtein on local parts
+_MAX_SIMILAR_NAME_ACCOUNTS = 5000  # similar_name is O(n^2); skipped above this
 _SIMILAR_NAME_MAX_DISTANCE = 1
 _SIMILAR_NAME_MIN_LEN = 5
 _RANDOM_LOCAL_MIN_LEN = 10
-_RANDOM_LOCAL_MAX_VOWEL_RATIO = 0.5  # local part is "random" when >= 50% digits
+_RANDOM_LOCAL_MIN_DIGIT_RATIO = 0.5  # local part is "random" when >= 50% digits
 
 _TRAILING_DIGITS_RE = re.compile(r"\d+$")
-_NON_LETTERS_RE = re.compile(r"[^a-z]")
+#: Generic names that many unrelated people type into a signup form.
+_PLACEHOLDER_NAMES = frozenset(
+    {"testuser", "test", "user", "admin", "administrator", "anonymous", "unknown", "noname", "name", "firstlast"}
+)
 _VOWELS = frozenset("aeiou")
 
 
@@ -192,6 +200,8 @@ def flag_accounts(accounts: list[AccountInfo], *, now: float | None = None) -> d
     ``now`` is the scan time; accounts with ``signed_up_at`` after it are
     ignored (clock-skew / future-dated rows should not be flagged).
     """
+    # One record per user id, so a user can never be listed as related to itself.
+    accounts = list({a.user_id: a for a in accounts}.values())
     if now is not None:
         accounts = [a for a in accounts if a.signed_up_at <= now]
 
@@ -206,8 +216,8 @@ def flag_accounts(accounts: list[AccountInfo], *, now: float | None = None) -> d
 
 def _split_email(email: str) -> tuple[str, str]:
     if "@" not in email:
-        return email.lower(), ""
-    local, _, domain = email.rpartition("@")
+        return email.strip().lower(), ""
+    local, _, domain = email.strip().rpartition("@")
     return local.lower(), domain.lower()
 
 
@@ -230,89 +240,112 @@ def _levenshtein(a: str, b: str) -> int:
 
 def _normalise_name(name: str) -> str:
     """Lowercase, drop trailing digits, keep letters only."""
-    return _NON_LETTERS_RE.sub("", _TRAILING_DIGITS_RE.sub("", name.strip().lower()))
+    stripped = _TRAILING_DIGITS_RE.sub("", name.strip().casefold())
+    return "".join(char for char in stripped if char.isalpha())
+
+
+def _fuzzy_prefilter(a: str, b: str, max_distance: int) -> bool:
+    """Cheap reject: strings whose lengths differ by more than the max distance."""
+    return abs(len(a) - len(b)) <= max_distance
+
+
+def _merge_related(related: dict[str, dict[str, str]], code: str) -> dict[str, list[Flag]]:
+    """Collapse per-pair findings into one flag per user, listing every other account."""
+    flags: dict[str, list[Flag]] = {}
+    for user_id, others in related.items():
+        first_id = next(iter(others))
+        detail = others[first_id]
+        if len(others) > 1:
+            detail += f" (and {len(others) - 1} more)"
+        flags[user_id] = [Flag(code=code, detail=detail, related_user_ids=tuple(others))]
+    return flags
 
 
 def _similar_emails(accounts: list[AccountInfo]) -> dict[str, list[Flag]]:
-    flags: dict[str, list[Flag]] = defaultdict(list)
-    by_domain: dict[str, list[AccountInfo]] = defaultdict(list)
+    by_domain: dict[str, list[tuple[AccountInfo, str]]] = defaultdict(list)
     for account in accounts:
         canonical = canonical_email(account.email)
         if "@" not in canonical:
             continue  # not an email address; nothing to compare
-        _, domain = _split_email(canonical)
-        by_domain[domain].append(account)
+        local, domain = _split_email(canonical)
+        by_domain[domain].append((account, local))
 
+    related: dict[str, dict[str, str]] = defaultdict(dict)
     for group in by_domain.values():
-        for i, account in enumerate(group):
-            for other in group[i + 1 :]:
-                pair = _email_pair_flags(account, other)
-                if pair is None:
+        # Exact and trailing-digit matches are found by hashing, so they stay
+        # linear in the bucket size even for huge public-provider buckets.
+        pairs: dict[tuple[int, int], tuple[str, str]] = {}
+        exact: dict[str, list[int]] = defaultdict(list)
+        stripped: dict[str, list[int]] = defaultdict(list)
+        for idx, (_, local) in enumerate(group):
+            exact[local].append(idx)
+            base = _TRAILING_DIGITS_RE.sub("", local)
+            if len(base) >= _SIMILAR_EMAIL_MIN_STRIPPED_LEN:
+                stripped[base].append(idx)
+        for members in exact.values():
+            for pair in combinations(members, 2):
+                pairs[pair] = ("Same mailbox", "(dots/+tag removed)")
+        for members in stripped.values():
+            for pair in combinations(members, 2):
+                pairs.setdefault(pair, ("Same mailbox", "(trailing digits removed)"))
+
+        # Levenshtein is pairwise, so skip it for oversized buckets.
+        if len(group) <= _MAX_FUZZY_BUCKET:
+            for i, (_, a_local) in enumerate(group):
+                if len(a_local) < _SIMILAR_EMAIL_MIN_LOCAL_LEN:
                     continue
-                flags[account.user_id].append(pair[0])
-                flags[other.user_id].append(pair[1])
+                for j in range(i + 1, len(group)):
+                    b_local = group[j][1]
+                    if (
+                        len(b_local) < _SIMILAR_EMAIL_MIN_LOCAL_LEN
+                        or (i, j) in pairs
+                        or not _fuzzy_prefilter(a_local, b_local, _SIMILAR_EMAIL_MAX_DISTANCE)
+                    ):
+                        continue
+                    distance = _levenshtein(a_local, b_local)
+                    if distance <= _SIMILAR_EMAIL_MAX_DISTANCE:
+                        pairs[(i, j)] = ("Similar mailbox", f"(local-part distance {distance})")
 
-    return flags
+        for (i, j), (prefix, detail) in sorted(pairs.items()):
+            a, b = group[i][0], group[j][0]
+            related[a.user_id].setdefault(b.user_id, f"{prefix} as {b.email} {detail}")
+            related[b.user_id].setdefault(a.user_id, f"{prefix} as {a.email} {detail}")
 
-
-def _email_pair_flags(a: AccountInfo, b: AccountInfo) -> tuple[Flag, Flag] | None:
-    """Flags for a similar-mailbox pair, one per direction, or None."""
-    a_local = _split_email(canonical_email(a.email))[0]
-    b_local = _split_email(canonical_email(b.email))[0]
-
-    if a_local == b_local:
-        prefix, detail = "Same mailbox", "(dots/+tag removed)"
-    else:
-        a_stripped = _TRAILING_DIGITS_RE.sub("", a_local)
-        b_stripped = _TRAILING_DIGITS_RE.sub("", b_local)
-        if a_stripped and a_stripped == b_stripped and len(a_stripped) >= 4:
-            prefix, detail = "Same mailbox", "(trailing digits removed)"
-        elif len(a_local) >= _SIMILAR_EMAIL_MIN_LOCAL_LEN and len(b_local) >= _SIMILAR_EMAIL_MIN_LOCAL_LEN:
-            distance = _levenshtein(a_local, b_local)
-            if distance > _SIMILAR_EMAIL_MAX_DISTANCE:
-                return None
-            prefix, detail = "Similar mailbox", f"(local-part distance {distance})"
-        else:
-            return None
-
-    return (
-        Flag(code="similar_email", detail=f"{prefix} as {b.email} {detail}", related_user_ids=(b.user_id,)),
-        Flag(code="similar_email", detail=f"{prefix} as {a.email} {detail}", related_user_ids=(a.user_id,)),
-    )
+    return _merge_related(related, "similar_email")
 
 
 def _similar_names(accounts: list[AccountInfo]) -> dict[str, list[Flag]]:
-    flags: dict[str, list[Flag]] = defaultdict(list)
-    normalised = [(account, _normalise_name(account.name)) for account in accounts]
-    for i, (account, norm_a) in enumerate(normalised):
-        for other, norm_b in normalised[i + 1 :]:
-            if len(norm_a) < _SIMILAR_NAME_MIN_LEN or len(norm_b) < _SIMILAR_NAME_MIN_LEN:
+    # Pairwise Levenshtein over every account is O(n^2); beyond this size the
+    # rule would stall the admin overview, so it is skipped entirely.
+    if len(accounts) > _MAX_SIMILAR_NAME_ACCOUNTS:
+        return {}
+
+    candidates = []
+    for account in accounts:
+        norm = _normalise_name(account.name)
+        if len(norm) >= _SIMILAR_NAME_MIN_LEN and norm not in _PLACEHOLDER_NAMES:
+            candidates.append((account, norm))
+
+    related: dict[str, dict[str, str]] = defaultdict(dict)
+    for i, (account, norm_a) in enumerate(candidates):
+        for other, norm_b in candidates[i + 1 :]:
+            if not _fuzzy_prefilter(norm_a, norm_b, _SIMILAR_NAME_MAX_DISTANCE):
                 continue
             distance = 0 if norm_a == norm_b else _levenshtein(norm_a, norm_b)
             if distance > _SIMILAR_NAME_MAX_DISTANCE:
                 continue
-            flags[account.user_id].append(
-                Flag(
-                    code="similar_name",
-                    detail=f"Similar name to {other.name} (normalised, distance {distance})",
-                    related_user_ids=(other.user_id,),
-                )
-            )
-            flags[other.user_id].append(
-                Flag(
-                    code="similar_name",
-                    detail=f"Similar name to {account.name} (normalised, distance {distance})",
-                    related_user_ids=(account.user_id,),
-                )
-            )
-    return flags
+            related[account.user_id].setdefault(other.user_id, f"Similar name to {other.name}")
+            related[other.user_id].setdefault(account.user_id, f"Similar name to {account.name}")
+    return _merge_related(related, "similar_name")
 
 
 def _disposable_domains(accounts: list[AccountInfo]) -> dict[str, list[Flag]]:
     flags: dict[str, list[Flag]] = defaultdict(list)
     for account in accounts:
         domain = _split_email(account.email)[1]
-        if domain in _DISPOSABLE_DOMAINS:
+        labels = domain.split(".")
+        # Match the domain itself and any subdomain of a listed domain.
+        if any(".".join(labels[i:]) in _DISPOSABLE_DOMAINS for i in range(len(labels))):
             flags[account.user_id].append(
                 Flag(
                     code="disposable_domain",
@@ -369,9 +402,10 @@ def _random_local_parts(accounts: list[AccountInfo]) -> dict[str, list[Flag]]:
         if len(local) < _RANDOM_LOCAL_MIN_LEN:
             continue
         digit_count = sum(char.isdigit() for char in local)
-        if digit_count / len(local) >= _RANDOM_LOCAL_MAX_VOWEL_RATIO:
+        if digit_count / len(local) >= _RANDOM_LOCAL_MIN_DIGIT_RATIO:
             detail = f"Random-looking local part ({digit_count} of {len(local)} chars are digits)"
-        elif not _VOWELS & set(local):
+        elif local.isascii() and not _VOWELS & set(local):
+            # ASCII only: a non-Latin local part has no a/e/i/o/u by nature.
             detail = "Random-looking local part (no vowels)"
         else:
             continue
