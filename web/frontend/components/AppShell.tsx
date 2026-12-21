@@ -500,7 +500,11 @@ export default function AppShell({ children }: { children: ReactNode }) {
 									<>
 										<VramMeter />
 										<div className={styles['device-row']}>
-											<span className={cx(styles['device-dot'], connected && styles.online)} />
+											<span
+												className={cx(styles['device-dot'], connected && styles.online)}
+												title={connected ? 'LIVE' : 'OFFLINE'}
+												aria-label={connected ? 'LIVE' : 'OFFLINE'}
+											/>
 											<span className={`${styles['device-label']} mono`}>{device}</span>
 											<span
 												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
@@ -530,7 +534,11 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											</div>
 										)}
 										<div className={styles['device-row']}>
-											<span className={cx(styles['device-dot'], connected && styles.online)} />
+											<span
+												className={cx(styles['device-dot'], connected && styles.online)}
+												title={connected ? 'CONNECTED' : 'OFFLINE'}
+												aria-label={connected ? 'CONNECTED' : 'OFFLINE'}
+											/>
 											<span
 												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
 											>
