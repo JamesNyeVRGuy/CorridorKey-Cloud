@@ -207,8 +207,11 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
     logger.info(f"Extracted {count} frames for clip '{clip.name}'")
 
     try:
+        from backend.project import invalidate_preview_rev
+
         from .routes.preview import generate_clip_thumbnail
 
+        invalidate_preview_rev(clip.root_path)
         generate_clip_thumbnail(clip.root_path)
     except Exception:
         logger.warning("Failed to generate preview thumbnail for clip '%s'", clip.name, exc_info=True)
@@ -268,6 +271,13 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
     elif job.job_type == JobType.VIDEOMAMA_ALPHA:
         chunk_size = job.params.get("chunk_size", 50)
         service.run_videomama(clip, job=job, on_progress=on_progress, on_warning=on_warning, chunk_size=chunk_size)
+
+    try:
+        from backend.project import invalidate_preview_rev
+
+        invalidate_preview_rev(clip.root_path)
+    except Exception:
+        pass
 
     manager.send_clip_state_changed(job.clip_name, clip.state.value, org_id=job.org_id)
 
