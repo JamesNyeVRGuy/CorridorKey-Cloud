@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import struct
 import subprocess
 import tempfile
 import threading
@@ -30,10 +31,13 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/preview", tags=["preview"], dependencies=[Depends(require_member)])
 
 _clips_dir: str = ""
-# Cache dir for stitched preview videos
+# Cache dir for stitched preview videos and temporary download ZIPs
 _cache_dir: str = ""
 
-# Track video encode progress: key → {status, current, total, error}
+_PREVIEW_CACHE_CONTROL = "private, max-age=3600, stale-while-revalidate=86400"
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+# Track video encode progress: key -> {status, current, total, error}
 _encode_progress: dict[str, dict] = {}
 _encode_progress_lock = threading.Lock()
 
@@ -81,13 +85,66 @@ def _resolve_pass_dir(clip_root: str, pass_name: str) -> str:
     return target
 
 
+def _is_8bit_png(fpath: str, *, require_gray: bool = False) -> bool:
+    """Return True if *fpath* is an 8-bit PNG that can be streamed without decoding."""
+    if not fpath.lower().endswith(".png"):
+        return False
+    try:
+        with open(fpath, "rb") as f:
+            header = f.read(26)
+    except OSError:
+        return False
+    if len(header) < 26 or header[:8] != _PNG_SIG or header[12:16] != b"IHDR":
+        return False
+    bit_depth, color_type = struct.unpack(">BB", header[24:26])
+    if bit_depth != 8:
+        return False
+    if require_gray:
+        return color_type == 0
+    return color_type in (0, 2, 3, 4, 6)
+
+
+def _compute_etag(fpath: str, variant: str = "") -> str:
+    """Compute a strong ETag from file identity, size, mtime_ns, and variant."""
+    st = os.stat(fpath)
+    raw = f"{os.path.realpath(fpath)}:{st.st_size}:{st.st_mtime_ns}:{variant}"
+    digest = hashlib.sha256(raw.encode()).hexdigest()[:24]
+    return f'"{digest}"'
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Return True when If-None-Match matches *etag* (RFC 9110 weak comparison)."""
+    if not if_none_match:
+        return False
+    target = etag.removeprefix("W/").strip()
+    for part in if_none_match.split(","):
+        token = part.strip()
+        if token == "*":
+            return True
+        if token.removeprefix("W/").strip() == target:
+            return True
+    return False
+
+
+def _preview_headers(etag: str, cache_control: str = _PREVIEW_CACHE_CONTROL) -> dict[str, str]:
+    return {
+        "Cache-Control": cache_control,
+        "ETag": etag,
+        "X-Content-Type-Options": "nosniff",
+    }
+
+
+def _not_modified(etag: str, cache_control: str = _PREVIEW_CACHE_CONTROL) -> Response:
+    return Response(status_code=304, headers=_preview_headers(etag, cache_control))
+
+
 def _frame_to_png_bytes(img: np.ndarray) -> bytes:
     if img.dtype == np.float32 or img.dtype == np.float64:
         img = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
-    if img.ndim == 3 and img.shape[2] >= 3:
-        img_bgr = cv2.cvtColor(img[:, :, :3], cv2.COLOR_RGB2BGR)
-    elif img.ndim == 3 and img.shape[2] == 4:
+    if img.ndim == 3 and img.shape[2] == 4:
         img_bgr = cv2.cvtColor(img, cv2.COLOR_RGBA2BGRA)
+    elif img.ndim == 3 and img.shape[2] >= 3:
+        img_bgr = cv2.cvtColor(img[:, :, :3], cv2.COLOR_RGB2BGR)
     elif img.ndim == 2:
         img_bgr = img
     else:
@@ -96,6 +153,30 @@ def _frame_to_png_bytes(img: np.ndarray) -> bytes:
     if not success:
         raise RuntimeError("PNG encode failed")
     return buf.tobytes()
+
+
+def _read_preview_image(fpath: str) -> np.ndarray | None:
+    """Read an image frame as RGB or RGBA (preserving alpha on 4-channel EXR/PNG)."""
+    if fpath.lower().endswith(".exr"):
+        os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
+        img = cv2.imread(fpath, cv2.IMREAD_UNCHANGED)
+        if img is None:
+            return None
+        if img.ndim == 3 and img.shape[2] == 4:
+            return np.maximum(cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA), 0.0).astype(np.float32)
+        if img.ndim == 3 and img.shape[2] >= 3:
+            return np.maximum(cv2.cvtColor(img[:, :, :3], cv2.COLOR_BGR2RGB), 0.0).astype(np.float32)
+        return np.maximum(img, 0.0).astype(np.float32)
+    if fpath.lower().endswith(".png"):
+        img = cv2.imread(fpath, cv2.IMREAD_UNCHANGED)
+        if img is None:
+            return None
+        if img.ndim == 3 and img.shape[2] == 4:
+            return cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)
+        if img.ndim == 3 and img.shape[2] >= 3:
+            return cv2.cvtColor(img[:, :, :3], cv2.COLOR_BGR2RGB)
+        return img
+    return read_image_frame(fpath)
 
 
 # --- Single frame preview ---
@@ -129,6 +210,17 @@ def get_preview_frame(clip_name: str, pass_name: str, frame: int, request: Reque
         raise HTTPException(status_code=404, detail=f"Frame {frame} out of range (0-{len(files) - 1})")
 
     fpath = os.path.join(target_dir, files[frame])
+    no_resize = width is None or width <= 0
+    variant = f"{pass_name}:raw" if no_resize else f"{pass_name}:w={width}"
+    etag = _compute_etag(fpath, variant)
+    headers = _preview_headers(etag)
+
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag)
+
+    # Fast path: stream stored 8-bit PNGs directly without float32 round-trip/re-encode.
+    if no_resize and _is_8bit_png(fpath, require_gray=(pass_name == "matte")):
+        return FileResponse(fpath, media_type="image/png", headers=headers)
 
     if pass_name == "matte":
         os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
@@ -143,14 +235,14 @@ def get_preview_frame(clip_name: str, pass_name: str, frame: int, request: Reque
         success, buf = cv2.imencode(".png", img)
         if not success:
             raise HTTPException(status_code=500, detail="PNG encode failed")
-        return Response(content=buf.tobytes(), media_type="image/png")
+        return Response(content=buf.tobytes(), media_type="image/png", headers=headers)
 
-    img = read_image_frame(fpath)
+    img = _read_preview_image(fpath)
     if img is None:
         raise HTTPException(status_code=500, detail="Failed to read frame")
 
     img = _resize_if_needed(img, width)
-    return Response(content=_frame_to_png_bytes(img), media_type="image/png")
+    return Response(content=_frame_to_png_bytes(img), media_type="image/png", headers=headers)
 
 
 # --- Video preview (stitched MP4) ---
@@ -206,6 +298,14 @@ def get_video_progress(clip_name: str, pass_name: str, request: Request, fps: in
     return progress
 
 
+def _serve_video_file(request: Request, cache_path: str, clip_name: str, pass_name: str, key: str) -> Response:
+    etag = _compute_etag(cache_path, f"video:{key}")
+    headers = _preview_headers(etag)
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return _not_modified(etag)
+    return FileResponse(cache_path, media_type="video/mp4", filename=f"{clip_name}_{pass_name}.mp4", headers=headers)
+
+
 @router.get("/{clip_name}/{pass_name}/video")
 def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int = Query(24, ge=1, le=120)):
     """Stitch frames into an MP4 for smooth browser playback. Cached."""
@@ -229,7 +329,7 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
     cache_path = os.path.join(_cache_dir, f"{clip_name}_{pass_name}_{key}.mp4")
 
     if os.path.isfile(cache_path):
-        return FileResponse(cache_path, media_type="video/mp4", filename=f"{clip_name}_{pass_name}.mp4")
+        return _serve_video_file(request, cache_path, clip_name, pass_name, key)
 
     # Serialize encodes per cache key to prevent duplicate ffmpeg processes
     encode_lock = _get_encode_lock(key)
@@ -238,7 +338,7 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
         encode_lock.acquire()
         encode_lock.release()
         if os.path.isfile(cache_path):
-            return FileResponse(cache_path, media_type="video/mp4", filename=f"{clip_name}_{pass_name}.mp4")
+            return _serve_video_file(request, cache_path, clip_name, pass_name, key)
         raise HTTPException(status_code=500, detail="Concurrent encode failed")
 
     total_frames = len(files)
@@ -331,7 +431,7 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
     with _encode_progress_lock:
         _encode_progress.pop(key, None)
 
-    return FileResponse(cache_path, media_type="video/mp4", filename=f"{clip_name}_{pass_name}.mp4")
+    return _serve_video_file(request, cache_path, clip_name, pass_name, key)
 
 
 # --- Download (ZIP) with per-user throttling ---
@@ -369,6 +469,15 @@ def _release_download_slot(user_id: str) -> None:
             _download_slots.pop(user_id, None)
 
 
+def _remove_file_quiet(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.debug("Failed to remove temporary download file %s", path, exc_info=True)
+
+
 async def _throttled_file_stream(path: str, chunk_size: int = 256 * 1024):
     """Stream a file with rate limiting. Uses larger chunks for throughput."""
     bytes_this_second = 0
@@ -402,7 +511,8 @@ def download_pass(clip_name: str, pass_name: str, request: Request):
     if pass_name not in _PASS_MAP:
         raise HTTPException(status_code=400, detail=f"Unknown pass: {pass_name}")
 
-    clip_root = _find_clip_root(clip_name, resolve_clips_dir(request))
+    clips_dir = resolve_clips_dir(request)
+    clip_root = _find_clip_root(clip_name, clips_dir)
     if clip_root is None:
         raise HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
 
@@ -414,15 +524,20 @@ def download_pass(clip_name: str, pass_name: str, request: Request):
 
     zip_name = f"{clip_name}_{pass_name}.zip"
 
-    # Build ZIP to a temp file FIRST (no download slot held during build)
-    zip_path = os.path.join(_cache_dir, f"dl_{zip_name}")
+    # Build ZIP in a per-request unique temp file inside an org-scoped dir
+    # so concurrent requests and different orgs sharing clip names never collide.
+    org_key = hashlib.sha256(os.path.realpath(clips_dir).encode()).hexdigest()[:16]
+    org_dl_dir = os.path.join(_cache_dir, "downloads", org_key)
+    os.makedirs(org_dl_dir, exist_ok=True)
+    fd, zip_path = tempfile.mkstemp(prefix="dl_", suffix=".zip", dir=org_dl_dir)
+    os.close(fd)
     try:
-        # Possibly faster with ZIP_ZSTANDARD (python3.12+) if available, but not universally supported for extraction.
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for fname in files:
                 fpath = os.path.join(target_dir, fname)
                 zf.write(fpath, arcname=os.path.join(pass_name, fname))
     except Exception as e:
+        _remove_file_quiet(zip_path)
         raise HTTPException(status_code=500, detail="Failed to create ZIP") from e
 
     file_size = os.path.getsize(zip_path)
@@ -435,7 +550,11 @@ def download_pass(clip_name: str, pass_name: str, request: Request):
         user = get_current_user(request)
         if user:
             user_id = user.user_id
-    _acquire_download_slot(user_id)
+    try:
+        _acquire_download_slot(user_id)
+    except Exception:
+        _remove_file_quiet(zip_path)
+        raise
 
     async def stream_and_release():
         try:
@@ -443,6 +562,7 @@ def download_pass(clip_name: str, pass_name: str, request: Request):
                 yield chunk
         finally:
             _release_download_slot(user_id)
+            _remove_file_quiet(zip_path)
 
     return StreamingResponse(
         stream_and_release(),
@@ -450,5 +570,7 @@ def download_pass(clip_name: str, pass_name: str, request: Request):
         headers={
             "Content-Disposition": f'attachment; filename="{zip_name}"',
             "Content-Length": str(file_size),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
         },
     )
