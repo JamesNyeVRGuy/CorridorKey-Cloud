@@ -15,6 +15,8 @@ const EXPECTED = {
 	'/pending': 'auth v2 contract (pending = unconfirmed email)',
 	'/auth/confirm': 'auth v2 contract (new route, no old equivalent)',
 	'/admin/users': 'admin users page is now a user overview',
+	'/admin': 'admin overview reads /api/admin/users/overview (pending confirmation instead of pending approval)',
+	'/does-not-exist': 'new styled not-found page (old app rendered a blank shell)',
 };
 
 const adminLogin = await apiLogin(CFG.adminEmail);
