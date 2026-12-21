@@ -18,8 +18,13 @@ export default function AdminSystemPage() {
 	const [retentionDays, setRetentionDays] = useState<Record<string, number | null>>({});
 	const [deleteMode, setDeleteMode] = useState('outputs_only');
 	const [loading, setLoading] = useState(true);
+	const [loadError, setLoadError] = useState(false);
+	const [loadAttempt, setLoadAttempt] = useState(0);
 
 	useEffect(() => {
+		let cancelled = false;
+		setLoading(true);
+		setLoadError(false);
 		(async () => {
 			try {
 				const [banner, maint, retention] = await Promise.all([
@@ -27,6 +32,7 @@ export default function AdminSystemPage() {
 					adminFetch('/api/admin/maintenance'),
 					adminFetch('/api/admin/retention'),
 				]);
+				if (cancelled) return;
 				setBannerMessage(banner.message || '');
 				setBannerLevel(banner.level || 'info');
 				setBannerExpiry(banner.expires_at || '');
@@ -38,12 +44,13 @@ export default function AdminSystemPage() {
 				setRetentionDays(retention.retention_days || {});
 				setDeleteMode(retention.delete_mode || 'outputs_only');
 			} catch {
-				/* ignore */
+				if (!cancelled) setLoadError(true);
 			} finally {
-				setLoading(false);
+				if (!cancelled) setLoading(false);
 			}
 		})();
-	}, []);
+		return () => { cancelled = true; };
+	}, [loadAttempt]);
 
 	async function putBanner(message: string, expiry: string) {
 		await adminFetch('/api/admin/banner', {
@@ -88,6 +95,8 @@ export default function AdminSystemPage() {
 			</>
 		);
 	}
+
+	if (loadError) return <><title>System — Admin — CorridorKey</title><div className={styles.loadError}>Could not load system settings. <button className={`${styles.retryButton} mono`} onClick={() => setLoadAttempt((n) => n + 1)}>RETRY</button></div></>;
 
 	return (
 		<>

@@ -14,8 +14,13 @@ export default function AdminOverviewPage() {
 	const [userCount, setUserCount] = useState(0);
 	const [orgCount, setOrgCount] = useState(0);
 	const [loading, setLoading] = useState(true);
+	const [loadError, setLoadError] = useState(false);
+	const [loadAttempt, setLoadAttempt] = useState(0);
 
 	useEffect(() => {
+		let cancelled = false;
+		setLoading(true);
+		setLoadError(false);
 		(async () => {
 			try {
 				// /api/admin/users is paginated
@@ -30,17 +35,19 @@ export default function AdminOverviewPage() {
 					adminFetch('/api/admin/users/overview'),
 					adminFetch('/api/admin/orgs'),
 				]);
+				if (cancelled) return;
 				setStats(statsRes);
 				setUserCount(statsRes?.users?.total ?? pendingRes?.counts?.total ?? usersRes.total ?? usersRes.users?.length ?? 0);
 				setPendingCount(pendingRes?.counts?.pending ?? 0);
 				setOrgCount(statsRes?.orgs?.total ?? orgsRes.orgs?.length ?? 0);
 			} catch {
-				/* ignore */
+				if (!cancelled) setLoadError(true);
 			} finally {
-				setLoading(false);
+				if (!cancelled) setLoading(false);
 			}
 		})();
-	}, []);
+		return () => { cancelled = true; };
+	}, [loadAttempt]);
 
 	if (loading) {
 		return (
@@ -49,6 +56,8 @@ export default function AdminOverviewPage() {
 			</>
 		);
 	}
+
+	if (loadError) return <div className={styles.loadError}>Could not load admin overview. <button className={`${styles.retryButton} mono`} onClick={() => setLoadAttempt((n) => n + 1)}>RETRY</button></div>;
 
 	return (
 		<>

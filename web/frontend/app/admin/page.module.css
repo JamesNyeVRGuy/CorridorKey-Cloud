@@ -62,3 +62,6 @@ button.stat-card:hover { border-color: var(--accent); background: var(--surface-
 .credit-stats { display: flex; flex-direction: column; gap: var(--sp-2); }
 .credit-row { display: flex; justify-content: space-between; font-size: 13px; color: var(--text-secondary); }
 .credit-value { font-weight: 600; }
+
+.loadError { padding: var(--sp-4); color: var(--state-error); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.retryButton { margin-left: var(--sp-3); padding: 6px 14px; color: var(--text-primary); background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }

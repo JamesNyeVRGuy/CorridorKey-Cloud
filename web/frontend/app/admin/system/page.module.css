@@ -68,3 +68,6 @@
 .tier-label[data-tier="org_admin"] { background: rgba(206, 147, 216, 0.12); color: var(--state-masked); }
 .tier-label[data-tier="platform_admin"] { background: rgba(255, 82, 82, 0.12); color: var(--state-error); }
 .retention-hint { font-size: 10px; color: var(--text-tertiary); min-width: 40px; }
+
+.loadError { padding: var(--sp-4); color: var(--state-error); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.retryButton { margin-left: var(--sp-3); padding: 6px 14px; color: var(--text-primary); background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
