@@ -53,6 +53,13 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_DOCS_PUBLIC`     | auto    | `true`/`false` to override API docs access |
 | `CK_STORAGE_BACKEND` | `local` | `s3` for S3-compatible storage             |
 
+The web proxy uses `CK_API_PROXY_TIMEOUT_MS` and `CK_PROXY_TIMEOUT_MS` as
+upstream inactivity limits. `CK_REQUEST_TIMEOUT_MS` controls Node's incoming
+request body deadline and defaults to `0` (disabled) so slow large uploads can
+finish; set a positive millisecond value to enforce a total body deadline.
+`CK_HEADERS_TIMEOUT_MS` defaults to `60000` milliseconds and limits receipt of
+request headers. These options are passed to Node's HTTP server.
+
 ## Architecture
 
 ```
@@ -217,6 +224,13 @@ comma-separated list; it overrides the derived default. The
 `CKWEB_FILE_BASE` value is always appended if set.
 
 ## Docker Swarm Deployment
+
+The examples in this legacy section describe the former single-container
+layout and are not valid for the split web/API images. The supported split
+Compose deployment is `docker-compose.web.yml`; Swarm deployments must define
+separate `corridorkey-web` and `corridorkey-api` services, use the published
+`corridorkey-web:cloud` and `corridorkey-api:cloud` images, and route port 3000
+to web port 5173. Rework of the complete Swarm example is deferred.
 
 The `prod-up.sh` and `prod-down.sh` scripts use `docker compose`, not Swarm.
 Swarm uses `docker stack deploy` which handles env vars, volumes, and

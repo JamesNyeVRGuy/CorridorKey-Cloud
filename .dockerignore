@@ -2,6 +2,9 @@
 .env
 .env.*
 !.env.example
+**/.env
+**/.env.*
+!**/.env.example
 deploy/.env
 deploy/.env.*
 !deploy/.env.example
@@ -52,3 +55,4 @@ deploy/weights/
 # Frontend build artifacts (node_modules, not the build output)
 web/frontend/node_modules/
 web/frontend/.svelte-kit/
+web/frontend/.next/

@@ -20,8 +20,10 @@ const dev = process.env.NODE_ENV !== 'production';
 const hostname = process.env.HOST || '0.0.0.0';
 const port = parseInt(process.env.PORT || '5173', 10);
 const apiTarget = process.env.CK_API_PROXY || 'http://localhost:3000';
-const proxyTimeout = Number.parseInt(process.env.CK_API_PROXY_TIMEOUT_MS || '300000', 10);
-const requestTimeout = Number.parseInt(process.env.CK_PROXY_TIMEOUT_MS || '300000', 10);
+const apiProxyTimeoutMs = Number.parseInt(process.env.CK_API_PROXY_TIMEOUT_MS || '300000', 10);
+const proxyTimeoutMs = Number.parseInt(process.env.CK_PROXY_TIMEOUT_MS || '300000', 10);
+const requestTimeoutMs = Number.parseInt(process.env.CK_REQUEST_TIMEOUT_MS || '0', 10);
+const headersTimeoutMs = Number.parseInt(process.env.CK_HEADERS_TIMEOUT_MS || '60000', 10);
 const trustedProxyEntries = (process.env.CK_TRUSTED_PROXIES || '127.0.0.1,::1,172.16.0.0/12')
 	.split(',')
 	.map((entry) => entry.trim())
@@ -51,8 +53,8 @@ const proxy = httpProxy.createProxyServer({
 	changeOrigin: true,
 	ws: true,
 	xfwd: false,
-	proxyTimeout,
-	timeout: requestTimeout,
+	proxyTimeout: apiProxyTimeoutMs,
+	timeout: proxyTimeoutMs,
 });
 
 // Only accept forwarded headers from explicitly trusted ingress proxies.
@@ -64,6 +66,7 @@ function setForwardedProto(proxyReq, req) {
 		? forwardedProto.trim()
 		: (req.socket.encrypted ? 'https' : 'http');
 	proxyReq.setHeader('X-Forwarded-Proto', proto);
+	proxyReq.setHeader('X-Forwarded-Host', req.headers.host || '');
 
 	const forwardedFor = trustedProxy ? req.headers['x-forwarded-for'] : undefined;
 	const clientAddress = typeof forwardedFor === 'string'
@@ -91,17 +94,31 @@ proxy.on('error', (err, req, res) => {
 async function start() {
 	await app.prepare();
 
-	const server = createServer((req, res) => {
-		const { pathname } = parse(req.url || '/', true);
-		if (!pathname) {
-			res.writeHead(400).end('Bad Request');
-			return;
+	const server = createServer({ requestTimeout: requestTimeoutMs, headersTimeout: headersTimeoutMs }, (req, res) => {
+		try {
+			const parsedUrl = parse(req.url || '/', true);
+			const pathname = parsedUrl.pathname;
+			if (!pathname) {
+				res.writeHead(400).end('Bad Request');
+				return;
+			}
+			const isApiPath = pathname === '/api' || pathname.startsWith('/api/');
+			const isWebSocketPath = pathname === '/ws' || pathname.startsWith('/ws/');
+			const isApiUtilityPath = pathname === '/metrics' || pathname === '/docs' || pathname.startsWith('/docs/') || pathname === '/redoc' || pathname === '/openapi.json';
+			if (isApiPath || isWebSocketPath || isApiUtilityPath) {
+				proxy.web(req, res, { target: apiTarget });
+				return;
+			}
+			Promise.resolve(handle(req, res, parsedUrl)).catch((err) => {
+				console.error('[server] request error:', err);
+				if (!res.headersSent) res.writeHead(400).end('Bad Request');
+				else res.destroy();
+			});
+		} catch (err) {
+			console.error('[server] request error:', err);
+			if (!res.headersSent) res.writeHead(400).end('Bad Request');
+			else res.destroy();
 		}
-		if (pathname.startsWith('/api/') || pathname === '/api' || (pathname === '/ws' || pathname.startsWith('/ws/'))) {
-			proxy.web(req, res, { target: apiTarget });
-			return;
-		}
-		handle(req, res, parse(req.url || '/', true));
 	});
 
 	// Only /ws and /api upgrades go to the API backend. Every other upgrade
@@ -109,17 +126,20 @@ async function start() {
 	// destroying it leaves the dev client unable to hydrate.
 	const handleNextUpgrade = app.getUpgradeHandler();
 	server.on('upgrade', (req, socket, head) => {
-		const { pathname } = parse(req.url || '/', true);
-		if (!pathname) {
+		try {
+			const pathname = parse(req.url || '/', true).pathname;
+			if (!pathname) {
+				socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+			} else if (pathname === '/ws' || pathname.startsWith('/ws/') || pathname === '/api' || pathname.startsWith('/api/')) {
+				proxy.ws(req, socket, head);
+			} else handleNextUpgrade(req, socket, head);
+		} catch (err) {
+			console.error('[server] upgrade error:', err);
 			socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-			return;
-		}
-		if (pathname === '/ws' || pathname.startsWith('/ws/') || pathname === '/api' || pathname.startsWith('/api/')) {
-			proxy.ws(req, socket, head);
-		} else {
-			handleNextUpgrade(req, socket, head);
 		}
 	});
+	server.on('clientError', (_err, socket) => socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'));
+	server.on('error', (err) => console.error('[server] listener error:', err));
 
 	server.listen(port, hostname, () => {
 		console.log(

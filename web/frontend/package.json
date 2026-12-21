@@ -8,6 +8,7 @@
 		"build": "next build",
 		"start": "node server.js",
 		"lint": "eslint .",
+		"test:bad-request": "node scripts/bad-request.test.mjs",
 		"typecheck": "tsc --noEmit",
 		"check": "tsc --noEmit"
 	},

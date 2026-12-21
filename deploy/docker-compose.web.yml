@@ -96,6 +96,8 @@ services:
       - CK_TRUSTED_PROXIES=${CK_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}
       - CK_API_PROXY_TIMEOUT_MS=${CK_API_PROXY_TIMEOUT_MS:-300000}
       - CK_PROXY_TIMEOUT_MS=${CK_PROXY_TIMEOUT_MS:-300000}
+      - CK_REQUEST_TIMEOUT_MS=${CK_REQUEST_TIMEOUT_MS:-0}
+      - CK_HEADERS_TIMEOUT_MS=${CK_HEADERS_TIMEOUT_MS:-60000}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
       interval: 30s
