@@ -39,6 +39,8 @@ services:
 
     environment:
       - OPENCV_IO_ENABLE_OPENEXR=1
+      # Cloud inference engine: v1 or v2 (v1 stays default until v2 is validated on canary nodes)
+      - CK_ENGINE_VERSION=${CK_ENGINE_VERSION:-v1}
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
       - CK_MAIN_URL=${CK_MAIN_URL:?Set CK_MAIN_URL to the main server address}
@@ -50,6 +52,11 @@ services:
       - CK_TEMP_DIR=/tmp/ck-work
       # No shared storage — HTTP transfer only
       - CK_SHARED_STORAGE=
+      # HuggingFace cache — read-only root FS, so this must be a volume.
+      # Only used by the offline HF fallback loader (bundled weights are primary).
+      - HF_HOME=/app/.cache/huggingface
+      # Optional: HF token for gated repos (HF fallback path only)
+      - HF_TOKEN=${HF_TOKEN:-}
 
     volumes:
       # tmpfs for frame processing — RAM-only, nothing hits disk
@@ -65,12 +72,18 @@ services:
         tmpfs:
           size: 1073741824  # 1GB
 
-      # Model weights — persistent but read-only after initial download.
+      # v2 model weights — persistent but read-only after initial download.
       # First run: start without :ro to allow weight download.
       # Subsequent runs: add :ro suffix for full lockdown.
-      - node-weights:/app/CorridorKeyModule/checkpoints
+      - node-weights:/app/weights
+      # v1 model weights (CK_ENGINE_VERSION=v1, the default) — needed until v2 is validated
+      - node-weights-v1:/app/CorridorKeyModule/checkpoints
       - node-weights-gvm:/app/gvm_core/weights
       - node-weights-vm:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
+      # v2 foundation models (C-RADIO, MoGe, RVM) — same :ro policy as above.
+      - node-weights-foundation:/app/vfms
+      # HuggingFace cache volume (writable on first run, then optionally :ro)
+      - node-hf-cache:/app/.cache/huggingface
 
     # Network restriction: only allow connections to the main server.
     # In production, combine with a Docker network policy or iptables rules
@@ -83,5 +96,8 @@ services:
 
 volumes:
   node-weights:
+  node-weights-v1:
   node-weights-gvm:
   node-weights-vm:
+  node-weights-foundation:
+  node-hf-cache:

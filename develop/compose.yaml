@@ -76,6 +76,8 @@ services:
       - "${CK_PORT:-3000}:3000"
     environment:
       - OPENCV_IO_ENABLE_OPENEXR=1
+      # Cloud inference engine: v1 or v2 (v1 stays default until v2 is validated on canary nodes)
+      - CK_ENGINE_VERSION=${CK_ENGINE_VERSION:-v1}
       - CK_CLIPS_DIR=/app/Projects
       - CK_AUTH_ENABLED=${CK_AUTH_ENABLED:-false}
       - CK_JWT_SECRET=${JWT_SECRET:-}
@@ -107,14 +109,33 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-noreply@corridorkey.cloud}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:5173}
+      # HuggingFace cache — only used by the offline HF fallback loader
+      - HF_HOME=/app/.cache/huggingface
+      # Optional: HF token for gated repos (HF fallback path only)
+      - HF_TOKEN=${HF_TOKEN:-}
     volumes:
-      # Source hot-reload: everything the API runs lives under web/.
+      # Source hot-reload: all project code is bind-mounted (see Dockerfile.api).
       # Dependency changes still require an image rebuild (make up-build).
       - ../web:/app/web
+      - ../backend:/app/backend
+      - ../corridorkey:/app/corridorkey
+      - ../CorridorKeyModule:/app/CorridorKeyModule
+      - ../gvm_core:/app/gvm_core
+      - ../VideoMaMaInferenceModule:/app/VideoMaMaInferenceModule
+      - ../BiRefNetModule:/app/BiRefNetModule
+      - ../third_party:/app/third_party
+      - ../device_utils.py:/app/device_utils.py
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
+      # v1 model weights (CK_ENGINE_VERSION=v1, the default) — needed until v2 is validated
       - ${CK_WEIGHTS_DIR:-./weights}/corridorkey:/app/CorridorKeyModule/checkpoints
       - ${CK_WEIGHTS_DIR:-./weights}/gvm:/app/gvm_core/weights
       - ${CK_WEIGHTS_DIR:-./weights}/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
+      # v2 model weights — run scripts/download_weights.py on the host once
+      - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
+      # v2 foundation models (C-RADIO, MoGe, RVM)
+      - ${CK_VMS_DIR:-./vfms}:/app/vfms
+      # HuggingFace cache volume
+      - hf-cache:/app/.cache/huggingface
     healthcheck:
       test:
         [
@@ -150,3 +171,4 @@ volumes:
   supabase-db-data:
   redis-data:
   web-node-modules:
+  hf-cache:

@@ -33,14 +33,14 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # Install Python dependencies (including web extra).
 COPY --chown=appuser:appuser pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --extra web --extra cuda --no-install-project
+    uv sync --frozen --no-dev --extra web --extra cuda --extra v1 --no-install-project
 
 # Copy project source.
 COPY --chown=appuser:appuser . .
 
 # Install the project itself.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --extra web --extra cuda
+    uv sync --frozen --no-dev --extra web --extra cuda --extra v1
 
 # Copy built frontend from stage 1.
 COPY --from=frontend /build/build /app/web/frontend/build
