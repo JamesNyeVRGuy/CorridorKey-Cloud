@@ -557,3 +557,38 @@ def is_video_file(filename: str) -> bool:
 def is_image_file(filename: str) -> bool:
     """Check if a filename has an image extension."""
     return os.path.splitext(filename)[1].lower() in _IMAGE_EXTS
+
+
+def compute_pass_preview_rev(target_dir: str) -> str:
+    """Compute a short revision hash for a frame directory from count and newest mtime_ns."""
+    if not os.path.isdir(target_dir):
+        return ""
+    newest_ns = 0
+    count = 0
+    try:
+        with os.scandir(target_dir) as it:
+            for entry in it:
+                if not is_image_file(entry.name):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                count += 1
+                if st.st_mtime_ns > newest_ns:
+                    newest_ns = st.st_mtime_ns
+    except OSError:
+        return ""
+    if count == 0:
+        return ""
+    raw = f"{os.path.basename(target_dir)}:{count}:{newest_ns}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:12]
+
+
+def compute_clip_preview_rev(clip_root: str) -> str:
+    """Compute the cache-busting preview revision matching ClipCard's primary thumbnail pass."""
+    for rel in ("Output/Comp", "Frames", "Input"):
+        rev = compute_pass_preview_rev(os.path.join(clip_root, rel))
+        if rev:
+            return rev
+    return ""
