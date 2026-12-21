@@ -91,6 +91,8 @@ def env(tmp_path, monkeypatch):
     from web.api import database as db_mod
     from web.api import persist
 
+    auth_routes._resend_cooldowns.clear()
+
     persist.init(str(tmp_path))
     db_mod._backend = None
     store = UserStore()
@@ -584,6 +586,9 @@ def test_resend_confirmation(env, mail):
     r = client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
     assert r.status_code == 200 and r.json() == {"status": "sent"}
     assert len(mail) == 1
+    first_link_count = len(fake.link_calls)
+    assert client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"}).json() == {"status": "sent"}
+    assert len(fake.link_calls) == first_link_count and len(mail) == 1
     # unknown and already-confirmed (GoTrue 422) emails get the same answer, no mail
     assert client.post("/api/auth/resend-confirmation", json={"email": "x@example.com"}).json() == {"status": "sent"}
     fake.link_exc = GoTrueError(422, "email_exists")

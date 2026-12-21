@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 import uuid
 from urllib.parse import quote
@@ -36,6 +37,8 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
 MIN_PASSWORD_LENGTH = 8
+_resend_lock = threading.Lock()
+_resend_cooldowns: dict[str, float] = {}
 
 
 class AuthError(Exception):
@@ -550,8 +553,26 @@ def resend_confirmation(req: ResendRequest, request: Request):
         _verify_captcha(req.captcha_token, request.client.host if request.client else None)
     rec = get_user_store().get_user_by_email(req.email)
     if rec is not None and not is_banned(rec) and not _gotrue_confirmed(rec.user_id):
-        link = _mail_link("signup", req.email)
-        if link and not send_confirmation_email(req.email, link):
+        now = time.monotonic()
+        with _resend_lock:
+            for address, sent_at in list(_resend_cooldowns.items()):
+                if now - sent_at >= 60:
+                    _resend_cooldowns.pop(address, None)
+            if req.email in _resend_cooldowns:
+                return {"status": "sent"}
+            _resend_cooldowns[req.email] = now
+        try:
+            link = _mail_link("signup", req.email)
+        except Exception:
+            with _resend_lock:
+                _resend_cooldowns.pop(req.email, None)
+            raise
+        if not link:
+            with _resend_lock:
+                _resend_cooldowns.pop(req.email, None)
+        elif not send_confirmation_email(req.email, link):
+            with _resend_lock:
+                _resend_cooldowns.pop(req.email, None)
             raise AuthError(502, "Could not send the confirmation email. Try again later.", "mail_failed")
     return {"status": "sent"}
 
@@ -722,7 +743,7 @@ def _do_signup(
         link = _mail_link("signup", email)
         sent = bool(link) and send_confirmation_email(email, link)
     except Exception:
-        logger.exception("signup: could not build/send confirmation mail for %s", email)
+        logger.exception("signup: could not build/send confirmation mail for %s", mask_email(email))
         sent = False
     if not sent:
         logger.warning("signup: confirmation mail not sent for user_id=%s", user_id)
