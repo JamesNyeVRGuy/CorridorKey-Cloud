@@ -85,10 +85,14 @@ export interface NodeInfo {
 
 interface NodesState {
 	nodes: NodeInfo[];
+	loaded: boolean;
+	error: string | null;
 }
 
 export const useNodes = create<NodesState>(() => ({
 	nodes: [],
+	loaded: false,
+	error: null,
 }));
 
 let refreshPending = false;
@@ -103,9 +107,11 @@ export async function refreshNodes() {
 	refreshPending = true;
 	try {
 		const list = await api.nodes.list();
-		useNodes.setState({ nodes: sortNodes(list) });
-	} catch {
-		// silently fail
+		useNodes.setState({ nodes: sortNodes(list), loaded: true, error: null });
+	} catch (e) {
+		// A failed poll keeps any loaded data; record the error so pages that
+		// have no data yet can still surface it.
+		useNodes.setState({ error: e instanceof Error ? e.message : String(e) });
 	} finally {
 		refreshPending = false;
 	}
