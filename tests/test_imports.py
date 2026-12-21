@@ -35,3 +35,11 @@ def test_import_vendored_corridorkey():
 
 def test_import_corridorkey_runtime():
     from corridorkey.runtime import InferenceConfig, RuntimePaths, WriterConfig, load_model  # noqa: F401
+
+
+def test_import_v2_engine():
+    import backend.v2_engine  # noqa: F401
+
+
+def test_import_service():
+    import backend.service  # noqa: F401

@@ -23,6 +23,7 @@ from ..ws import manager
 
 logger = logging.getLogger(__name__)
 
+
 # Legacy shared secret — set CK_AUTH_TOKEN for backward compatibility
 _AUTH_TOKEN = os.environ.get("CK_AUTH_TOKEN", "").strip()
 
@@ -181,6 +182,7 @@ class NodeRegisterRequest(BaseModel):
     vram_total_gb: float = 0.0
     vram_free_gb: float = 0.0
     capabilities: list[str] = []
+    engines: list[str] | None = None
     model_compiled: bool = False
     shared_storage: str | None = None
     org_id: str | None = None
@@ -193,6 +195,7 @@ class NodeHeartbeatRequest(BaseModel):
     status: str = "online"
     logs: list[str] = []
     cpu_stats: dict = {}
+    engines: list[str] | None = None
 
 
 class JobResultRequest(BaseModel):
@@ -548,7 +551,10 @@ async def get_next_job(node_id: str, request: Request):
 
     claim_org = node.org_id if node.visibility != "shared" else None
     job = queue.claim_job(
-        node_id, accepted_types=node.accepted_types or None, org_id=claim_org, exclude_orgs=exclude_orgs or None
+        node_id,
+        accepted_types=node.accepted_types or None,
+        org_id=claim_org,
+        exclude_orgs=exclude_orgs or None,
     )
     if job is None:
         return {"job": None}
