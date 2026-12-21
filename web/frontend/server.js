@@ -43,6 +43,14 @@ const trustedProxyEntries = (process.env.CK_TRUSTED_PROXIES || '127.0.0.1,::1')
 	.split(',')
 	.map((entry) => entry.trim())
 	.filter(Boolean);
+let configuredPublicHost = '';
+if (process.env.CK_PUBLIC_URL) {
+	try {
+		configuredPublicHost = new URL(process.env.CK_PUBLIC_URL).host;
+	} catch {
+		console.warn('[server] CK_PUBLIC_URL is invalid; ignoring it for forwarded-host handling.');
+	}
+}
 
 // Trusted entries are exact addresses (IPv4 or IPv6) or IPv4 CIDRs; IPv6
 // entries match exact addresses only (IPv6 CIDR matching is not supported).
@@ -83,7 +91,10 @@ function setForwardedProto(proxyReq, req) {
 		? forwardedProto.trim()
 		: (req.socket.encrypted ? 'https' : 'http');
 	proxyReq.setHeader('X-Forwarded-Proto', proto);
-	proxyReq.setHeader('X-Forwarded-Host', req.headers.host || '');
+	const forwardedHost = trustedProxy
+		? req.headers.host
+		: configuredPublicHost;
+	proxyReq.setHeader('X-Forwarded-Host', forwardedHost || '');
 
 	const forwardedFor = trustedProxy ? req.headers['x-forwarded-for'] : undefined;
 	const clientAddress = typeof forwardedFor === 'string'

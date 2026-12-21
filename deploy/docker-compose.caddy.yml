@@ -29,8 +29,9 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
-      - default
-      - ck-edge
+      default: {}
+      ck-edge:
+        ipv4_address: ${CK_CADDY_IP:-172.31.250.2}
 
   # Override merged when this file is composed with docker-compose.web.yml:
   # trust forwarded headers only from the fixed Caddy address on ck-edge
@@ -40,8 +41,13 @@ services:
     environment:
       - CK_TRUSTED_PROXIES=127.0.0.1,::1,${CK_CADDY_IP:-172.31.250.2}
     networks:
-      - default
-      - ck-edge
+      default: {}
+      api-proxy:
+        ipv4_address: ${CK_API_WEB_IP:-172.31.249.2}
+      ck-edge:
+        ipv4_address: ${CK_WEB_EDGE_IP:-172.31.250.3}
+        aliases:
+          - corridorkey-web-edge
 
 volumes:
   caddy-data:

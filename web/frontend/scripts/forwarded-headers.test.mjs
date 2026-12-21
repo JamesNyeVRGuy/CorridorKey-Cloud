@@ -10,14 +10,18 @@ function startEchoServer() {
 	return new Promise((resolve, reject) => {
 		const server = createServer((req, res) => {
 			res.writeHead(200, { 'Content-Type': 'application/json' });
-			res.end(JSON.stringify({ forwardedFor: req.headers['x-forwarded-for'] ?? null }));
+			res.end(JSON.stringify({
+				forwardedFor: req.headers['x-forwarded-for'] ?? null,
+				forwardedHost: req.headers['x-forwarded-host'] ?? null,
+				forwardedProto: req.headers['x-forwarded-proto'] ?? null,
+			}));
 		});
 		server.on('error', reject);
 		server.listen(0, '127.0.0.1', () => resolve(server));
 	});
 }
 
-function startWebServer(echoPort, trustedProxies) {
+function startWebServer(echoPort, trustedProxies, publicUrl = '') {
 	const port = pickPort(19000);
 	const child = spawn(process.execPath, ['server.js'], {
 		cwd: new URL('..', import.meta.url),
@@ -28,6 +32,7 @@ function startWebServer(echoPort, trustedProxies) {
 			NODE_ENV: 'production',
 			CK_API_PROXY: `http://127.0.0.1:${echoPort}`,
 			CK_TRUSTED_PROXIES: trustedProxies,
+			CK_PUBLIC_URL: publicUrl,
 		},
 		stdio: ['ignore', 'pipe', 'pipe'],
 	});
@@ -48,15 +53,22 @@ try {
 	// Case 1: the client is not a trusted proxy, so the forwarded header is
 	// overwritten with the socket address instead of the spoofed value.
 	{
-		const { child, ready } = startWebServer(echoPort, '10.255.255.1');
+		const { child, ready } = startWebServer(echoPort, '10.255.255.1', 'https://public.example.test');
 		const port = await ready;
 		try {
 			const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
-				headers: { 'X-Forwarded-For': '203.0.113.9' },
+				headers: {
+					'X-Forwarded-For': '203.0.113.9',
+					'X-Forwarded-Host': 'attacker.example',
+					Host: 'attacker.example',
+					'X-Forwarded-Proto': 'https',
+				},
 			});
 			const body = await response.json();
 			assert.equal(response.status, 200);
 			assert.match(body.forwardedFor ?? '', /^(::ffff:)?127\.0\.0\.1$/);
+			assert.equal(body.forwardedHost, 'public.example.test');
+			assert.equal(body.forwardedProto, 'http');
 		} finally {
 			child.kill('SIGTERM');
 		}
@@ -64,11 +76,14 @@ try {
 
 	// Case 2: the client is a trusted proxy, so the forwarded chain is kept.
 	{
-		const { child, ready } = startWebServer(echoPort, '127.0.0.1');
+		const { child, ready } = startWebServer(echoPort, '127.0.0.1', 'https://public.example.test');
 		const port = await ready;
 		try {
 			const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
-				headers: { 'X-Forwarded-For': '203.0.113.9' },
+				headers: {
+					'X-Forwarded-For': '203.0.113.9',
+					'X-Forwarded-Host': 'attacker.example',
+				},
 			});
 			const body = await response.json();
 			assert.equal(response.status, 200);

@@ -68,8 +68,10 @@ clamps `headersTimeout` down to `CK_REQUEST_TIMEOUT_MS`.
 ### Trusted proxies
 
 `CK_TRUSTED_PROXIES` lists the addresses and CIDRs allowed to supply the
-`X-Forwarded-For`/`X-Forwarded-Proto` headers to the web server. Requests
-from any other source have those headers ignored and overwritten from the
+`X-Forwarded-For`/`X-Forwarded-Proto` headers to the web server. The web
+server also accepts `X-Forwarded-Host` only from these peers; direct requests
+use `CK_PUBLIC_URL` (defaulting to `SITE_URL`) for node setup links. Requests
+from any other source have forwarded address and scheme headers overwritten from the
 socket address, so clients cannot spoof the address the API uses for rate
 limits, org IP allowlists and audit logs. The default (`127.0.0.1,::1`)
 trusts only loopback, which is correct when the port is reached directly.
@@ -83,6 +85,14 @@ and overrides `CK_TRUSTED_PROXIES` inside the web container with
 `172.31.250.0/29` subnet (override with `CK_EDGE_SUBNET` if it clashes), so
 only Caddy can reach that address and the docker-proxy gateway stays
 untrusted.
+
+The split Compose file connects only the web and API services to an isolated
+`api-proxy` network. The web service uses fixed address `CK_API_WEB_IP`
+(default `172.31.249.2`), and Uvicorn's `FORWARDED_ALLOW_IPS` defaults to
+that single address. Other services on the shared default network cannot
+present themselves as the web proxy. If you change `CK_API_WEB_IP`, set
+`FORWARDED_ALLOW_IPS` to the same address. The internal API alias is
+`corridorkey-api-proxy`.
 
 If you run your own reverse proxy on the host instead of Caddy, bind the web
 port to `127.0.0.1` and trust the proxy's source address — usually the
@@ -149,7 +159,7 @@ CI now publishes `corridorkey-web` as the Next.js-only image, so pulling `:lates
 
 1. Back up: `deploy/backup.sh` and `deploy/backup-db.sh`.
 2. Replace the old compose file with the current `deploy/docker-compose.web.yml`, or merge it into yours: move every `CK_*`/DB/SMTP/S3 env var, the Projects and weights volumes, and the GPU reservation from the old `corridorkey-web` service to a new `corridorkey-api` service.
-3. Add `CK_API_PROXY`, `CK_TRUSTED_PROXIES` and the timeout vars to `.env` from `deploy/.env.example`. Hosts that already set a wide `CK_TRUSTED_PROXIES` range (e.g. `172.16.0.0/12`) keep it unless they use the Caddy overlay, which overrides it with the fixed Caddy address.
+3. Add `CK_API_PROXY`, `CK_TRUSTED_PROXIES` and the timeout vars to `.env` from `deploy/.env.example`. Remove any old broad `FORWARDED_ALLOW_IPS` value such as `172.16.0.0/12`; the split Compose default trusts only the fixed web address on the isolated API proxy network. Hosts that already set a wide `CK_TRUSTED_PROXIES` range keep it unless they use the Caddy overlay, which overrides it with the fixed Caddy address.
 4. Pull both images: `docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env pull`.
 5. `docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env up -d --remove-orphans`.
 6. Verify: `curl -fsS http://localhost:${CK_PORT:-3000}/api/health` and log in.
@@ -496,7 +506,8 @@ services:
       CK_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
       CK_MIGRATION_URL: postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
       CK_REDIS_URL: redis://redis:6379/0
-      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,::1,172.16.0.0/12}
+      FORWARDED_ALLOW_IPS: 10.31.240.0/29
+      CK_PUBLIC_URL: ${CK_PUBLIC_URL:-${SITE_URL:-http://localhost:3000}}
     volumes:
       - projects:/app/Projects
     deploy:
@@ -508,6 +519,11 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    networks:
+      default: {}
+      api-proxy:
+        aliases:
+          - corridorkey-api-proxy
 
   corridorkey-web:
     image: ghcr.io/jamesnyevrguy/corridorkey-web:cloud
@@ -516,10 +532,14 @@ services:
       NODE_ENV: production
       PORT: "5173"
       HOST: 0.0.0.0
-      CK_API_PROXY: http://corridorkey-api:3000
+      CK_API_PROXY: http://corridorkey-api-proxy:3000
+      CK_PUBLIC_URL: ${CK_PUBLIC_URL:-${SITE_URL:-http://localhost:3000}}
       CK_TRUSTED_PROXIES: "127.0.0.1,::1"
     ports:
       - "3000:5173"
+    networks:
+      - default
+      - api-proxy
     deploy:
       restart_policy:
         condition: any
@@ -530,6 +550,15 @@ volumes:
   redis-data:
     driver: local
   projects:
+networks:
+  default:
+    driver: overlay
+  api-proxy:
+    driver: overlay
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.31.240.0/29
 ```
 
 ## Monitoring Setup

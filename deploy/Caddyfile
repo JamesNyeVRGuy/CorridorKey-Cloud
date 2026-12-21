@@ -8,7 +8,7 @@
 
 {$CK_DOMAIN} {
 	# CorridorKey WebUI and API
-	reverse_proxy corridorkey-web:5173 {
+	reverse_proxy corridorkey-web-edge:5173 {
 		# WebSocket support for real-time updates
 		header_up X-Forwarded-Proto {scheme}
 		header_up X-Real-IP {remote_host}
@@ -44,14 +44,14 @@
 # routes would stop matching.
 {$CKWEB_FILE_BASE} {
 	handle /api/upload/* {
-		reverse_proxy corridorkey-web:5173 {
+		reverse_proxy corridorkey-web-edge:5173 {
 			header_up X-Forwarded-Proto {scheme}
 			header_up X-Real-IP {remote_host}
 		}
 	}
 
 	handle /api/preview/* {
-		reverse_proxy corridorkey-web:5173 {
+		reverse_proxy corridorkey-web-edge:5173 {
 			header_up X-Forwarded-Proto {scheme}
 			header_up X-Real-IP {remote_host}
 		}
