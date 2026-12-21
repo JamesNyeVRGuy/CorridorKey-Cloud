@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 def run_migrations() -> bool:
     """Run pending Alembic migrations. Returns True if successful."""
-    database_url = os.environ.get("CK_MIGRATION_URL", os.environ.get("CK_DATABASE_URL", "")).strip()
+    database_url = (os.environ.get("CK_MIGRATION_URL") or os.environ.get("CK_DATABASE_URL", "")).strip()
     if not database_url:
         logger.debug("No CK_DATABASE_URL or CK_MIGRATION_URL — skipping migrations")
         return False
@@ -30,7 +30,7 @@ def run_migrations() -> bool:
         ini_path = os.path.join(project_root, "alembic.ini")
 
         if not os.path.isfile(ini_path):
-            logger.warning(f"alembic.ini not found at {ini_path}")
+            logger.error(f"alembic.ini not found at {ini_path}; configured database migrations cannot run")
             return False
 
         config = Config(ini_path)
@@ -38,10 +38,10 @@ def run_migrations() -> bool:
         logger.info("Database migrations completed successfully")
         return True
     except ImportError:
-        logger.debug("alembic not installed — skipping migrations")
+        logger.error("alembic not installed; configured database migrations cannot run")
         return False
     except Exception as e:
-        logger.warning(f"Migration failed: {e}")
+        logger.error(f"Database migrations failed: {e}", exc_info=True)
         return False
 
 

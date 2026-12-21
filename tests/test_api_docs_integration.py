@@ -165,6 +165,14 @@ class TestProtectedDocs:
         resp = protected_docs_app.get("/docs", headers={"Authorization": f"Bearer {token}"})
         assert resp.status_code == 200
 
+    def test_banned_user_cannot_view_docs(self, protected_docs_app, monkeypatch):
+        import web.api.auth as auth_mod
+
+        monkeypatch.setattr(auth_mod, "account_state", lambda user_id, claims: ("member", True))
+        token = _make_token(user_id="banned-user")
+        resp = protected_docs_app.get("/docs", headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 401
+
 
 class TestAPIVersionHeader:
     """Test X-API-Version header on API responses."""
@@ -196,3 +204,12 @@ class TestHealthEndpointUnchanged:
         data = resp.json()
         assert "healthy" in data
         assert "checks" in data
+
+    def test_health_reports_migration_failure(self, public_docs_app):
+        public_docs_app.app.state.migration_error = "Database migrations failed; check revision 015."
+        resp = public_docs_app.get("/api/health")
+        assert resp.status_code == 503
+        assert resp.json()["checks"]["migrations"] == {
+            "status": "error",
+            "detail": "Database migrations failed; check revision 015.",
+        }
