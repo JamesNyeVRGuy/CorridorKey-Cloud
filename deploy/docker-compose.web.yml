@@ -67,7 +67,7 @@ services:
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
-      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-*}
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1,::1,172.16.0.0/12}
       # CKC-8 / PR-3 handles enabling CK_REQUIRE_EMAIL_CONFIRMATION after auth v2 and SMTP are live.
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
@@ -93,6 +93,9 @@ services:
       - PORT=5173
       - HOST=0.0.0.0
       - CK_API_PROXY=${CK_API_PROXY:-http://corridorkey-api:3000}
+      - CK_TRUSTED_PROXIES=${CK_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}
+      - CK_API_PROXY_TIMEOUT_MS=${CK_API_PROXY_TIMEOUT_MS:-300000}
+      - CK_PROXY_TIMEOUT_MS=${CK_PROXY_TIMEOUT_MS:-300000}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
       interval: 30s
