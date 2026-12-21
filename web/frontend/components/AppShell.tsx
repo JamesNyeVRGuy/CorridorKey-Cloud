@@ -382,7 +382,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		<>
 			{authChecked && (
 				<div className={styles['layout-root']}>
-					<header className={styles['mobile-topbar']}>
+					<header className={styles['mobile-topbar']} inert={navOpen}>
 						<Link href="/clips" className={`${styles['topbar-logo']} mono`}>
 							CORRIDORKEY
 						</Link>
