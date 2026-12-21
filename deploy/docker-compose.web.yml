@@ -44,6 +44,7 @@ services:
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
       - CK_CLIPS_DIR=/app/Projects
       - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
+      - CK_AUTH_RATE_LIMIT=${CK_AUTH_RATE_LIMIT:-10}
       - CK_METRICS_ENABLED=${CK_METRICS_ENABLED:-false}
       - CK_LOG_FORMAT=${CK_LOG_FORMAT:-text}
       - CK_DOCS_PUBLIC=${CK_DOCS_PUBLIC:-}
@@ -64,6 +65,8 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-https://corridorkey.cloud}
+      # Set true once the Next.js frontend ships its /auth/confirm route.
+      - CK_REQUIRE_EMAIL_CONFIRMATION=${CK_REQUIRE_EMAIL_CONFIRMATION:-false}
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
