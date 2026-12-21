@@ -4,7 +4,7 @@ import styles from './overview.module.css';
 interface Props {
 	overview: Overview;
 	canBan: (u: UserRecord) => boolean;
-	onBan: (u: UserRecord) => void;
+	onBan: (u: UserRecord, trigger?: HTMLElement | null) => void;
 	onFocusUser: (u: UserRecord | { user_id: string }) => void;
 	lookup: (id: string) => UserRecord | undefined;
 }
@@ -40,14 +40,19 @@ export default function UserOverview({ overview, canBan, onBan, onFocusUser, loo
 							return (
 								<li key={user.user_id} className={styles['flag-item']}>
 									<div className={styles['flag-head']}>
-										<button className={styles.link} onClick={() => onFocusUser(user)}>
+										<button type="button" className={styles.link} onClick={() => onFocusUser(user)}>
 											{displayName(user)}
 										</button>
 										<span className={`${styles.muted} mono`}>{user.email}</span>
 										<span className={`${styles.muted} mono`}>{timeAgo(user.signed_up_at)}</span>
 										{canBan(user) && (
-											<button className={`${styles['btn-ban']} mono`} onClick={() => onBan(user)}>
-												BAN
+											<button
+												type="button"
+												className={`${styles['btn-ban']} mono`}
+												aria-label={`Ban ${displayName(user)}`}
+												onClick={(e) => onBan(user, e.currentTarget)}
+											>
+												Ban user…
 											</button>
 										)}
 									</div>
@@ -67,6 +72,7 @@ export default function UserOverview({ overview, canBan, onBan, onFocusUser, loo
 												return (
 													<button
 														key={id}
+														type="button"
 														className={styles.link}
 														onClick={() => onFocusUser(ru ?? { user_id: id })}
 														title={ru?.email ?? id}
@@ -90,30 +96,32 @@ export default function UserOverview({ overview, canBan, onBan, onFocusUser, loo
 					{top_users.length === 0 ? (
 						<div className={`${styles.empty} mono`}>No usage yet.</div>
 					) : (
-						<table className={`${styles.table} mono`}>
-							<thead>
-								<tr>
-									<th>User</th>
-									<th>Jobs</th>
-									<th>Frames</th>
-									<th>Credits used</th>
-								</tr>
-							</thead>
-							<tbody>
-								{top_users.map((t) => (
-									<tr key={t.user.user_id}>
-										<td>
-											<button className={styles.link} onClick={() => onFocusUser(t.user)}>
-												{displayName(t.user)}
-											</button>
-										</td>
-										<td>{t.jobs}</td>
-										<td>{t.frames}</td>
-										<td>{t.credits_used.toFixed(1)}</td>
+						<div className={styles['table-wrap']}>
+							<table className={`${styles.table} mono`}>
+								<thead>
+									<tr>
+										<th>User</th>
+										<th>Jobs</th>
+										<th>Frames</th>
+										<th>Credits used</th>
 									</tr>
-								))}
-							</tbody>
-						</table>
+								</thead>
+								<tbody>
+									{top_users.map((t) => (
+										<tr key={t.user.user_id}>
+											<td>
+												<button type="button" className={styles.link} onClick={() => onFocusUser(t.user)}>
+													{displayName(t.user)}
+												</button>
+											</td>
+											<td>{t.jobs}</td>
+											<td>{t.frames}</td>
+											<td>{t.credits_used.toFixed(1)}</td>
+										</tr>
+									))}
+								</tbody>
+							</table>
+						</div>
 					)}
 				</div>
 
@@ -125,7 +133,7 @@ export default function UserOverview({ overview, canBan, onBan, onFocusUser, loo
 						<ul className={styles['new-list']}>
 							{new_accounts.map((u) => (
 								<li key={u.user_id} className={styles['new-item']}>
-									<button className={styles.link} onClick={() => onFocusUser(u)}>
+									<button type="button" className={styles.link} onClick={() => onFocusUser(u)}>
 										{displayName(u)}
 									</button>
 									<span className={`${styles.muted} mono`}>{u.email}</span>
