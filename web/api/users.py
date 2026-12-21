@@ -135,225 +135,220 @@ class UserStore:
                 if conn is None:
                     return
                 cur = conn.cursor()
-                conn.autocommit = False
-                conn.set_session(isolation_level="REPEATABLE READ")
-                try:
-                    # Ensure the table exists. init-db.sql only runs on first
-                    # Postgres boot, so databases initialized before this fix
-                    # need the table created at runtime.
-                    cur.execute("""
-                        CREATE TABLE IF NOT EXISTS ck.users (
-                            user_id TEXT PRIMARY KEY,
-                            email TEXT NOT NULL,
-                            tier TEXT NOT NULL DEFAULT 'pending',
-                            name TEXT NOT NULL DEFAULT '',
-                            company TEXT NOT NULL DEFAULT '',
-                            role TEXT NOT NULL DEFAULT '',
-                            use_case TEXT NOT NULL DEFAULT '',
-                            signed_up_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-                            approved_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-                            approved_by TEXT NOT NULL DEFAULT ''
-                        )
-                    """)
-                    # Ban columns (auth v2). Nullable: NULL or 0 means "not banned".
-                    cur.execute("ALTER TABLE ck.users ADD COLUMN IF NOT EXISTS banned_at DOUBLE PRECISION")
-                    cur.execute("ALTER TABLE ck.users ADD COLUMN IF NOT EXISTS banned_by TEXT")
-                    cur.execute("ALTER TABLE ck.users ADD COLUMN IF NOT EXISTS ban_reason TEXT")
-                    cur.execute("CREATE INDEX IF NOT EXISTS idx_ck_users_email ON ck.users (email)")
-                    cur.execute("CREATE INDEX IF NOT EXISTS idx_ck_users_tier ON ck.users (tier)")
 
-                    # Load the legacy blob. Records may be keyed by UUID (post
-                    # CRKY-61) or by email (pre CRKY-61, where set_tier could
-                    # only write the blob — the auth.users mirror failed
-                    # because email can't cast to uuid). We have to check both
-                    # when merging, otherwise pre-CRKY-61 approvals show up as
-                    # pending and users get locked out.
-                    cur.execute("SELECT value FROM ck.settings WHERE key = 'users'")
-                    row = cur.fetchone()
-                    blob: dict = {}
-                    if row and row[0]:
-                        blob = row[0] if isinstance(row[0], dict) else json.loads(row[0])
-                    blob_by_email: dict = {}
-                    for rec in blob.values():
-                        if isinstance(rec, dict) and rec.get("email"):
-                            blob_by_email[rec["email"]] = rec
+                # Ensure the table exists. init-db.sql only runs on first
+                # Postgres boot, so databases initialized before this fix
+                # need the table created at runtime.
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS ck.users (
+                        user_id TEXT PRIMARY KEY,
+                        email TEXT NOT NULL,
+                        tier TEXT NOT NULL DEFAULT 'pending',
+                        name TEXT NOT NULL DEFAULT '',
+                        company TEXT NOT NULL DEFAULT '',
+                        role TEXT NOT NULL DEFAULT '',
+                        use_case TEXT NOT NULL DEFAULT '',
+                        signed_up_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        approved_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+                        approved_by TEXT NOT NULL DEFAULT ''
+                    )
+                """)
+                # Ban columns (auth v2). Nullable: NULL or 0 means "not banned".
+                cur.execute("ALTER TABLE ck.users ADD COLUMN IF NOT EXISTS banned_at DOUBLE PRECISION")
+                cur.execute("ALTER TABLE ck.users ADD COLUMN IF NOT EXISTS banned_by TEXT")
+                cur.execute("ALTER TABLE ck.users ADD COLUMN IF NOT EXISTS ban_reason TEXT")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_ck_users_email ON ck.users (email)")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_ck_users_tier ON ck.users (tier)")
 
-                    # Single-pass upsert: for every auth.users row, merge any
-                    # blob data we have for it (by UUID or email) and write it
-                    # into ck.users. ON CONFLICT DO UPDATE promotes rows the
-                    # previous migration left stuck at 'pending' to their real
-                    # tier from the blob.
-                    cur.execute("""
-                        SELECT id::text, email, raw_app_meta_data, raw_user_meta_data, created_at
-                        FROM auth.users
-                        WHERE email IS NOT NULL
-                    """)
-                    for uuid, email, app_meta, user_meta, created_at in cur.fetchall():
-                        app_meta = app_meta or {}
-                        user_meta = user_meta or {}
-                        rec = blob.get(uuid) or blob_by_email.get(email) or {}
-                        tier = rec.get("tier") or app_meta.get("tier") or "pending"
-                        name = rec.get("name") or user_meta.get("name") or ""
-                        signed_up_ts = float(rec.get("signed_up_at") or 0)
-                        if signed_up_ts == 0 and created_at is not None:
-                            signed_up_ts = created_at.timestamp()
-                        cur.execute(
-                            f"""INSERT INTO ck.users ({_BASE_COLS})
-                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                                ON CONFLICT (user_id) DO UPDATE SET
-                                    email = EXCLUDED.email,
-                                    tier = CASE
-                                        WHEN ck.users.tier = 'pending' AND EXCLUDED.tier != 'pending'
-                                            THEN EXCLUDED.tier
-                                        ELSE ck.users.tier
-                                    END,
-                                    name = CASE
-                                        WHEN ck.users.name = '' AND EXCLUDED.name != ''
-                                            THEN EXCLUDED.name
-                                        ELSE ck.users.name
-                                    END,
-                                    company = CASE
-                                        WHEN ck.users.company = '' AND EXCLUDED.company != ''
-                                            THEN EXCLUDED.company
-                                        ELSE ck.users.company
-                                    END,
-                                    role = CASE
-                                        WHEN ck.users.role = '' AND EXCLUDED.role != ''
-                                            THEN EXCLUDED.role
-                                        ELSE ck.users.role
-                                    END,
-                                    use_case = CASE
-                                        WHEN ck.users.use_case = '' AND EXCLUDED.use_case != ''
-                                            THEN EXCLUDED.use_case
-                                        ELSE ck.users.use_case
-                                    END,
-                                    approved_at = GREATEST(ck.users.approved_at, EXCLUDED.approved_at),
-                                    approved_by = CASE
-                                        WHEN ck.users.approved_by = '' AND EXCLUDED.approved_by != ''
-                                            THEN EXCLUDED.approved_by
-                                        ELSE ck.users.approved_by
-                                    END
-                            """,
-                            (
-                                uuid,
-                                email,
-                                tier,
-                                name,
-                                rec.get("company") or "",
-                                rec.get("role") or "",
-                                rec.get("use_case") or "",
-                                signed_up_ts,
-                                float(rec.get("approved_at") or 0),
-                                rec.get("approved_by") or "",
-                            ),
-                        )
+                # Load the legacy blob. Records may be keyed by UUID (post
+                # CRKY-61) or by email (pre CRKY-61, where set_tier could
+                # only write the blob — the auth.users mirror failed
+                # because email can't cast to uuid). We have to check both
+                # when merging, otherwise pre-CRKY-61 approvals show up as
+                # pending and users get locked out.
+                cur.execute("SELECT value FROM ck.settings WHERE key = 'users'")
+                row = cur.fetchone()
+                blob: dict = {}
+                if row and row[0]:
+                    blob = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+                blob_by_email: dict = {}
+                for rec in blob.values():
+                    if isinstance(rec, dict) and rec.get("email"):
+                        blob_by_email[rec["email"]] = rec
 
-                    # Drop orphan rows: any ck.users row whose user_id is not
-                    # a live auth.users id is stale. This catches:
-                    #   - email-keyed rows from the pre-CRKY-61 migration pass
-                    #     (user_id='foo@example.com')
-                    #   - rows pointing at a UUID that was deleted and re-issued
-                    #     in Supabase (account delete + re-signup, manual
-                    #     cleanup, Supabase rebuild), which leaves the old
-                    #     UUID row behind with its last-known tier
-                    # Both surface the same symptom: the same person appears
-                    # twice in the admin users list, once live and once stale,
-                    # and approving the stale row 400s with "User is already
-                    # member, not pending".
-                    #
-                    # Guard against running with an empty auth.users (which
-                    # would wipe every user). The auth.users query above
-                    # returned rows into the migration loop, so auth_count
-                    # should be > 0 here, but double-check to stay safe.
-                    cur.execute("SELECT COUNT(*) FROM auth.users WHERE email IS NOT NULL")
-                    auth_count = (cur.fetchone() or (0,))[0]
-                    if auth_count > 0:
-                        cur.execute("""
-                            DELETE FROM ck.users
-                            WHERE user_id NOT IN (
-                                SELECT id::text FROM auth.users WHERE email IS NOT NULL
-                            )
-                        """)
-                        if cur.rowcount:
-                            logger.info(f"Removed {cur.rowcount} orphan ck.users rows with no matching auth.users id")
-
-                    # Recover users whose tier was lost from both the blob
-                    # and auth.users. If they own a personal org, they were
-                    # previously approved (ensure_personal_org only runs
-                    # during approve_user), so promote them back to 'member'.
-                    # This rescues users hit by the combined blob race +
-                    # NULL raw_app_meta_data bug in _update_supabase_tier.
-                    cur.execute("SELECT value FROM ck.settings WHERE key = 'orgs'")
-                    row = cur.fetchone()
-                    orgs_blob = {}
-                    if row and row[0]:
-                        orgs_blob = row[0] if isinstance(row[0], dict) else json.loads(row[0])
-                    approved_owners: set[str] = {
-                        org["owner_id"]
-                        for org in orgs_blob.values()
-                        if isinstance(org, dict) and org.get("personal") and org.get("owner_id")
-                    }
-                    if approved_owners:
-                        cur.execute(
-                            "UPDATE ck.users SET tier = 'member' WHERE tier = 'pending' AND user_id = ANY(%s)",
-                            (list(approved_owners),),
-                        )
-                        if cur.rowcount:
-                            logger.info(f"Recovered {cur.rowcount} users from pending via personal-org ownership")
-
-                    # Keep the legacy approval state for the record. First snapshot
-                    # wins (ON CONFLICT DO NOTHING); must run before any row below
-                    # is changed. approved_at / approved_by are never touched.
-                    cur.execute("""
-                        CREATE TABLE IF NOT EXISTS ck.legacy_user_approvals (
-                            user_id TEXT PRIMARY KEY,
-                            email TEXT,
-                            legacy_tier TEXT,
-                            signed_up_at DOUBLE PRECISION,
-                            approved_at DOUBLE PRECISION,
-                            approved_by TEXT,
-                            migrated_at DOUBLE PRECISION
-                        )
-                    """)
+                # Single-pass upsert: for every auth.users row, merge any
+                # blob data we have for it (by UUID or email) and write it
+                # into ck.users. ON CONFLICT DO UPDATE promotes rows the
+                # previous migration left stuck at 'pending' to their real
+                # tier from the blob.
+                cur.execute("""
+                    SELECT id::text, email, raw_app_meta_data, raw_user_meta_data, created_at
+                    FROM auth.users
+                    WHERE email IS NOT NULL
+                """)
+                for uuid, email, app_meta, user_meta, created_at in cur.fetchall():
+                    app_meta = app_meta or {}
+                    user_meta = user_meta or {}
+                    rec = blob.get(uuid) or blob_by_email.get(email) or {}
+                    tier = rec.get("tier") or app_meta.get("tier") or "pending"
+                    name = rec.get("name") or user_meta.get("name") or ""
+                    signed_up_ts = float(rec.get("signed_up_at") or 0)
+                    if signed_up_ts == 0 and created_at is not None:
+                        signed_up_ts = created_at.timestamp()
                     cur.execute(
-                        """INSERT INTO ck.legacy_user_approvals
-                               (user_id, email, legacy_tier, signed_up_at, approved_at, approved_by, migrated_at)
-                           SELECT user_id, email, tier, signed_up_at, approved_at, approved_by, %s
-                           FROM ck.users
-                           WHERE approved_at > 0 OR approved_by != '' OR tier IN ('pending', 'rejected')
-                           ON CONFLICT (user_id) DO NOTHING""",
-                        (time.time(),),
+                        f"""INSERT INTO ck.users ({_BASE_COLS})
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (user_id) DO UPDATE SET
+                                email = EXCLUDED.email,
+                                tier = CASE
+                                    WHEN ck.users.tier = 'pending' AND EXCLUDED.tier != 'pending'
+                                        THEN EXCLUDED.tier
+                                    ELSE ck.users.tier
+                                END,
+                                name = CASE
+                                    WHEN ck.users.name = '' AND EXCLUDED.name != ''
+                                        THEN EXCLUDED.name
+                                    ELSE ck.users.name
+                                END,
+                                company = CASE
+                                    WHEN ck.users.company = '' AND EXCLUDED.company != ''
+                                        THEN EXCLUDED.company
+                                    ELSE ck.users.company
+                                END,
+                                role = CASE
+                                    WHEN ck.users.role = '' AND EXCLUDED.role != ''
+                                        THEN EXCLUDED.role
+                                    ELSE ck.users.role
+                                END,
+                                use_case = CASE
+                                    WHEN ck.users.use_case = '' AND EXCLUDED.use_case != ''
+                                        THEN EXCLUDED.use_case
+                                    ELSE ck.users.use_case
+                                END,
+                                approved_at = GREATEST(ck.users.approved_at, EXCLUDED.approved_at),
+                                approved_by = CASE
+                                    WHEN ck.users.approved_by = '' AND EXCLUDED.approved_by != ''
+                                        THEN EXCLUDED.approved_by
+                                    ELSE ck.users.approved_by
+                                END
+                        """,
+                        (
+                            uuid,
+                            email,
+                            tier,
+                            name,
+                            rec.get("company") or "",
+                            rec.get("role") or "",
+                            rec.get("use_case") or "",
+                            signed_up_ts,
+                            float(rec.get("approved_at") or 0),
+                            rec.get("approved_by") or "",
+                        ),
                     )
 
-                    # Legacy 'rejected' tier -> banned + pending. Runs after the
-                    # auth.users/blob upsert above so a stale 'rejected' tier
-                    # there cannot resurrect the old tier. Idempotent: once no
-                    # row has tier 'rejected', this matches nothing.
-                    cur.execute(
-                        """UPDATE ck.users
-                           SET banned_at = COALESCE(NULLIF(banned_at, 0), %s),
-                               banned_by = COALESCE(NULLIF(banned_by, ''), 'migration'),
-                               ban_reason = COALESCE(NULLIF(ban_reason, ''), %s),
-                               tier = 'pending'
-                           WHERE tier = 'rejected'
-                           RETURNING user_id""",
-                        (time.time(), LEGACY_REJECTED_REASON),
-                    )
-                    migrated_ids = [r[0] for r in cur.fetchall()]
-                    if migrated_ids:
-                        cur.execute(
-                            "UPDATE auth.users "
-                            "SET raw_app_meta_data = COALESCE(raw_app_meta_data, '{}'::jsonb) "
-                            '|| \'{"tier": "pending"}\'::jsonb '
-                            "WHERE id::text = ANY(%s)",
-                            (migrated_ids,),
+                # Drop orphan rows: any ck.users row whose user_id is not
+                # a live auth.users id is stale. This catches:
+                #   - email-keyed rows from the pre-CRKY-61 migration pass
+                #     (user_id='foo@example.com')
+                #   - rows pointing at a UUID that was deleted and re-issued
+                #     in Supabase (account delete + re-signup, manual
+                #     cleanup, Supabase rebuild), which leaves the old
+                #     UUID row behind with its last-known tier
+                # Both surface the same symptom: the same person appears
+                # twice in the admin users list, once live and once stale,
+                # and approving the stale row 400s with "User is already
+                # member, not pending".
+                #
+                # Guard against running with an empty auth.users (which
+                # would wipe every user). The auth.users query above
+                # returned rows into the migration loop, so auth_count
+                # should be > 0 here, but double-check to stay safe.
+                cur.execute("SELECT COUNT(*) FROM auth.users WHERE email IS NOT NULL")
+                auth_count = (cur.fetchone() or (0,))[0]
+                if auth_count > 0:
+                    cur.execute("""
+                        DELETE FROM ck.users
+                        WHERE user_id NOT IN (
+                            SELECT id::text FROM auth.users WHERE email IS NOT NULL
                         )
-                        logger.info(f"Migrated {len(migrated_ids)} rejected users to banned")
+                    """)
+                    if cur.rowcount:
+                        logger.info(f"Removed {cur.rowcount} orphan ck.users rows with no matching auth.users id")
 
-                    cur.close()
-                    conn.commit()
-                finally:
-                    conn.autocommit = True
+                # Recover users whose tier was lost from both the blob
+                # and auth.users. If they own a personal org, they were
+                # previously approved (ensure_personal_org only runs
+                # during approve_user), so promote them back to 'member'.
+                # This rescues users hit by the combined blob race +
+                # NULL raw_app_meta_data bug in _update_supabase_tier.
+                cur.execute("SELECT value FROM ck.settings WHERE key = 'orgs'")
+                row = cur.fetchone()
+                orgs_blob = {}
+                if row and row[0]:
+                    orgs_blob = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+                approved_owners: set[str] = {
+                    org["owner_id"]
+                    for org in orgs_blob.values()
+                    if isinstance(org, dict) and org.get("personal") and org.get("owner_id")
+                }
+                if approved_owners:
+                    cur.execute(
+                        "UPDATE ck.users SET tier = 'member' WHERE tier = 'pending' AND user_id = ANY(%s)",
+                        (list(approved_owners),),
+                    )
+                    if cur.rowcount:
+                        logger.info(f"Recovered {cur.rowcount} users from pending via personal-org ownership")
+
+                # Keep the legacy approval state for the record. First snapshot
+                # wins (ON CONFLICT DO NOTHING); must run before any row below
+                # is changed. approved_at / approved_by are never touched.
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS ck.legacy_user_approvals (
+                        user_id TEXT PRIMARY KEY,
+                        email TEXT,
+                        legacy_tier TEXT,
+                        signed_up_at DOUBLE PRECISION,
+                        approved_at DOUBLE PRECISION,
+                        approved_by TEXT,
+                        migrated_at DOUBLE PRECISION
+                    )
+                """)
+                cur.execute(
+                    """INSERT INTO ck.legacy_user_approvals
+                           (user_id, email, legacy_tier, signed_up_at, approved_at, approved_by, migrated_at)
+                       SELECT user_id, email, tier, signed_up_at, approved_at, approved_by, %s
+                       FROM ck.users
+                       WHERE approved_at > 0 OR approved_by != '' OR tier IN ('pending', 'rejected')
+                       ON CONFLICT (user_id) DO NOTHING""",
+                    (time.time(),),
+                )
+
+                # Legacy 'rejected' tier -> banned + pending. Runs after the
+                # auth.users/blob upsert above so a stale 'rejected' tier
+                # there cannot resurrect the old tier. Idempotent: once no
+                # row has tier 'rejected', this matches nothing.
+                cur.execute(
+                    """UPDATE ck.users
+                       SET banned_at = COALESCE(NULLIF(banned_at, 0), %s),
+                           banned_by = COALESCE(NULLIF(banned_by, ''), 'migration'),
+                           ban_reason = COALESCE(NULLIF(ban_reason, ''), %s),
+                           tier = 'pending'
+                       WHERE tier = 'rejected'
+                       RETURNING user_id""",
+                    (time.time(), LEGACY_REJECTED_REASON),
+                )
+                migrated_ids = [r[0] for r in cur.fetchall()]
+                if migrated_ids:
+                    cur.execute(
+                        "UPDATE auth.users "
+                        "SET raw_app_meta_data = COALESCE(raw_app_meta_data, '{}'::jsonb) "
+                        '|| \'{"tier": "pending"}\'::jsonb '
+                        "WHERE id::text = ANY(%s)",
+                        (migrated_ids,),
+                    )
+                    logger.info(f"Migrated {len(migrated_ids)} rejected users to banned")
+
+                cur.close()
             self._migrated = True
             logger.info("ck.users migration/backfill complete")
         except Exception as e:

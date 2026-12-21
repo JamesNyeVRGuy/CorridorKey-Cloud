@@ -410,28 +410,7 @@ def get_pg_conn() -> Generator:
         conn.autocommit = True
         try:
             yield conn
-        except BaseException:
-            try:
-                if conn.info.transaction_status != 0:
-                    with conn.cursor() as cur:
-                        cur.execute("ROLLBACK")
-            except Exception:
-                logger.exception("Could not clean pooled Postgres connection; discarding it")
-                backend._pool.putconn(conn, close=True)
-                conn = None
-            raise
         finally:
-            if conn is not None:
-                try:
-                    if conn.info.transaction_status != 0:
-                        with conn.cursor() as cur:
-                            cur.execute("ROLLBACK")
-                    conn.autocommit = True
-                except Exception:
-                    logger.exception("Could not clean pooled Postgres connection; discarding it")
-                    backend._pool.putconn(conn, close=True)
-                    conn = None
-                if conn is not None:
-                    backend._pool.putconn(conn)
+            backend._pool.putconn(conn)
     else:
         yield None
