@@ -46,7 +46,20 @@ _WEIGHT_SUBDIRS: dict[str, str] = {
     "videomama": os.path.join("VideoMaMaInferenceModule", "checkpoints", "VideoMaMa"),
 }
 
-WEIGHT_SETS: dict[str, str] = {k: os.path.join(_weights_root(), v) for k, v in _WEIGHT_SUBDIRS.items()}
+# v2 layout mirrors corridorkey.runtime.RuntimePaths.from_package(): weights/ and vfms/ under the repo root.
+_WEIGHT_SUBDIRS_V2: dict[str, str] = {
+    "corridorkey2": "weights",
+    "cradio": os.path.join("vfms", "cradio", "C-RADIOv4-SO400M"),
+    "moge": os.path.join("vfms", "moge"),
+    "rvm": os.path.join("vfms", "rvm"),
+}
+
+WEIGHT_SETS_V1: dict[str, str] = {k: os.path.join(_weights_root(), v) for k, v in _WEIGHT_SUBDIRS.items()}
+WEIGHT_SETS_V2: dict[str, str] = {k: os.path.join(_weights_root(), v) for k, v in _WEIGHT_SUBDIRS_V2.items()}
+# Backwards-compatible alias: the original (v1) mapping.
+WEIGHT_SETS: dict[str, str] = WEIGHT_SETS_V1
+
+_RVM_FILE = "pretrain_rvm_small16_256_204031069.npz"
 
 # HuggingFace repos for direct download fallback
 HF_REPOS: dict[str, dict] = {
@@ -59,6 +72,25 @@ HF_REPOS: dict[str, dict] = {
     },
     "videomama": {
         "repo": "SammyLim/VideoMaMa",
+    },
+    # --- v2 (pinned like scripts/download_weights.py) ---
+    "corridorkey2": {
+        "repo": "nikopueringer/CorridorKey2.0",
+        "files": ["corridorkey_v2.safetensors", "foundation_stats.safetensors"],
+    },
+    "cradio": {
+        "repo": "nvidia/C-RADIOv4-SO400M",
+        "revision": "c0457f5dc26ca145f954cd4fc5bb6114e5705ad8",
+        "exclude_suffixes": [".pth.tar"],
+    },
+    "moge": {
+        "repo": "Ruicheng/moge-2-vitb-normal",
+        "revision": "ca5f0e07ff01d3e5a364c1d954ed12ee1814b368",
+        "files": ["model.pt"],
+    },
+    # RVM is published on Google storage, not HF; fetched as a direct URL.
+    "rvm": {
+        "urls": {_RVM_FILE: f"https://storage.googleapis.com/representations4d/checkpoints/{_RVM_FILE}"},
     },
 }
 
@@ -74,7 +106,20 @@ _REQUIRED_FILES: dict[str, list[str]] = {
         "scheduler/scheduler_config.json",
     ],
     "videomama": ["unet/config.json", "unet/diffusion_pytorch_model.safetensors"],
+    "corridorkey2": ["corridorkey_v2.safetensors", "foundation_stats.safetensors"],
+    "cradio": ["hf_model.py", "config.json", "model.safetensors"],
+    "moge": ["model.pt"],
+    "rvm": [_RVM_FILE],
 }
+
+
+def weight_sets_for(engine: str | None = None) -> dict[str, str]:
+    """Weight sets (name -> directory) for ``engine`` (default: the selected engine)."""
+    if engine is None:
+        from backend.engine import engine_version
+
+        engine = engine_version()
+    return WEIGHT_SETS_V2 if engine == "v2" else WEIGHT_SETS_V1
 
 
 def _repo_root() -> str:
@@ -84,20 +129,22 @@ def _repo_root() -> str:
     return os.path.dirname(os.path.dirname(d))
 
 
-def sync_weights(main_url: str, weight_names: list[str] | None = None) -> None:
+def sync_weights(main_url: str, weight_names: list[str] | None = None, engine: str | None = None) -> None:
     """Download missing weights. Tries HuggingFace first, falls back to main server.
 
     Args:
         main_url: Base URL of the main CorridorKey server (LAN fallback).
-        weight_names: Which weight sets to sync. None = all available.
+        weight_names: Which weight sets to sync. None = all sets of the engine.
+        engine: "v1" or "v2". None = the engine selected by CK_ENGINE_VERSION.
     """
     root = _repo_root()
+    sets = weight_sets_for(engine)
 
     if weight_names is None:
-        weight_names = list(WEIGHT_SETS.keys())
+        weight_names = list(sets.keys())
 
     for name in weight_names:
-        local_dir = WEIGHT_SETS.get(name)
+        local_dir = sets.get(name)
         if local_dir is None:
             logger.warning(f"Unknown weight set: {name}")
             continue
@@ -227,11 +274,52 @@ def _check_weights_exist(name: str, local_dir: str) -> bool:
     return False
 
 
+def _stream_download(url: str, local_path: str, label: str, *, follow_redirects: bool = True) -> None:
+    """Download ``url`` to ``local_path`` via a ``.part`` file, resuming a partial one."""
+    import time as _time
+
+    part = local_path + ".part"
+    os.makedirs(os.path.dirname(local_path), exist_ok=True)
+    resume_from = os.path.getsize(part) if os.path.isfile(part) else 0
+    headers = {"Range": f"bytes={resume_from}-"} if resume_from else {}
+
+    with httpx.Client(timeout=600, follow_redirects=follow_redirects) as client:
+        with client.stream("GET", url, headers=headers) as resp:
+            if resume_from and resp.status_code == 416:
+                # Already fully downloaded
+                os.replace(part, local_path)
+                return
+            resp.raise_for_status()
+            if resume_from and resp.status_code != 206:
+                resume_from = 0  # server ignored Range; restart
+            content_len = int(resp.headers.get("content-length", 0))
+            total_size = content_len + resume_from
+            written = resume_from
+            last_pct = -1
+            dl_start = _time.time()
+            with open(part, "ab" if resume_from else "wb") as f:
+                for chunk in resp.iter_bytes(chunk_size=8 * 1024 * 1024):
+                    f.write(chunk)
+                    written += len(chunk)
+                    if total_size > 10 * 1024 * 1024:
+                        pct = int(written / total_size * 100)
+                        if pct >= last_pct + 10:
+                            speed = (written - resume_from) / max(1, _time.time() - dl_start)
+                            logger.info(
+                                f"  {label}: {written / (1024 * 1024):.0f}/{total_size / (1024 * 1024):.0f} MB "
+                                f"({pct}%, {speed / (1024 * 1024):.1f} MB/s)"
+                            )
+                            last_pct = pct
+    os.replace(part, local_path)
+
+
 def _download_from_hf(name: str, local_dir: str) -> None:
     """Download weights from HuggingFace using the raw HTTP API.
 
     No pip packages needed — just httpx (already installed).
     Uses the HF API to list repo files, then downloads each via CDN.
+    Partial ``.part`` files are resumed. Sets without a HF repo may list
+    direct ``urls`` (e.g. RVM on Google storage).
     """
     hf_info = HF_REPOS.get(name)
     if not hf_info:
@@ -242,75 +330,51 @@ def _download_from_hf(name: str, local_dir: str) -> None:
         logger.info(f"Weights '{name}' already present locally, skipping HuggingFace download")
         return
 
-    repo = hf_info["repo"]
-    specific_files = hf_info.get("files")
     os.makedirs(local_dir, exist_ok=True)
 
-    logger.info(f"Downloading '{name}' from HuggingFace ({repo})...")
-
-    if specific_files:
-        file_list = specific_files
+    repo = hf_info.get("repo")
+    # (relative path -> url)
+    targets: dict[str, str] = dict(hf_info.get("urls", {}))
+    if repo:
+        revision = hf_info.get("revision", "main")
+        specific_files = hf_info.get("files")
+        exclude = tuple(hf_info.get("exclude_suffixes", ()))
+        logger.info(f"Downloading '{name}' from HuggingFace ({repo}@{revision[:7]})...")
+        if specific_files:
+            file_list = specific_files
+        else:
+            api_url = f"https://huggingface.co/api/models/{repo}/tree/{revision}"
+            with httpx.Client(timeout=30) as client:
+                r = client.get(api_url)
+                r.raise_for_status()
+                tree = r.json()
+            file_list = _hf_collect_files(repo, tree, revision=revision)
+        for rel_path in file_list:
+            if exclude and rel_path.endswith(exclude):
+                continue
+            targets[rel_path] = f"https://huggingface.co/{repo}/resolve/{revision}/{rel_path}"
     else:
-        # List repo contents via HF API
-        api_url = f"https://huggingface.co/api/models/{repo}/tree/main"
-        with httpx.Client(timeout=30) as client:
-            r = client.get(api_url)
-            r.raise_for_status()
-            tree = r.json()
-        # Recursively collect all files
-        file_list = _hf_collect_files(repo, tree)
+        logger.info(f"Downloading '{name}' from direct URL...")
 
     downloaded = 0
-    for rel_path in file_list:
+    for rel_path, url in targets.items():
         local_path = os.path.join(local_dir, rel_path)
         if os.path.isfile(local_path):
             continue  # already have it
-
-        os.makedirs(os.path.dirname(local_path), exist_ok=True)
-        url = f"https://huggingface.co/{repo}/resolve/main/{rel_path}"
-
         try:
-            import time as _time
-
-            with httpx.Client(timeout=600, follow_redirects=True) as client:
-                with client.stream("GET", url) as resp:
-                    resp.raise_for_status()
-                    total_size = int(resp.headers.get("content-length", 0))
-                    total_mb = total_size / (1024 * 1024) if total_size else 0
-                    written = 0
-                    last_pct = -1
-                    dl_start = _time.time()
-                    with open(local_path + ".part", "wb") as f:
-                        for chunk in resp.iter_bytes(chunk_size=8 * 1024 * 1024):
-                            f.write(chunk)
-                            written += len(chunk)
-                            if total_size > 10 * 1024 * 1024:  # progress for files >10MB
-                                pct = int(written / total_size * 100)
-                                if pct >= last_pct + 10:  # log every 10%
-                                    elapsed = _time.time() - dl_start
-                                    speed = written / max(1, elapsed)
-                                    logger.info(
-                                        f"  {rel_path}: {written / (1024 * 1024):.0f}/{total_mb:.0f} MB "
-                                        f"({pct}%, {speed / (1024 * 1024):.1f} MB/s)"
-                                    )
-                                    last_pct = pct
-            os.replace(local_path + ".part", local_path)
+            _stream_download(url, local_path, rel_path)
             downloaded += 1
             size_mb = os.path.getsize(local_path) / (1024 * 1024)
-            elapsed = _time.time() - dl_start
-            avg_speed = size_mb / max(1, elapsed)
-            logger.info(f"  [{downloaded}] {rel_path} ({size_mb:.1f} MB, {avg_speed:.1f} MB/s)")
+            logger.info(f"  [{downloaded}] {rel_path} ({size_mb:.1f} MB)")
         except Exception as e:
-            # Clean up partial file
-            if os.path.isfile(local_path + ".part"):
-                os.remove(local_path + ".part")
+            # Keep the .part file so the next attempt can resume
             logger.error(f"  Failed to download {rel_path}: {e}")
             raise
 
-    logger.info(f"HuggingFace download complete for '{name}' ({downloaded} files)")
+    logger.info(f"Download complete for '{name}' ({downloaded} files)")
 
 
-def _hf_collect_files(repo: str, tree: list, prefix: str = "") -> list[str]:
+def _hf_collect_files(repo: str, tree: list, prefix: str = "", revision: str = "main") -> list[str]:
     """Recursively collect file paths from HuggingFace tree API response."""
     files = []
     for item in tree:
@@ -322,12 +386,12 @@ def _hf_collect_files(repo: str, tree: list, prefix: str = "") -> list[str]:
         elif item.get("type") == "directory":
             # Fetch subtree
             try:
-                api_url = f"https://huggingface.co/api/models/{repo}/tree/main/{path}"
+                api_url = f"https://huggingface.co/api/models/{repo}/tree/{revision}/{path}"
                 with httpx.Client(timeout=30) as client:
                     r = client.get(api_url)
                     r.raise_for_status()
                     subtree = r.json()
-                files.extend(_hf_collect_files(repo, subtree, path))
+                files.extend(_hf_collect_files(repo, subtree, path, revision))
             except Exception:
                 pass
     return files
