@@ -8,6 +8,8 @@ import shutil
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from backend.project import compute_clip_preview_rev
+
 from ..deps import get_service
 from ..org_isolation import resolve_clips_dir
 from ..schemas import ClipAssetSchema, ClipListResponse, ClipSchema
@@ -49,6 +51,7 @@ def _clip_to_schema(clip) -> ClipSchema:
         error_message=clip.error_message,
         folder_name=getattr(clip, "folder_name", None),
         project_name=getattr(clip, "project_name", None),
+        preview_rev=compute_clip_preview_rev(clip.root_path),
     )
 
 
