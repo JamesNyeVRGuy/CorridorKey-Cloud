@@ -158,12 +158,12 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		return pathname === href || pathname.startsWith(href + '/');
 	}
 
-	const fetchBanner = useCallback(async () => {
+	const fetchBanner = useCallback(async (signal: AbortSignal) => {
 		try {
-			const res = await fetch('/api/banner');
+			const res = await fetch('/api/banner', { signal });
 			if (res.ok) {
 				const data = await res.json();
-				setBanner(data.message ? data : null);
+				if (!signal.aborted) setBanner(data.message ? data : null);
 			}
 		} catch {
 			/* ignore */
@@ -251,8 +251,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		refreshNodes();
 		loadUserOrgs();
 		refreshCredits();
-		fetchBanner();
-	}, [refreshCredits, fetchBanner]);
+	}, [refreshCredits]);
 
 	// Re-check when navigating from public page (login/signup) to app page
 	useEffect(() => {
@@ -281,8 +280,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			setAuthChecked(true);
 		}
 
-		// Fetch banner on all pages (public API, no auth needed)
-		fetchBanner();
+		// Fetch banner once on all pages; abort it if the shell unmounts.
+		const bannerController = new AbortController();
+		fetchBanner(bannerController.signal);
 
 		// Check auth status and persist GoTrue URL (CRKY-63)
 		void (async () => {
@@ -335,6 +335,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 		return () => {
 			cancelled = true;
+			bannerController.abort();
 			unsubWs?.();
 			if (connectionCheck) clearInterval(connectionCheck);
 			if (vramInterval) clearInterval(vramInterval);
