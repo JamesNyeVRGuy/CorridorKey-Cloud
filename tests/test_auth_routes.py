@@ -120,6 +120,8 @@ def env(tmp_path, monkeypatch):
     from web.api import database as db_mod
     from web.api import persist
 
+    auth_routes._resend_cooldowns.clear()
+
     persist.init(str(tmp_path))
     db_mod._backend = None
     store = UserStore()
@@ -255,6 +257,7 @@ def test_approve_alias_activates_without_overwriting_approval(env):
     body = r.json()
     assert body["status"] == "approved" and body["user"]["tier"] == "member"
     assert store.get_user(UID).tier == "member"
+    assert fake.names().count("confirm_email") == 1
 
 
 def test_approve_alias_unknown_user_404(env):
@@ -558,6 +561,17 @@ def test_confirmed_not_confirmed_409_and_requires_bearer(env, monkeypatch):
     assert client.post("/api/auth/confirmed").status_code == 401
 
 
+def test_confirmed_provider_error_log_is_sanitized(env, monkeypatch, caplog):
+    client, _, store = env
+    store.record_signup(UID, "a@example.com")
+    error = GoTrueError(503, "provider response leaked@example.com")
+    monkeypatch.setattr("web.api.routes.auth.gotrue_admin.email_confirmed", lambda _uid: (_ for _ in ()).throw(error))
+    caplog.set_level("ERROR", logger="web.api.routes.auth")
+    response = client.post("/api/auth/confirmed", headers=_as_user(monkeypatch))
+    assert response.status_code == 502
+    assert "leaked@example.com" not in caplog.text
+
+
 def test_me_activates_confirmed_pending_and_reports_banned(env, monkeypatch):
     client, fake, store = env
     _confirm_on(monkeypatch)
@@ -608,19 +622,39 @@ def test_activate_user_keeps_existing_approved_fields(env):
 
 def test_resend_confirmation(env, mail):
     client, fake, store = env
+    fake.confirmed = False
     store.record_signup(UID, "a@example.com")
     r = client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
     assert r.status_code == 200 and r.json() == {"status": "sent"}
     assert len(mail) == 1
+    first_link_count = len(fake.link_calls)
+    assert client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"}).json() == {"status": "sent"}
+    assert len(fake.link_calls) == first_link_count and len(mail) == 1
     # unknown and already-confirmed (GoTrue 422) emails get the same answer, no mail
     assert client.post("/api/auth/resend-confirmation", json={"email": "x@example.com"}).json() == {"status": "sent"}
     fake.link_exc = GoTrueError(422, "email_exists")
     assert client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"}).json() == {"status": "sent"}
     assert len(mail) == 1
     store.set_tier(UID, "member")
+    fake.confirmed = True
     fake.link_exc = None
     client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
     assert len(mail) == 1
+
+
+def test_resend_provider_state_error_is_generic_and_keeps_cooldown(env, mail, monkeypatch, caplog):
+    client, _, store = env
+    store.record_signup(UID, "a@example.com")
+    failure = GoTrueError(503, "provider response leaked@example.com")
+    monkeypatch.setattr("web.api.routes.auth.gotrue_admin.email_confirmed", lambda _uid: (_ for _ in ()).throw(failure))
+    caplog.set_level("WARNING", logger="web.api.routes.auth")
+    assert auth_routes._gotrue_confirmed(UID) is None
+    response = client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
+    assert response.status_code == 200 and response.json() == {"status": "sent"}
+    assert not mail and "a@example.com" in auth_routes._resend_cooldowns
+    assert "leaked@example.com" not in caplog.text
+    repeated = client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
+    assert repeated.status_code == 200 and not mail
 
 
 def test_resend_confirmation_503_without_smtp(env, monkeypatch):
@@ -628,6 +662,28 @@ def test_resend_confirmation_503_without_smtp(env, monkeypatch):
     monkeypatch.setattr("web.api.email._SMTP_HOST", "")
     r = client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
     assert r.status_code == 503 and r.json()["code"] == "smtp_not_configured"
+
+
+def test_refresh_refuses_banned_user(env, monkeypatch):
+    import io
+    import json
+    import urllib.request
+
+    client, _, store = env
+    store.record_signup(UID, "a@example.com")
+    store.ban_user(UID, "admin", "test")
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    payload = json.dumps({"access_token": "a", "refresh_token": "r", "user": {"id": UID}}).encode()
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: Response(payload))
+    response = client.post("/api/auth/refresh", headers={"X-Refresh-Token": "refresh"})
+    assert response.status_code == 403 and response.json() == {"code": "banned"}
 
 
 def test_forgot_password_503_without_smtp(env, monkeypatch):
@@ -657,6 +713,7 @@ def test_forgot_password_errors(env, mail):
 def test_forgot_password_smtp_failure_502(env, monkeypatch):
     client, *_ = env
     monkeypatch.setattr("web.api.email._SMTP_HOST", "smtp.test")
+    monkeypatch.setattr("web.api.email._FROM_EMAIL", "noreply@test")
     monkeypatch.setattr("web.api.email.send_email", lambda *a, **k: False)
     assert client.post("/api/auth/forgot-password", json={"email": "a@b.com"}).status_code == 502
 
@@ -695,6 +752,10 @@ def test_startup_check(monkeypatch):
     with pytest.raises(RuntimeError, match="SMTP_HOST"):
         email_mod.validate_startup_config()
     monkeypatch.setattr(email_mod, "_SMTP_HOST", "smtp.test")
+    monkeypatch.setattr(email_mod, "_FROM_EMAIL", "")
+    with pytest.raises(RuntimeError, match="SMTP_ADMIN_EMAIL"):
+        email_mod.validate_startup_config()
+    monkeypatch.setattr(email_mod, "_FROM_EMAIL", "noreply@example.com")
     email_mod.validate_startup_config()
     monkeypatch.setattr(email_mod, "_SMTP_HOST", "")
     monkeypatch.setenv("CK_REQUIRE_EMAIL_CONFIRMATION", "false")

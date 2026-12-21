@@ -316,21 +316,25 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         token = ws.query_params.get("token", "")
         if not token:
             logger.debug("WebSocket rejected: no token in query params")
+            await ws.accept()
             await ws.close(code=4001, reason="Missing token")
             return
         claims = _validate_ws_token(token)
         if claims is None:
             logger.debug("WebSocket rejected: JWT validation failed")
+            await ws.accept()
             await ws.close(code=4001, reason="Invalid token")
             return
         user_id = claims.get("sub", "")
         if not user_id:
+            await ws.accept()
             await ws.close(code=4001, reason="Invalid token")
             return
         expires_at = claims.get("exp", 0)
         app_metadata = claims.get("app_metadata", {})
         tier, banned = account_state(user_id, claims)
         if banned:
+            await ws.accept()
             await ws.close(code=4003, reason="Account suspended")
             return
 
@@ -345,6 +349,17 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     is_admin = (tier == "platform_admin") if AUTH_ENABLED else True
     if not await manager.connect(ws, user_id=user_id, org_ids=org_ids, is_admin=is_admin, expires_at=expires_at):
         return  # Connection was rejected (limit reached)
+
+    # A ban can land after the first account-state check and before connect()
+    # registers the socket. Recheck after registration to close that window.
+    if AUTH_ENABLED:
+        _, banned = account_state(user_id, claims)
+        if banned:
+            try:
+                await ws.close(code=4003, reason="Account suspended")
+            finally:
+                manager.disconnect(ws)
+            return
 
     async def _expiry_watchdog():
         """Close connection when JWT expires."""

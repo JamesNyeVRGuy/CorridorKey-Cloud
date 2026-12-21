@@ -22,6 +22,8 @@ from fastapi import HTTPException, Request
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
 
+from .pii import mask_email
+
 logger = logging.getLogger(__name__)
 
 # JWT decode cache — avoids redundant HMAC verification for the same token
@@ -160,8 +162,8 @@ def account_state(user_id: str, claims: dict) -> tuple[str, bool]:
 
     The local user store is authoritative. The JWT app_metadata tier only
     bootstraps users with no local record (e.g. created via create-admin.sh).
-    If the store raises, fall back to the JWT tier (not banned) so admins are
-    never locked out.
+    If the store raises, fail closed: an unavailable ban store cannot prove
+    that the account is safe to admit.
     """
     jwt_tier = (claims.get("app_metadata") or {}).get("tier", "pending")
     try:
@@ -169,7 +171,7 @@ def account_state(user_id: str, claims: dict) -> tuple[str, bool]:
 
         local_user = get_user_store().get_user(user_id) if user_id else None
     except Exception:
-        return jwt_tier, False
+        return jwt_tier, True
     if local_user is None:
         return jwt_tier, False
     banned = bool(getattr(local_user, "banned_at", 0))
@@ -214,7 +216,7 @@ def _link_legacy_record(user_id: str, email: str) -> None:
         if store.get_user(email) and not store.get_user(user_id):
             store.link_uuid(email, user_id)
     except Exception:
-        logger.warning("link_uuid failed for %s", email, exc_info=True)
+        logger.warning("link_uuid failed for %s", mask_email(email), exc_info=True)
 
 
 def _decode_jwt(token: str) -> dict[str, Any]:
@@ -385,8 +387,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
                         if STARTER_CREDITS > 0:
                             add_contributed(personal_org.org_id, STARTER_CREDITS)
-                        logger.info(f"Auto-created personal org for {email}")
+                    logger.info("Auto-created personal org for user_id=%s", user_id)
             except Exception:
-                logger.warning(f"Auto-registration failed for {email}", exc_info=True)
+                logger.warning("Auto-registration failed for user_id=%s", user_id, exc_info=True)
 
         return await call_next(request)

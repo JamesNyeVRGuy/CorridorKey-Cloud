@@ -1,5 +1,10 @@
 # CorridorKey Cloud Deployment Guide
 
+Email confirmation defaults to off while the Svelte UI is in use. Set
+`CK_REQUIRE_EMAIL_CONFIRMATION=true` once the Next.js frontend ships its
+`/auth/confirm` route; confirmation also requires `SMTP_HOST` and
+`SMTP_ADMIN_EMAIL`.
+
 ## Quick Start
 
 ```bash
