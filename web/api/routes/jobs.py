@@ -9,6 +9,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from backend.engine import engine_version, normalize_engine
 from backend.job_queue import GPUJob, JobType
 
 from ..auth import get_current_user
@@ -226,6 +227,12 @@ def submit_inference(req: InferenceJobRequest, request: Request):
     resolved = _resolve_preset(req.preset_id, request)
     params = resolved[0] if resolved else req.params
     output_config = resolved[1] if resolved else req.output_config
+    effective_engine = normalize_engine(req.engine or getattr(params, "engine", None)) or engine_version()
+    if effective_engine == "v2" and req.frame_range is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="CorridorKey v2 processes whole clips and does not support frame_range",
+        )
 
     queue = get_queue()
     service = get_service()
@@ -337,8 +344,6 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
         # and the submitter's tier concurrent-job cap so we don't build shards
         # that would get rejected at submit time (CRKY-191).
         requested_engine = req.engine or getattr(req.params, "engine", None)
-        from backend.engine import engine_version, normalize_engine
-
         effective_engine = normalize_engine(requested_engine) or engine_version()
         if effective_engine == "v2":
             num_shards = 1
@@ -767,7 +772,7 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
     }
     from backend.engine import engine_version, normalize_engine
 
-    effective_engine = normalize_engine(req.engine or params.engine) or engine_version()
+    effective_engine = normalize_engine(req.engine or getattr(params, "engine", None)) or engine_version()
 
     submitted = []
     for clip_name in req.clip_names:

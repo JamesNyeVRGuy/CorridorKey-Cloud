@@ -22,7 +22,7 @@ from device_utils import check_gpu_available, check_gpu_torch_compat, enumerate_
 from . import config
 from .file_transfer import FileTransfer
 from .log_buffer import buffer as log_buffer
-from .weight_sync import sync_weights
+from .weight_sync import available_engines, sync_weights
 
 # Use 'spawn' start method to avoid CUDA re-initialization errors on Linux/Docker.
 # fork() copies the parent's CUDA context, which can't be re-initialized in children.
@@ -210,6 +210,7 @@ class NodeAgent:
             "vram_total_gb": first_gpu.get("vram_total_gb", 0),
             "vram_free_gb": first_gpu.get("vram_free_gb", 0),
             "capabilities": ["cuda"] if gpu_slots else ["cpu"],
+            "engines": available_engines(bool(gpu_slots)),
             "model_compiled": getattr(self, "_model_compiled", False),
             "shared_storage": self.shared_storage,
             "accepted_types": [t.strip() for t in config.ACCEPTED_TYPES.split(",") if t.strip()],
@@ -284,6 +285,7 @@ class NodeAgent:
                     "status": status,
                     "logs": new_logs,
                     "cpu_stats": cpu.to_dict(),
+                    "engines": available_engines(bool(self._gpu_indices)),
                 },
             )
             if r.status_code == 410:
@@ -311,6 +313,8 @@ class NodeAgent:
                 return None
             r.raise_for_status()
             data = r.json()
+            if data.get("reason") == "engine_unavailable":
+                logger.info(data.get("message", "Waiting for a compatible inference engine"))
             return data.get("job")
         except Exception as e:
             logger.debug(f"Poll failed: {e}")
@@ -470,11 +474,6 @@ class NodeAgent:
         use_shared = job_data.get("use_shared_storage", False)
 
         logger.info(f"Processing job {job_id}: {job_data['job_type']} for '{clip_name}' on GPU {gpu_index}")
-
-        # A node may receive jobs for either engine. Ensure that engine's
-        # weights exist before transferring footage or invoking inference.
-        requested_engine = self._job_engine(job_data)
-        sync_weights(self.main_url, engine=requested_engine)
 
         # Set job context for org-scoped file resolution (survives server restarts)
         self.file_transfer.set_job_id(job_id)

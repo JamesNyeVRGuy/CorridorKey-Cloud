@@ -43,6 +43,13 @@ def test_weight_sets_for_follows_env(monkeypatch):
     assert weight_sync.weight_sets_for("v1") is weight_sync.WEIGHT_SETS_V1
 
 
+def test_available_engines_requires_gpu_packages_and_verified_weight_sets(monkeypatch):
+    monkeypatch.setattr(weight_sync.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(weight_sync, "_check_weights_exist", lambda _name, _path: True)
+    assert weight_sync.available_engines(has_gpu=True) == ["v1", "v2"]
+    assert weight_sync.available_engines(has_gpu=False) == []
+
+
 @pytest.mark.parametrize("name", ["corridorkey2", "cradio", "moge", "rvm"])
 def test_check_weights_exist_v2(tmp_path, name):
     d = str(tmp_path / name)

@@ -253,6 +253,8 @@ class GPUJobQueue:
         accepted_types: list[str] | None = None,
         org_id: str | None = None,
         exclude_orgs: set[str] | None = None,
+        engines: list[str] | None = None,
+        default_engine: str | None = None,
     ) -> GPUJob | None:
         """Atomically pop the next job and mark it as running.
 
@@ -278,6 +280,8 @@ class GPUJobQueue:
                     continue
                 # Skip jobs this claimer can't handle
                 if accepted_types and job.job_type.value not in accepted_types:
+                    continue
+                if engines is not None and _job_engine(job, default_engine) not in engines:
                     continue
                 # Skip jobs from other orgs (CRKY-19)
                 if org_id and job.org_id and job.org_id != org_id:
@@ -573,3 +577,11 @@ class GPUJobQueue:
             result.extend(self._queue)
             result.extend(self._history)
             return result
+
+
+def _job_engine(job: GPUJob, default_engine: str | None = None) -> str:
+    from .engine import engine_version, normalize_engine
+
+    params = job.params or {}
+    requested = params.get("engine") or (params.get("inference_params") or {}).get("engine")
+    return normalize_engine(requested) or default_engine or engine_version()

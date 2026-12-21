@@ -111,7 +111,7 @@ def load_runtime_model(device: str = "cuda"):
 
 def make_scratch_dir(job_id: str, frame_range=None) -> Path:
     """Create an isolated v2 scratch directory under the configured temp volume."""
-    root = Path(os.environ.get("CK_TEMP_DIR", "").strip() or "/tmp") / "corridorkey_v2"
+    root = Path(os.environ.get("CK_TEMP_DIR", "").strip() or tempfile.gettempdir()) / "corridorkey_v2"
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in job_id) or "job"
     if frame_range:
         safe += f"_{int(frame_range[0])}_{int(frame_range[1])}"

@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import logging
 import os
 import re
+import threading
 from urllib.parse import quote
 
 import httpx
@@ -139,6 +141,9 @@ _PINNED_SHA256 = {
     ("moge", "model.pt"): "16b8110e86d5dc5a849db120ca96ef3a223fd30b0c9146d1d81db504073da5f6",
     ("rvm", _RVM_FILE): "11cfeeec91d188c4f6a4c70b496dedfeb28a90284daa2641ac39bf32da91b366",
 }
+_verified_hashes: dict[tuple[str, int, int, str], bool] = {}
+_download_lock_guard = threading.Lock()
+_download_locks: dict[str, threading.Lock] = {}
 
 
 def _sha256_file(path: str) -> str:
@@ -147,6 +152,31 @@ def _sha256_file(path: str) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def available_engines(has_gpu: bool = True) -> list[str]:
+    """Return engines whose runtime packages and locally verified weights exist."""
+    if not has_gpu:
+        return []
+    available = []
+    packages = {
+        "v1": ("diffusers", "accelerate", "peft", "av"),
+        "v2": ("corridorkey", "safetensors"),
+    }
+    for engine, required_packages in packages.items():
+        if any(importlib.util.find_spec(package) is None for package in required_packages):
+            continue
+        if engine == "v2":
+            frozen_moge = os.path.join(_repo_root(), "moge")
+            source_moge = os.path.join(_repo_root(), "third_party", "MoGe", "moge")
+            if importlib.util.find_spec("moge") is None and not (
+                os.path.isdir(frozen_moge) or os.path.isdir(source_moge)
+            ):
+                continue
+        sets = weight_sets_for(engine)
+        if all(_check_weights_exist(name, path) for name, path in sets.items()):
+            available.append(engine)
+    return available
 
 
 def weight_sets_for(engine: str | None = None) -> dict[str, str]:
@@ -331,7 +361,14 @@ def _check_weights_exist(name: str, local_dir: str) -> bool:
         for (set_name, rel_path), digest in _PINNED_SHA256.items():
             if set_name == name:
                 full_path = os.path.join(local_dir, rel_path)
-                if not os.path.isfile(full_path) or _sha256_file(full_path) != digest:
+                if not os.path.isfile(full_path):
+                    logger.warning("Weight check '%s': pinned SHA-256 mismatch for %s", name, rel_path)
+                    return False
+                stat = os.stat(full_path)
+                cache_key = (full_path, stat.st_size, stat.st_mtime_ns, digest)
+                if cache_key not in _verified_hashes:
+                    _verified_hashes[cache_key] = _sha256_file(full_path) == digest
+                if not _verified_hashes[cache_key]:
                     logger.warning("Weight check '%s': pinned SHA-256 mismatch for %s", name, rel_path)
                     return False
         return True
@@ -345,6 +382,30 @@ def _check_weights_exist(name: str, local_dir: str) -> bool:
 
 
 def _stream_download(
+    url: str,
+    local_path: str,
+    label: str,
+    *,
+    follow_redirects: bool = True,
+    expected_size: int | None = None,
+    expected_md5_b64: str | None = None,
+    expected_sha256: str | None = None,
+) -> None:
+    with _download_lock_guard:
+        lock = _download_locks.setdefault(os.path.abspath(local_path), threading.Lock())
+    with lock:
+        _stream_download_locked(
+            url,
+            local_path,
+            label,
+            follow_redirects=follow_redirects,
+            expected_size=expected_size,
+            expected_md5_b64=expected_md5_b64,
+            expected_sha256=expected_sha256,
+        )
+
+
+def _stream_download_locked(
     url: str,
     local_path: str,
     label: str,

@@ -54,6 +54,8 @@ class TestJobRoutes:
         submitted = []
 
         class Q:
+            history_snapshot = []
+
             def submit(self, job):
                 submitted.append(job)
                 return True
@@ -64,6 +66,7 @@ class TestJobRoutes:
 
         monkeypatch.setattr(jobs_routes, "get_queue", lambda: Q())
         monkeypatch.setattr(jobs_routes, "get_service", lambda: Svc())
+        monkeypatch.setattr(jobs_routes, "estimate_gpu_seconds", lambda *_: 0)
         r = client.post("/api/jobs/inference", json={"clip_names": ["a"], "engine": "v2"})
         assert r.status_code == 200, r.text
         assert submitted[-1].params["inference_params"]["engine"] == "v2"
@@ -71,6 +74,14 @@ class TestJobRoutes:
         r = client.post("/api/jobs/inference", json={"clip_names": ["b"]})
         assert r.status_code == 200, r.text
         assert "engine" not in submitted[-1].params["inference_params"]
+
+    def test_v2_rejects_explicit_frame_range(self, client):
+        r = client.post(
+            "/api/jobs/inference",
+            json={"clip_names": ["a"], "engine": "v2", "frame_range": [0, 10]},
+        )
+        assert r.status_code == 422
+        assert "does not support frame_range" in r.json()["detail"]
 
     def test_dispatch_params_carry_engine(self):
         from backend.service import InferenceParams

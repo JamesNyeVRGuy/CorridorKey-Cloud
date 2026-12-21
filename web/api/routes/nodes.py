@@ -23,6 +23,15 @@ from ..ws import manager
 
 logger = logging.getLogger(__name__)
 
+
+def _effective_job_engine(job) -> str:
+    from backend.engine import engine_version, normalize_engine
+
+    params = job.params or {}
+    inference_params = params.get("inference_params") or {}
+    return normalize_engine(params.get("engine") or inference_params.get("engine")) or engine_version()
+
+
 # Legacy shared secret — set CK_AUTH_TOKEN for backward compatibility
 _AUTH_TOKEN = os.environ.get("CK_AUTH_TOKEN", "").strip()
 
@@ -181,6 +190,7 @@ class NodeRegisterRequest(BaseModel):
     vram_total_gb: float = 0.0
     vram_free_gb: float = 0.0
     capabilities: list[str] = []
+    engines: list[str] = []
     model_compiled: bool = False
     shared_storage: str | None = None
     org_id: str | None = None
@@ -193,6 +203,7 @@ class NodeHeartbeatRequest(BaseModel):
     status: str = "online"
     logs: list[str] = []
     cpu_stats: dict = {}
+    engines: list[str] | None = None
 
 
 class JobResultRequest(BaseModel):
@@ -283,6 +294,7 @@ def register_node(req: NodeRegisterRequest, request: Request):
         vram_total_gb=req.vram_total_gb,
         vram_free_gb=req.vram_free_gb,
         capabilities=req.capabilities,
+        engines=req.engines,
         model_compiled=req.model_compiled,
         shared_storage=req.shared_storage,
         org_id=org_id,
@@ -356,13 +368,15 @@ def node_heartbeat(node_id: str, req: NodeHeartbeatRequest, request: Request):
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not registered")
     node = get_node_state().get_node(node_id)
     if node:
+        if req.engines is not None:
+            node.engines = [engine for engine in req.engines if engine in ("v1", "v2")]
         if req.logs:
             node.append_logs(req.logs)
         if req.cpu_stats:
             node.cpu_stats = req.cpu_stats
             node.record_health()
         # Write mutations back to state backend (required for Redis)
-        if req.logs or req.cpu_stats:
+        if req.logs or req.cpu_stats or req.engines is not None:
             get_node_state().update_node(node_id, node)
         # Note: GPU credit contribution is tracked on job COMPLETION,
         # not heartbeat. See report_job_result below. This prevents
@@ -498,6 +512,8 @@ async def get_next_job(node_id: str, request: Request):
     """
     import asyncio as _asyncio
 
+    from backend.engine import engine_version
+
     _check_node_identity(request, node_id)
     node = get_node_state().get_node(node_id)
     if not node or not node.is_alive:
@@ -548,9 +564,22 @@ async def get_next_job(node_id: str, request: Request):
 
     claim_org = node.org_id if node.visibility != "shared" else None
     job = queue.claim_job(
-        node_id, accepted_types=node.accepted_types or None, org_id=claim_org, exclude_orgs=exclude_orgs or None
+        node_id,
+        accepted_types=node.accepted_types or None,
+        org_id=claim_org,
+        exclude_orgs=exclude_orgs or None,
+        engines=node.engines,
+        default_engine=engine_version(),
     )
     if job is None:
+        queued = queue.next_job()
+        required = _effective_job_engine(queued) if queued else None
+        if required and required not in node.engines:
+            return {
+                "job": None,
+                "reason": "engine_unavailable",
+                "message": f"Waiting for a node with {required} engine capability",
+            }
         return {"job": None}
 
     # Assign the job to this node
@@ -575,6 +604,7 @@ async def get_next_job(node_id: str, request: Request):
             "job_type": job.job_type.value,
             "clip_name": job.clip_name,
             "params": job.params,
+            "engine": _effective_job_engine(job),
             "use_shared_storage": use_shared,
             "shared_clip_root": clip.root_path if clip and use_shared else None,
             "clip": _clips_mod._clip_to_schema(clip).__dict__ if clip else None,

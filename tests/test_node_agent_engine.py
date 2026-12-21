@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from backend.job_queue import GPUJob, GPUJobQueue, JobType
 from web.node.agent import NodeAgent
 
 
@@ -38,6 +40,40 @@ class TestJobEngine:
     def test_invalid_engine_falls_back(self, monkeypatch):
         monkeypatch.delenv("CK_ENGINE_VERSION", raising=False)
         assert NodeAgent._job_engine({"engine": "v9", "params": None}) == "v1"
+
+    def test_registration_advertises_verified_engines(self, monkeypatch):
+        from web.node import agent as agent_module
+
+        captured = {}
+        monkeypatch.setattr(
+            agent_module,
+            "enumerate_gpus",
+            lambda: [SimpleNamespace(index=0, name="gpu", vram_total_gb=24, vram_free_gb=20)],
+        )
+        monkeypatch.setattr(agent_module, "available_engines", lambda has_gpu: ["v2"] if has_gpu else [])
+        node = NodeAgent.__new__(NodeAgent)
+        node._gpu_indices = [0]
+        node.node_id = "node-a"
+        node.name = "node"
+        node.shared_storage = None
+        node.tray = None
+        node._model_compiled = False
+        node._host_ip = lambda: "127.0.0.1"
+
+        class Response:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {}
+
+        def api(method, path, **kwargs):
+            captured.update(kwargs["json"])
+            return Response()
+
+        node._api = api
+        assert node._register()
+        assert captured["engines"] == ["v2"]
 
 
 class TestEngineGuard:
@@ -77,6 +113,31 @@ class TestEngineGuard:
         a._stop.set()
         assert a._acquire_engine("v2") is False
         assert a._active_engine_jobs == 1
+
+
+def test_queue_skips_jobs_for_unadvertised_engines(monkeypatch):
+    from backend.engine import ENGINE_ENV_VAR
+
+    monkeypatch.delenv(ENGINE_ENV_VAR, raising=False)
+    queue = GPUJobQueue()
+    v2 = GPUJob(JobType.INFERENCE, "clip", params={"inference_params": {"engine": "v2"}})
+    v1 = GPUJob(JobType.INFERENCE, "clip-v1", params={"inference_params": {"engine": "v1"}})
+    queue.submit(v2)
+    queue.submit(v1)
+
+    claimed = queue.claim_job("node-v1", engines=["v1"])
+
+    assert claimed is v1
+    assert v2.status.value == "queued"
+
+
+def test_queue_uses_server_engine_as_default_for_node_routing(monkeypatch):
+    queue = GPUJobQueue()
+    job = GPUJob(JobType.INFERENCE, "clip", params={})
+    queue.submit(job)
+
+    assert queue.claim_job("node-v1", engines=["v1"], default_engine="v2") is None
+    assert job.status.value == "queued"
 
     def test_process_job_on_gpu_serialises_engines(self, monkeypatch):
         a = _agent()

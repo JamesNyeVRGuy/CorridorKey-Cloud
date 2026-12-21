@@ -345,6 +345,17 @@ class TestRedisJobState:
         claimed = job_state.claim_job("node-1", accepted_types=["gvm_alpha"])
         assert claimed is not None
 
+    def test_claim_respects_engine_capability(self, job_state):
+        v2_job = _make_job()
+        v2_job.params = {"inference_params": {"engine": "v2"}}
+        job_state.submit(v2_job)
+
+        assert job_state.claim_job("v1-node", engines=["v1"], default_engine="v1") is None
+        claimed = job_state.claim_job("v2-node", engines=["v2"], default_engine="v1")
+
+        assert claimed is not None
+        assert claimed.id == v2_job.id
+
     def test_claim_respects_org_isolation(self, job_state):
         job = _make_job(org_id="org-A")
         job_state.submit(job)

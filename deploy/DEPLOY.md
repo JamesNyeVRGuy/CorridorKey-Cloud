@@ -62,6 +62,11 @@ Everything lives in a single `.env` file. Key rules:
 The images ship both engines, and `CK_ENGINE_VERSION` (default `v1`) selects
 one. **Both weight sets are needed while v1 is the default.**
 
+Cloud v2 inference processes each clip as one whole sequence. v2 currently
+ignores `frame_range`, so inference and pipeline jobs using v2 are unsharded
+and use one GPU per clip. A batch of different clips can still use multiple
+GPUs or nodes; a single v2 clip cannot be split across them safely.
+
 **v1 weights** (used when the engine is `v1`) live under the v1 package dirs.
 On the web/dev stacks they come from `${CK_WEIGHTS_DIR}/corridorkey`, `/gvm`
 and `/videomama`, mounted at `CorridorKeyModule/checkpoints`,
