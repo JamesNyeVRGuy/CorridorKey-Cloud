@@ -114,8 +114,11 @@ a {
 	text-decoration: none;
 }
 
-/* Utility: monospace readout text */
-.mono {
+/* Utility: monospace readout text.
+   :where() keeps specificity at zero so a component's own font-size or
+   letter-spacing (module CSS, which loads in an arbitrary order relative to
+   this file) always wins, like Svelte's scoped styles did. */
+:where(.mono) {
 	font-family: var(--font-mono);
 	font-size: 13px;
 	letter-spacing: 0.01em;
