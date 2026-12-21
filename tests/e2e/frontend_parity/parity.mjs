@@ -30,8 +30,6 @@ const EXPECTED = {
 	'/signup': 'auth v2 contract (open signup, email confirmation)',
 	'/pending': 'auth v2 contract (pending = unconfirmed email)',
 	'/auth/confirm': 'auth v2 contract (new route, no old equivalent)',
-	'/admin/users': 'admin users page is now a user overview',
-	'/admin/audit': 'paginated actor lookup across /api/admin/users and /api/admin/users/pending',
 	'/admin': 'admin overview reads /api/admin/users/overview (pending confirmation instead of pending approval)',
 	'/does-not-exist': 'new styled not-found page (old app rendered a blank shell)',
 };
@@ -128,7 +126,8 @@ for (const e of results) {
 	const structural = [d.status, d.finalPath, d.title].some(Boolean) || !(empty(d.headings) && empty(d.api) && empty(d.consoleErrors));
 	const minor = !(empty(d.nav) && empty(d.buttons) && empty(d.labels) && empty(d.placeholders) && empty(d.tableHeaders)) || d.visual.ratio > VISUAL_OK;
 	e.diff = d;
-	const expected = EXPECTED[e.route.replace(/\/[^/]+$/, (m) => m)] || EXPECTED[e.route];
+	const slash = e.route.lastIndexOf('/');
+	const expected = (slash > 0 && EXPECTED[e.route.slice(0, slash + 1)]) || EXPECTED[e.route];
 	e.verdict = !structural && !minor ? 'match' : expected ? 'expected-diff' : structural ? 'diff' : 'minor-diff';
 	if (expected && e.verdict === 'expected-diff') e.expectedReason = expected;
 }
