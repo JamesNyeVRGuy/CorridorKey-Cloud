@@ -116,7 +116,16 @@ export default function ClipsPage() {
 
 	function openMenu(e: MouseEvent, items: MenuItem[]) {
 		e.preventDefault();
-		setCtx({ visible: true, x: e.clientX, y: e.clientY, items });
+		// Keyboard invocation (Shift+F10 / Menu key) reports clientX/Y of 0,0;
+		// anchor the menu to the invoking element instead.
+		const keyboard = e.clientX === 0 && e.clientY === 0;
+		const rect = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect();
+		setCtx({
+			visible: true,
+			x: keyboard && rect ? rect.left : e.clientX,
+			y: keyboard && rect ? rect.bottom + 4 : e.clientY,
+			items,
+		});
 	}
 
 	async function moveClip(clipName: string, project: string, folder?: string) {
@@ -289,11 +298,11 @@ export default function ClipsPage() {
 
 		const allMoveItems: MenuItem[] = [];
 		if (moveFolderItems.length > 0) {
-			allMoveItems.push({ label: 'Move to folder', disabled: true, action: () => {} });
+			allMoveItems.push({ label: 'Move to folder', header: true });
 			allMoveItems.push(...moveFolderItems);
 		}
 		if (moveProjectItems.length > 0) {
-			allMoveItems.push({ label: 'Move to project', disabled: true, action: () => {} });
+			allMoveItems.push({ label: 'Move to project', header: true });
 			allMoveItems.push(...moveProjectItems);
 		}
 
