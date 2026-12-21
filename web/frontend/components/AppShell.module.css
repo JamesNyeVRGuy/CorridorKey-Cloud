@@ -86,11 +86,6 @@
 	appearance: auto;
 }
 
-.org-select:focus-visible {
-	outline: 1.5px solid var(--accent);
-	outline-offset: 1px;
-}
-
 .org-label {
 	padding: 6px var(--sp-4);
 	font-size: 12px;
@@ -494,12 +489,6 @@
 
 .menu-btn:hover {
 	background: var(--surface-3);
-}
-
-.menu-btn:focus-visible,
-.collapse-btn:focus-visible {
-	outline: 1.5px solid var(--accent);
-	outline-offset: 1px;
 }
 
 /* 768px-1439px: narrower rail to give content room */
