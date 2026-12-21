@@ -113,6 +113,8 @@ export default function FrameViewer({
 	completedFrames = -1,
 }: FrameViewerProps) {
 	const [currentFrame, setCurrentFrame] = useState(0);
+	const [frameAspectRatio, setFrameAspectRatio] = useState(16 / 9);
+	const [viewportHeight, setViewportHeight] = useState(0);
 	const [selectedPass, setSelectedPass] = useState('input');
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState(false);
@@ -181,9 +183,16 @@ export default function FrameViewer({
 	}
 
 	function onImgLoad(e: SyntheticEvent<HTMLImageElement>) {
+		const { naturalWidth, naturalHeight } = e.currentTarget;
+		if (naturalWidth > 0 && naturalHeight > 0) setFrameAspectRatio(naturalWidth / naturalHeight);
 		setLoading(false);
 		setError(false);
 		if (showHistogram) drawHistogram(histCanvasRef.current, e.currentTarget);
+	}
+
+	function onVideoMetadata(e: SyntheticEvent<HTMLVideoElement>) {
+		const { videoWidth, videoHeight } = e.currentTarget;
+		if (videoWidth > 0 && videoHeight > 0) setFrameAspectRatio(videoWidth / videoHeight);
 	}
 
 	function onImgError() {
@@ -257,6 +266,14 @@ export default function FrameViewer({
 		el.addEventListener('wheel', handler, { passive: false });
 		return () => el.removeEventListener('wheel', handler);
 	}, [mounted, mode]);
+
+	useEffect(() => {
+		if (!mounted) return;
+		const updateViewportHeight = () => setViewportHeight(window.innerHeight);
+		updateViewportHeight();
+		window.addEventListener('resize', updateViewportHeight);
+		return () => window.removeEventListener('resize', updateViewportHeight);
+	}, [mounted]);
 
 	// svelte:window onkeydown — active even while the component renders null.
 	useEffect(() => {
@@ -347,6 +364,8 @@ export default function FrameViewer({
 
 	const viewportStyle = {
 		'--zoom-transform': `scale(${view.zoom}) translate(${view.panX / view.zoom}px, ${view.panY / view.zoom}px)`,
+		'--frame-aspect-ratio': frameAspectRatio,
+		'--frame-max-width': viewportHeight > 0 ? `${viewportHeight * 0.7 * frameAspectRatio}px` : '100%',
 		'--bg': bgMode === 'black' ? '#000' : bgMode === 'white' ? '#fff' : bgMode === 'green' ? '#00b140' : '',
 	} as CSSProperties;
 
@@ -459,7 +478,7 @@ export default function FrameViewer({
 					)}
 				</div>
 			) : mode === 'video' && videoUrl ? (
-				<video src={videoUrl} controls loop autoPlay className={styles['video-player']} />
+				<video src={videoUrl} controls loop autoPlay className={styles['video-player']} onLoadedMetadata={onVideoMetadata} />
 			) : frameNotReady ? (
 				<div className={styles['not-ready-overlay']}>
 					<span className="mono">Not yet rendered</span>
