@@ -197,6 +197,7 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-noreply@corridorkey.cloud}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
+      - HF_HOME=/app/.cache/huggingface
       - CHOKIDAR_USEPOLLING=true
     volumes:
       - ../web/frontend:/src:cached
@@ -204,7 +205,11 @@ services:
       - ${CK_WEIGHTS_DIR:-./weights}/corridorkey:/app/CorridorKeyModule/checkpoints
       - ${CK_WEIGHTS_DIR:-./weights}/gvm:/app/gvm_core/weights
       - ${CK_WEIGHTS_DIR:-./weights}/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
+      - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
+      - ${CK_VMS_DIR:-./vfms}:/app/vfms
+      - hf-cache:/app/.cache/huggingface
 
 volumes:
   supabase-db-data:
   redis-data:
+  hf-cache:
