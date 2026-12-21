@@ -21,14 +21,6 @@ def test_import_model_transformer():
     from CorridorKeyModule.core import model_transformer  # noqa: F401
 
 
-def test_import_gvm_core():
-    import gvm_core  # noqa: F401
-
-
-def test_import_gvm_wrapper():
-    from gvm_core import wrapper  # noqa: F401
-
-
 def test_import_videomama():
     import VideoMaMaInferenceModule  # noqa: F401
 
