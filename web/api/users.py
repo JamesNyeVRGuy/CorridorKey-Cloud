@@ -375,6 +375,8 @@ class UserStore:
                     cur.close()
                     conn.commit()
                 finally:
+                    conn.rollback()
+                    conn.set_session(isolation_level="DEFAULT")
                     conn.autocommit = True
             self._migrated = True
             logger.info("ck.users migration/backfill complete")
