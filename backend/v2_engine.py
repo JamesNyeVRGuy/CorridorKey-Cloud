@@ -27,6 +27,7 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -114,9 +115,8 @@ def make_scratch_dir(job_id: str, frame_range=None) -> Path:
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in job_id) or "job"
     if frame_range:
         safe += f"_{int(frame_range[0])}_{int(frame_range[1])}"
-    scratch = root / safe
-    scratch.mkdir(parents=True, exist_ok=False)
-    return scratch
+    root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=f"{safe}_", dir=root))
 
 
 def build_inference_config(params, output_config, scratch_dir: Path) -> InferenceConfig:

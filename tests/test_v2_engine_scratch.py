@@ -19,11 +19,7 @@ def test_scratch_dir_does_not_delete_existing_job_data(tmp_path, monkeypatch):
     marker = first / "in-progress.exr"
     marker.write_bytes(b"preserve")
 
-    try:
-        make_scratch_dir("job-123")
-    except FileExistsError:
-        pass
-    else:
-        raise AssertionError("duplicate job scratch directory should be rejected")
+    second = make_scratch_dir("job-123")
 
+    assert first != second
     assert marker.read_bytes() == b"preserve"
