@@ -11,6 +11,9 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.middleware.gzip import GZipResponder
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import projects_root
@@ -26,6 +29,62 @@ from .worker import start_worker
 from .ws import manager, websocket_endpoint
 
 logger = logging.getLogger(__name__)
+
+_NO_GZIP_CONTENT_TYPES = ("text/event-stream", "image/", "video/", "audio/", "application/zip")
+
+
+class _MediaAwareGZipResponder(GZipResponder):
+    """Skip gzip for already-compressed media/ZIP and default API JSON to private, no-store."""
+
+    def __init__(self, app: ASGIApp, minimum_size: int, is_api: bool, compresslevel: int = 9) -> None:
+        super().__init__(app, minimum_size, compresslevel=compresslevel)
+        self._is_api = is_api
+
+    async def send_with_compression(self, message: Message) -> None:
+        if message["type"] == "http.response.start":
+            headers = MutableHeaders(scope=message)
+            ct = headers.get("content-type", "").lower()
+            if self._is_api and "cache-control" not in headers and ct.startswith("application/json"):
+                headers["Cache-Control"] = "private, no-store"
+            await super().send_with_compression(message)
+            if ct.startswith(_NO_GZIP_CONTENT_TYPES):
+                self.content_type_is_excluded = True
+            return
+        await super().send_with_compression(message)
+
+
+class _MediaAwareGZipMiddleware(GZipMiddleware):
+    """Apply gzip only to compressible responses; default API JSON to private, no-store."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        is_api = path.startswith("/api/")
+        headers = Headers(scope=scope)
+        if "gzip" in headers.get("Accept-Encoding", ""):
+            responder = _MediaAwareGZipResponder(
+                self.app,
+                self.minimum_size,
+                is_api=is_api,
+                compresslevel=self.compresslevel,
+            )
+            await responder(scope, receive, send)
+            return
+
+        async def send_with_defaults(message: Message) -> None:
+            if message["type"] == "http.response.start" and is_api:
+                resp_headers = MutableHeaders(scope=message)
+                ct = resp_headers.get("content-type", "").lower()
+                if "cache-control" not in resp_headers and ct.startswith("application/json"):
+                    resp_headers["Cache-Control"] = "private, no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_with_defaults if is_api else send)
+
+
 _app_start_time = 0.0
 
 
@@ -345,7 +404,7 @@ def create_app() -> FastAPI:
 
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(AuthMiddleware)
-    app.add_middleware(GZipMiddleware, minimum_size=1000)
+    app.add_middleware(_MediaAwareGZipMiddleware, minimum_size=1000)
 
     cors_origins = _resolve_cors_origins()
     if cors_origins:
