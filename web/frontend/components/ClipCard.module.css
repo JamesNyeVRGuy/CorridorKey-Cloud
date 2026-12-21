@@ -123,3 +123,12 @@
 	text-overflow: ellipsis;
 	margin-top: 2px;
 }
+
+.card {
+	min-width: 0;
+	max-width: 100%;
+}
+
+.card-meta {
+	flex-wrap: wrap;
+}

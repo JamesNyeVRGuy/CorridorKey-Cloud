@@ -165,3 +165,31 @@
 	opacity: 0.4;
 	cursor: not-allowed;
 }
+
+.form-panel,
+.form-section,
+.output-grid {
+	min-width: 0;
+	max-width: 100%;
+}
+
+.output-row {
+	min-width: 0;
+}
+
+.num-input {
+	box-sizing: border-box;
+}
+
+.format-select {
+	min-height: 36px;
+	max-width: 100%;
+	box-sizing: border-box;
+}
+
+@media (max-width: 899px) {
+	.output-row,
+	.toggle-field {
+		flex-wrap: wrap;
+	}
+}
