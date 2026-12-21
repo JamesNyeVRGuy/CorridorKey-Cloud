@@ -188,6 +188,34 @@ class TestWebSocket:
 
         asyncio.run(exercise())
 
+    def test_ban_between_initial_check_and_registration_closes_socket(self, monkeypatch):
+        from web.api import ws
+
+        monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+        monkeypatch.setattr(auth, "JWT_SECRET", SECRET)
+        states = iter([("member", False), ("member", True)])
+        monkeypatch.setattr(auth, "account_state", lambda *_: next(states))
+
+        class Manager:
+            def __init__(self):
+                self.registered = False
+                self.disconnected = False
+
+            async def connect(self, sock, **kwargs):
+                self.registered = True
+                await sock.accept()
+                return True
+
+            def disconnect(self, sock):
+                self.disconnected = True
+
+        manager = Manager()
+        monkeypatch.setattr(ws, "manager", manager)
+        sock = _FakeWS(_token("member"))
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert manager.registered and manager.disconnected
+        assert sock.closed == (4003, "Account suspended")
+
 
 class TestRateLimit:
     def _app(self):
@@ -197,7 +225,9 @@ class TestRateLimit:
         app.add_middleware(RateLimitMiddleware)
 
         @app.post("/api/auth/forgot-password")
-        def forgot():
+        @app.post("/api/auth/login")
+        @app.post("/api/auth/confirmed")
+        def auth_route():
             return {"ok": True}
 
         return TestClient(app)
@@ -224,7 +254,33 @@ class TestRateLimit:
             return Request(scope)
 
         assert _client_ip(request("10.1.2.3", "203.0.113.8, 10.2.3.4")) == "203.0.113.8"
+        assert _client_ip(request("10.1.2.3", "198.51.100.7, 203.0.113.8")) == "203.0.113.8"
+        assert _client_ip(request("10.1.2.3", "2001:db8::7, 10.2.3.4")) == "2001:db8::7"
         assert _client_ip(request("192.0.2.5", "203.0.113.8")) == "192.0.2.5"
+
+    def test_default_proxy_trust_is_loopback_only_and_supports_ipv6(self, monkeypatch):
+        from starlette.requests import Request
+
+        from web.api.rate_limit import _client_ip
+
+        monkeypatch.delenv("CK_TRUSTED_PROXIES", raising=False)
+
+        def request(peer, forwarded):
+            return Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/",
+                    "headers": [(b"x-forwarded-for", forwarded.encode())],
+                    "client": (peer, 1234),
+                    "server": ("test", 80),
+                    "scheme": "http",
+                    "query_string": b"",
+                }
+            )
+
+        assert _client_ip(request("10.1.2.3", "198.51.100.9")) == "10.1.2.3"
+        assert _client_ip(request("::1", "2001:db8::9")) == "2001:db8::9"
 
     @pytest.fixture(autouse=True)
     def _fresh(self, monkeypatch):
@@ -245,6 +301,13 @@ class TestRateLimit:
         c = self._app()
         codes = [c.post("/api/auth/forgot-password").status_code for _ in range(3)]
         assert codes == [200, 200, 429]
+
+    def test_auth_endpoint_buckets_are_independent(self, monkeypatch):
+        monkeypatch.setenv("CK_AUTH_RATE_LIMIT", "2")
+        client = self._app()
+        assert [client.post("/api/auth/login").status_code for _ in range(2)] == [200, 200]
+        assert client.post("/api/auth/login").status_code == 429
+        assert client.post("/api/auth/confirmed").status_code == 200
 
     def test_bad_env_falls_back(self, monkeypatch):
         from web.api import rate_limit

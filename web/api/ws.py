@@ -350,6 +350,17 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     if not await manager.connect(ws, user_id=user_id, org_ids=org_ids, is_admin=is_admin, expires_at=expires_at):
         return  # Connection was rejected (limit reached)
 
+    # A ban can land after the first account-state check and before connect()
+    # registers the socket. Recheck after registration to close that window.
+    if AUTH_ENABLED:
+        _, banned = account_state(user_id, claims)
+        if banned:
+            try:
+                await ws.close(code=4003, reason="Account suspended")
+            finally:
+                manager.disconnect(ws)
+            return
+
     async def _expiry_watchdog():
         """Close connection when JWT expires."""
         if expires_at <= 0:

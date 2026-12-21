@@ -70,12 +70,16 @@ _AUTH_RATE_PREFIXES = (
 def _client_ip(request: Request) -> str:
     """Trust X-Forwarded-For only when the immediate peer is a configured proxy."""
     peer = request.client.host if request.client else "unknown"
-    trusted = os.environ.get("CK_TRUSTED_PROXIES", "127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8").split(",")
+    trusted = os.environ.get("CK_TRUSTED_PROXIES", "127.0.0.0/8,::1/128").split(",")
     try:
         peer_ip = ipaddress.ip_address(peer)
-        if any(peer_ip in ipaddress.ip_network(value.strip(), strict=False) for value in trusted if value.strip()):
-            forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
-            return str(ipaddress.ip_address(forwarded))
+        trusted_nets = [ipaddress.ip_network(value.strip(), strict=False) for value in trusted if value.strip()]
+        if any(peer_ip in network for network in trusted_nets):
+            chain = request.headers.get("x-forwarded-for", "").split(",")
+            for hop in reversed(chain):
+                candidate = ipaddress.ip_address(hop.strip())
+                if not any(candidate in network for network in trusted_nets):
+                    return str(candidate)
     except ValueError:
         pass
     return peer
@@ -184,7 +188,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # so enumeration bots hit the wall fast.
         if request.method == "POST" and any(path.startswith(p) for p in _AUTH_RATE_PREFIXES):
             ip = _client_ip(request)
-            auth_allowed, _ = _auth_counter.check_and_record(f"ip:{ip}:auth", _auth_rate_limit(), 60.0)
+            bucket = path.rstrip("/") or "/"
+            auth_allowed, _ = _auth_counter.check_and_record(f"ip:{ip}:auth:{bucket}", _auth_rate_limit(), 60.0)
             if not auth_allowed:
                 return JSONResponse(
                     status_code=429,
