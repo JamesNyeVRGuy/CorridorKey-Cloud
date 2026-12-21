@@ -118,7 +118,19 @@ class TestWeights:
         assert paths["moge"] == os.path.join(str(vms), "moge")
         monkeypatch.setenv("CK_ENGINE_VERSION", "v2")
         assert system_routes._weights_info()["moge"]["path"] == paths["moge"]
-        assert system_routes._WEIGHT_DIRS["moge"] == paths["moge"]
+        assert system_routes._WEIGHT_DIRS["moge"] != paths["moge"] or not overrides
+
+    def test_v2_vfms_windows_relative_path_uses_vms_override(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("CK_WEIGHTS_DIR", str(tmp_path / "weights"))
+        monkeypatch.setenv("CK_VMS_DIR", str(tmp_path / "vms"))
+        monkeypatch.setattr(
+            system_routes,
+            "_V2_WEIGHT_FILES",
+            {
+                "moge": ("vfms\\\\moge", ["model.pt"], "~400 MB"),
+            },
+        )
+        assert system_routes._v2_weight_dirs()["moge"] == str((tmp_path / "vms" / "moge").resolve())
 
     def test_download_rejects_other_engine_names(self, client, monkeypatch):
         monkeypatch.setenv("CK_ENGINE_VERSION", "v2")

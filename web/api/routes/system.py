@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 import threading
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -46,13 +46,12 @@ def _v2_weight_dirs() -> dict[str, str]:
     vms_root = os.environ.get("CK_VMS_DIR", "").strip()
     result = {}
     for name, (rel, _required, _hint) in _V2_WEIGHT_FILES.items():
-        if vms_root and rel.startswith("vfms" + os.sep):
-            path = os.path.join(vms_root, rel[len("vfms") + 1 :])
+        posix_parts = PurePosixPath(rel.replace("\\", "/")).parts
+        if vms_root and posix_parts and posix_parts[0] == "vfms":
+            path = os.path.join(vms_root, *posix_parts[1:])
         else:
             path = os.path.join(weights_root, rel)
         result[name] = str(Path(path).resolve())
-    if "_WEIGHT_DIRS" in globals():
-        _WEIGHT_DIRS.update(result)
     return result
 
 
