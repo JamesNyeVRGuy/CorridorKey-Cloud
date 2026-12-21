@@ -39,6 +39,8 @@ deploy/.env.supabase
 deploy/.env.local
 deploy/.env.old
 deploy/weights/
+develop/.env
+develop/weights/
 
 # IDE
 .vscode/
