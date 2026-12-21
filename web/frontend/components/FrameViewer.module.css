@@ -335,6 +335,10 @@
 .mode-btn:hover { color: var(--text-primary); }
 .mode-btn.active { color: var(--accent); background: var(--accent-muted); }
 
+.full-res-toggle {
+	min-height: 36px;
+}
+
 .dl-btn {
 	display: flex;
 	align-items: center;

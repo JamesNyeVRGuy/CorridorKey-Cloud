@@ -151,6 +151,7 @@ export interface Clip {
 	frame_count: number;
 	completed_frames: number;
 	has_outputs: boolean;
+	preview_rev?: string;
 	warnings: string[];
 	error_message: string | null;
 	folder_name: string | null;
@@ -397,7 +398,7 @@ export const api = {
 		}
 	},
 	preview: {
-		url: (clipName: string, passName: string, frame: number, width?: number) => {
+		url: (clipName: string, passName: string, frame: number, widthOrOptions?: number | { max?: 512 | 720 | 1280; fmt?: 'webp' | 'jpg' | 'png'; rev?: string }) => {
 			const fileBase = getFileTransferBase();
 			const base = `${fileBase}/api/preview/${encodeURIComponent(clipName)}/${passName}/${frame}`;
 			const params = new URLSearchParams();
@@ -405,7 +406,12 @@ export const api = {
 			if (token) params.set('token', token);
 			const orgId = getActiveOrgId();
 			if (orgId) params.set('org', orgId);
-			if (width) params.set('width', String(width));
+			if (typeof widthOrOptions === 'number') params.set('width', String(widthOrOptions));
+			else if (widthOrOptions) {
+				if (widthOrOptions.max) params.set('max', String(widthOrOptions.max));
+				if (widthOrOptions.fmt) params.set('fmt', widthOrOptions.fmt);
+				if (widthOrOptions.rev) params.set('rev', widthOrOptions.rev);
+			}
 			const qs = params.toString();
 			return qs ? `${base}?${qs}` : base;
 		}
