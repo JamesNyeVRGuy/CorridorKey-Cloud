@@ -16,6 +16,7 @@ import GuidedTour from '@/components/GuidedTour';
 import VramMeter from '@/components/VramMeter';
 import ToastContainer from '@/components/ToastContainer';
 import KeyboardHelp from '@/components/KeyboardHelp';
+import { useNavDrawer } from '@/components/nav/useNavDrawer';
 import styles from './AppShell.module.css';
 
 const publicPaths = [
@@ -121,6 +122,15 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const [creditBalance, setCreditBalance] = useState<{ hours: string; positive: boolean } | null>(null);
 	const [banner, setBanner] = useState<{ message: string; level: string } | null>(null);
 	const [connected, setConnected] = useState(false);
+	const {
+		open: navOpen,
+		close: closeNav,
+		toggle: toggleNav,
+		collapsed: navCollapsed,
+		toggleCollapsed: toggleNavCollapsed,
+		menuButtonRef,
+		navRef,
+	} = useNavDrawer(pathname);
 
 	const storesInitialized = useRef(false);
 
@@ -372,9 +382,24 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		<>
 			{authChecked && (
 				<div className={styles['layout-root']}>
-					<div className={styles['mobile-banner']}>
-						<span>CorridorKey is best experienced on desktop.</span>
-					</div>
+					<header className={styles['mobile-topbar']}>
+						<Link href="/clips" className={`${styles['topbar-logo']} mono`}>
+							CORRIDORKEY
+						</Link>
+						<button
+							ref={menuButtonRef}
+							type="button"
+							className={styles['menu-btn']}
+							aria-label={navOpen ? 'Close navigation' : 'Open navigation'}
+							aria-expanded={navOpen}
+							aria-controls="app-nav"
+							onClick={toggleNav}
+						>
+							<svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+								<path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+							</svg>
+						</button>
+					</header>
 					{banner?.message && (
 						<div
 							className={cx(
@@ -387,7 +412,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
 						</div>
 					)}
 					<div className={styles.shell}>
-						<nav className={styles.sidebar}>
+						{navOpen && <div className={styles['nav-backdrop']} onClick={closeNav} aria-hidden="true" />}
+						<nav
+							id="app-nav"
+							ref={navRef}
+							aria-label="Primary"
+							className={cx(styles.sidebar, navOpen && styles.open, navCollapsed && styles.collapsed)}
+						>
 							<div className={styles['sidebar-top']}>
 								<Link href="/clips" className={styles.logo}>
 									<img
@@ -427,6 +458,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											key={item.href}
 											href={item.href}
 											className={cx(styles['nav-link'], isActive(item.href) && styles.active)}
+											aria-current={isActive(item.href) ? 'page' : undefined}
+											title={navCollapsed ? item.label : undefined}
 										>
 											<span className={styles['nav-icon']}>
 												<NavIcon icon={item.icon} />
@@ -443,6 +476,24 @@ export default function AppShell({ children }: { children: ReactNode }) {
 								</div>
 							</div>
 
+							<button
+								type="button"
+								className={styles['collapse-btn']}
+								onClick={toggleNavCollapsed}
+								aria-pressed={navCollapsed}
+								aria-label={navCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+								title={navCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+							>
+								<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+									<path
+										d={navCollapsed ? 'M6 3l5 5-5 5' : 'M10 3L5 8l5 5'}
+										stroke="currentColor"
+										strokeWidth="1.5"
+										strokeLinecap="round"
+										strokeLinejoin="round"
+									/>
+								</svg>
+							</button>
 							<div className={styles['sidebar-bottom']}>
 								{!authEnabled || user?.tier === 'platform_admin' ? (
 									<>
@@ -521,7 +572,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 							</div>
 						</nav>
 
-						<main className={styles.content}>
+						<main inert={navOpen} className={styles.content}>
 							{runningJobs.map((rJob) => (
 								<div key={rJob.id} className={styles['activity-bar']}>
 									<div className={`${styles['activity-info']} mono`}>

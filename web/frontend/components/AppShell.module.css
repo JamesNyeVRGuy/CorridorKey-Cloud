@@ -1,24 +1,3 @@
-.mobile-banner {
-	display: none;
-	background: var(--surface-2);
-	color: var(--text-secondary);
-	text-align: center;
-	padding: 8px 16px;
-	font-size: 12px;
-	border-bottom: 1px solid var(--border);
-}
-@media (max-width: 768px) {
-	.mobile-banner {
-		display: block;
-	}
-	/* CRKY-192: hide the sidebar on mobile to stop the 280px-wide rail
-	   from overflowing small viewports. The existing mobile banner
-	   explains the app is desktop-only; proper mobile nav is tracked
-	   in CRKY-202. */
-	.sidebar {
-		display: none;
-	}
-}
 .layout-root {
 	/* CRKY-199: wrap banner + shell so their heights compose properly.
 	   Previously .shell was height: 100vh while the banner sat above it
@@ -37,8 +16,8 @@
 }
 
 .sidebar {
-	width: var(--sidebar-w);
-	min-width: var(--sidebar-w);
+	width: var(--nav-w, var(--sidebar-w));
+	min-width: var(--nav-w, var(--sidebar-w));
 	background: var(--surface-1);
 	border-right: 1px solid var(--border);
 	display: flex;
@@ -146,6 +125,7 @@
 }
 
 .nav-link {
+	min-height: 40px;
 	display: flex;
 	align-items: center;
 	gap: var(--sp-3);
@@ -259,6 +239,7 @@
 	flex: 1;
 	overflow-y: auto;
 	overflow-x: hidden;
+	min-width: 0;
 	background: var(--surface-0);
 	display: flex;
 	flex-direction: column;
@@ -440,4 +421,163 @@
 .logout-btn:hover {
 	color: var(--state-error);
 	border-color: var(--state-error);
+}
+/* ---- Responsive navigation ---- */
+.mobile-topbar,
+.nav-backdrop,
+.collapse-btn {
+	display: none;
+}
+
+.mobile-topbar {
+	flex-shrink: 0;
+	align-items: center;
+	justify-content: space-between;
+	height: 48px;
+	padding: 0 var(--sp-3);
+	background: var(--surface-1);
+	border-bottom: 1px solid var(--border);
+}
+
+.topbar-logo {
+	font-size: 12px;
+	letter-spacing: 0.2em;
+	color: var(--text-primary);
+}
+
+.menu-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 44px;
+	height: 44px;
+	background: none;
+	border: 0;
+	border-radius: var(--radius-md);
+	color: var(--text-primary);
+	cursor: pointer;
+}
+
+.menu-btn:hover {
+	background: var(--surface-3);
+}
+
+.menu-btn:focus-visible,
+.collapse-btn:focus-visible {
+	outline: 1.5px solid var(--accent);
+	outline-offset: 1px;
+}
+
+/* 768px-1439px: narrower rail to give content room */
+@media (min-width: 768px) and (max-width: 1439px) {
+	.sidebar {
+		--nav-w: 240px;
+	}
+}
+
+/* Desktop: collapsible icon rail */
+@media (min-width: 768px) {
+	.collapse-btn {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		flex-shrink: 0;
+		height: 36px;
+		background: none;
+		border: 0;
+		border-top: 1px solid var(--border);
+		color: var(--text-tertiary);
+		cursor: pointer;
+	}
+
+	.collapse-btn:hover {
+		color: var(--text-primary);
+		background: var(--surface-3);
+	}
+
+	.sidebar.collapsed {
+		--nav-w: 64px;
+	}
+
+	.sidebar.collapsed .logo {
+		align-items: center;
+		padding: var(--sp-3) 0;
+	}
+
+	.sidebar.collapsed .logo-img {
+		width: 40px;
+		object-fit: cover;
+		object-position: left;
+	}
+
+	.sidebar.collapsed .logo-product,
+	.sidebar.collapsed .beta-badge,
+	.sidebar.collapsed .org-switcher,
+	.sidebar.collapsed .org-label,
+	.sidebar.collapsed :global(.nav-label),
+	.sidebar.collapsed .sidebar-bottom {
+		display: none;
+	}
+
+	.sidebar.collapsed .nav-links {
+		padding: var(--sp-3) var(--sp-1);
+	}
+
+	.sidebar.collapsed .nav-link {
+		justify-content: center;
+		padding: 8px 0;
+	}
+
+	.sidebar.collapsed .nav-badge {
+		position: absolute;
+		top: 2px;
+		right: 4px;
+		margin: 0;
+		min-width: 14px;
+		height: 14px;
+		font-size: 8px;
+	}
+}
+
+/* Mobile: off-canvas drawer */
+@media (max-width: 767px) {
+	.mobile-topbar {
+		display: flex;
+	}
+
+	.sidebar {
+		position: fixed;
+		inset: 0 auto 0 0;
+		width: min(280px, 85vw);
+		min-width: 0;
+		z-index: 500;
+		transform: translateX(-100%);
+		transition: transform 0.2s ease, visibility 0s linear 0.2s;
+		visibility: hidden;
+	}
+
+	.sidebar.open {
+		transform: none;
+		visibility: visible;
+		transition: transform 0.2s ease;
+	}
+
+	.sidebar-top,
+	.sidebar-bottom {
+		overflow-y: auto;
+	}
+
+	.nav-backdrop {
+		display: block;
+		position: fixed;
+		inset: 0;
+		z-index: 499;
+		background: rgba(0, 0, 0, 0.6);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.sidebar {
+		transition: none;
+	}
 }
