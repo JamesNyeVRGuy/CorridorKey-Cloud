@@ -70,6 +70,8 @@ export interface NodeInfo {
 	visibility: string;
 	can_manage?: boolean;
 	version_ok?: boolean;
+	version_match?: boolean;
+	agent_version?: string;
 	model_compiled?: boolean;
 	reputation?: NodeReputation;
 	cpu_stats: {
