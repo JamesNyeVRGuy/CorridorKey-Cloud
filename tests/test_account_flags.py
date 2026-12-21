@@ -35,17 +35,29 @@ def test_banded_levenshtein_caps_distance_above_bound():
 
 def test_overview_flag_cache_key_tracks_count_and_max_timestamps():
     class Record:
-        def __init__(self, signed_up_at: float, banned_at: float, user_id="u", email="u@example.com", name="User"):
+        def __init__(
+            self,
+            signed_up_at: float,
+            banned_at: float,
+            user_id="u",
+            email="u@example.com",
+            name="User",
+            banned=False,
+        ):
             self.signed_up_at = signed_up_at
             self.banned_at = banned_at
             self.user_id = user_id
             self.email = email
             self.name = name
+            self.banned = banned
 
     baseline = _flag_cache_key([Record(1, 0), Record(3, 2)])
     assert baseline[:3] == (2, 3.0, 2.0)
     assert baseline != _flag_cache_key([Record(1, 0), Record(3, 2, email="edited@example.com")])
     assert baseline != _flag_cache_key([Record(1, 0), Record(3, 2, name="Edited")])
+    same_max = [Record(1, 0, user_id="older", banned=False), Record(3, 2, user_id="newer", banned=True)]
+    changed_ban = [Record(1, 0, user_id="older", banned=True), Record(3, 2, user_id="newer", banned=True)]
+    assert _flag_cache_key(same_max) != _flag_cache_key(changed_ban)
 
 
 def test_similar_email_exact_pair_is_not_relabelled_by_recent_scan_order():

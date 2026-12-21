@@ -1,6 +1,8 @@
 """Tests for bans, the rejected -> banned migration, status filter and the admin overview."""
 
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -63,6 +65,13 @@ class TestBanStore:
         assert not un.banned and un.ban_reason == "" and un.tier == "member"
         assert un.approved_at == before.approved_at and un.approved_by == "admin-0"
 
+    def test_set_tier_preserves_first_approval(self, store):
+        store.record_signup("u1", "u@example.com")
+        first = store.set_tier("u1", "member", approved_by="first-admin")
+        updated = store.set_tier("u1", "contributor", approved_by="later-admin")
+        assert updated.approved_at == first.approved_at
+        assert updated.approved_by == "first-admin"
+
     def test_unknown_user(self, store):
         assert store.ban_user("ghost", "a", "r") is None
         assert store.unban_user("ghost") is None
@@ -73,6 +82,179 @@ class TestBanStore:
         assert d["banned"] is True and d["banned_at"] > 0 and d["banned_by"] == "admin-1" and d["ban_reason"] == "why"
         # to_dict output round-trips through the blob
         assert store.get_user("u1").banned
+
+    def test_legacy_blob_migration_is_one_shot_and_unban_survives(self, store):
+        store._storage.set_setting(
+            "users", {"legacy": {"user_id": "legacy", "email": "old@example.com", "tier": "rejected"}}
+        )
+        migrated = store.get_user("legacy")
+        assert migrated.tier == "pending" and migrated.banned_by == "migration"
+        store.unban_user("legacy")
+        store.record_signup("new-v2", "new@example.com")
+        store._blob_load()
+        assert not store.get_user("legacy").banned
+        assert "new-v2" not in store._storage.get_setting("users_legacy_approvals", {})
+
+    def test_activate_pending_is_atomic_under_concurrency(self, store, monkeypatch):
+        from web.api.users import activate_user
+
+        store.record_signup("pending", "p@example.com")
+        grants = []
+        monkeypatch.setattr(
+            "web.api.orgs.get_org_store",
+            lambda: SimpleNamespace(ensure_personal_org=lambda *a, **k: SimpleNamespace(org_id="org")),
+        )
+        monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda *a, **k: grants.append(1))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: activate_user("pending"), range(16)))
+        assert len(grants) == 1
+        assert store.get_user("pending").tier == "member"
+
+    def test_legacy_snapshot_retry_excludes_new_v2_signup(self, store):
+        store._storage.set_setting(
+            "users",
+            {
+                "old": {"user_id": "old", "email": "old@example.com", "tier": "pending"},
+                "new": {
+                    "user_id": "new",
+                    "email": "new@example.com",
+                    "tier": "pending",
+                    "auth_v2_signup": True,
+                },
+            },
+        )
+        store._storage.set_setting("auth_v2_migrated", None)
+        store._blob_load()  # Retry after an earlier migration attempt failed before its marker.
+        snapshot = store._storage.get_setting("users_legacy_approvals", {})
+        assert "old" in snapshot
+        assert "new" not in snapshot
+
+        class Cursor:
+            def execute(self, query, params):
+                self.query, self.params = query, params
+
+            def fetchall(self):
+                return []
+
+        cursor = Cursor()
+        UserStore._snapshot_legacy(cursor, set(), {"new"})
+        assert cursor.params[2] == ["new"]
+        assert "NOT (user_id = ANY(%s))" in cursor.query
+
+    def test_postgres_snapshot_retry_is_atomic_and_skips_new_signup(self, store, monkeypatch):
+        from web.api import database
+
+        class Cursor:
+            def __init__(self, conn):
+                self.conn = conn
+                self.one = None
+                self.many = []
+                self.rowcount = 0
+
+            def execute(self, query, params=None):
+                normalized = " ".join(query.split())
+                self.conn.statements.append(normalized)
+                self.one, self.many = None, []
+                self.rowcount = 0
+                if "information_schema.columns" in query:
+                    self.one = (3, 1)
+                elif "SELECT 1 FROM ck.settings" in query:
+                    self.one = None
+                elif "SELECT value FROM ck.settings" in query:
+                    self.one = None
+                elif "SELECT id::text, email, raw_app_meta_data" in query:
+                    self.many = self.conn.auth_rows
+                elif "INSERT INTO ck.legacy_user_approvals" in query:
+                    self.conn.snapshot_params.append(params)
+                elif "SELECT COUNT(*) FROM auth.users" in query:
+                    self.one = (len(self.conn.auth_rows),)
+                elif "INSERT INTO ck.settings (key, value)" in query:
+                    if self.conn.fail_marker:
+                        raise RuntimeError("simulated process failure before completion marker")
+
+            def fetchone(self):
+                return self.one
+
+            def fetchall(self):
+                return self.many
+
+            def close(self):
+                pass
+
+        class Connection:
+            def __init__(self, auth_rows, fail_marker=False):
+                self.auth_rows = auth_rows
+                self.fail_marker = fail_marker
+                self.snapshot_params = []
+                self.statements = []
+                self.committed = False
+                self.rolled_back = False
+                self.autocommit = True
+                self.isolation_level = None
+
+            def cursor(self):
+                return Cursor(self)
+
+            def commit(self):
+                self.committed = True
+
+            def rollback(self):
+                self.rolled_back = True
+
+            def set_session(self, isolation_level):
+                self.isolation_level = isolation_level
+
+        new_auth_row = ("new", "new@example.com", {"tier": "pending", "auth_v2_signup": True}, {}, None)
+        first, second = Connection([], fail_marker=True), Connection([new_auth_row])
+        connections = [first, second]
+
+        @contextmanager
+        def get_conn():
+            conn = connections.pop(0)
+            try:
+                yield conn
+            except Exception:
+                conn.rollback()
+                raise
+
+        monkeypatch.setattr(database, "get_pg_conn", get_conn)
+        store._use_pg = True
+        store._ensure_migrated()
+        assert not store._migrated and first.rolled_back
+        store._ensure_migrated()
+        assert store._migrated and second.committed
+        assert second.snapshot_params[0][2] == ["new"]
+        assert second.isolation_level == "DEFAULT"
+        assert second.autocommit is True
+        assert second.statements.index("SELECT value FROM ck.settings WHERE key = 'users'") < next(
+            i for i, sql in enumerate(second.statements) if "INSERT INTO ck.legacy_user_approvals" in sql
+        )
+
+
+def test_admin_user_page_and_page_size(api, store):
+    client, _, _ = api
+    for i in range(5):
+        _member(store, f"u{i}", f"u{i}@example.com")
+    first = client.get("/api/admin/users?page=1&page_size=2").json()
+    second = client.get("/api/admin/users?page=2&page_size=2").json()
+    assert first["limit"] == 2 and first["offset"] == 0
+    assert second["offset"] == 2
+    assert {u["user_id"] for u in first["users"]}.isdisjoint({u["user_id"] for u in second["users"]})
+
+    def test_activate_pending_is_atomic_under_concurrency(self, store, monkeypatch):
+        from web.api.users import activate_user
+
+        store.record_signup("pending", "p@example.com")
+        grants = []
+        monkeypatch.setattr(
+            "web.api.orgs.get_org_store",
+            lambda: SimpleNamespace(ensure_personal_org=lambda *a, **k: SimpleNamespace(org_id="org")),
+        )
+        monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda *a, **k: grants.append(1))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: activate_user("pending"), range(16)))
+        assert len(grants) == 1
+        assert store.get_user("pending").tier == "member"
 
     def test_status_filter(self, store):
         _member(store, "p", tier="pending")
@@ -148,9 +330,11 @@ class TestLegacyMigration:
 
 
 class TestBanRoutes:
-    def test_ban_and_unban_with_audit(self, api):
+    def test_ban_and_unban_with_audit(self, api, monkeypatch):
         client, store, events = api
         _member(store, "u1")
+        closed = []
+        monkeypatch.setattr("web.api.ws.manager.close_user_sync", lambda user_id, code: closed.append((user_id, code)))
         r = client.post("/api/admin/users/u1/ban", json={"reason": "spam"})
         assert r.status_code == 200
         u = r.json()["user"]
@@ -158,6 +342,8 @@ class TestBanRoutes:
         r = client.post("/api/admin/users/u1/unban")
         assert r.status_code == 200 and r.json()["user"]["banned"] is False
         assert [e[0] for e in events] == ["user.banned", "user.unbanned"]
+        assert closed == [("u1", 4003)]
+        assert events[0][1]["target_id"] == "u1" and events[0][1]["details"]["reason"] == "spam"
 
     def test_flag_cache_clears_after_ban_and_unban_writes(self, api, monkeypatch):
         client, store, _ = api
