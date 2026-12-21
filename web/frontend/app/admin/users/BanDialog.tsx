@@ -51,8 +51,12 @@ export default function BanDialog({ user, onCancel, onConfirm, returnFocusTo }: 
 		}
 	}
 
+	function handleBackdropClick() {
+		if (!busy) onCancel();
+	}
+
 	return (
-		<div className={styles.backdrop} onClick={onCancel}>
+		<div className={styles.backdrop} onClick={handleBackdropClick}>
 			<div
 				ref={dialogRef}
 				className={styles.dialog}
