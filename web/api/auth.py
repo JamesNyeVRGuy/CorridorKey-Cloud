@@ -292,13 +292,15 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 try:
                     claims = _decode_jwt(auth_header[7:])
                     app_metadata = claims.get("app_metadata", {})
-                    request.state.user = UserContext(
-                        user_id=claims.get("sub", ""),
-                        email=claims.get("email", ""),
-                        tier=effective_tier(claims.get("sub", ""), claims),
-                        org_ids=app_metadata.get("org_ids", []),
-                        raw_claims=claims,
-                    )
+                    tier, banned = account_state(claims.get("sub", ""), claims)
+                    if not banned:
+                        request.state.user = UserContext(
+                            user_id=claims.get("sub", ""),
+                            email=claims.get("email", ""),
+                            tier=tier,
+                            org_ids=app_metadata.get("org_ids", []),
+                            raw_claims=claims,
+                        )
                 except Exception:
                     pass
             return await call_next(request)

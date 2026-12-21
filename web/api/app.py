@@ -166,7 +166,13 @@ async def lifespan(app: FastAPI):
     # Run database migrations if Postgres is configured (CRKY-49)
     from .migrate import run_migrations
 
-    run_migrations()
+    app.state.migration_error = None
+    migration_configured = bool((os.environ.get("CK_MIGRATION_URL") or os.environ.get("CK_DATABASE_URL", "")).strip())
+    if migration_configured and not run_migrations():
+        app.state.migration_error = (
+            "Database migrations failed; check Alembic revision 015 and CK_MIGRATION_URL configuration."
+        )
+        logger.error(app.state.migration_error)
 
     # Set base clips dir for org isolation (CRKY-10)
     from .org_isolation import set_base_clips_dir
@@ -414,6 +420,11 @@ def create_app() -> FastAPI:
 
         checks: dict = {}
         healthy = True
+
+        migration_error = getattr(app.state, "migration_error", None)
+        if migration_error:
+            checks["migrations"] = {"status": "error", "detail": migration_error}
+            healthy = False
 
         # Worker thread (instant check)
         worker_thread = getattr(app.state, "worker_thread", None)
