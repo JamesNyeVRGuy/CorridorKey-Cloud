@@ -52,6 +52,81 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_LOG_FORMAT`      | `text`  | `json` for Loki/structured logging         |
 | `CK_DOCS_PUBLIC`     | auto    | `true`/`false` to override API docs access |
 | `CK_STORAGE_BACKEND` | `local` | `s3` for S3-compatible storage             |
+| `CK_WEIGHTS_DIR`     | `./weights` | Path to the v2 model weights (see below)  |
+| `CK_VMS_DIR`         | `./vfms`    | Path to the v2 foundation models (C-RADIO, MoGe, RVM) |
+| `HF_TOKEN`           | unset   | HuggingFace token — only needed for gated repos on the HF fallback path |
+
+## Model Weights (CorridorKey v2)
+
+Inference requires the v2 weights, provisioned on the host in two directories:
+
+```
+weights/
+  corridorkey_v2.safetensors      main keying model
+  foundation_stats.safetensors    C-RADIO/MoGe normalization stats
+vfms/
+  rvm/pretrain_rvm_small16_256_204031069.npz
+  moge/model.pt                   MoGe-2 depth/normal features
+  cradio/C-RADIOv4-SO400M         C-RADIO foundation features
+```
+
+Populate them from the repo root:
+
+```bash
+python scripts/download_weights.py
+```
+
+Downloads come from HuggingFace (`nikopueringer/CorridorKey2.0`,
+`nvidia/C-RADIOv4-SO400M`, `Ruicheng/moge-2-vitb-normal`) and the
+representations4d checkpoint storage. Point `CK_WEIGHTS_DIR` / `CK_VMS_DIR`
+at these directories (compose defaults: `./weights` and `./vfms`, relative
+to `deploy/`).
+
+- **Nodes do not bundle the download script.** The node image intentionally
+  omits `scripts/download_weights.py`; the node agent fetches weights at
+  startup — HuggingFace first, falling back to the main server over the LAN
+  (`web/node/weight_sync.py`). Nodes therefore need outbound internet access
+  or LAN reachability to the main server.
+- **Loading is offline-first.** The bundled snapshot loader is the primary
+  path, with an offline HuggingFace fallback that reads the HF cache
+  (`HF_HOME=/app/.cache/huggingface` in the container). `HF_TOKEN` is only
+  needed for gated repos on that fallback path.
+- **Read-only nodes.** The hardened node image runs with `read_only: true`,
+  so the HF cache must be a volume — the compose files already mount one.
+- **First run.** The first clip after startup pays for loading the model and
+  foundation checkpoints; the model then stays resident, so later clips skip
+  the load.
+
+## GPU Memory Planning
+
+The cloud worker picks the largest Hann window that fits the free VRAM per
+clip (`select_vram_profile`, margin ×1.1 + 0.3 GB), preferring larger
+low-VRAM windows over smaller normal ones. Measured peaks (GiB), inputs
+padded to multiples of 128:
+
+Normal mode, by Hann chunk size:
+
+| Resolution          | 8 frames | 24 frames | 48 frames | 80 frames |
+| ------------------- | -------- | --------- | --------- | --------- |
+| 1280×720 (0.98 MP)  | 6.19     | 7.52      | 9.77      | 12.89     |
+| 1920×1080 (2.21 MP) | 7.50     | 11.33     | 18.66     | 24.89     |
+| 2560×1440 (3.93 MP) | 9.06     | 14.78     | 23.92     | 33.19     |
+| 3840×2160 (8.36 MP) | 13.94    | 25.96     | 45.15     | 70.45     |
+
+Low-VRAM mode (exact), by Hann chunk size:
+
+| Resolution          | 1 frame | 2 frames | 4 frames | 8 frames | 24 frames | 48 frames | 80 frames |
+| ------------------- | ------- | -------- | -------- | -------- | --------- | --------- | --------- |
+| 1280×720 (0.98 MP)  | 2.71    | 2.78     | 2.94     | 3.25     | 4.54      | 6.57      | 9.50      |
+| 1920×1080 (2.21 MP) | 2.80    | 2.97     | 3.35     | 4.12     | 7.69      | 13.20     | 20.56     |
+| 2560×1440 (3.93 MP) | 2.92    | 3.23     | 3.85     | 5.09     | 10.09     | 17.57     | 27.75     |
+| 3840×2160 (8.36 MP) | 3.25    | 3.92     | 5.28     | 8.38     | 20.78     | 39.66     | 64.65     |
+
+The budget is the GPU's free memory at clip start plus what the process
+already holds (the loaded model counts). A 16 GB card can run 4K at a Hann
+chunk of 8 frames in normal mode (13.94 × 1.1 + 0.3 ≈ 15.6 GB); larger
+windows fall back to smaller chunks or low-VRAM mode. The selection is
+logged per clip ("Auto VRAM: ...") — no operator action is required.
 
 ## Architecture
 
@@ -80,8 +155,8 @@ Everything lives in a single `.env` file. Key rules:
 | File                               | Purpose                                        |
 | ---------------------------------- | ---------------------------------------------- |
 | `docker-compose.dev.yml`           | Full stack: CK + Supabase (builds from source) |
-| `docker-compose.web.yml`           | CK web server only (uses pre-built image)      |
-| `docker-compose.node.yml`          | Render farm node agent                         |
+| `docker-compose.web.yml`           | CK web server only (pre-built image; GPU inference; mounts weights/vfms + HF cache) |
+| `docker-compose.node.yml`          | Render farm node agent (mounts weights/vfms + HF cache) |
 | `docker-compose.node-hardened.yml` | Hardened node (read-only, dropped caps)        |
 | `docker-compose.monitoring.yml`    | Prometheus + Grafana + Loki                    |
 | `docker-compose.caddy.yml`         | TLS/HTTPS via Caddy                            |
@@ -416,10 +491,17 @@ services:
       CK_GOTRUE_INTERNAL_URL: http://supabase-auth:9999
       CK_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
       CK_MIGRATION_URL: postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
+      HF_HOME: /app/.cache/huggingface
     ports:
       - "3000:3000"
     volumes:
       - projects:/app/Projects
+      # v2 model weights — run scripts/download_weights.py on the host once
+      - /path/to/weights:/app/weights
+      # v2 foundation models (C-RADIO, MoGe, RVM)
+      - /path/to/vfms:/app/vfms
+      # HuggingFace cache — only used by the offline HF fallback loader
+      - hf-cache:/app/.cache/huggingface
     deploy:
       restart_policy:
         condition: any
@@ -434,6 +516,7 @@ volumes:
   supabase-db-data:
     driver: local
   projects:
+  hf-cache:
 ```
 
 ## Monitoring Setup
@@ -473,3 +556,5 @@ Import dashboards from `deploy/monitoring/grafana/dashboards/` into your Grafana
 | GoTrue: `role does not exist`            | Not using `supabase/postgres` image      | Must use `supabase/postgres:15.6.1.143`, not `postgres:15` |
 | `Skipping initialization`                | Volume already exists                    | `docker volume rm <volume>`                                |
 | `no such image` after prune              | Swarm doesn't auto-pull                  | `docker pull <image>` before deploy                        |
+| `missing runtime asset(s)` at inference  | `weights/` / `vfms/` not populated       | Run `python scripts/download_weights.py` on the main server; check `CK_WEIGHTS_DIR` / `CK_VMS_DIR` |
+| Node stuck fetching weights at startup   | No HF access, no LAN route to main server | Give the node internet access or point `CK_MAIN_URL` at the main server |
