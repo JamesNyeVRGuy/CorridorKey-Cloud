@@ -186,6 +186,49 @@ def test_manifest_path_rejects_symlink_escape(tmp_path):
         weight_sync._validated_manifest_path("escape/file", str(root))
 
 
+def test_server_download_size_mismatch_preserves_final_and_removes_part(monkeypatch, tmp_path):
+    dest = tmp_path / "weights" / "f.bin"
+    dest.parent.mkdir()
+    dest.write_bytes(b"old")
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"files": [{"path": "f.bin", "size": 4}]}
+
+        def raise_for_status(self): ...
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def iter_bytes(self, chunk_size=0):
+            yield b"bad"
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url):
+            return Response()
+
+        def stream(self, *args, **kwargs):
+            return Response()
+
+    monkeypatch.setattr(weight_sync.httpx, "Client", Client)
+    weight_sync._download_from_server("http://server", "moge", str(dest.parent))
+    assert dest.read_bytes() == b"old"
+    assert not (dest.parent / "f.bin.part").exists()
+
+
 @pytest.mark.parametrize("expected, succeeds", [(3, True), (4, False)])
 def test_stream_download_expected_size(tmp_path, monkeypatch, expected, succeeds):
     _run_fake_stream(monkeypatch, tmp_path, b"abc", expected_size=expected, succeeds=succeeds)
@@ -298,3 +341,41 @@ def test_stream_download_416_requires_matching_content_range(tmp_path, monkeypat
             weight_sync._stream_download("http://u", dest, "f.bin")
         assert not os.path.exists(part)
         assert not os.path.exists(dest)
+
+
+def test_stream_download_416_rejects_digest_mismatch(tmp_path, monkeypatch):
+    import httpx
+
+    dest = str(tmp_path / "file.bin")
+    with open(dest + ".part", "wb") as f:
+        f.write(b"abc")
+
+    class Resp:
+        status_code = 416
+        headers = {"content-range": "bytes */3"}
+        request = httpx.Request("GET", "http://u")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return Resp()
+
+    monkeypatch.setattr(weight_sync.httpx, "Client", Client)
+    with pytest.raises(ValueError, match="MD5"):
+        weight_sync._stream_download("http://u", dest, "f.bin", expected_md5_b64="invalid")
+    assert not os.path.exists(dest + ".part")
+    assert not os.path.exists(dest)
