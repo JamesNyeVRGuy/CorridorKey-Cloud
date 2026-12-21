@@ -9,7 +9,7 @@ const STORAGE_KEY = 'ck:tour';
 
 interface TourStep {
 	id: string;
-	selector: string; // CSS selector for the target element
+	selector: string; // CSS selector for the target element (data-tour attributes, stable across CSS-module hashing)
 	title: string;
 	text: string;
 	position: 'bottom' | 'right' | 'left' | 'top';
@@ -25,34 +25,34 @@ const ALL_STEPS: TourStep[] = [
 	{ id: 'nav-settings', selector: 'a[href="/settings"]', title: 'SETTINGS', text: 'Configure inference parameters and output format defaults.', position: 'right' },
 
 	// Clips page
-	{ id: 'clips-upload', selector: '.upload-label, .btn-upload', title: 'UPLOAD', text: 'Drag & drop green screen footage here, or click to browse. Supports video (MP4, MOV), images (PNG, EXR, JPG), and ZIP archives.', position: 'bottom', page: '/clips' },
+	{ id: 'clips-upload', selector: '[data-tour~="clips-upload"]', title: 'UPLOAD', text: 'Drag & drop green screen footage here, or click to browse. Supports video (MP4, MOV), images (PNG, EXR, JPG), and ZIP archives.', position: 'bottom', page: '/clips' },
 
 	// Clip detail page — comprehensive walkthrough
-	{ id: 'clip-viewer', selector: '.frame-viewer, .viewer-wrap, .preview-container', title: 'FRAME VIEWER', text: 'Preview your footage frame by frame. Use the scrubber to navigate. Switch between Input, Alpha, and Output passes.', position: 'bottom', page: '/clips/' },
-	{ id: 'clip-state', selector: '.clip-state, .state-badge, .info-grid', title: 'CLIP STATE', text: 'RAW = needs alpha hints. READY = has hints, ready for keying. COMPLETE = fully processed with output passes available.', position: 'left', page: '/clips/' },
-	{ id: 'clip-inference-form', selector: '.inference-form, .param-section', title: 'INFERENCE SETTINGS', text: 'Fine-tune the keying parameters. The defaults work well for most green screen footage. Advanced users can adjust refiner scale and backbone settings.', position: 'left', page: '/clips/' },
-	{ id: 'clip-output-config', selector: '.output-toggles, .output-section', title: 'OUTPUT PASSES', text: 'Processed = premultiplied RGBA EXR (drop into Nuke/AE). Comp = PNG preview. FG/Matte are separate passes for advanced compositing.', position: 'left', page: '/clips/' },
-	{ id: 'clip-pipeline', selector: '.btn-hero', title: 'RUN PIPELINE', text: 'One click to do everything: generate alpha hints (GVM) then key the footage (inference). Automatically shards across all available GPUs.', position: 'left', page: '/clips/' },
-	{ id: 'clip-individual', selector: '.divider-label, .btn-secondary', title: 'INDIVIDUAL STEPS', text: 'Or run steps separately. "Run GVM Alpha" generates hints only. "Run Inference" keys footage using existing hints. Useful for re-keying with different params.', position: 'left', page: '/clips/' },
-	{ id: 'clip-cost', selector: '.cost-estimate', title: 'GPU COST ESTIMATE', text: 'Shows estimated processing time and GPU credit cost based on frame count and recent job history. Helps you plan before submitting.', position: 'left', page: '/clips/' },
-	{ id: 'clip-download', selector: '.download-hero, .download-passes, .hero-row', title: 'DOWNLOAD', text: 'After processing completes, download your keyed EXR sequence. Individual passes (FG, Matte, Comp) available as separate downloads.', position: 'left', page: '/clips/' },
+	{ id: 'clip-viewer', selector: '[data-tour~="clip-viewer"]', title: 'FRAME VIEWER', text: 'Preview your footage frame by frame. Use the scrubber to navigate. Switch between Input, Alpha, and Output passes.', position: 'bottom', page: '/clips/' },
+	{ id: 'clip-state', selector: '[data-tour~="clip-state"]', title: 'CLIP STATE', text: 'RAW = needs alpha hints. READY = has hints, ready for keying. COMPLETE = fully processed with output passes available.', position: 'left', page: '/clips/' },
+	{ id: 'clip-inference-form', selector: '[data-tour~="clip-inference-form"]', title: 'INFERENCE SETTINGS', text: 'Fine-tune the keying parameters. The defaults work well for most green screen footage. Advanced users can adjust refiner scale and backbone settings.', position: 'left', page: '/clips/' },
+	{ id: 'clip-output-config', selector: '[data-tour~="clip-output-config"]', title: 'OUTPUT PASSES', text: 'Processed = premultiplied RGBA EXR (drop into Nuke/AE). Comp = PNG preview. FG/Matte are separate passes for advanced compositing.', position: 'left', page: '/clips/' },
+	{ id: 'clip-pipeline', selector: '[data-tour~="clip-pipeline"]', title: 'RUN PIPELINE', text: 'One click to do everything: generate alpha hints (GVM) then key the footage (inference). Automatically shards across all available GPUs.', position: 'left', page: '/clips/' },
+	{ id: 'clip-individual', selector: '[data-tour~="clip-individual"]', title: 'INDIVIDUAL STEPS', text: 'Or run steps separately. "Run GVM Alpha" generates hints only. "Run Inference" keys footage using existing hints. Useful for re-keying with different params.', position: 'left', page: '/clips/' },
+	{ id: 'clip-cost', selector: '[data-tour~="clip-cost"]', title: 'GPU COST ESTIMATE', text: 'Shows estimated processing time and GPU credit cost based on frame count and recent job history. Helps you plan before submitting.', position: 'left', page: '/clips/' },
+	{ id: 'clip-download', selector: '[data-tour~="clip-download"]', title: 'DOWNLOAD', text: 'After processing completes, download your keyed EXR sequence. Individual passes (FG, Matte, Comp) available as separate downloads.', position: 'left', page: '/clips/' },
 
 	// Jobs page — comprehensive walkthrough
-	{ id: 'jobs-sections', selector: '.page-header, .section-title', title: 'JOB DASHBOARD', text: 'All your processing jobs in one place. Organized into Running, Queued, and History sections.', position: 'bottom', page: '/jobs' },
-	{ id: 'jobs-running', selector: '.job-list, .job-row', title: 'JOB PROGRESS', text: 'Running jobs show real-time frame progress, FPS, and duration. Click any job to expand its error log or details.', position: 'bottom', page: '/jobs' },
-	{ id: 'jobs-shards', selector: '.shard-group, .shard-group-header', title: 'SHARDED JOBS', text: 'Large clips are split across multiple GPUs. Click a shard group to expand and see each GPU\'s progress. The blue bar shows combined progress.', position: 'bottom', page: '/jobs' },
-	{ id: 'jobs-queue', selector: '.queue-eta, .job-status', title: 'QUEUE POSITION', text: 'Queued jobs show your position (#1, #2...) and estimated wait time based on recent processing speeds.', position: 'bottom', page: '/jobs' },
-	{ id: 'jobs-cancel', selector: '.cancel-btn, .btn-danger', title: 'CANCEL & MANAGE', text: 'Cancel running or queued jobs. Cancelled jobs still count GPU time used. Failed jobs can be retried.', position: 'bottom', page: '/jobs' },
+	{ id: 'jobs-sections', selector: '[data-tour~="jobs-sections"]', title: 'JOB DASHBOARD', text: 'All your processing jobs in one place. Organized into Running, Queued, and History sections.', position: 'bottom', page: '/jobs' },
+	{ id: 'jobs-running', selector: '[data-tour~="jobs-running"]', title: 'JOB PROGRESS', text: 'Running jobs show real-time frame progress, FPS, and duration. Click any job to expand its error log or details.', position: 'bottom', page: '/jobs' },
+	{ id: 'jobs-shards', selector: '[data-tour~="jobs-shards"]', title: 'SHARDED JOBS', text: 'Large clips are split across multiple GPUs. Click a shard group to expand and see each GPU\'s progress. The blue bar shows combined progress.', position: 'bottom', page: '/jobs' },
+	{ id: 'jobs-queue', selector: '[data-tour~="jobs-queue"]', title: 'QUEUE POSITION', text: 'Queued jobs show your position (#1, #2...) and estimated wait time based on recent processing speeds.', position: 'bottom', page: '/jobs' },
+	{ id: 'jobs-cancel', selector: '[data-tour~="jobs-cancel"]', title: 'CANCEL & MANAGE', text: 'Cancel running or queued jobs. Cancelled jobs still count GPU time used. Failed jobs can be retried.', position: 'bottom', page: '/jobs' },
 
 	// Nodes page — comprehensive walkthrough
-	{ id: 'nodes-overview', selector: '.node-card, .node-grid, .section', title: 'RENDER FARM', text: 'Your connected GPU nodes. Green = online and ready. Yellow = processing a job. Each node shows its GPU, reputation score, and status.', position: 'bottom', page: '/nodes' },
-	{ id: 'nodes-token', selector: '.setup-toggle, .setup-guide', title: 'SETUP GUIDE', text: 'Click to open the node setup guide. Generate a token, copy the docker-compose config, and spin up a node in minutes.', position: 'bottom', page: '/nodes' },
-	{ id: 'nodes-tokens', selector: '.token-list, .token-row, .setup-step', title: 'NODE TOKENS', text: 'Each node needs a unique token to authenticate. Tokens are grouped by org. Revoke tokens to disconnect nodes.', position: 'bottom', page: '/nodes' },
-	{ id: 'nodes-local-gpu', selector: '.local-gpu-card, .local-gpu-toggle, .toggle-btn', title: 'LOCAL GPU', text: 'Toggle whether this server\'s own GPU processes jobs. Disable to reserve it, or set a claim delay to give remote nodes priority.', position: 'bottom', page: '/nodes' },
-	{ id: 'nodes-reputation', selector: '.rep-badge, .rep-wrapper', title: 'REPUTATION SCORE', text: 'Click any node\'s score to see the breakdown: success rate (50%), speed (20%), uptime (30%). Low scores mean the node drops jobs or goes offline frequently.', position: 'bottom', page: '/nodes' },
+	{ id: 'nodes-overview', selector: '[data-tour~="nodes-overview"]', title: 'RENDER FARM', text: 'Your connected GPU nodes. Green = online and ready. Yellow = processing a job. Each node shows its GPU, reputation score, and status.', position: 'bottom', page: '/nodes' },
+	{ id: 'nodes-token', selector: '[data-tour~="nodes-token"]', title: 'SETUP GUIDE', text: 'Click to open the node setup guide. Generate a token, copy the docker-compose config, and spin up a node in minutes.', position: 'bottom', page: '/nodes' },
+	{ id: 'nodes-tokens', selector: '[data-tour~="nodes-tokens"]', title: 'NODE TOKENS', text: 'Each node needs a unique token to authenticate. Tokens are grouped by org. Revoke tokens to disconnect nodes.', position: 'bottom', page: '/nodes' },
+	{ id: 'nodes-local-gpu', selector: '[data-tour~="nodes-local-gpu"]', title: 'LOCAL GPU', text: 'Toggle whether this server\'s own GPU processes jobs. Disable to reserve it, or set a claim delay to give remote nodes priority.', position: 'bottom', page: '/nodes' },
+	{ id: 'nodes-reputation', selector: '[data-tour~="nodes-reputation"]', title: 'REPUTATION SCORE', text: 'Click any node\'s score to see the breakdown: success rate (50%), speed (20%), uptime (30%). Low scores mean the node drops jobs or goes offline frequently.', position: 'bottom', page: '/nodes' },
 
 	// Settings page
-	{ id: 'settings-outputs', selector: '.output-toggles, .inference-form, .param-section', title: 'DEFAULT SETTINGS', text: 'Set default inference parameters and output passes for all new jobs. These can be overridden per-clip on the clip detail page.', position: 'bottom', page: '/settings' },
+	{ id: 'settings-outputs', selector: '[data-tour~="settings-outputs"]', title: 'DEFAULT SETTINGS', text: 'Set default inference parameters and output passes for all new jobs. These can be overridden per-clip on the clip detail page.', position: 'bottom', page: '/settings' },
 ];
 
 /** Imperative handle mirroring the Svelte component's exported `reset()` function. */

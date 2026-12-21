@@ -95,7 +95,7 @@ export default function InferenceForm({
 	}
 
 	return (
-		<div className={styles['form-panel']}>
+		<div className={styles['form-panel']} data-tour="clip-inference-form settings-outputs">
 			<PresetSelector
 				onApply={applyPreset}
 				currentParams={params}
@@ -132,7 +132,7 @@ export default function InferenceForm({
 				</div>
 			</div>
 
-			<div className={styles['form-section']}>
+			<div className={styles['form-section']} data-tour="clip-output-config">
 				<h3 className={`${styles['section-title']} mono`}>OUTPUT PASSES</h3>
 
 				<div className={styles['output-grid']}>

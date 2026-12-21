@@ -163,6 +163,7 @@ export default function JobsPage() {
 			<div key={`g-${g.group_id}`}>
 				<button
 					className={styles['shard-group']}
+					data-tour="jobs-shards"
 					onClick={() => toggleGroup(g.group_id)}
 					aria-expanded={open}
 				>
@@ -184,7 +185,7 @@ export default function JobsPage() {
 
 	return (
 		<div className={styles.page}>
-			<div className={styles['page-header']}>
+			<div className={styles['page-header']} data-tour="jobs-sections">
 				<h1 className={styles['page-title']}>Jobs</h1>
 				<div className={styles['header-actions']}>
 					<button className={styles['btn-ghost']} onClick={() => refreshJobs()}>
@@ -278,7 +279,7 @@ export default function JobsPage() {
 			{/* Tab content */}
 			{activeTab === 'running' &&
 				(filtered.running.length > 0 ? (
-					<div className={styles['job-list']}>
+					<div className={styles['job-list']} data-tour="jobs-running">
 						{filtered.running.map((item) =>
 							isShardGroup(item) ? (
 								renderGroup(
@@ -301,7 +302,7 @@ export default function JobsPage() {
 
 			{activeTab === 'queue' &&
 				(filtered.queued.length > 0 ? (
-					<div className={styles['job-list']}>
+					<div className={styles['job-list']} data-tour="jobs-running">
 						{filtered.queued.map((item, i) =>
 							isShardGroup(item) ? (
 								renderGroup(
@@ -330,7 +331,7 @@ export default function JobsPage() {
 						</button>
 					</div>
 					{filtered.history.length > 0 ? (
-						<div className={styles['job-list']}>
+						<div className={styles['job-list']} data-tour="jobs-running">
 							{filtered.history.map((item) =>
 								isShardGroup(item) ? (
 									renderGroup(

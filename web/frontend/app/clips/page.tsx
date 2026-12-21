@@ -504,7 +504,7 @@ export default function ClipsPage() {
 							<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
 							New Project
 						</button>
-						<label className={cx(styles['btn-accent'], uploading && styles.disabled)}>
+						<label className={cx(styles['btn-accent'], uploading && styles.disabled)} data-tour="clips-upload">
 							<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v8M3 6l4-4 4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /><path d="M2 11h10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
 							{uploading ? `Uploading ${uploadProgress}%` : 'Upload'}
 							<input

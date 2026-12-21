@@ -470,7 +470,7 @@ ${common}`;
 				<div className={styles.tokenSection}>
 					<h3 className={`${styles.sectionTitle} mono`}>YOUR TOKENS</h3>
 					{activeTokens.length > 0 && (
-						<div className={styles.tokenList}>
+						<div className={styles.tokenList} data-tour="nodes-tokens">
 							{activeTokens.map((t) => (
 								<div className={styles.tokenRow} key={t.token_preview}>
 									<span className={`${styles.tokenPreview} mono`}>{t.token_preview}</span>

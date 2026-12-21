@@ -169,7 +169,7 @@ export default function JobRow({
 						<span>{formatDuration(job.duration_seconds)}</span>
 					</div>
 				) : isQueued && job.queue_position ? (
-					<span className={`${styles['job-status']} mono`} style={{ color: statusColor }}>
+					<span className={`${styles['job-status']} mono`} style={{ color: statusColor }} data-tour="jobs-queue">
 						QUEUED #{job.queue_position}
 						{job.estimated_wait_seconds ? (
 							<span className={styles['queue-eta']}>
@@ -233,6 +233,7 @@ export default function JobRow({
 				{showCancel && (job.status === 'running' || job.status === 'queued') && (
 					<button
 						className={styles['cancel-btn']}
+						data-tour="jobs-cancel"
 						onClick={stop(handleCancel)}
 						title={job.shard_total > 1 ? 'Cancel all shards' : 'Cancel job'}
 					>

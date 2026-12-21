@@ -257,7 +257,7 @@ export default function ClipDetailPage() {
 							completedFrames={completedFrames}
 						/>
 
-						<div className={styles['clip-info']}>
+						<div className={styles['clip-info']} data-tour="clip-state">
 							<div className={styles['info-row']}>
 								<span className={cx(styles['info-label'], 'mono')}>FRAMES</span>
 								<span className={styles['info-val']}>{clip.frame_count}</span>
@@ -301,7 +301,7 @@ export default function ClipDetailPage() {
 							{clip.has_outputs ? (
 								<>
 									{/* Post-inference: download + reprocess side by side */}
-									<div className={styles['hero-row']}>
+									<div className={styles['hero-row']} data-tour="clip-download">
 										<a href={downloadUrl(clip.name, 'processed')} className={cx(styles.btn, styles['btn-hero'], styles['download-hero'])}>
 											<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2v8M4 7l4 4 4-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /><path d="M2 12h12" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
 											Download EXR
@@ -320,15 +320,15 @@ export default function ClipDetailPage() {
 								</>
 							) : canRunPipeline ? (
 								<>
-									<button type="button" className={cx(styles.btn, styles['btn-hero'])} onClick={runPipeline} disabled={submitting}>
+									<button type="button" className={cx(styles.btn, styles['btn-hero'])} onClick={runPipeline} disabled={submitting} data-tour="clip-pipeline">
 										Run Full Pipeline
 									</button>
-									<div className={cx(styles['divider-label'], 'mono')}>OR RUN INDIVIDUAL STEPS</div>
+									<div className={cx(styles['divider-label'], 'mono')} data-tour="clip-individual">OR RUN INDIVIDUAL STEPS</div>
 								</>
 							) : null}
 
 							{Object.keys(costEstimates).length > 0 && clip.frame_count > 0 && (
-								<div className={cx(styles['cost-estimate'], 'mono')}>
+								<div className={cx(styles['cost-estimate'], 'mono')} data-tour="clip-cost">
 									<span className={styles['est-label']}>Estimated GPU cost ({clip.frame_count} frames):</span>
 									{costEstimates.inference && (
 										<span className={styles['est-row']}>Inference: ~{costEstimates.inference.estimated_gpu_minutes} min</span>

@@ -502,7 +502,7 @@ export default function FrameViewer({
 	);
 
 	return (
-		<div className={styles.viewer}>
+		<div className={styles.viewer} data-tour="clip-viewer">
 			{viewport}
 
 			<div className={styles['viewer-controls']}>

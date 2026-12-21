@@ -323,7 +323,7 @@ export default function NodesPage() {
 		const bd = node.reputation?.breakdown;
 		const outdated = isOutdated(node);
 		return (
-			<div key={node.node_id} className={cx(styles.nodeCard, expanded && styles.expanded)}>
+			<div key={node.node_id} className={cx(styles.nodeCard, expanded && styles.expanded)} data-tour="nodes-overview">
 				<button className={styles.cardMain} onClick={() => setExpandedNode(expanded ? null : node.node_id)}>
 					<div className={styles.cardTop}>
 						<span className={cx(styles.statusDot, styles[sc])} />
@@ -347,7 +347,7 @@ export default function NodesPage() {
 						</div>
 					) : null}
 					<div className={styles.cardFooter}>
-						<span className={`${styles.score} mono`} title="Reputation score">
+						<span className={`${styles.score} mono`} title="Reputation score" data-tour="nodes-reputation">
 							{node.reputation?.score ?? '—'}
 						</span>
 						{node.paused && <span className={`${styles.tagPaused} mono`}>PAUSED</span>}
@@ -605,12 +605,12 @@ export default function NodesPage() {
 				</div>
 				<div className={styles.headerActions}>
 					<button className={`${styles.btnGhost} mono`} onClick={() => refreshNodes()}>Refresh</button>
-					<Link href="/nodes/setup" className={`${styles.btnPrimary} mono`}>+ Add Node</Link>
+					<Link href="/nodes/setup" className={`${styles.btnPrimary} mono`} data-tour="nodes-token">+ Add Node</Link>
 				</div>
 			</header>
 
 			{isAdmin && localGpus.length > 0 && (
-				<div className={styles.localCard}>
+				<div className={styles.localCard} data-tour="nodes-local-gpu">
 					<div className={styles.localHeader}>
 						<span className={`${styles.localLabel} mono`}>LOCAL SERVER GPU</span>
 						<label className={styles.toggleRow}>
