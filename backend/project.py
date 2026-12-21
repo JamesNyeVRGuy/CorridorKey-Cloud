@@ -27,7 +27,9 @@ import os
 import re
 import shutil
 import sys
+import threading
 import uuid
+from collections import OrderedDict
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
@@ -559,12 +561,54 @@ def is_image_file(filename: str) -> bool:
     return os.path.splitext(filename)[1].lower() in _IMAGE_EXTS
 
 
+_PASS_REV_CACHE: OrderedDict[str, tuple[int, str, int, int, str]] = OrderedDict()
+_PASS_REV_CACHE_LOCK = threading.Lock()
+_MAX_PASS_REV_CACHE = 2048
+
+
+def invalidate_preview_rev(path: str) -> None:
+    """Evict memoized preview revisions for *path* and any subdirectories beneath it."""
+    norm = os.path.realpath(path)
+    prefix = norm + os.sep
+    with _PASS_REV_CACHE_LOCK:
+        stale = [k for k in _PASS_REV_CACHE if k == norm or k.startswith(prefix)]
+        for k in stale:
+            _PASS_REV_CACHE.pop(k, None)
+
+
 def compute_pass_preview_rev(target_dir: str) -> str:
-    """Compute a short revision hash for a frame directory from count and newest mtime_ns."""
+    """Compute a short revision hash for a frame directory using an O(1) mtime-validated cache.
+
+    Hot-path hits perform only two ``stat()`` calls (the directory and one sample frame)
+    instead of scanning and statting every frame in the sequence.
+    """
+    try:
+        dir_st = os.stat(target_dir)
+    except OSError:
+        return ""
     if not os.path.isdir(target_dir):
         return ""
+
+    key = os.path.realpath(target_dir)
+    dir_mtime_ns = dir_st.st_mtime_ns
+    with _PASS_REV_CACHE_LOCK:
+        cached = _PASS_REV_CACHE.get(key)
+        if cached is not None:
+            c_dir_mtime, sample_path, c_sample_mtime, c_sample_size, c_rev = cached
+            if c_dir_mtime == dir_mtime_ns:
+                try:
+                    sample_st = os.stat(sample_path)
+                    if sample_st.st_mtime_ns == c_sample_mtime and sample_st.st_size == c_sample_size:
+                        _PASS_REV_CACHE.move_to_end(key)
+                        return c_rev
+                except OSError:
+                    pass
+
     newest_ns = 0
     count = 0
+    sample_path = ""
+    sample_mtime_ns = 0
+    sample_size = 0
     try:
         with os.scandir(target_dir) as it:
             for entry in it:
@@ -577,12 +621,25 @@ def compute_pass_preview_rev(target_dir: str) -> str:
                 count += 1
                 if st.st_mtime_ns > newest_ns:
                     newest_ns = st.st_mtime_ns
+                if not sample_path or entry.name < os.path.basename(sample_path):
+                    sample_path = entry.path
+                    sample_mtime_ns = st.st_mtime_ns
+                    sample_size = st.st_size
     except OSError:
         return ""
     if count == 0:
+        with _PASS_REV_CACHE_LOCK:
+            _PASS_REV_CACHE.pop(key, None)
         return ""
+
     raw = f"{os.path.basename(target_dir)}:{count}:{newest_ns}"
-    return hashlib.sha256(raw.encode()).hexdigest()[:12]
+    rev = hashlib.sha256(raw.encode()).hexdigest()[:12]
+    with _PASS_REV_CACHE_LOCK:
+        _PASS_REV_CACHE[key] = (dir_mtime_ns, sample_path, sample_mtime_ns, sample_size, rev)
+        _PASS_REV_CACHE.move_to_end(key)
+        while len(_PASS_REV_CACHE) > _MAX_PASS_REV_CACHE:
+            _PASS_REV_CACHE.popitem(last=False)
+    return rev
 
 
 def compute_clip_preview_rev(clip_root: str) -> str:
