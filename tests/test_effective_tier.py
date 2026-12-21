@@ -127,9 +127,9 @@ class TestMiddleware:
         assert r.status_code == 200
         assert r.json()["tier"] == "platform_admin"
 
-    def test_store_error_uses_jwt_tier(self, client, store):
+    def test_store_error_fails_closed(self, client, store):
         store.raises = True
-        assert _get(client, "member").status_code == 200
+        assert _get(client, "member").status_code == 403
 
     def test_email_keyed_record_linked_before_tier(self, client, store):
         # Legacy invite signup: local record keyed by email, approved to member,
@@ -159,6 +159,9 @@ class _FakeWS:
     async def close(self, code=1000, reason=""):
         self.closed = (code, reason)
 
+    async def accept(self):
+        pass
+
 
 class TestWebSocket:
     def test_banned_user_closed(self, monkeypatch, store):
@@ -171,6 +174,19 @@ class TestWebSocket:
         sock = _FakeWS(_token("member"))
         asyncio.run(ws.websocket_endpoint(sock))
         assert sock.closed == (4003, "Account suspended")
+
+    def test_manager_closes_existing_user_socket(self):
+        from web.api.ws import ConnectionManager
+
+        async def exercise():
+            manager = ConnectionManager()
+            sock = _FakeWS(_token("member"))
+            assert await manager.connect(sock, user_id="u1")
+            await manager.close_user("u1", 4003)
+            assert sock.closed == (4003, "Account suspended")
+            assert manager.connection_count == 0
+
+        asyncio.run(exercise())
 
 
 class TestRateLimit:
@@ -185,6 +201,30 @@ class TestRateLimit:
             return {"ok": True}
 
         return TestClient(app)
+
+    def test_auth_rate_key_trusts_forwarded_ip_only_from_proxy(self, monkeypatch):
+        from starlette.requests import Request
+
+        from web.api.rate_limit import _client_ip
+
+        monkeypatch.setenv("CK_TRUSTED_PROXIES", "10.0.0.0/8")
+
+        def request(peer, forwarded):
+            headers = [(b"x-forwarded-for", forwarded.encode())]
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": "/",
+                "headers": headers,
+                "client": (peer, 1234),
+                "server": ("test", 80),
+                "scheme": "http",
+                "query_string": b"",
+            }
+            return Request(scope)
+
+        assert _client_ip(request("10.1.2.3", "203.0.113.8, 10.2.3.4")) == "203.0.113.8"
+        assert _client_ip(request("192.0.2.5", "203.0.113.8")) == "192.0.2.5"
 
     @pytest.fixture(autouse=True)
     def _fresh(self, monkeypatch):

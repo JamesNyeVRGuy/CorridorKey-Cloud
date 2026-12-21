@@ -74,6 +74,8 @@ def list_users(
     status: str | None = None,
     limit: int = _DEFAULT_USER_LIMIT,
     offset: int = 0,
+    page: int | None = None,
+    page_size: int | None = None,
 ):
     """List users with server-side filter, search, and pagination.
 
@@ -88,7 +90,9 @@ def list_users(
     Returns {users, total, limit, offset}. ``total`` is the full count of
     matching rows, not the length of ``users``.
     """
-    limit = _clamp_limit(limit)
+    limit = _clamp_limit(page_size if page_size is not None else limit)
+    if page is not None:
+        offset = (max(1, page) - 1) * limit
     offset = max(0, int(offset or 0))
     if status not in (None, "all", "pending", "active", "banned"):
         raise HTTPException(status_code=400, detail="status must be one of: all, pending, active, banned")
@@ -139,6 +143,12 @@ def approve_user(user_id: str, request: Request):
         raise HTTPException(status_code=404, detail="User not found")
     warnings: list[str] = []
     updated = activate_user(user_id, actor=admin.user_id, warnings=warnings)
+    target = user_store.get_user(user_id)
+    if target is not None:
+        _confirm_gotrue_email(user_id, target.email, warnings)
+    target = user_store.get_user(user_id)
+    if target is not None:
+        _confirm_gotrue_email(user_id, target.email, warnings)
     return {"status": "approved", "warnings": warnings, "user": updated.to_dict() if updated else None}
 
 

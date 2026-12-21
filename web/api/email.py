@@ -17,6 +17,8 @@ import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
+from .pii import mask_email
+
 logger = logging.getLogger(__name__)
 
 _SMTP_HOST = os.environ.get("CK_SMTP_HOST", "").strip()
@@ -41,10 +43,10 @@ def email_confirmation_required() -> bool:
 
 def validate_startup_config() -> None:
     """Refuse to start when confirmation is required but SMTP is not set up."""
-    if email_confirmation_required() and not smtp_host_configured():
+    if email_confirmation_required() and not is_smtp_configured():
         raise RuntimeError(
-            "CK_REQUIRE_EMAIL_CONFIRMATION=true needs SMTP to send confirmation mail, but SMTP_HOST "
-            "(CK_SMTP_HOST) is empty. Configure SMTP_HOST/SMTP_ADMIN_EMAIL, or set "
+            "CK_REQUIRE_EMAIL_CONFIRMATION=true needs SMTP_HOST and SMTP_ADMIN_EMAIL "
+            "(CK_SMTP_HOST and CK_SMTP_FROM_EMAIL) to send confirmation mail. Configure both, or set "
             "CK_REQUIRE_EMAIL_CONFIRMATION=false."
         )
 
@@ -104,10 +106,10 @@ def send_email(to: str, subject: str, html_body: str, text_body: str | None = No
             # such as Mailpit/MailHog).
             server.sendmail(_FROM_EMAIL, to, msg.as_string())
 
-        logger.info(f"MAIL:Email sent to {to}: {subject}")
+        logger.info("MAIL:Email sent to %s: %s", mask_email(to), subject)
         return True
     except Exception:
-        logger.warning(f"MAIL:Failed to send email to {to}", exc_info=True)
+        logger.warning("MAIL:Failed to send email to %s", mask_email(to), exc_info=True)
         return False
 
 

@@ -579,6 +579,7 @@ def test_activate_user_keeps_existing_approved_fields(env):
 
 def test_resend_confirmation(env, mail):
     client, fake, store = env
+    fake.confirmed = False
     store.record_signup(UID, "a@example.com")
     r = client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
     assert r.status_code == 200 and r.json() == {"status": "sent"}
@@ -589,6 +590,7 @@ def test_resend_confirmation(env, mail):
     assert client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"}).json() == {"status": "sent"}
     assert len(mail) == 1
     store.set_tier(UID, "member")
+    fake.confirmed = True
     fake.link_exc = None
     client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
     assert len(mail) == 1
@@ -599,6 +601,28 @@ def test_resend_confirmation_503_without_smtp(env, monkeypatch):
     monkeypatch.setattr("web.api.email._SMTP_HOST", "")
     r = client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
     assert r.status_code == 503 and r.json()["code"] == "smtp_not_configured"
+
+
+def test_refresh_refuses_banned_user(env, monkeypatch):
+    import io
+    import json
+    import urllib.request
+
+    client, _, store = env
+    store.record_signup(UID, "a@example.com")
+    store.ban_user(UID, "admin", "test")
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    payload = json.dumps({"access_token": "a", "refresh_token": "r", "user": {"id": UID}}).encode()
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: Response(payload))
+    response = client.post("/api/auth/refresh", headers={"X-Refresh-Token": "refresh"})
+    assert response.status_code == 403 and response.json() == {"code": "banned"}
 
 
 def test_forgot_password_503_without_smtp(env, monkeypatch):
@@ -628,6 +652,7 @@ def test_forgot_password_errors(env, mail):
 def test_forgot_password_smtp_failure_502(env, monkeypatch):
     client, *_ = env
     monkeypatch.setattr("web.api.email._SMTP_HOST", "smtp.test")
+    monkeypatch.setattr("web.api.email._FROM_EMAIL", "noreply@test")
     monkeypatch.setattr("web.api.email.send_email", lambda *a, **k: False)
     assert client.post("/api/auth/forgot-password", json={"email": "a@b.com"}).status_code == 502
 
@@ -666,6 +691,10 @@ def test_startup_check(monkeypatch):
     with pytest.raises(RuntimeError, match="SMTP_HOST"):
         email_mod.validate_startup_config()
     monkeypatch.setattr(email_mod, "_SMTP_HOST", "smtp.test")
+    monkeypatch.setattr(email_mod, "_FROM_EMAIL", "")
+    with pytest.raises(RuntimeError, match="SMTP_ADMIN_EMAIL"):
+        email_mod.validate_startup_config()
+    monkeypatch.setattr(email_mod, "_FROM_EMAIL", "noreply@example.com")
     email_mod.validate_startup_config()
     monkeypatch.setattr(email_mod, "_SMTP_HOST", "")
     monkeypatch.setenv("CK_REQUIRE_EMAIL_CONFIRMATION", "false")

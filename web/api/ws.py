@@ -87,6 +87,21 @@ class ConnectionManager:
         self._connections = [c for c in self._connections if c.ws is not ws]
         logger.info(f"WebSocket disconnected ({len(self._connections)} total)")
 
+    async def close_user(self, user_id: str, code: int = 4003) -> None:
+        """Close every active socket owned by a user."""
+        matches = [c for c in self._connections if c.user_id == user_id]
+        for conn in matches:
+            try:
+                await conn.ws.close(code=code, reason="Account suspended")
+            except Exception:
+                logger.debug("Could not close banned user's WebSocket", exc_info=True)
+            self.disconnect(conn.ws)
+
+    def close_user_sync(self, user_id: str, code: int = 4003) -> None:
+        """Schedule close_user from synchronous admin routes."""
+        if self._loop is not None and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.close_user(user_id, code), self._loop)
+
     @property
     def connection_count(self) -> int:
         return len(self._connections)
@@ -301,21 +316,25 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         token = ws.query_params.get("token", "")
         if not token:
             logger.debug("WebSocket rejected: no token in query params")
+            await ws.accept()
             await ws.close(code=4001, reason="Missing token")
             return
         claims = _validate_ws_token(token)
         if claims is None:
             logger.debug("WebSocket rejected: JWT validation failed")
+            await ws.accept()
             await ws.close(code=4001, reason="Invalid token")
             return
         user_id = claims.get("sub", "")
         if not user_id:
+            await ws.accept()
             await ws.close(code=4001, reason="Invalid token")
             return
         expires_at = claims.get("exp", 0)
         app_metadata = claims.get("app_metadata", {})
         tier, banned = account_state(user_id, claims)
         if banned:
+            await ws.accept()
             await ws.close(code=4003, reason="Account suspended")
             return
 

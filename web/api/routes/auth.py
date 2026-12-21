@@ -25,8 +25,9 @@ from pydantic import BaseModel, EmailStr
 from .. import gotrue_admin
 from ..auth import AUTH_ENABLED, effective_tier, is_banned
 from ..database import get_storage
-from ..email import email_confirmation_required, site_url, smtp_host_configured
+from ..email import email_confirmation_required, is_smtp_configured, site_url
 from ..gotrue_admin import GoTrueError
+from ..pii import mask_email
 from ..tier_guard import require_admin
 from ..users import activate_user, get_user_store
 
@@ -317,10 +318,10 @@ def heal_legacy_user_id(user_id: str, email: str) -> str | None:
     try:
         real = gotrue_admin.find_user_id_by_email(email)
     except Exception:
-        logger.exception("legacy id heal: GoTrue lookup failed for %s", email)
+        logger.exception("legacy id heal: GoTrue lookup failed for %s", mask_email(email))
         return None
     if not real:
-        logger.warning("legacy id heal: no GoTrue user found for %s", email)
+        logger.warning("legacy id heal: no GoTrue user found for %s", mask_email(email))
         return None
     try:
         # The legacy record is keyed by user_id (the stored email), which may
@@ -347,6 +348,7 @@ def login_proxy(req: LoginRequest):
     legacy unconfirmed accounts are healed (confirmed and retried once); with
     it on, they must confirm through the emailed link.
     """
+    req.email = req.email.strip().lower()
     generic = HTTPException(status_code=401, detail="Invalid email or password.")
     store = get_user_store()
     try:
@@ -358,7 +360,7 @@ def login_proxy(req: LoginRequest):
             try:
                 record = store.get_user_by_email(req.email)
             except Exception as e2:
-                logger.warning("login: user lookup failed for %s: %s", req.email, e2)
+                logger.warning("login: user lookup failed for %s: %s", mask_email(req.email), e2)
                 raise generic from e2
             _login_refused(record)
             if email_confirmation_required():
@@ -376,7 +378,7 @@ def login_proxy(req: LoginRequest):
             except HTTPException:
                 raise
             except Exception as e2:
-                logger.warning("login self-heal failed for %s: %s", req.email, e2)
+                logger.warning("login self-heal failed for %s: %s", mask_email(req.email), e2)
                 raise generic from e2
 
         user = data.get("user") if isinstance(data, dict) else None
@@ -418,6 +420,11 @@ def refresh_proxy(request: Request):
         )
         with urllib.request.urlopen(gotrue_req, timeout=10) as resp:
             data = json.loads(resp.read())
+        user_id = (data.get("user") or {}).get("id")
+        if user_id:
+            rec = get_user_store().get_user(user_id)
+            if rec is not None and is_banned(rec):
+                return JSONResponse(status_code=403, content={"code": "banned"})
         safe_keys = {
             "access_token",
             "refresh_token",
@@ -487,7 +494,7 @@ class ResendRequest(BaseModel):
 
 
 def _smtp_required() -> None:
-    if not smtp_host_configured():
+    if not is_smtp_configured():
         raise AuthError(503, "Email is not configured on this server. Ask an administrator.", "smtp_not_configured")
 
 
@@ -519,6 +526,7 @@ def forgot_password(req: ForgotPasswordRequest):
     """
     from ..email import send_password_reset_email
 
+    req.email = req.email.strip().lower()
     if not req.email:
         raise HTTPException(status_code=400, detail="Email required")
     _smtp_required()
@@ -534,13 +542,14 @@ def resend_confirmation(req: ResendRequest, request: Request):
     """Re-send the confirmation mail. Same 200 for unknown or already confirmed emails."""
     from ..email import send_confirmation_email
 
+    req.email = req.email.strip().lower()
     if not req.email:
         raise HTTPException(status_code=400, detail="Email required")
     _smtp_required()
     if req.captcha_token:
         _verify_captcha(req.captcha_token, request.client.host if request.client else None)
     rec = get_user_store().get_user_by_email(req.email)
-    if rec is not None and rec.tier == "pending" and not is_banned(rec):
+    if rec is not None and not is_banned(rec) and not _gotrue_confirmed(rec.user_id):
         link = _mail_link("signup", req.email)
         if link and not send_confirmation_email(req.email, link):
             raise AuthError(502, "Could not send the confirmation email. Try again later.", "mail_failed")
@@ -647,6 +656,7 @@ def _do_signup(
     invite_token: str = "",
     profile: dict | None = None,
 ):
+    email = email.strip().lower()
     if not AUTH_ENABLED:
         raise HTTPException(status_code=400, detail="Auth is not enabled")
     if not email or not password:
@@ -682,6 +692,11 @@ def _do_signup(
             activate_user(user_id)
     except Exception as e:
         _rollback_gotrue_user(user_id)
+        if user_id is not None:
+            try:
+                user_store.delete_user(user_id)
+            except Exception:
+                logger.warning("signup rollback: could not remove local row user_id=%s", user_id, exc_info=True)
         if invite is not None:
             try:
                 for k in ("used_by", "used_at"):
@@ -695,7 +710,7 @@ def _do_signup(
                 raise AuthError(409, "An account with this email already exists.", "email_taken") from e
             if _is_weak_password(e):
                 raise AuthError(400, "Password is too weak.", "weak_password") from e
-        logger.error(f"Signup error: {e}")
+        logger.error("Signup failed for user_id=%s", user_id)
         raise HTTPException(status_code=502, detail="Failed to create user account") from e
 
     if not confirmation:
@@ -710,7 +725,7 @@ def _do_signup(
         logger.exception("signup: could not build/send confirmation mail for %s", email)
         sent = False
     if not sent:
-        logger.warning("signup: confirmation mail not sent to %s; user can use resend-confirmation", email)
+        logger.warning("signup: confirmation mail not sent for user_id=%s", user_id)
     return JSONResponse(status_code=201, content={"status": "confirmation_required", "email": email})
 
 
@@ -776,7 +791,10 @@ def verify_link(req: VerifyRequest):
     store = get_user_store()
     rec = store.get_user(uid)
     if rec is None:
-        raise AuthError(404, "User not found", "user_not_found")
+        email = user.get("email")
+        if not email:
+            raise invalid
+        rec = store.record_signup(uid, email, name=(user.get("user_metadata") or {}).get("name", ""))
     if is_banned(rec):
         raise AuthError(403, "This account has been suspended.", "banned")
     if req.type == "signup":

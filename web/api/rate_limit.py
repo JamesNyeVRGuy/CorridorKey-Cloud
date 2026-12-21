@@ -11,6 +11,7 @@ with Redis or a shared database.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import threading
@@ -62,7 +63,23 @@ _AUTH_RATE_PREFIXES = (
     "/api/auth/invite/validate",
     "/api/auth/reset-password",
     "/api/auth/forgot-password",
+    "/api/auth/confirmed",
 )
+
+
+def _client_ip(request: Request) -> str:
+    """Trust X-Forwarded-For only when the immediate peer is a configured proxy."""
+    peer = request.client.host if request.client else "unknown"
+    trusted = os.environ.get("CK_TRUSTED_PROXIES", "127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8").split(",")
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+        if any(peer_ip in ipaddress.ip_network(value.strip(), strict=False) for value in trusted if value.strip()):
+            forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
+            return str(ipaddress.ip_address(forwarded))
+    except ValueError:
+        pass
+    return peer
+
 
 # Paths that are never rate-limited (high-frequency or critical)
 EXEMPT_PREFIXES = (
@@ -142,7 +159,7 @@ def _get_rate_key(request: Request) -> tuple[str, str]:
     user = getattr(request.state, "user", None)
     if user and user.user_id:
         return f"user:{user.user_id}", user.tier
-    ip = request.client.host if request.client else "unknown"
+    ip = _client_ip(request)
     return f"ip:{ip}", ""
 
 
@@ -166,7 +183,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # regardless of tier. This fires BEFORE the general rate check
         # so enumeration bots hit the wall fast.
         if request.method == "POST" and any(path.startswith(p) for p in _AUTH_RATE_PREFIXES):
-            ip = request.client.host if request.client else "unknown"
+            ip = _client_ip(request)
             auth_allowed, _ = _auth_counter.check_and_record(f"ip:{ip}:auth", _auth_rate_limit(), 60.0)
             if not auth_allowed:
                 return JSONResponse(
