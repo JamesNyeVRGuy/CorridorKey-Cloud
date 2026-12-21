@@ -1,4 +1,13 @@
 .git
+.env
+.env.*
+!.env.example
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+develop/.env
+develop/.env.*
+!develop/.env.example
 .github
 .pytest_cache
 .ruff_cache
