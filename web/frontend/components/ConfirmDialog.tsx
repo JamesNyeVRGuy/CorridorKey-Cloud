@@ -5,6 +5,7 @@ import { useDialogFocus } from '@/lib/useDialogFocus';
 import styles from './ConfirmDialog.module.css';
 
 export interface ConfirmDialogProps {
+	role?: 'dialog' | 'alertdialog';
 	title: string;
 	body?: React.ReactNode;
 	confirmLabel?: string;
@@ -17,6 +18,7 @@ export interface ConfirmDialogProps {
 }
 
 export default function ConfirmDialog({
+	role = 'dialog',
 	title,
 	body,
 	confirmLabel = 'Confirm',
@@ -34,7 +36,7 @@ export default function ConfirmDialog({
 	const titleId = useId();
 	const bodyId = useId();
 
-	const typedReady = typedConfirm === undefined || typed.trim() === typedConfirm;
+	const typedReady = typedConfirm === undefined || typed.trim() === typedConfirm.trim();
 
 	useDialogFocus(dialogRef, {
 		open: true,
@@ -65,7 +67,7 @@ export default function ConfirmDialog({
 			<div
 				ref={dialogRef}
 				className={styles.dialog}
-				role="dialog"
+				role={role}
 				aria-modal="true"
 				aria-labelledby={titleId}
 				aria-describedby={body ? bodyId : undefined}
