@@ -126,6 +126,10 @@ class NodeAgent:
         self._gpu_indices = self._resolve_gpus()
         self._busy_gpus: set[int] = set()  # GPU indices currently processing
         self._busy_lock = threading.Lock()
+        # Engine guard: one service must not run mixed-engine jobs concurrently.
+        self._engine_cond = threading.Condition()
+        self._active_engine: str | None = None
+        self._active_engine_jobs = 0
 
         if self.tray:
             self.tray.set_server_url(self.main_url)
@@ -150,7 +154,11 @@ class NodeAgent:
             svc = CorridorKeyService()
             svc.detect_device()
             # Access the engine to trigger model loading
-            engine = svc._get_engine()
+            from backend.engine import engine_version
+
+            version = engine_version()
+            logger.info(f"Pre-warming inference engine {version}")
+            engine = svc._get_engine(version)
             self._model_compiled = getattr(engine, "compiled", False)
             elapsed = _time.monotonic() - t0
             logger.info(f"Model pre-warmed in {elapsed:.1f}s (compiled={self._model_compiled})")
@@ -360,12 +368,51 @@ class NodeAgent:
         except Exception as e:
             logger.error(f"Failed to report result for {job_id}: {e}")
 
+    @staticmethod
+    def _job_engine(job_data: dict) -> str:
+        """Effective engine for a job: its ``engine`` (top-level or in inference_params), else CK_ENGINE_VERSION."""
+        from backend.engine import engine_version, normalize_engine
+
+        params = job_data.get("params") or {}
+        inf = params.get("inference_params") or {}
+        requested = job_data.get("engine") or inf.get("engine")
+        return normalize_engine(requested) or engine_version()
+
+    def _acquire_engine(self, engine: str) -> bool:
+        """Block until no job of a different engine is running, then claim ``engine``.
+
+        Jobs of the same engine run concurrently; a job for another engine is
+        queued here until the running ones finish. Returns False if the agent
+        is stopped while waiting.
+        """
+        with self._engine_cond:
+            while self._active_engine_jobs and self._active_engine != engine:
+                if self._stop.is_set():
+                    return False
+                logger.info(f"Waiting for {self._active_engine} jobs to finish before starting a {engine} job")
+                self._engine_cond.wait(timeout=5)
+            self._active_engine = engine
+            self._active_engine_jobs += 1
+            return True
+
+    def _release_engine(self) -> None:
+        with self._engine_cond:
+            self._active_engine_jobs = max(0, self._active_engine_jobs - 1)
+            if not self._active_engine_jobs:
+                self._active_engine = None
+            self._engine_cond.notify_all()
+
     def _process_job_on_gpu(self, job_data: dict, gpu_index: int) -> None:
         """Process a job on a specific GPU, then release the GPU slot."""
         from .file_transfer import TransferCancelled
 
         try:
-            self._process_job(job_data, gpu_index)
+            if not self._acquire_engine(self._job_engine(job_data)):
+                raise RuntimeError("Node stopped before the job could start")
+            try:
+                self._process_job(job_data, gpu_index)
+            finally:
+                self._release_engine()
         except TransferCancelled:
             logger.info(f"Job {job_data['id']} cancelled during file transfer")
             self._report_result(job_data["id"], "cancelled")
@@ -661,6 +708,8 @@ class NodeAgent:
         try:
             if job_type == JobType.INFERENCE:
                 inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_data.get("engine"):
+                    inf_params.engine = job_data["engine"]
                 output_config = OutputConfig.from_dict(params.get("output_config", {}))
                 frame_range = params.get("frame_range")
                 service.run_inference(

@@ -54,6 +54,10 @@ class InferenceParamsSchema(BaseModel):
     refiner_scale: float = Field(1.0, ge=0.0)
 
 
+# Optional per-job inference engine (additive; omitted = server/node CK_ENGINE_VERSION default).
+EngineChoice = Literal["v1", "v2"]
+
+
 class OutputConfigSchema(BaseModel):
     fg_enabled: bool = True
     fg_format: str = "exr"
@@ -81,6 +85,7 @@ class PipelineJobRequest(BaseModel):
     params: InferenceParamsSchema = InferenceParamsSchema()
     output_config: OutputConfigSchema = OutputConfigSchema()
     preset_id: str | None = None
+    engine: EngineChoice | None = None
 
 
 class InferenceJobRequest(BaseModel):
@@ -89,6 +94,7 @@ class InferenceJobRequest(BaseModel):
     output_config: OutputConfigSchema = OutputConfigSchema()
     frame_range: tuple[int, int] | None = None
     preset_id: str | None = None
+    engine: EngineChoice | None = None
 
 
 class GVMJobRequest(BaseModel):

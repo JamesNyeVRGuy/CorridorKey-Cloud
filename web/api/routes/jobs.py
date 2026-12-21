@@ -15,6 +15,7 @@ from ..auth import get_current_user
 from ..credit_guard import check_credit_balance, estimate_gpu_seconds
 from ..deps import get_node_state, get_queue, get_service
 from ..schemas import (
+    EngineChoice,
     ExtractJobRequest,
     GVMJobRequest,
     InferenceJobRequest,
@@ -241,7 +242,7 @@ def submit_inference(req: InferenceJobRequest, request: Request):
             job_type=JobType.INFERENCE,
             clip_name=clip_name,
             params={
-                "inference_params": params.model_dump(),
+                "inference_params": _inference_params_dict(params, req.engine),
                 "output_config": output_config.model_dump(),
                 "frame_range": list(req.frame_range) if req.frame_range else None,
             },
@@ -254,9 +255,18 @@ def submit_inference(req: InferenceJobRequest, request: Request):
     return submitted
 
 
+def _inference_params_dict(params: InferenceParamsSchema, engine: str | None) -> dict:
+    """``params.model_dump()`` plus the optional per-job ``engine`` (omitted when unset)."""
+    d = params.model_dump()
+    if engine:
+        d["engine"] = engine
+    return d
+
+
 class ShardedInferenceRequest(BaseModel):
     clip_names: list[str] = Field(max_length=100)
     params: InferenceParamsSchema = InferenceParamsSchema()
+    engine: EngineChoice | None = None
     output_config: OutputConfigSchema = OutputConfigSchema()
     num_shards: int = Field(0, ge=0, le=64)
     min_shard_size: int = Field(50, ge=1)
@@ -346,7 +356,7 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
                 job_type=JobType.INFERENCE,
                 clip_name=clip_name,
                 params={
-                    "inference_params": req.params.model_dump(),
+                    "inference_params": _inference_params_dict(req.params, req.engine),
                     "output_config": req.output_config.model_dump(),
                 },
             )
@@ -374,7 +384,7 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
                 job_type=JobType.INFERENCE,
                 clip_name=clip_name,
                 params={
-                    "inference_params": req.params.model_dump(),
+                    "inference_params": _inference_params_dict(req.params, req.engine),
                     "output_config": req.output_config.model_dump(),
                     "frame_range": [start, end],
                 },
@@ -746,7 +756,7 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
     pipeline_params = {
         "pipeline": True,
         "alpha_method": req.alpha_method,
-        "inference_params": params.model_dump(),
+        "inference_params": _inference_params_dict(params, req.engine),
         "output_config": output_config.model_dump(),
     }
 

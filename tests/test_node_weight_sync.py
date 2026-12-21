@@ -1,0 +1,168 @@
+"""Engine-aware weight sync for the node (v1 and v2 weight sets)."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from web.node import weight_sync
+
+
+def _touch(base, rels):
+    for rel in rels:
+        path = os.path.join(base, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"x")
+
+
+def test_v1_sets_unchanged():
+    assert set(weight_sync.WEIGHT_SETS_V1) == {"corridorkey", "gvm", "videomama"}
+    assert weight_sync.WEIGHT_SETS is weight_sync.WEIGHT_SETS_V1
+    assert weight_sync.HF_REPOS["corridorkey"]["files"] == ["CorridorKey_v1.0.pth"]
+
+
+def test_v2_sets_follow_runtime_layout():
+    assert set(weight_sync.WEIGHT_SETS_V2) == {"corridorkey2", "cradio", "moge", "rvm"}
+    norm = {k: v.replace(os.sep, "/") for k, v in weight_sync.WEIGHT_SETS_V2.items()}
+    assert norm["corridorkey2"].endswith("weights")
+    assert norm["cradio"].endswith("vfms/cradio/C-RADIOv4-SO400M")
+    assert norm["moge"].endswith("vfms/moge")
+    assert norm["rvm"].endswith("vfms/rvm")
+    assert weight_sync.HF_REPOS["corridorkey2"]["repo"] == "nikopueringer/CorridorKey2.0"
+
+
+def test_weight_sets_for_follows_env(monkeypatch):
+    monkeypatch.delenv("CK_ENGINE_VERSION", raising=False)
+    assert weight_sync.weight_sets_for() is weight_sync.WEIGHT_SETS_V1
+    monkeypatch.setenv("CK_ENGINE_VERSION", "v2")
+    assert weight_sync.weight_sets_for() is weight_sync.WEIGHT_SETS_V2
+    assert weight_sync.weight_sets_for("v1") is weight_sync.WEIGHT_SETS_V1
+
+
+@pytest.mark.parametrize("name", ["corridorkey2", "cradio", "moge", "rvm"])
+def test_check_weights_exist_v2(tmp_path, name):
+    d = str(tmp_path / name)
+    assert not weight_sync._check_weights_exist(name, d)
+    _touch(d, weight_sync._REQUIRED_FILES[name])
+    assert weight_sync._check_weights_exist(name, d)
+
+
+def test_sync_weights_engine_selects_sets(monkeypatch):
+    seen = []
+    monkeypatch.setattr(weight_sync, "_check_weights_exist", lambda n, d: False)
+    monkeypatch.setattr(weight_sync, "_download_from_hf", lambda n, d: seen.append(("hf", n)))
+    monkeypatch.setattr(weight_sync, "_download_from_server", lambda u, n, d: seen.append(("srv", n)))
+
+    monkeypatch.setenv("CK_ENGINE_VERSION", "v2")
+    weight_sync.sync_weights("http://x")
+    assert [n for _, n in seen if _ == "srv"] == ["corridorkey2", "cradio", "moge", "rvm"]
+
+    seen.clear()
+    weight_sync.sync_weights("http://x", engine="v1")
+    assert [n for k, n in seen if k == "srv"] == ["corridorkey", "gvm", "videomama"]
+
+
+def test_sync_skips_present_and_ignores_other_engine_names(monkeypatch):
+    calls = []
+    monkeypatch.setattr(weight_sync, "_check_weights_exist", lambda n, d: n == "moge")
+    monkeypatch.setattr(weight_sync, "_download_from_hf", lambda n, d: calls.append(n))
+    monkeypatch.setattr(weight_sync, "_download_from_server", lambda u, n, d: None)
+    weight_sync.sync_weights("http://x", ["moge", "gvm"], engine="v2")
+    assert calls == []  # moge present, gvm unknown for v2
+
+
+def test_hf_falls_back_to_server(monkeypatch):
+    calls = []
+
+    def boom(name, d):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(weight_sync, "_check_weights_exist", lambda n, d: False)
+    monkeypatch.setattr(weight_sync, "_download_from_hf", boom)
+    monkeypatch.setattr(weight_sync, "_download_from_server", lambda u, n, d: calls.append(n))
+    weight_sync.sync_weights("http://x", ["rvm"], engine="v2")
+    assert calls == ["rvm"]
+
+
+def test_hf_download_urls_revision_and_exclude(monkeypatch, tmp_path):
+    fetched = {}
+
+    def fake_stream(url, local_path, label, **kw):
+        fetched[label] = url
+        with open(local_path, "wb") as f:
+            f.write(b"x")
+
+    monkeypatch.setattr(weight_sync, "_stream_download", fake_stream)
+    monkeypatch.setattr(
+        weight_sync,
+        "_hf_collect_files",
+        lambda repo, tree, prefix="", revision="main": ["model.safetensors", "x.pth.tar", "hf_model.py"],
+    )
+
+    class FakeClient:
+        def __init__(self, *a, **k): ...
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url):
+            class R:
+                def raise_for_status(self): ...
+                def json(self):
+                    return []
+
+            return R()
+
+    monkeypatch.setattr(weight_sync.httpx, "Client", FakeClient)
+    weight_sync._download_from_hf("cradio", str(tmp_path / "c"))
+    assert set(fetched) == {"model.safetensors", "hf_model.py"}
+    rev = weight_sync.HF_REPOS["cradio"]["revision"]
+    assert fetched["hf_model.py"] == f"https://huggingface.co/nvidia/C-RADIOv4-SO400M/resolve/{rev}/hf_model.py"
+
+    fetched.clear()
+    weight_sync._download_from_hf("rvm", str(tmp_path / "r"))
+    assert list(fetched.values()) == [weight_sync.HF_REPOS["rvm"]["urls"][weight_sync._RVM_FILE]]
+
+
+def test_stream_download_resumes_part(monkeypatch, tmp_path):
+    dest = str(tmp_path / "d" / "f.bin")
+    os.makedirs(os.path.dirname(dest))
+    with open(dest + ".part", "wb") as f:
+        f.write(b"abc")
+    seen = {}
+
+    class Resp:
+        status_code = 206
+        headers = {"content-length": "3"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def raise_for_status(self): ...
+        def iter_bytes(self, chunk_size=0):
+            yield b"def"
+
+    class Client:
+        def __init__(self, *a, **k): ...
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def stream(self, method, url, headers=None):
+            seen["headers"] = headers
+            return Resp()
+
+    monkeypatch.setattr(weight_sync.httpx, "Client", Client)
+    weight_sync._stream_download("http://u", dest, "f.bin")
+    assert seen["headers"] == {"Range": "bytes=3-"}
+    assert open(dest, "rb").read() == b"abcdef"
+    assert not os.path.exists(dest + ".part")
