@@ -336,7 +336,13 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
         # Determine shard count. On auto (num_shards=0), cap by MAX_AUTO_SHARDS
         # and the submitter's tier concurrent-job cap so we don't build shards
         # that would get rejected at submit time (CRKY-191).
-        if req.num_shards > 0:
+        requested_engine = req.engine or getattr(req.params, "engine", None)
+        from backend.engine import engine_version, normalize_engine
+
+        effective_engine = normalize_engine(requested_engine) or engine_version()
+        if effective_engine == "v2":
+            num_shards = 1
+        elif req.num_shards > 0:
             num_shards = req.num_shards
         else:
             from ..tier_limits import get_user_concurrent_limit
@@ -759,6 +765,9 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
         "inference_params": _inference_params_dict(params, req.engine),
         "output_config": output_config.model_dump(),
     }
+    from backend.engine import engine_version, normalize_engine
+
+    effective_engine = normalize_engine(req.engine or params.engine) or engine_version()
 
     submitted = []
     for clip_name in req.clip_names:
@@ -770,6 +779,8 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
 
         if state == "EXTRACTING":
             jobs = [GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, params=pipeline_params)]
+        elif effective_engine == "v2":
+            jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=clip_name, params=pipeline_params)]
         elif state == "RAW":
             if req.alpha_method == "videomama":
                 jobs = [

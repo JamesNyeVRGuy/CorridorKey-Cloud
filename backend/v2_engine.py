@@ -27,7 +27,6 @@ import logging
 import os
 import shutil
 import sys
-import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -109,13 +108,14 @@ def load_runtime_model(device: str = "cuda"):
     return load_model(build_runtime_paths(), device=device)
 
 
-def make_scratch_dir(clip_name: str) -> Path:
-    """Create (and clear) a per-clip scratch directory for v2 EXR output."""
-    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in clip_name) or "clip"
-    scratch = Path(tempfile.gettempdir()) / "corridorkey_v2" / safe
-    if scratch.exists():
-        shutil.rmtree(scratch, ignore_errors=True)
-    scratch.mkdir(parents=True, exist_ok=True)
+def make_scratch_dir(job_id: str, frame_range=None) -> Path:
+    """Create an isolated v2 scratch directory under the configured temp volume."""
+    root = Path(os.environ.get("CK_TEMP_DIR", "").strip() or "/tmp") / "corridorkey_v2"
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in job_id) or "job"
+    if frame_range:
+        safe += f"_{int(frame_range[0])}_{int(frame_range[1])}"
+    scratch = root / safe
+    scratch.mkdir(parents=True, exist_ok=False)
     return scratch
 
 
@@ -355,18 +355,22 @@ class V2InferenceEngine:
                 on_progress(clip.name, min(frames_done, total), total)
 
         t_start = time.monotonic()
-        with gpu_lock:
-            scratch = make_scratch_dir(clip.name)
-            run_clip_inference(
-                model,
-                clip.input_asset.path,
-                scratch,
-                params=params,
-                output_config=output_config,
-                clip_name=clip.name,
-                on_progress=_progress,
-                should_cancel=lambda: bool(job and job.is_cancelled),
-            )
+        scratch = make_scratch_dir(getattr(job, "id", None) or f"{clip.name}_{time.time_ns()}", frame_range)
+        try:
+            with gpu_lock:
+                run_clip_inference(
+                    model,
+                    clip.input_asset.path,
+                    scratch,
+                    params=params,
+                    output_config=output_config,
+                    clip_name=clip.name,
+                    on_progress=_progress,
+                    should_cancel=lambda: bool(job and job.is_cancelled),
+                )
+        except BaseException:
+            shutil.rmtree(scratch, ignore_errors=True)
+            raise
         return ClipRun(
             results=[FrameResult(frame_index=i, input_stem=f"{i:05d}", success=True) for i in range(total)],
             complete=True,
@@ -375,11 +379,10 @@ class V2InferenceEngine:
 
     def publish_outputs(self, run: ClipRun, clip, output_config) -> dict[str, int]:
         scratch, t_start = run.handle
-        published = publish_outputs(scratch, clip.root_path, output_config, clip.name)
-        # Scratch is disposable once published (make_scratch_dir clears it on
-        # the next run); drop it so large EXR sequences don't linger in the
-        # temp dir between jobs.
-        shutil.rmtree(scratch, ignore_errors=True)
+        try:
+            published = publish_outputs(scratch, clip.root_path, output_config, clip.name)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
         logger.info(
             "Clip '%s': CorridorKey v2 inference complete — %d frame(s) published across %d output(s) in %.1fs",
             clip.name,
