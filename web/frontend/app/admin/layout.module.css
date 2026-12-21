@@ -7,7 +7,7 @@
 	align-items: center; gap: var(--sp-3);
 }
 .denied-label {
-	font-size: 11px; letter-spacing: 0.15em; color: var(--state-error);
+	font-size: 12px; letter-spacing: 0.15em; color: var(--state-error);
 	padding: var(--sp-2) var(--sp-4); border: 1px solid rgba(255, 82, 82, 0.3);
 	border-radius: var(--radius-sm);
 }

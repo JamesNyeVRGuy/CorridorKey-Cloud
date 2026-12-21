@@ -35,7 +35,7 @@
   }
 
   .auth-title {
-    font-size: 11px;
+    font-size: 12px;
     letter-spacing: 0.2em;
     color: var(--text-tertiary);
   }
@@ -46,7 +46,7 @@
   }
 
   .beta-badge {
-    font-size: 9px;
+    font-size: 12px;
     letter-spacing: 0.1em;
     padding: 2px 6px;
     border-radius: 4px;
@@ -77,7 +77,7 @@
     gap: 4px;
   }
   .field-label {
-    font-size: 10px;
+    font-size: 12px;
     color: var(--text-tertiary);
     letter-spacing: 0.08em;
   }
@@ -89,7 +89,6 @@
     border-radius: 6px;
     color: var(--text-primary);
     font-size: 14px;
-    outline: none;
     font-family: inherit;
   }
   .auth-field input:focus {
@@ -108,7 +107,7 @@
   }
 
   .section-hint {
-    font-size: 11px;
+    font-size: 12px;
     color: var(--text-tertiary);
     font-style: italic;
   }

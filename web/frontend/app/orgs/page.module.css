@@ -33,7 +33,6 @@
 	border-radius: 6px;
 	color: var(--text-primary);
 	font-size: 13px;
-	outline: none;
 }
 
 .input:focus {
@@ -46,7 +45,7 @@
 
 .btn-primary {
 	padding: 8px 16px;
-	font-size: 11px;
+	font-size: 12px;
 	font-weight: 600;
 	letter-spacing: 0.04em;
 	background: var(--accent);
@@ -68,7 +67,7 @@
 }
 
 .error-text {
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--state-error);
 }
 
@@ -86,7 +85,7 @@
 }
 
 .empty-hint {
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 }
 
@@ -133,7 +132,7 @@
 }
 
 .badge {
-	font-size: 9px;
+	font-size: 12px;
 	letter-spacing: 0.06em;
 	padding: 2px 6px;
 	border-radius: 3px;
@@ -160,7 +159,7 @@
 }
 
 .card-stat {
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 }
 
@@ -193,6 +192,9 @@
 }
 
 .storage-text {
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 }
+
+.page :global(button), .page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea), .page :global([role="tab"]) { min-height: var(--control-h); }
+.page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea) { border-color: var(--border-control); }

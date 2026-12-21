@@ -32,12 +32,12 @@
     gap: var(--sp-2);
   }
   .auth-title {
-    font-size: 11px;
+    font-size: 12px;
     letter-spacing: 0.2em;
     color: var(--text-tertiary);
   }
   .beta-badge {
-    font-size: 9px;
+    font-size: 12px;
     letter-spacing: 0.1em;
     padding: 2px 6px;
     border-radius: 4px;
@@ -77,7 +77,7 @@
   }
 
   .check-status {
-    font-size: 11px;
+    font-size: 12px;
     color: var(--text-tertiary);
     padding: var(--sp-1) var(--sp-3);
     background: var(--surface-2);
