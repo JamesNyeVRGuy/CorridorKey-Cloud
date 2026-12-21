@@ -40,3 +40,15 @@ npm run build
 You can preview the production build with `npm run preview`.
 
 > To deploy your app, you may need to install an [adapter](https://svelte.dev/docs/kit/adapters) for your target environment.
+
+## Mobile overflow check
+
+Run the Playwright overflow sweep against a running frontend (`npm run dev` or `npm start`) at widths 320, 375, 414, and 768px:
+
+```sh
+OVERFLOW_BASE_URL=http://localhost:3300 \
+OVERFLOW_EMAIL='account@example.com' OVERFLOW_PASSWORD='your-password' \
+node scripts/overflow-check.mjs /path/to/node_modules/playwright
+```
+
+The script checks both `document.body.scrollWidth` and every visible or positioned element's horizontal bounding rectangle on public and authenticated routes. Credentials are supplied through environment variables and are never stored by the script.
