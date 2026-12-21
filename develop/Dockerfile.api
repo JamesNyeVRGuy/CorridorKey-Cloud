@@ -1,0 +1,47 @@
+# CorridorKey development API image.
+#
+# Only dependencies are baked into the image — the web/ source tree is
+# bind-mounted over /app/web at runtime (see develop/compose.yaml), so code
+# changes hot-reload without rebuilding. Rebuild only when dependencies change.
+#
+# Build args:
+#   WITH_CUDA=true  install the CUDA torch extra (GPU inference from the API).
+#                   Default false (CPU-only torch; smaller, faster build).
+
+FROM ghcr.io/astral-sh/uv:0.7-python3.11-bookworm-slim
+
+RUN useradd --create-home --uid 1000 appuser
+
+# Runtime dependencies for OpenCV/video I/O.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    ffmpeg \
+    libgl1 \
+    libglib2.0-0 && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+ARG WITH_CUDA=false
+COPY pyproject.toml uv.lock ./
+COPY alembic.ini ./
+
+# The API imports web.* from the working directory; the project itself is not
+# installed (web/api does not import the top-level inference packages).
+RUN --mount=type=cache,target=/root/.cache/uv \
+    if [ "$WITH_CUDA" = "true" ]; then \
+        uv sync --frozen --no-dev --no-install-project --extra web --extra cuda; \
+    else \
+        uv sync --frozen --no-dev --no-install-project --extra web; \
+    fi
+
+RUN mkdir -p /app/Projects && chown appuser:appuser /app/Projects
+
+USER appuser
+ENV OPENCV_IO_ENABLE_OPENEXR=1
+
+EXPOSE 3000
+
+CMD ["/app/.venv/bin/uvicorn", "web.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "3000", "--reload", "--reload-dir", "web", "--timeout-keep-alive", "300"]
