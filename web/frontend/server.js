@@ -10,7 +10,7 @@
  * - dev container: http://api:3000 (set in develop/compose.yaml)
  * - prod image:  http://corridorkey-api:3000 (compose API service)
  */
-import { createServer } from 'node:http';
+import { createServer, STATUS_CODES } from 'node:http';
 import { isIP } from 'node:net';
 import { parse } from 'node:url';
 import httpProxy from 'http-proxy';
@@ -138,7 +138,20 @@ async function start() {
 			socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
 		}
 	});
-	server.on('clientError', (_err, socket) => socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'));
+	// Mirror Node's default clientError handling: 408 for request timeouts,
+	// 431 for oversized headers, 400 otherwise; only write a response while the
+	// socket is still writable and no response is in flight, else destroy it so
+	// a late error never corrupts a streaming response.
+	server.on('clientError', (err, socket) => {
+		const status = err.code === 'ERR_HTTP_REQUEST_TIMEOUT' ? 408
+			: err.code === 'HPE_HEADER_OVERFLOW' ? 431
+			: 400;
+		if (socket.writable && !socket._httpMessage?.headersSent) {
+			socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\n\r\n`);
+		} else {
+			socket.destroy();
+		}
+	});
 	server.on('error', (err) => console.error('[server] listener error:', err));
 
 	server.listen(port, hostname, () => {
