@@ -9,6 +9,7 @@ const SHORTCUTS = [
 	{ keys: 'Space', desc: 'Play/pause (frame viewer)' },
 	{ keys: '← →', desc: 'Previous/next frame' },
 	{ keys: 'Home / End', desc: 'First/last frame' },
+	{ keys: 'F', desc: 'Toggle full-resolution frame' },
 	{ keys: 'Esc', desc: 'Close dialogs' },
 ];
 
