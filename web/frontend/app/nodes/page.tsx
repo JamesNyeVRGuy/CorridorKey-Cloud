@@ -169,7 +169,7 @@ export default function NodesPage() {
 	}, [healthData, viewingHealth]);
 
 	// Fleet stats
-	const aliveNodes = nodes.filter(isAlive);
+	const aliveNodes = nodes.filter((n) => n.status !== 'offline' && isAlive(n));
 	const onlineCount = aliveNodes.length;
 	const busyCount = aliveNodes.filter((n) => n.status === 'busy').length;
 	const totalGpus = aliveNodes.reduce((s, n) => s + (n.gpus?.length || (n.gpu_name ? 1 : 0)), 0);
@@ -177,9 +177,9 @@ export default function NodesPage() {
 
 	// isOutdated takes priority over online so a live-but-stale node surfaces
 	// in the outdated section rather than hiding in online.
-	const onlineNodes = nodes.filter((n) => isAlive(n) && !isOutdated(n));
-	const outdatedNodes = nodes.filter((n) => isAlive(n) && isOutdated(n));
-	const offlineNodes = nodes.filter((n) => !isAlive(n));
+	const onlineNodes = aliveNodes.filter((n) => !isOutdated(n));
+	const outdatedNodes = aliveNodes.filter(isOutdated);
+	const offlineNodes = nodes.filter((n) => !isAlive(n) || n.status === 'offline');
 
 	async function togglePause(node: NodeInfo) {
 		try {
@@ -589,18 +589,18 @@ export default function NodesPage() {
 			<header className={styles.pageHeader}>
 				<div className={styles.headerLeft}>
 					<h1 className={styles.pageTitle}>Render Farm</h1>
-					<section className={`${styles.fleetStats} mono`} aria-label="Farm summary">
-						<div className={styles.stat}><span className={cx(styles.statDot, styles.online)} /> <span><strong>{onlineCount} / {nodes.length}</strong><small>Online</small></span></div>
-						<div className={styles.stat}><span className={cx(styles.statDot, styles.busy)} /> <span><strong>{busyCount}</strong><small>Busy</small></span></div>
-						<div className={styles.stat}><span><strong>{totalGpus}</strong><small>GPUs · {totalVram.toFixed(0)} GB VRAM</small></span></div>
-						<div className={styles.stat}><span><strong>{queuedJobs}</strong><small>Queue</small></span></div>
-					</section>
 				</div>
 				<div className={styles.headerActions}>
 					<button className={`${styles.btnGhost} mono`} onClick={() => refreshNodes()}>Refresh</button>
 					<Link href="/nodes/setup" className={`${nodes.length === 0 ? styles.btnGhost : styles.btnPrimary} mono`} data-tour={nodes.length > 0 ? 'nodes-token' : undefined}>+ Add Node</Link>
 				</div>
 			</header>
+			<section className={`${styles.fleetStats} mono`} aria-label="Farm summary">
+				<div className={styles.stat}><span className={cx(styles.statDot, styles.online)} /> <span><strong>{onlineCount} / {nodes.length}</strong><small>Online</small></span></div>
+				<div className={styles.stat}><span className={cx(styles.statDot, styles.busy)} /> <span><strong>{busyCount}</strong><small>Busy</small></span></div>
+				<div className={styles.stat}><span><strong>{totalGpus}</strong><small>GPUs · {totalVram.toFixed(0)} GB VRAM</small></span></div>
+				<div className={styles.stat}><span><strong>{queuedJobs}</strong><small>Queue</small></span></div>
+			</section>
 
 			{isAdmin && localGpus.length > 0 && (
 				<div className={styles.localCard} data-tour="nodes-local-gpu">
@@ -676,9 +676,9 @@ export default function NodesPage() {
 					)}
 				</>
 			) : (
-				<EmptyState title="Connect your first render node" hint="Install the node agent on a workstation to add GPU capacity to your organization." action={<><Link href="/nodes/setup" className={`${styles.btnPrimary} mono`} data-tour="nodes-token">Set up a node</Link><Link href="/nodes/setup#requirements" className={styles.requirementsLink}>Node requirements</Link></>} />
+				<EmptyState title="Connect your first render node" hint="Install the node agent on a workstation to add GPU capacity to your organization." action={<div className={styles.emptyActions}><Link href="/nodes/setup" className={`${styles.btnPrimary} mono`} data-tour="nodes-token">Set up a node</Link><Link href="/nodes/setup#requirements" className={styles.requirementsLink}>Node requirements</Link></div>} />
 			)}
-			{removingNode && <ConfirmDialog danger title={`Remove ${removingNode.name}?`} body="The node is disconnected and will not reconnect until its agent is restarted and registers again." confirmLabel="Remove node" typedConfirm={removingNode.name} onCancel={() => setRemovingNode(null)} onConfirm={removeNode} />}
+			{removingNode && <ConfirmDialog role="alertdialog" danger title={`Remove ${removingNode.name}?`} body="The node is disconnected and will not reconnect until its agent is restarted and registers again." confirmLabel="Remove node" typedConfirm={removingNode.name} onCancel={() => setRemovingNode(null)} onConfirm={removeNode} />}
 		</div>
 	);
 }
