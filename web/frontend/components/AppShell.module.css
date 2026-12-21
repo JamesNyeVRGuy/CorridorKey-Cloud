@@ -378,8 +378,8 @@
 	justify-content: center;
 }
 .external-link:hover {
-	color: #5865f2;
-	border-color: #5865f2;
+	color: #7b86f7;
+	border-color: #7b86f7;
 }
 .external-link.support-link:hover {
 	color: var(--accent);
