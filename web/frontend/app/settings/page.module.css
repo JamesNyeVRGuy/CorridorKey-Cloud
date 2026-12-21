@@ -6,7 +6,7 @@
 /* Tabs */
 .tabs { display: flex; gap: 0; border-bottom: 1px solid var(--border); }
 .tab {
-	padding: var(--sp-2) var(--sp-4); font-size: 11px; font-weight: 600; letter-spacing: 0.06em;
+	padding: var(--sp-2) var(--sp-4); font-size: 12px; font-weight: 600; letter-spacing: 0.06em;
 	color: var(--text-tertiary); background: none; border: none; border-bottom: 2px solid transparent;
 	cursor: pointer; transition: all 0.15s;
 }
@@ -22,7 +22,7 @@
 	padding: var(--sp-5); background: var(--surface-2);
 	border: 1px solid var(--border); border-radius: var(--radius-lg);
 }
-.card-title { font-size: 10px; font-weight: 600; letter-spacing: 0.12em; color: var(--accent); }
+.card-title { font-size: 12px; font-weight: 600; letter-spacing: 0.12em; color: var(--accent); }
 .card-desc { font-size: 13px; color: var(--text-secondary); line-height: 1.4; }
 
 /* Toggles */
@@ -49,7 +49,7 @@
 .help-hint { font-size: 12px; color: var(--text-tertiary); }
 
 .btn-secondary {
-	padding: 8px 14px; font-size: 11px; font-weight: 600;
+	padding: 8px 14px; font-size: 12px; font-weight: 600;
 	background: var(--surface-4); color: var(--text-primary); border: 1px solid var(--border);
 	border-radius: var(--radius-sm); cursor: pointer; transition: all 0.15s;
 	align-self: flex-start; text-decoration: none;
@@ -62,7 +62,7 @@
 .profile-label { color: var(--text-tertiary); }
 .profile-value { color: var(--text-primary); }
 
-.tier-badge { font-size: 10px; padding: 2px 8px; border-radius: 3px; letter-spacing: 0.06em; }
+.tier-badge { font-size: 12px; padding: 2px 8px; border-radius: 3px; letter-spacing: 0.06em; }
 .tier-badge[data-tier="pending"] { background: rgba(255, 242, 3, 0.12); color: var(--accent); }
 .tier-badge[data-tier="member"] { background: rgba(61, 184, 255, 0.12); color: var(--state-ready); }
 .tier-badge[data-tier="contributor"] { background: rgba(93, 216, 121, 0.12); color: var(--state-complete); }
@@ -75,5 +75,8 @@
 .shortcut-key {
 	min-width: 36px; text-align: center; padding: 2px 6px;
 	background: var(--surface-4); border: 1px solid var(--border); border-radius: 4px;
-	font-size: 11px; color: var(--text-primary);
+	font-size: 12px; color: var(--text-primary);
 }
+
+.page :global(button), .page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea), .page :global([role="tab"]) { min-height: var(--control-h); }
+.page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea) { border-color: var(--border-control); }

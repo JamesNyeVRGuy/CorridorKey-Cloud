@@ -8,8 +8,24 @@ import { CFG, APPS, ensureDir, apiLogin, sessionToStorage, tourDismissed, launch
 const PIXEL_TOLERANCE = Number(process.env.PARITY_PIXEL_TOLERANCE || 0.1); // pixelmatch per-pixel colour threshold
 const VISUAL_OK = Number(process.env.PARITY_VISUAL_OK || 0.03); // <= 3% differing pixels counts as visually equal
 
-// Differences here follow the auth v2 contract / user overview rewrite by design.
+// Differences here follow the auth contract and UI wave changes by design.
 const EXPECTED = {
+	'/': 'new navigation drawer, shared contrast tokens and control sizing',
+	'/privacy': 'shared contrast tokens and control sizing',
+	'/terms': 'shared contrast tokens and control sizing',
+	'/status': 'shared contrast tokens and control sizing',
+	'/profile': 'shared contrast tokens and control sizing',
+	'/settings': 'shared contrast tokens and control sizing',
+	'/clips': 'shared contrast tokens, clip list controls and layout sizing',
+	'/clips/': 'clip detail controls and shared contrast sizing',
+	'/jobs': 'jobs controls and shared contrast sizing',
+	'/nodes': 'nodes controls and shared contrast sizing',
+	'/nodes/setup': 'shared contrast tokens and control sizing',
+	'/orgs': 'shared contrast tokens and control sizing',
+	'/orgs/': 'shared contrast tokens and control sizing',
+	'/admin/users': 'admin users overview and shared contrast/control sizing',
+	'/admin/audit': 'audit actions request, shared async states and control sizing',
+	'/admin/system': 'shared contrast tokens and control sizing',
 	'/login': 'auth v2 contract (email_not_confirmed / banned handling)',
 	'/signup': 'auth v2 contract (open signup, email confirmation)',
 	'/pending': 'auth v2 contract (pending = unconfirmed email)',
