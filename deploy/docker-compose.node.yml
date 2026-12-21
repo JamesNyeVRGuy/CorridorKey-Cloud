@@ -38,6 +38,10 @@ services:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
       # Persist v2 model weights (corridorkey_v2 + foundation_stats) across restarts
       - node-weights:/app/weights
+      # v1 model weights (CK_ENGINE_VERSION=v1, the default) — needed until v2 is validated
+      - node-weights-v1:/app/CorridorKeyModule/checkpoints
+      - node-weights-gvm:/app/gvm_core/weights
+      - node-weights-vm:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
       # Persist v2 foundation models (C-RADIO, MoGe, RVM) — large, synced on first start
       - node-weights-foundation:/app/vfms
       # HuggingFace cache volume
@@ -45,5 +49,8 @@ services:
 
 volumes:
   node-weights:
+  node-weights-v1:
+  node-weights-gvm:
+  node-weights-vm:
   node-weights-foundation:
   node-hf-cache:

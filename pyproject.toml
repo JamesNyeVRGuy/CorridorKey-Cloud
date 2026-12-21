@@ -67,6 +67,21 @@ cuda = [
 # corridorkey-mlx engine is the v1 Apple Silicon implementation and requires
 # numpy>=2, which conflicts with CorridorKey 2.0's numpy<2 pin. v2 requires
 # CUDA unconditionally, so there is no MLX path to support.
+# v1 engine (CorridorKeyModule + GVM + VideoMaMa + BiRefNet), kept so the cloud
+# can serve CK_ENGINE_VERSION=v1 (the default until v2 is validated on canary
+# nodes). Install with `--extra v1` next to the base v2 dependencies. Floors
+# matter: pip (node binary) ignores uv.lock; transformers 5.x needs peft>=0.17.
+v1 = [
+    "diffusers>=0.27",
+    "accelerate",
+    "peft>=0.17.0",
+    "av",
+    "PIMS",
+    "easydict",
+    "imageio",
+    "matplotlib",
+    "kornia",
+]
 web = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.34",

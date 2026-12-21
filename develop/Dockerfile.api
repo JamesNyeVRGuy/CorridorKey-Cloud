@@ -1,12 +1,14 @@
 # CorridorKey development API image.
 #
 # Only dependencies are baked into the image — the project source (web/,
-# backend/, corridorkey/, third_party/, device_utils.py) is bind-mounted over
+# backend/, corridorkey/, third_party/, the v1 engine dirs, device_utils.py) is
+# bind-mounted over
 # /app at runtime (see develop/compose.yaml), so code changes hot-reload
 # without rebuilding. Rebuild only when dependencies change.
 #
 # Build args:
-#   WITH_CUDA=true  install the CUDA torch extra (GPU inference from the API).
+#   WITH_CUDA=true  install the CUDA torch extra plus the v1 engine deps (GPU
+#                   inference from the API; both engines are importable).
 #                   Default false (CPU-only torch; smaller, faster build).
 
 FROM ghcr.io/astral-sh/uv:0.7-python3.11-bookworm-slim
@@ -33,7 +35,7 @@ COPY alembic.ini ./
 # (all bind-mounted at runtime); the project itself is not installed here.
 RUN --mount=type=cache,target=/root/.cache/uv \
     if [ "$WITH_CUDA" = "true" ]; then \
-        uv sync --frozen --no-dev --no-install-project --extra web --extra cuda; \
+        uv sync --frozen --no-dev --no-install-project --extra web --extra cuda --extra v1; \
     else \
         uv sync --frozen --no-dev --no-install-project --extra web; \
     fi

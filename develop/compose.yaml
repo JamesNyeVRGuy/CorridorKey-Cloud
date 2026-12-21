@@ -119,9 +119,17 @@ services:
       - ../web:/app/web
       - ../backend:/app/backend
       - ../corridorkey:/app/corridorkey
+      - ../CorridorKeyModule:/app/CorridorKeyModule
+      - ../gvm_core:/app/gvm_core
+      - ../VideoMaMaInferenceModule:/app/VideoMaMaInferenceModule
+      - ../BiRefNetModule:/app/BiRefNetModule
       - ../third_party:/app/third_party
       - ../device_utils.py:/app/device_utils.py
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
+      # v1 model weights (CK_ENGINE_VERSION=v1, the default) — needed until v2 is validated
+      - ${CK_WEIGHTS_DIR:-./weights}/corridorkey:/app/CorridorKeyModule/checkpoints
+      - ${CK_WEIGHTS_DIR:-./weights}/gvm:/app/gvm_core/weights
+      - ${CK_WEIGHTS_DIR:-./weights}/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
       # v2 model weights — run scripts/download_weights.py on the host once
       - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
       # v2 foundation models (C-RADIO, MoGe, RVM)
