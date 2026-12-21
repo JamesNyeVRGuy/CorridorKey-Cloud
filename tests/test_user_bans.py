@@ -1,6 +1,7 @@
 """Tests for bans, the rejected -> banned migration, status filter and the admin overview."""
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -63,6 +64,13 @@ class TestBanStore:
         assert not un.banned and un.ban_reason == "" and un.tier == "member"
         assert un.approved_at == before.approved_at and un.approved_by == "admin-0"
 
+    def test_set_tier_preserves_first_approval(self, store):
+        store.record_signup("u1", "u@example.com")
+        first = store.set_tier("u1", "member", approved_by="first-admin")
+        updated = store.set_tier("u1", "contributor", approved_by="later-admin")
+        assert updated.approved_at == first.approved_at
+        assert updated.approved_by == "first-admin"
+
     def test_unknown_user(self, store):
         assert store.ban_user("ghost", "a", "r") is None
         assert store.unban_user("ghost") is None
@@ -73,6 +81,59 @@ class TestBanStore:
         assert d["banned"] is True and d["banned_at"] > 0 and d["banned_by"] == "admin-1" and d["ban_reason"] == "why"
         # to_dict output round-trips through the blob
         assert store.get_user("u1").banned
+
+    def test_legacy_blob_migration_is_one_shot_and_unban_survives(self, store):
+        store._storage.set_setting(
+            "users", {"legacy": {"user_id": "legacy", "email": "old@example.com", "tier": "rejected"}}
+        )
+        migrated = store.get_user("legacy")
+        assert migrated.tier == "pending" and migrated.banned_by == "migration"
+        store.unban_user("legacy")
+        store.record_signup("new-v2", "new@example.com")
+        store._blob_load()
+        assert not store.get_user("legacy").banned
+        assert "new-v2" not in store._storage.get_setting("users_legacy_approvals", {})
+
+    def test_activate_pending_is_atomic_under_concurrency(self, store, monkeypatch):
+        from web.api.users import activate_user
+
+        store.record_signup("pending", "p@example.com")
+        grants = []
+        monkeypatch.setattr(
+            "web.api.orgs.get_org_store",
+            lambda: SimpleNamespace(ensure_personal_org=lambda *a, **k: SimpleNamespace(org_id="org")),
+        )
+        monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda *a, **k: grants.append(1))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: activate_user("pending"), range(16)))
+        assert len(grants) == 1
+        assert store.get_user("pending").tier == "member"
+
+
+def test_admin_user_page_and_page_size(api, store):
+    client, _, _ = api
+    for i in range(5):
+        _member(store, f"u{i}", f"u{i}@example.com")
+    first = client.get("/api/admin/users?page=1&page_size=2").json()
+    second = client.get("/api/admin/users?page=2&page_size=2").json()
+    assert first["limit"] == 2 and first["offset"] == 0
+    assert second["offset"] == 2
+    assert {u["user_id"] for u in first["users"]}.isdisjoint({u["user_id"] for u in second["users"]})
+
+    def test_activate_pending_is_atomic_under_concurrency(self, store, monkeypatch):
+        from web.api.users import activate_user
+
+        store.record_signup("pending", "p@example.com")
+        grants = []
+        monkeypatch.setattr(
+            "web.api.orgs.get_org_store",
+            lambda: SimpleNamespace(ensure_personal_org=lambda *a, **k: SimpleNamespace(org_id="org")),
+        )
+        monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda *a, **k: grants.append(1))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: activate_user("pending"), range(16)))
+        assert len(grants) == 1
+        assert store.get_user("pending").tier == "member"
 
     def test_status_filter(self, store):
         _member(store, "p", tier="pending")

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -79,6 +80,7 @@ _STATUSES = ("all", "pending", "active", "banned")
 _BANNED_SQL = "(banned_at IS NOT NULL AND banned_at > 0)"
 LEGACY_REJECTED_REASON = "Rejected in legacy approval queue"
 LEGACY_BLOB_KEY = "users_legacy_approvals"
+MIGRATION_MARKER_KEY = "auth_v2_migrated"
 
 
 def _record_from_dict(data: dict[str, Any]) -> UserRecord:
@@ -114,6 +116,7 @@ class UserStore:
         self._storage = get_storage()
         self._use_pg = isinstance(self._storage, PostgresBackend)
         self._migrated = False
+        self._blob_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Migration
@@ -136,29 +139,31 @@ class UserStore:
                     return
                 cur = conn.cursor()
 
-                # Ensure the table exists. init-db.sql only runs on first
-                # Postgres boot, so databases initialized before this fix
-                # need the table created at runtime.
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS ck.users (
-                        user_id TEXT PRIMARY KEY,
-                        email TEXT NOT NULL,
-                        tier TEXT NOT NULL DEFAULT 'pending',
-                        name TEXT NOT NULL DEFAULT '',
-                        company TEXT NOT NULL DEFAULT '',
-                        role TEXT NOT NULL DEFAULT '',
-                        use_case TEXT NOT NULL DEFAULT '',
-                        signed_up_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-                        approved_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-                        approved_by TEXT NOT NULL DEFAULT ''
+                # DDL (ck.users, ban columns, ck.legacy_user_approvals) lives in
+                # alembic revision 015 and runs as CK_MIGRATION_URL. This
+                # method only does DML, so it works with a non-owner role and
+                # takes no ACCESS EXCLUSIVE locks.
+                cur.execute(
+                    """SELECT
+                         (SELECT COUNT(*) FROM information_schema.columns
+                            WHERE table_schema = 'ck' AND table_name = 'users'
+                              AND column_name IN ('banned_at', 'banned_by', 'ban_reason')),
+                         (SELECT COUNT(*) FROM information_schema.tables
+                            WHERE table_schema = 'ck' AND table_name = 'legacy_user_approvals')"""
+                )
+                n_cols, n_tables = cur.fetchone() or (0, 0)
+                if n_cols < 3 or n_tables < 1:
+                    logger.error(
+                        "ck.users is missing the auth v2 schema (alembic revision 015). "
+                        "Run migrations with CK_MIGRATION_URL; user migration skipped."
                     )
-                """)
-                # Ban columns (auth v2). Nullable: NULL or 0 means "not banned".
-                cur.execute("ALTER TABLE ck.users ADD COLUMN IF NOT EXISTS banned_at DOUBLE PRECISION")
-                cur.execute("ALTER TABLE ck.users ADD COLUMN IF NOT EXISTS banned_by TEXT")
-                cur.execute("ALTER TABLE ck.users ADD COLUMN IF NOT EXISTS ban_reason TEXT")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_ck_users_email ON ck.users (email)")
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_ck_users_tier ON ck.users (tier)")
+                    cur.close()
+                    return
+
+                # The legacy approval migration (snapshot + rejected -> banned)
+                # runs exactly once, tracked by a marker in ck.settings.
+                cur.execute("SELECT 1 FROM ck.settings WHERE key = %s", (MIGRATION_MARKER_KEY,))
+                legacy_pending = cur.fetchone() is None
 
                 # Load the legacy blob. Records may be keyed by UUID (post
                 # CRKY-61) or by email (pre CRKY-61, where set_tier could
@@ -186,11 +191,31 @@ class UserStore:
                     FROM auth.users
                     WHERE email IS NOT NULL
                 """)
-                for uuid, email, app_meta, user_meta, created_at in cur.fetchall():
+                auth_rows = cur.fetchall()
+
+                # Legacy 'rejected' is never written back to ck.users: it is
+                # read as 'pending' here and handled once (below) as a ban.
+                # Otherwise a stale blob / app_meta tier would undo an admin
+                # unban on every restart.
+                rejected_uids: set[str] = set()
+                for uuid, _email, app_meta, _user_meta, _created in auth_rows:
+                    rec = blob.get(uuid) or blob_by_email.get(_email) or {}
+                    if (rec.get("tier") or (app_meta or {}).get("tier")) == "rejected":
+                        rejected_uids.add(uuid)
+
+                # Step 0: preserve the legacy approval state before anything
+                # below changes a row. First snapshot wins.
+                fresh_rejected: set[str] = set()
+                if legacy_pending:
+                    fresh_rejected |= self._snapshot_legacy(cur, rejected_uids)
+
+                for uuid, email, app_meta, user_meta, created_at in auth_rows:
                     app_meta = app_meta or {}
                     user_meta = user_meta or {}
                     rec = blob.get(uuid) or blob_by_email.get(email) or {}
                     tier = rec.get("tier") or app_meta.get("tier") or "pending"
+                    if tier == "rejected":
+                        tier = "pending"
                     name = rec.get("name") or user_meta.get("name") or ""
                     signed_up_ts = float(rec.get("signed_up_at") or 0)
                     if signed_up_ts == 0 and created_at is not None:
@@ -299,60 +324,70 @@ class UserStore:
                     if cur.rowcount:
                         logger.info(f"Recovered {cur.rowcount} users from pending via personal-org ownership")
 
-                # Keep the legacy approval state for the record. First snapshot
-                # wins (ON CONFLICT DO NOTHING); must run before any row below
-                # is changed. approved_at / approved_by are never touched.
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS ck.legacy_user_approvals (
-                        user_id TEXT PRIMARY KEY,
-                        email TEXT,
-                        legacy_tier TEXT,
-                        signed_up_at DOUBLE PRECISION,
-                        approved_at DOUBLE PRECISION,
-                        approved_by TEXT,
-                        migrated_at DOUBLE PRECISION
-                    )
-                """)
-                cur.execute(
-                    """INSERT INTO ck.legacy_user_approvals
-                           (user_id, email, legacy_tier, signed_up_at, approved_at, approved_by, migrated_at)
-                       SELECT user_id, email, tier, signed_up_at, approved_at, approved_by, %s
-                       FROM ck.users
-                       WHERE approved_at > 0 OR approved_by != '' OR tier IN ('pending', 'rejected')
-                       ON CONFLICT (user_id) DO NOTHING""",
-                    (time.time(),),
-                )
+                if legacy_pending:
+                    # Second pass catches users that only existed in the blob /
+                    # auth.users (rows created by the upsert above).
+                    fresh_rejected |= self._snapshot_legacy(cur, rejected_uids)
+                    if fresh_rejected:
+                        cur.execute(
+                            """UPDATE ck.users
+                               SET banned_at = %s, banned_by = 'migration', ban_reason = %s, tier = 'pending'
+                               WHERE user_id = ANY(%s) AND (banned_at IS NULL OR banned_at = 0)
+                               RETURNING user_id""",
+                            (time.time(), LEGACY_REJECTED_REASON, list(fresh_rejected)),
+                        )
+                        banned_ids = [r[0] for r in cur.fetchall()]
+                        if banned_ids:
+                            logger.info(f"Migrated {len(banned_ids)} rejected users to banned")
 
-                # Legacy 'rejected' tier -> banned + pending. Runs after the
-                # auth.users/blob upsert above so a stale 'rejected' tier
-                # there cannot resurrect the old tier. Idempotent: once no
-                # row has tier 'rejected', this matches nothing.
-                cur.execute(
-                    """UPDATE ck.users
-                       SET banned_at = COALESCE(NULLIF(banned_at, 0), %s),
-                           banned_by = COALESCE(NULLIF(banned_by, ''), 'migration'),
-                           ban_reason = COALESCE(NULLIF(ban_reason, ''), %s),
-                           tier = 'pending'
-                       WHERE tier = 'rejected'
-                       RETURNING user_id""",
-                    (time.time(), LEGACY_REJECTED_REASON),
-                )
-                migrated_ids = [r[0] for r in cur.fetchall()]
-                if migrated_ids:
+                # A row left at tier 'rejected' (written by an older build)
+                # goes back to pending without a ban: an admin may have
+                # unbanned it already. Never matches after the first boot.
+                cur.execute("UPDATE ck.users SET tier = 'pending' WHERE tier = 'rejected' RETURNING user_id")
+                reset_ids = [r[0] for r in cur.fetchall()]
+                mirror_ids = reset_ids + (list(fresh_rejected) if legacy_pending else [])
+                if mirror_ids:
                     cur.execute(
                         "UPDATE auth.users "
                         "SET raw_app_meta_data = COALESCE(raw_app_meta_data, '{}'::jsonb) "
                         '|| \'{"tier": "pending"}\'::jsonb '
-                        "WHERE id::text = ANY(%s)",
-                        (migrated_ids,),
+                        "WHERE id::text = ANY(%s) AND raw_app_meta_data->>'tier' = 'rejected'",
+                        (mirror_ids,),
                     )
-                    logger.info(f"Migrated {len(migrated_ids)} rejected users to banned")
+
+                if legacy_pending:
+                    cur.execute(
+                        "INSERT INTO ck.settings (key, value) VALUES (%s, %s::jsonb) ON CONFLICT (key) DO NOTHING",
+                        (MIGRATION_MARKER_KEY, json.dumps({"at": time.time()})),
+                    )
 
                 cur.close()
             self._migrated = True
             logger.info("ck.users migration/backfill complete")
         except Exception as e:
             logger.warning(f"ck.users migration failed: {e}", exc_info=True)
+
+    @staticmethod
+    def _snapshot_legacy(cur, rejected_uids: set[str]) -> set[str]:
+        """Snapshot legacy approval state into ck.legacy_user_approvals (first wins).
+
+        Returns the user ids inserted by this call whose legacy tier was
+        'rejected'. A still-pending row that the blob / app_meta marks
+        rejected is recorded as 'rejected'. Never touches ck.users.
+        """
+        cur.execute(
+            """INSERT INTO ck.legacy_user_approvals
+                   (user_id, email, legacy_tier, signed_up_at, approved_at, approved_by, migrated_at)
+               SELECT user_id, email,
+                      CASE WHEN tier = 'pending' AND user_id = ANY(%s) THEN 'rejected' ELSE tier END,
+                      signed_up_at, approved_at, approved_by, %s
+               FROM ck.users
+               WHERE approved_at > 0 OR approved_by != '' OR tier IN ('pending', 'rejected')
+               ON CONFLICT (user_id) DO NOTHING
+               RETURNING user_id, legacy_tier""",
+            (list(rejected_uids), time.time()),
+        )
+        return {uid for uid, legacy_tier in cur.fetchall() if legacy_tier == "rejected"}
 
     # ------------------------------------------------------------------
     # Blob fallback (JSONBackend / no-Postgres mode)
@@ -412,18 +447,20 @@ class UserStore:
 
     def _blob_load(self) -> dict[str, dict]:
         users = self._storage.get_setting("users", {})
+        # Same one-shot legacy migration as the Postgres path: snapshot, then
+        # rejected -> banned + pending. Never repeated, so it cannot keep
+        # snapshotting new accounts or re-ban an admin-unbanned user.
+        if self._storage.get_setting(MIGRATION_MARKER_KEY, None):
+            return users
         self._blob_snapshot_legacy(users)
-        # Same rejected -> banned migration as the Postgres path (idempotent).
-        changed = False
         for rec in users.values():
             if isinstance(rec, dict) and rec.get("tier") == "rejected":
                 rec["tier"] = "pending"
                 rec["banned_at"] = rec.get("banned_at") or time.time()
                 rec["banned_by"] = rec.get("banned_by") or "migration"
                 rec["ban_reason"] = rec.get("ban_reason") or LEGACY_REJECTED_REASON
-                changed = True
-        if changed:
-            self._storage.set_setting("users", users)
+        self._storage.set_setting("users", users)
+        self._storage.set_setting(MIGRATION_MARKER_KEY, {"at": time.time()})
         return users
 
     def _blob_save(self, users: dict[str, dict]) -> None:
@@ -506,12 +543,12 @@ class UserStore:
             with get_pg_conn() as conn:
                 if conn is not None:
                     cur = conn.cursor()
-                    cur.execute(f"SELECT {_COLS} FROM ck.users WHERE email = %s LIMIT 1", (email,))
+                    cur.execute(f"SELECT {_COLS} FROM ck.users WHERE lower(email) = lower(%s) LIMIT 1", (email,))
                     row = cur.fetchone()
                     cur.close()
                     return _row_to_record(row) if row else None
         for data in self._blob_load().values():
-            if data.get("email") == email:
+            if str(data.get("email", "")).lower() == email.lower():
                 return _record_from_dict(data)
         return None
 
@@ -698,9 +735,14 @@ class UserStore:
                             (tier, user_id),
                         )
                     else:
+                        # approved_at / approved_by record the first approval
+                        # and are never overwritten or cleared by a later
+                        # tier change.
                         cur.execute(
                             f"""UPDATE ck.users
-                                SET tier = %s, approved_at = %s, approved_by = %s
+                                SET tier = %s,
+                                    approved_at = CASE WHEN COALESCE(approved_at, 0) = 0 THEN %s ELSE approved_at END,
+                                    approved_by = CASE WHEN COALESCE(approved_by, '') = '' THEN %s ELSE approved_by END
                                 WHERE user_id = %s
                                 RETURNING {_COLS}""",
                             (tier, time.time(), approved_by, user_id),
@@ -713,8 +755,10 @@ class UserStore:
             if user_id in users:
                 users[user_id]["tier"] = tier
                 if tier != "pending":
-                    users[user_id]["approved_at"] = time.time()
-                    users[user_id]["approved_by"] = approved_by
+                    if not users[user_id].get("approved_at"):
+                        users[user_id]["approved_at"] = time.time()
+                    if not users[user_id].get("approved_by"):
+                        users[user_id]["approved_by"] = approved_by
                 self._blob_save(users)
                 result = _record_from_dict(users[user_id])
 
@@ -722,10 +766,12 @@ class UserStore:
         return result
 
     def activate(self, user_id: str, activated_by: str = "") -> UserRecord | None:
-        """Move a user to tier 'member' without disturbing legacy approval data.
+        """Atomically move a pending user to tier 'member'.
 
-        approved_at / approved_by are only filled in when they are still empty;
-        an existing value is never overwritten.
+        A single conditional UPDATE (``WHERE tier = 'pending'``), so of any
+        number of concurrent callers exactly one gets the record back; the
+        others get None (already activated, or unknown user). approved_at /
+        approved_by are only filled in when still empty.
         """
         self._ensure_migrated()
         result: UserRecord | None = None
@@ -740,7 +786,7 @@ class UserStore:
                             SET tier = 'member',
                                 approved_at = CASE WHEN COALESCE(approved_at, 0) = 0 THEN %s ELSE approved_at END,
                                 approved_by = CASE WHEN COALESCE(approved_by, '') = '' THEN %s ELSE approved_by END
-                            WHERE user_id = %s
+                            WHERE user_id = %s AND tier = 'pending'
                             RETURNING {_COLS}""",
                         (time.time(), activated_by, user_id),
                     )
@@ -748,17 +794,20 @@ class UserStore:
                     cur.close()
                     result = _row_to_record(row) if row else None
         else:
-            users = self._blob_load()
-            if user_id in users:
-                users[user_id]["tier"] = "member"
-                if not users[user_id].get("approved_at"):
-                    users[user_id]["approved_at"] = time.time()
-                if not users[user_id].get("approved_by"):
-                    users[user_id]["approved_by"] = activated_by
-                self._blob_save(users)
-                result = _record_from_dict(users[user_id])
+            with self._blob_lock:
+                users = self._blob_load()
+                rec = users.get(user_id)
+                if rec is not None and rec.get("tier") == "pending":
+                    rec["tier"] = "member"
+                    if not rec.get("approved_at"):
+                        rec["approved_at"] = time.time()
+                    if not rec.get("approved_by"):
+                        rec["approved_by"] = activated_by
+                    self._blob_save(users)
+                    result = _record_from_dict(rec)
 
-        _update_supabase_tier(user_id, "member")
+        if result is not None:
+            _update_supabase_tier(user_id, "member")
         return result
 
     def _set_ban(self, user_id: str, banned_at: float | None, banned_by: str, reason: str) -> UserRecord | None:
@@ -890,10 +939,12 @@ def activate_user(user_id: str, *, actor: str = "", warnings: list[str] | None =
     """
     warnings = warnings if warnings is not None else []
     store = get_user_store()
-    user = store.get_user(user_id)
-    if user is None or user.tier != "pending":
-        return user
-    updated = store.activate(user_id, activated_by=actor or "system") or user
+    # One conditional UPDATE decides who activates; only that caller runs the
+    # side effects below, so credits are granted at most once under concurrency.
+    updated = store.activate(user_id, activated_by=actor or "system")
+    if updated is None:
+        return store.get_user(user_id)
+    user = updated
 
     personal_org = None
     try:
