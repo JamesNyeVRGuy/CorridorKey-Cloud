@@ -589,16 +589,12 @@ export default function NodesPage() {
 			<header className={styles.pageHeader}>
 				<div className={styles.headerLeft}>
 					<h1 className={styles.pageTitle}>Render Farm</h1>
-					<div className={`${styles.fleetStats} mono`}>
-						<span className={styles.stat}>
-							<span className={cx(styles.statDot, styles.online)} /> {onlineCount} / {nodes.length} Online
-						</span>
-						<span className={styles.stat}>
-							<span className={cx(styles.statDot, styles.busy)} /> {busyCount} busy
-						</span>
-						<span className={styles.stat}>{totalGpus} GPUs · {totalVram.toFixed(0)} GB VRAM</span>
-						<span className={styles.stat}>{queuedJobs} queued jobs</span>
-					</div>
+					<section className={`${styles.fleetStats} mono`} aria-label="Farm summary">
+						<div className={styles.stat}><span className={cx(styles.statDot, styles.online)} /> <span><strong>{onlineCount} / {nodes.length}</strong><small>Online</small></span></div>
+						<div className={styles.stat}><span className={cx(styles.statDot, styles.busy)} /> <span><strong>{busyCount}</strong><small>Busy</small></span></div>
+						<div className={styles.stat}><span><strong>{totalGpus}</strong><small>GPUs · {totalVram.toFixed(0)} GB VRAM</small></span></div>
+						<div className={styles.stat}><span><strong>{queuedJobs}</strong><small>Queue</small></span></div>
+					</section>
 				</div>
 				<div className={styles.headerActions}>
 					<button className={`${styles.btnGhost} mono`} onClick={() => refreshNodes()}>Refresh</button>
