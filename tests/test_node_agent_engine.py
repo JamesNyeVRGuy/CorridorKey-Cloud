@@ -1,0 +1,135 @@
+"""Per-job engine handling in NodeAgent: engine resolution and the mixed-engine guard."""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from web.node.agent import NodeAgent
+
+
+def _agent() -> NodeAgent:
+    a = NodeAgent.__new__(NodeAgent)
+    a._engine_cond = threading.Condition()
+    a._active_engine = None
+    a._active_engine_jobs = 0
+    a._stop = threading.Event()
+    a._busy_gpus = set()
+    a._busy_lock = threading.Lock()
+    return a
+
+
+class TestJobEngine:
+    def test_default_follows_env(self, monkeypatch):
+        monkeypatch.delenv("CK_ENGINE_VERSION", raising=False)
+        assert NodeAgent._job_engine({"params": {}}) == "v1"
+        monkeypatch.setenv("CK_ENGINE_VERSION", "v2")
+        assert NodeAgent._job_engine({"params": {}}) == "v2"
+
+    def test_top_level_wins_over_inference_params(self):
+        job = {"engine": "v2", "params": {"inference_params": {"engine": "v1"}}}
+        assert NodeAgent._job_engine(job) == "v2"
+
+    def test_inference_params_engine(self):
+        assert NodeAgent._job_engine({"params": {"inference_params": {"engine": "V2"}}}) == "v2"
+
+    def test_invalid_engine_falls_back(self, monkeypatch):
+        monkeypatch.delenv("CK_ENGINE_VERSION", raising=False)
+        assert NodeAgent._job_engine({"engine": "v9", "params": None}) == "v1"
+
+
+class TestEngineGuard:
+    def test_same_engine_runs_concurrently(self):
+        a = _agent()
+        assert a._acquire_engine("v1")
+        assert a._acquire_engine("v1")
+        a._release_engine()
+        a._release_engine()
+        assert a._active_engine is None
+
+    def test_other_engine_waits_until_idle(self):
+        a = _agent()
+        assert a._acquire_engine("v1")
+        started = threading.Event()
+        result = []
+
+        def other():
+            started.set()
+            result.append(a._acquire_engine("v2"))
+
+        t = threading.Thread(target=other)
+        t.start()
+        started.wait(2)
+        time.sleep(0.2)
+        assert not result  # queued behind the running v1 job
+        assert a._active_engine == "v1"
+        a._release_engine()
+        t.join(10)
+        assert result == [True]
+        assert a._active_engine == "v2"
+        a._release_engine()
+
+    def test_stop_aborts_waiting(self, monkeypatch):
+        a = _agent()
+        assert a._acquire_engine("v1")
+        a._stop.set()
+        assert a._acquire_engine("v2") is False
+        assert a._active_engine_jobs == 1
+
+    def test_process_job_on_gpu_serialises_engines(self, monkeypatch):
+        a = _agent()
+        order = []
+        gate = threading.Event()
+
+        def fake_process(job, gpu):
+            order.append(("start", job["id"]))
+            if job["id"] == "a":
+                gate.wait(5)
+            order.append(("end", job["id"]))
+
+        monkeypatch.setattr(a, "_process_job", fake_process)
+        ta = threading.Thread(target=a._process_job_on_gpu, args=({"id": "a", "engine": "v1"}, 0))
+        tb = threading.Thread(target=a._process_job_on_gpu, args=({"id": "b", "engine": "v2"}, 1))
+        ta.start()
+        while ("start", "a") not in order:
+            time.sleep(0.01)
+        tb.start()
+        time.sleep(0.2)
+        assert ("start", "b") not in order
+        gate.set()
+        ta.join(10)
+        tb.join(10)
+        assert order == [("start", "a"), ("end", "a"), ("start", "b"), ("end", "b")]
+
+
+@pytest.mark.parametrize("engine", ["v1", "v2"])
+def test_run_single_gpu_passes_engine(monkeypatch, tmp_path, engine):
+    """The job's engine lands in InferenceParams.engine for run_inference."""
+    import backend.service as svc_mod
+
+    captured = {}
+
+    class FakeClip:
+        name = "c"
+
+    class FakeService:
+        def detect_device(self):
+            pass
+
+        def scan_clips(self, d):
+            return [FakeClip()]
+
+        def run_inference(self, clip, params, **kw):
+            captured["engine"] = params.engine
+
+        def unload_engines(self):
+            pass
+
+    monkeypatch.setattr(svc_mod, "CorridorKeyService", FakeService)
+    a = _agent()
+    a._gpu_indices = [0]
+    job = {"id": "j", "job_type": "inference", "clip_name": "c", "engine": engine, "params": {}}
+    a._run_single_gpu(job, str(tmp_path))
+    assert captured["engine"] == engine

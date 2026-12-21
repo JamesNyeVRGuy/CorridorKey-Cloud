@@ -96,6 +96,8 @@ def gpu_worker_main(gpu_index: int, task_queue: Queue, result_queue: Queue) -> N
 
             if job_type == JobType.INFERENCE:
                 inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_dict.get("engine"):
+                    inf_params.engine = job_dict["engine"]
                 output_config = OutputConfig.from_dict(params.get("output_config", {}))
                 frame_range = params.get("frame_range")
                 service.run_inference(
