@@ -138,7 +138,9 @@ v1 package dirs (`CorridorKeyModule/checkpoints`, `gvm_core/weights`,
 `VideoMaMaInferenceModule/checkpoints/VideoMaMa`; the node agent syncs them via
 `web/node/weight_sync.py`, and v1 falls back to HuggingFace for GVM and
 VideoMaMa). Compose mounts them next to the v2 ones: named volumes
-`node-weights-v1`, `node-weights-gvm`, `node-weights-vm` on nodes, and
+`node-weights`, `node-weights-gvm`, `node-weights-vm` on nodes (names unchanged
+from pre-v2 so existing volumes keep backing the v1 paths; v2 uses the new
+`node-weights-v2`, `node-weights-foundation`, `node-hf-cache`), and
 `${CK_WEIGHTS_DIR}/{corridorkey,gvm,videomama}` on the web/dev stacks.
 
 v2 weights live in two host directories at the repository root, provisioned by

@@ -66,8 +66,9 @@ one. **Both weight sets are needed while v1 is the default.**
 On the web/dev stacks they come from `${CK_WEIGHTS_DIR}/corridorkey`, `/gvm`
 and `/videomama`, mounted at `CorridorKeyModule/checkpoints`,
 `gvm_core/weights` and `VideoMaMaInferenceModule/checkpoints/VideoMaMa`. Node
-compose files use the named volumes `node-weights-v1`, `node-weights-gvm` and
-`node-weights-vm`, which the node agent fills on first start
+compose files use the named volumes `node-weights`, `node-weights-gvm` and
+`node-weights-vm` (the same names and container paths as before v2, so an
+existing deployment keeps its v1 weights), which the node agent fills on first start
 (`web/node/weight_sync.py`; GVM and VideoMaMa fall back to HuggingFace).
 
 **v2 weights** (used when the engine is `v2`) are provisioned on the host in

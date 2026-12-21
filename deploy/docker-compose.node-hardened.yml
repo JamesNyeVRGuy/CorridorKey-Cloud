@@ -75,9 +75,9 @@ services:
       # v2 model weights — persistent but read-only after initial download.
       # First run: start without :ro to allow weight download.
       # Subsequent runs: add :ro suffix for full lockdown.
-      - node-weights:/app/weights
+      - node-weights-v2:/app/weights
       # v1 model weights (CK_ENGINE_VERSION=v1, the default) — needed until v2 is validated
-      - node-weights-v1:/app/CorridorKeyModule/checkpoints
+      - node-weights:/app/CorridorKeyModule/checkpoints
       - node-weights-gvm:/app/gvm_core/weights
       - node-weights-vm:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
       # v2 foundation models (C-RADIO, MoGe, RVM) — same :ro policy as above.
@@ -96,7 +96,7 @@ services:
 
 volumes:
   node-weights:
-  node-weights-v1:
+  node-weights-v2:
   node-weights-gvm:
   node-weights-vm:
   node-weights-foundation:
