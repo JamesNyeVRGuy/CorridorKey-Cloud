@@ -10,20 +10,20 @@
 .system-card.card-active { border-color: rgba(255, 82, 82, 0.4); }
 
 .card-header { display: flex; align-items: center; gap: var(--sp-2); }
-.card-title { font-size: 10px; letter-spacing: 0.1em; color: var(--text-tertiary); font-weight: 600; }
+.card-title { font-size: 12px; letter-spacing: 0.1em; color: var(--text-tertiary); font-weight: 600; }
 .active-badge {
-	font-size: 9px; padding: 2px 6px; border-radius: 4px; letter-spacing: 0.08em;
+	font-size: 12px; padding: 2px 6px; border-radius: 4px; letter-spacing: 0.08em;
 	background: rgba(255, 82, 82, 0.15); color: var(--state-error);
 }
 
 .form { display: flex; flex-direction: column; gap: var(--sp-3); }
 .field { display: flex; flex-direction: column; gap: 4px; flex: 1; }
-.field-label { font-size: 9px; letter-spacing: 0.08em; color: var(--text-tertiary); }
+.field-label { font-size: 12px; letter-spacing: 0.08em; color: var(--text-tertiary); }
 .field-row { display: flex; gap: var(--sp-3); }
 
 .input {
 	padding: 8px 10px; background: var(--surface-3); border: 1px solid var(--border);
-	border-radius: 6px; color: var(--text-primary); font-size: 12px; outline: none; width: 100%;
+	border-radius: 6px; color: var(--text-primary); font-size: 12px; width: 100%;
 }
 .input:focus { border-color: var(--accent); }
 .input::placeholder { color: var(--text-tertiary); }
@@ -37,19 +37,19 @@
 .actions { display: flex; gap: var(--sp-2); }
 
 .btn-primary {
-	padding: 6px 14px; font-size: 10px; letter-spacing: 0.08em; font-weight: 600;
+	padding: 6px 14px; font-size: 12px; letter-spacing: 0.08em; font-weight: 600;
 	background: var(--accent); color: #000; border: none; border-radius: var(--radius-sm);
 	cursor: pointer; transition: all 0.15s;
 }
 .btn-primary:hover { background: #fff; }
 .btn-secondary {
-	padding: 6px 14px; font-size: 10px; letter-spacing: 0.08em; font-weight: 600;
+	padding: 6px 14px; font-size: 12px; letter-spacing: 0.08em; font-weight: 600;
 	background: transparent; color: var(--text-secondary); border: 1px solid var(--border);
 	border-radius: var(--radius-sm); cursor: pointer; transition: all 0.15s;
 }
 .btn-secondary:hover { color: var(--text-primary); border-color: var(--text-tertiary); }
 .btn-danger {
-	padding: 6px 14px; font-size: 10px; letter-spacing: 0.08em; font-weight: 600;
+	padding: 6px 14px; font-size: 12px; letter-spacing: 0.08em; font-weight: 600;
 	background: rgba(255, 82, 82, 0.1); color: var(--state-error); border: 1px solid rgba(255, 82, 82, 0.3);
 	border-radius: var(--radius-sm); cursor: pointer; transition: all 0.15s;
 }
@@ -58,11 +58,11 @@
 .retention-grid { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
 .retention-row { display: flex; align-items: center; gap: var(--sp-2); }
 .tier-label {
-	font-size: 10px; padding: 2px 8px; border-radius: 3px; min-width: 80px; text-align: center;
+	font-size: 12px; padding: 2px 8px; border-radius: 3px; min-width: 80px; text-align: center;
 }
 .tier-label[data-tier="pending"] { background: rgba(255, 242, 3, 0.12); color: var(--accent); }
 .tier-label[data-tier="member"] { background: rgba(61, 184, 255, 0.12); color: var(--state-ready); }
 .tier-label[data-tier="contributor"] { background: rgba(93, 216, 121, 0.12); color: var(--state-complete); }
 .tier-label[data-tier="org_admin"] { background: rgba(206, 147, 216, 0.12); color: var(--state-masked); }
 .tier-label[data-tier="platform_admin"] { background: rgba(255, 82, 82, 0.12); color: var(--state-error); }
-.retention-hint { font-size: 10px; color: var(--text-tertiary); min-width: 40px; }
+.retention-hint { font-size: 12px; color: var(--text-tertiary); min-width: 40px; }

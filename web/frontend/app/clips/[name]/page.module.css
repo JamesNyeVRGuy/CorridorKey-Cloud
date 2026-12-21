@@ -34,7 +34,7 @@
 
 .state-pill {
 	padding: 3px 10px;
-	font-size: 10px;
+	font-size: 12px;
 	font-weight: 600;
 	letter-spacing: 0.06em;
 	color: var(--pill-color, var(--text-tertiary));
@@ -91,7 +91,7 @@
 }
 
 .info-label {
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 	letter-spacing: 0.06em;
 }
@@ -211,7 +211,7 @@
 	display: flex; flex-wrap: wrap; gap: var(--sp-2);
 }
 .pass-dl {
-	font-size: 11px; padding: 4px 12px;
+	font-size: 12px; padding: 4px 12px;
 	background: var(--surface-3); border: 1px solid var(--border);
 	border-radius: var(--radius-sm); color: var(--text-secondary);
 	text-decoration: none; transition: all 0.15s;
@@ -228,11 +228,11 @@
 	border-radius: var(--radius-md);
 }
 .next-step-error { border-color: var(--state-error); }
-.next-step-label { font-size: 9px; letter-spacing: 0.1em; color: var(--text-tertiary); }
+.next-step-label { font-size: 12px; letter-spacing: 0.1em; color: var(--text-tertiary); }
 .next-step-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--text-primary); }
 .next-step-error .next-step-title { color: var(--state-error); }
 .next-step-desc { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
-.estimate { font-size: 11px; color: var(--text-secondary); text-align: center; }
+.estimate { font-size: 12px; color: var(--text-secondary); text-align: center; }
 .text-link { font-size: 12px; color: var(--secondary); text-decoration: underline; }
 .text-link:hover { color: var(--secondary-hover); }
 
@@ -244,7 +244,7 @@
 .advanced-summary {
 	cursor: pointer;
 	padding: var(--sp-3) 0;
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--text-secondary);
 }
 .advanced-summary:hover { color: var(--text-primary); }
@@ -255,14 +255,14 @@
 	padding-bottom: var(--sp-3);
 }
 .step-row { display: flex; flex-direction: column; gap: var(--sp-2); }
-.step-desc { font-size: 11px; line-height: 1.4; color: var(--text-tertiary); }
+.step-desc { font-size: 12px; line-height: 1.4; color: var(--text-tertiary); }
 
 .downloads {
 	display: flex;
 	flex-direction: column;
 	gap: var(--sp-2);
 }
-.downloads-label { font-size: 9px; letter-spacing: 0.1em; color: var(--text-tertiary); }
+.downloads-label { font-size: 12px; letter-spacing: 0.1em; color: var(--text-tertiary); }
 
 .danger-footer {
 	display: flex;
@@ -271,3 +271,6 @@
 	padding-top: var(--sp-4);
 	border-top: 1px solid var(--border);
 }
+
+.page :global(button), .page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea), .page :global([role="tab"]) { min-height: var(--control-h); }
+.page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea) { border-color: var(--border-control); }

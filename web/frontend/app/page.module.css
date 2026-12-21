@@ -22,12 +22,12 @@
   width: auto;
 }
 .nav-product {
-  font-size: 9px;
+  font-size: 12px;
   letter-spacing: 0.2em;
   color: var(--text-tertiary);
 }
 .beta-badge {
-  font-size: 9px;
+  font-size: 12px;
   letter-spacing: 0.1em;
   padding: 2px 6px;
   border-radius: 4px;
@@ -71,7 +71,7 @@
 }
 .hero-badge {
   display: inline-block;
-  font-size: 10px;
+  font-size: 12px;
   letter-spacing: 0.15em;
   color: var(--accent);
   border: 1px solid var(--border-active);
@@ -146,7 +146,7 @@
   padding: 60px var(--sp-6);
 }
 .section-label {
-  font-size: 10px;
+  font-size: 12px;
   letter-spacing: 0.2em;
   color: var(--accent);
   margin-bottom: var(--sp-6);
@@ -280,7 +280,7 @@
   color: var(--text-secondary);
 }
 .footer-copy {
-  font-size: 10px;
+  font-size: 12px;
   letter-spacing: 0.06em;
   color: var(--text-tertiary);
 }
