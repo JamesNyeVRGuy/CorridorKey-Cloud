@@ -52,13 +52,26 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_LOG_FORMAT`      | `text`  | `json` for Loki/structured logging         |
 | `CK_DOCS_PUBLIC`     | auto    | `true`/`false` to override API docs access |
 | `CK_STORAGE_BACKEND` | `local` | `s3` for S3-compatible storage             |
-| `CK_WEIGHTS_DIR`     | `./weights` | Path to the v2 model weights (see below)  |
+| `CK_ENGINE_VERSION`  | `v1`    | Inference engine for the api and node services: `v1` or `v2`. Stays `v1` until v2 is validated on canary nodes; jobs may override it with `engine`. Do not mix engines within one service |
+| `CK_WEIGHTS_DIR`     | `./weights` | Host weights dir: v2 weights at its root; v1 weights in `corridorkey/`, `gvm/`, `videomama/` subdirs (see below) |
 | `CK_VMS_DIR`         | `./vfms`    | Path to the v2 foundation models (C-RADIO, MoGe, RVM) |
 | `HF_TOKEN`           | unset   | HuggingFace token — only needed for gated repos on the HF fallback path |
 
-## Model Weights (CorridorKey v2)
+## Model Weights (CorridorKey v1 and v2)
 
-Inference requires the v2 weights, provisioned on the host in two directories:
+The images ship both engines, and `CK_ENGINE_VERSION` (default `v1`) selects
+one. **Both weight sets are needed while v1 is the default.**
+
+**v1 weights** (used when the engine is `v1`) live under the v1 package dirs.
+On the web/dev stacks they come from `${CK_WEIGHTS_DIR}/corridorkey`, `/gvm`
+and `/videomama`, mounted at `CorridorKeyModule/checkpoints`,
+`gvm_core/weights` and `VideoMaMaInferenceModule/checkpoints/VideoMaMa`. Node
+compose files use the named volumes `node-weights-v1`, `node-weights-gvm` and
+`node-weights-vm`, which the node agent fills on first start
+(`web/node/weight_sync.py`; GVM and VideoMaMa fall back to HuggingFace).
+
+**v2 weights** (used when the engine is `v2`) are provisioned on the host in
+two directories:
 
 ```
 weights/
@@ -155,8 +168,8 @@ logged per clip ("Auto VRAM: ...") — no operator action is required.
 | File                               | Purpose                                        |
 | ---------------------------------- | ---------------------------------------------- |
 | `docker-compose.dev.yml`           | Full stack: CK + Supabase (builds from source) |
-| `docker-compose.web.yml`           | CK web server only (pre-built image; GPU inference; mounts weights/vfms + HF cache) |
-| `docker-compose.node.yml`          | Render farm node agent (mounts weights/vfms + HF cache) |
+| `docker-compose.web.yml`           | CK web server only (pre-built image; GPU inference; mounts v1 + v2 weights, vfms, HF cache) |
+| `docker-compose.node.yml`          | Render farm node agent (mounts v1 + v2 weights, vfms, HF cache) |
 | `docker-compose.node-hardened.yml` | Hardened node (read-only, dropped caps)        |
 | `docker-compose.monitoring.yml`    | Prometheus + Grafana + Loki                    |
 | `docker-compose.caddy.yml`         | TLS/HTTPS via Caddy                            |
@@ -496,6 +509,10 @@ services:
       - "3000:3000"
     volumes:
       - projects:/app/Projects
+      # v1 model weights (CK_ENGINE_VERSION=v1, the default)
+      - /path/to/weights/corridorkey:/app/CorridorKeyModule/checkpoints
+      - /path/to/weights/gvm:/app/gvm_core/weights
+      - /path/to/weights/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
       # v2 model weights — run scripts/download_weights.py on the host once
       - /path/to/weights:/app/weights
       # v2 foundation models (C-RADIO, MoGe, RVM)

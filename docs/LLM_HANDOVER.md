@@ -20,11 +20,13 @@ output is returned. No GPU is required on the user's end.
     worker endpoints, status.
 *   `backend/` — shared service layer used by both the API worker and the node
     agent: `project.py`, `clip_state.py`, `job_queue.py`, `service.py`,
-    `v2_engine.py`, `frame_io.py`, `validators.py`, `errors.py`.
+    `engine.py`, `v1_engine.py`, `v2_engine.py`, `frame_io.py`, `validators.py`, `errors.py`.
 *   `web/node/` — the GPU node agent (`python -m web.node`): polls for jobs,
     runs inference, syncs weights from the main server (`weight_sync.py`).
-*   `corridorkey/` — the **vendored CorridorKey v2 package** (see §2). This is
-    the only inference engine used by the cloud pipeline.
+*   `corridorkey/` — the **vendored CorridorKey v2 package** (see §2), the v2
+    inference engine. The v1 engine (`CorridorKeyModule/`, `gvm_core/`,
+    `VideoMaMaInferenceModule/`, `BiRefNetModule/`) ships beside it and is the
+    cloud default until v2 is validated; `CK_ENGINE_VERSION` picks (see §3).
 *   `third_party/` — external runtime deps that cannot live in `corridorkey/`
     (currently `MoGe`, loaded by inserting this directory into `sys.path`).
 *   Root `device_utils.py` — centralized cross-platform device selection
@@ -33,7 +35,8 @@ output is returned. No GPU is required on the user's end.
     remain at the repository root**.
 *   Root CLI — `clip_manager.py` (pipeline logic) + `corridorkey_cli.py`
     (Typer entry point, packaged by the root `Dockerfile`). Note: this local
-    CLI still drives the **v1** engines (see §3); the cloud pipeline is v2-only.
+    CLI still drives the **v1** engines directly; the cloud runs v1 or v2 via
+    `CK_ENGINE_VERSION` (see §3).
 
 ## 2. The CorridorKey v2 Model (`corridorkey/`)
 
@@ -73,34 +76,70 @@ multiples of 64 (the runtime pads inputs to `shape_quantum`, default 128, so
 Hann windows divide the /16 grid cleanly). Outputs include stage-2 `alpha` and
 `fg`, stage-1 aux heads, and optional bottleneck/baton debug tensors.
 
-## 3. v1 / v2 Coexistence (Do Not Confuse These)
+## 3. v1 / v2 Engine Switch (Do Not Confuse These)
 
-The repository still contains the v1 engines — but they serve **only the local
-CLI**, not the cloud:
+The cloud ships **both** inference engines behind one interface
+(`backend.engine.InferenceEngine`, introduced on branch `p2-engine-switch`).
+v2 is the target, but **v1 stays the default until v2 is validated on canary
+nodes**.
 
-*   **Cloud pipeline is v2-only.** `backend/service.py` runs every clip
-    through the vendored `corridorkey` package via `backend/v2_engine.py`,
-    whole-clip in a single pass. CorridorKey v2 produces alpha natively, so the
-    GVM / VideoMaMa hint pre-passes no longer exist: `run_gvm()` and
-    `run_videomama()` are aliases that run full v2 inference, kept so existing
-    job payloads and call sites (`web/api/worker.py`, `web/node/agent.py`,
+*   **Engines.** `backend/v1_engine.py` wraps the original pipeline
+    (`CorridorKeyModule` keying plus the `gvm_core` / `VideoMaMaInferenceModule`
+    / `BiRefNetModule` alpha-hint pre-passes). `backend/v2_engine.py` wraps the
+    vendored `corridorkey` package, whole-clip in one pass; v2 produces alpha
+    natively, so it has no hint pre-pass. Engine modules are imported lazily at
+    model-load time, so a process only needs the packages and weights of the
+    engine it actually runs.
+*   **Selection.** `CK_ENGINE_VERSION=v1|v2` (case-insensitive) sets the
+    default for a process; unset or empty means `v1`, and an invalid value logs
+    a warning and falls back to `v1`. A job may override it with the optional
+    `engine` field of `InferenceParams` (`v1` or `v2`; invalid values are
+    ignored with a warning). `backend/engine.py` reads the variable without
+    importing torch, so API and node processes can check it cheaply.
+*   **Rollout intent.** Flip `CK_ENGINE_VERSION=v2` on a canary subset of nodes
+    first (or send `engine=v2` on selected jobs), compare results, then change
+    the default for the whole pool. Compose files pass
+    `CK_ENGINE_VERSION=${CK_ENGINE_VERSION:-v1}` to the api and node services.
+*   **No mixed-engine jobs per service.** A service keeps one heavy model
+    resident; asking it for a different engine unloads the current one and
+    loads the other (single-model residency, behind the GPU lock). Mixing
+    engines on one node or API worker therefore thrashes VRAM, and v1 jobs also
+    expect the hint pre-pass assets that v2 does not need. Pin each service
+    (node or API worker) to one engine by environment, and use per-job
+    overrides sparingly, ideally only against a dedicated canary service.
+*   **Images ship both.** `web/Dockerfile.node`, `web/Dockerfile.web` and
+    `develop/Dockerfile.api` (with `WITH_CUDA=true`) install the base (v2)
+    dependencies plus the `v1` extra from `uv.lock` (`uv sync --extra v1`;
+    diffusers, peft, accelerate, kornia and friends), and the node image copies
+    `CorridorKeyModule/`, `gvm_core/`, `VideoMaMaInferenceModule/` and
+    `BiRefNetModule/` alongside `corridorkey/` and `third_party/`. Both weight
+    sets are mounted by the compose files (see §4).
+*   **Local CLI is v1.** `clip_manager.py` still drives the v1 packages
+    directly and does not use the switch.
+*   `run_gvm()` / `run_videomama()` run the real pre-passes under v1; under v2
+    they are aliases that run full v2 inference, kept so existing job payloads
+    and call sites (`web/api/worker.py`, `web/node/agent.py`,
     `web/shared/gpu_subprocess.py`) keep working. Legacy knobs
-    (`auto_despeckle`, `despeckle_size`, `refiner_scale`) are handled internally
-    by v2; `v2_engine` logs a warning if the UI sends them non-default.
-*   **Local CLI is still v1.** `clip_manager.py` drives `CorridorKeyModule`
-    (keying), `gvm_core`, `VideoMaMaInferenceModule`, and `BiRefNetModule`
-    (alpha-hint generation). Those v1 directories (`CorridorKeyModule/`,
-    `gvm_core/`, `VideoMaMaInferenceModule/`, `BiRefNetModule/`) remain in the
-    repo for the CLI, but the **node/GPU images no longer ship them** —
-    `web/Dockerfile.node` copies `corridorkey/` and `third_party/` instead.
-*   Clip state reflects the change: `backend/clip_state.py` allows
-    `RAW/MASKED → COMPLETE` and no longer requires an `alpha_asset` for
-    completion (there is no hint pre-pass in v2).
+    (`auto_despeckle`, `despeckle_size`, `refiner_scale`) are handled
+    internally by v2; `v2_engine` logs a warning if the UI sends them
+    non-default.
+*   Clip state: `backend/clip_state.py` allows `RAW/MASKED → COMPLETE` and no
+    longer requires an `alpha_asset` for completion, so v2 clips need no hint
+    pre-pass.
 
-When changing inference behavior, ask first which side owns it: cloud
-(`corridorkey/` + `backend/` + `web/node/`) or local CLI (`clip_manager.py`).
+When changing inference behavior, ask first which engine owns it
+(`backend/v1_engine.py` vs `backend/v2_engine.py` + `corridorkey/`), or whether
+it is the local CLI (`clip_manager.py`).
 
 ## 4. Runtime Assets & Weights Layout
+
+Both weight sets are needed while v1 is the default. v1 weights live under the
+v1 package dirs (`CorridorKeyModule/checkpoints`, `gvm_core/weights`,
+`VideoMaMaInferenceModule/checkpoints/VideoMaMa`; the node agent syncs them via
+`web/node/weight_sync.py`, and v1 falls back to HuggingFace for GVM and
+VideoMaMa). Compose mounts them next to the v2 ones: named volumes
+`node-weights-v1`, `node-weights-gvm`, `node-weights-vm` on nodes, and
+`${CK_WEIGHTS_DIR}/{corridorkey,gvm,videomama}` on the web/dev stacks.
 
 v2 weights live in two host directories at the repository root, provisioned by
 `scripts/download_weights.py`:
@@ -124,7 +163,7 @@ vfms/
     a fallback only, reading from the HF cache (`HF_HOME`, default
     `/app/.cache/huggingface` in containers). `HF_TOKEN` is only needed for
     gated repos on that fallback path.
-*   **Container mounts.** Node/dev compose files mount `${CK_WEIGHTS_DIR:-./weights}:/app/weights`,
+*   **Container mounts (v2).** Node/dev compose files mount `${CK_WEIGHTS_DIR:-./weights}:/app/weights`,
     `${CK_VMS_DIR:-./vfms}:/app/vfms`, and an HF-cache volume
     (`node-hf-cache` / `hf-cache`) at `/app/.cache/huggingface`, passing
     `HF_HOME`/`HF_TOKEN`. The hardened node image runs with `read_only: true`,
@@ -164,18 +203,20 @@ vfms/
 
 1.  Upload creates a project + clip (`RAW`); a job is queued.
 2.  A GPU worker — the node agent (`web/node/`) or the API worker — picks it
-    up and calls `backend.service.run_inference()`.
-3.  `v2_engine.load_runtime_model()` caches the model; a single-model-residency
+    up and calls `backend.service.run_inference()`, which resolves the engine
+    (per-job `engine`, else `CK_ENGINE_VERSION`, default `v1`; see §3).
+3.  The selected engine loads and caches its model; a single-model-residency
     policy (one model on the GPU at a time, behind the service's GPU lock)
-    manages eviction.
-4.  `run_clip_inference()` runs the v2 pipeline into a per-clip scratch
-    directory; `publish_outputs()` copies results into the cloud `Output/`
-    layout (see §5).
+    manages eviction, including when the engine changes.
+4.  The engine runs the clip (v2: `run_clip_inference()` into a per-clip
+    scratch directory; v1: the frame loop plus optional hint pre-passes);
+    `publish_outputs()` copies results into the cloud `Output/` layout (see
+    §5).
 5.  Clip state advances to `COMPLETE`; progress is reported via the
     `on_progress` callback (per-frame).
 
 The local CLI (`corridorkey_cli.py` → `clip_manager.py`) is a separate,
-v1-based wizard path used for offline work; it shares only `backend.frame_io`
+v1-only wizard path used for offline work; it shares only `backend.frame_io`
 and `device_utils`.
 
 ## 7. Development Stack & Checks
@@ -208,8 +249,10 @@ and `device_utils`.
     aux-loss returns, `.detach()` paths) to it.
 *   **PointRend** appears only in old history; it was replaced by the v2
     architecture.
-*   **GVM / VideoMaMa / BiRefNet** are legacy: cloud jobs no longer use them
-    (see §3). The v1 directories exist solely for the local CLI.
+*   **GVM / VideoMaMa / BiRefNet** belong to the v1 engine. They are live in
+    the cloud while `CK_ENGINE_VERSION=v1` (the default) and can be retired,
+    with the v1 dirs, the `v1` extra and the v1 weight volumes, once v2 is the
+    validated default (see §3).
 *   When touching `web/api/`, remember the parallel ownership of that tree;
     when touching containers, re-validate with
     `docker compose -f <file> config -q` (duplicate keys in `deploy/.env`
