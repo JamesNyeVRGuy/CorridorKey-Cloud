@@ -6,7 +6,8 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from web.api.account_flags import AccountInfo, Flag, canonical_email, flag_accounts
+from web.api.account_flags import AccountInfo, Flag, _levenshtein, _levenshtein_banded, canonical_email, flag_accounts
+from web.api.routes.admin_users import _flag_cache_key
 
 T0 = 1_700_000_000.0
 
@@ -17,6 +18,28 @@ def _account(user_id: str, email: str, name: str = "Test User", signed_up_at: fl
 
 def _codes(result: dict[str, list[Flag]], user_id: str) -> list[str]:
     return [flag.code for flag in result.get(user_id, [])]
+
+
+def test_banded_levenshtein_matches_plain_distance_within_bound():
+    values = ["", "cat", "cart", "cut", "cast", "dog"]
+    for left in values:
+        for right in values:
+            distance = _levenshtein(left, right)
+            if distance <= 2:
+                assert _levenshtein_banded(left, right, 2) == distance
+
+
+def test_banded_levenshtein_caps_distance_above_bound():
+    assert _levenshtein_banded("abcdef", "uvwxyz", 2) == 3
+
+
+def test_overview_flag_cache_key_tracks_count_and_max_timestamps():
+    class Record:
+        def __init__(self, signed_up_at: float, banned_at: float):
+            self.signed_up_at = signed_up_at
+            self.banned_at = banned_at
+
+    assert _flag_cache_key([Record(1, 0), Record(3, 2)]) == (2, 3.0, 2.0)
 
 
 # --- canonical_email ---------------------------------------------------------
