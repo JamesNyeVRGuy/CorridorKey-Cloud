@@ -1,7 +1,7 @@
 # CorridorKey reverse proxy with automatic HTTPS.
 #
 # Caddy auto-provisions Let's Encrypt certificates.
-# Service names (corridorkey-web, supabase-auth, supabase-rest) resolve on
+# Service names (corridorkey-web-edge, supabase-auth, supabase-rest) resolve on
 # the Compose network, so Caddy must run in the same project as
 # docker-compose.web.yml and docker-compose.supabase.yml.
 # WebSocket upgrade handled automatically.

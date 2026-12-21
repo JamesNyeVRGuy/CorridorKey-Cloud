@@ -78,17 +78,17 @@ trusts only loopback, which is correct when the port is reached directly.
 Entries are exact IPv4 or IPv6 addresses, or IPv4 CIDRs; IPv6 entries match
 exact addresses only (IPv6 CIDR matching is not supported).
 
-`./prod-up.sh --with-tls` publishes the web port as `127.0.0.1:${CK_PORT}`
-and overrides `CK_TRUSTED_PROXIES` inside the web container with
-`127.0.0.1,::1,<CK_CADDY_IP>` (default `172.31.250.2`; override with
-`CK_CADDY_IP`). Caddy attaches to the fixed `ck-edge` address on the
-`172.31.250.0/29` subnet (override with `CK_EDGE_SUBNET` if it clashes), so
-only Caddy can reach that address and the docker-proxy gateway stays
+`./prod-up.sh --with-tls` publishes the web port as `127.0.0.1:${CK_PORT}`;
+the `docker-compose.caddy.yml` overlay overrides `CK_TRUSTED_PROXIES` inside
+the web container with `127.0.0.1,::1,<CK_CADDY_IP>` (default `10.213.250.2`;
+override with `CK_CADDY_IP`). Caddy attaches to the fixed `ck-edge` address on
+the `10.213.250.0/24` subnet (override with `CK_EDGE_SUBNET` if it clashes),
+so only Caddy can reach that address and the docker-proxy gateway stays
 untrusted.
 
 The split Compose file connects only the web and API services to an isolated
 `api-proxy` network. The web service uses fixed address `CK_API_WEB_IP`
-(default `172.31.249.2`), and Uvicorn's `FORWARDED_ALLOW_IPS` defaults to
+(default `10.213.249.2`), and Uvicorn's `FORWARDED_ALLOW_IPS` defaults to
 that single address. Other services on the shared default network cannot
 present themselves as the web proxy. If you change `CK_API_WEB_IP`, set
 `FORWARDED_ALLOW_IPS` to the same address. The internal API alias is
@@ -149,8 +149,9 @@ Compose files are **composable**:
 # Dev + monitoring
 docker compose -f docker-compose.dev.yml -f docker-compose.monitoring.yml --env-file .env up -d
 
-# Production: pre-built image + Caddy HTTPS
-docker compose -f docker-compose.web.yml -f docker-compose.caddy.yml --env-file .env up -d
+# Production: pre-built image + Caddy HTTPS (web bound to loopback behind Caddy)
+CK_BIND_ADDR=127.0.0.1 docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml \
+  -f docker-compose.caddy.yml --env-file .env up -d
 ```
 
 ## Upgrading from the single-service layout
@@ -506,7 +507,7 @@ services:
       CK_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
       CK_MIGRATION_URL: postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
       CK_REDIS_URL: redis://redis:6379/0
-      FORWARDED_ALLOW_IPS: 10.31.240.0/29
+      FORWARDED_ALLOW_IPS: 10.31.240.0/24
       CK_PUBLIC_URL: ${CK_PUBLIC_URL:-${SITE_URL:-http://localhost:3000}}
     volumes:
       - projects:/app/Projects
@@ -558,7 +559,7 @@ networks:
     internal: true
     ipam:
       config:
-        - subnet: 10.31.240.0/29
+        - subnet: 10.31.240.0/24
 ```
 
 ## Monitoring Setup
