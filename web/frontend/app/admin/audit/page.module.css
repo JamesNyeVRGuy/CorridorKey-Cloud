@@ -5,9 +5,9 @@
 	padding: 6px 10px; background: var(--surface-2); border: 1px solid var(--border);
 	border-radius: 6px; color: var(--text-primary); font-size: 12px; min-width: 0;
 }
-.date-label { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-tertiary); }
+.date-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-tertiary); }
 .btn-reset {
-	padding: 6px 12px; font-size: 11px; background: var(--surface-3); border: 1px solid var(--border);
+	padding: 6px 12px; font-size: 12px; background: var(--surface-3); border: 1px solid var(--border);
 	border-radius: 6px; color: var(--text-secondary); cursor: pointer;
 }
 .btn-reset:hover { border-color: var(--accent); color: var(--text-primary); }
@@ -20,12 +20,12 @@
 	padding: var(--sp-6, 32px) var(--sp-3); font-size: 12px; color: var(--text-tertiary);
 }
 .detail-disclosure summary { cursor: pointer; }
-.detail-pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
+.detail-pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .filter-select {
 	padding: 7px 10px; background: var(--surface-2); border: 1px solid var(--border);
 	border-radius: 6px; color: var(--text-primary); font-size: 12px;
 }
-.audit-total { font-size: 11px; color: var(--text-tertiary); margin-left: auto; }
+.audit-total { font-size: 12px; color: var(--text-tertiary); margin-left: auto; }
 
 .audit-list {
 	border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden;
@@ -36,7 +36,7 @@
 	display: grid; grid-template-columns: minmax(130px, 150px) minmax(140px, 1fr) minmax(140px, 1fr) minmax(140px, 1.2fr) minmax(200px, 2fr);
 	gap: var(--sp-2); padding: var(--sp-2) var(--sp-3);
 	background: var(--surface-2); border-bottom: 1px solid var(--border);
-	font-size: 11px; letter-spacing: 0.08em; color: var(--text-tertiary); font-weight: 600;
+	font-size: 12px; letter-spacing: 0.08em; color: var(--text-tertiary); font-weight: 600;
 }
 
 .audit-row {
@@ -54,9 +54,9 @@
 .col-detail { font-size: 12px; color: var(--text-tertiary); overflow-wrap: anywhere; }
 
 .pagination { display: flex; align-items: center; justify-content: center; gap: var(--sp-3); }
-.page-info { font-size: 11px; color: var(--text-tertiary); }
+.page-info { font-size: 12px; color: var(--text-tertiary); }
 .btn-page {
-	padding: 4px 10px; font-size: 10px; letter-spacing: 0.06em;
+	padding: 4px 10px; font-size: 12px; letter-spacing: 0.06em;
 	background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--radius-sm);
 	color: var(--text-secondary); cursor: pointer; transition: all 0.15s;
 }

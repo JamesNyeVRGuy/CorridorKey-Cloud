@@ -28,7 +28,7 @@
 
 .link {
 	margin-top: var(--sp-2);
-	font-size: 11px;
+	font-size: 12px;
 	letter-spacing: 0.1em;
 	color: var(--accent);
 	border: 1px solid var(--accent-strong);

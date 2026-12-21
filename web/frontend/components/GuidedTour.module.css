@@ -56,14 +56,14 @@
 }
 
 .tour-title {
-	font-size: 11px;
+	font-size: 12px;
 	font-weight: 700;
 	letter-spacing: 0.12em;
 	color: var(--accent);
 }
 
 .tour-skip {
-	font-size: 9px;
+	font-size: 12px;
 	letter-spacing: 0.06em;
 	color: var(--text-tertiary);
 	background: none;
@@ -84,7 +84,7 @@
 	display: flex;
 	align-items: center;
 	gap: 6px;
-	font-size: 10px;
+	font-size: 12px;
 	font-weight: 600;
 	letter-spacing: 0.08em;
 	padding: 6px 14px;
