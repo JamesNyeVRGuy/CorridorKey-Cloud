@@ -1,0 +1,108 @@
+.backdrop {
+	position: fixed;
+	inset: 0;
+	z-index: 100;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: rgba(0, 0, 0, 0.6);
+}
+
+.dialog {
+	width: min(420px, calc(100vw - 32px));
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-2);
+	padding: var(--sp-4);
+	background: var(--surface-2);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
+}
+
+.title {
+	margin: 0;
+	font-size: 14px;
+	font-weight: 700;
+}
+
+.body {
+	font-size: 13px;
+	color: var(--text-secondary);
+}
+
+.field {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.fieldLabel {
+	font-size: 11px;
+	color: var(--text-secondary);
+}
+
+.input {
+	padding: 8px;
+	font-size: 13px;
+	font-family: inherit;
+	color: var(--text-primary);
+	background: var(--surface-3);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	outline: none;
+}
+
+.input:focus {
+	border-color: var(--accent);
+}
+
+.error {
+	font-size: 11px;
+	color: var(--state-error);
+}
+
+.actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: var(--sp-2);
+}
+
+.actions button {
+	min-height: 36px;
+	padding: 6px 12px;
+	font-size: 12px;
+	font-family: inherit;
+	border-radius: var(--radius-sm);
+	cursor: pointer;
+	transition: opacity 0.1s;
+}
+
+.actions button:disabled {
+	opacity: 0.4;
+	cursor: not-allowed;
+}
+
+.cancel {
+	background: transparent;
+	border: 1px solid var(--border);
+	color: var(--text-secondary);
+}
+
+.cancel:hover:not(:disabled) {
+	background: var(--surface-3);
+	color: var(--text-primary);
+}
+
+.confirm {
+	background: var(--accent);
+	border: 1px solid var(--accent);
+	color: #000;
+	font-weight: 600;
+}
+
+.danger {
+	background: var(--state-error);
+	border: 1px solid var(--state-error);
+	color: #fff;
+	font-weight: 600;
+}
