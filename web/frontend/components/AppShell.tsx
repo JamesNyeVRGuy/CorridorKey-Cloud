@@ -512,6 +512,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 									<>
 										{creditBalance && (
 											<div
+												title="GPU credits"
+												aria-label="GPU credits"
+												role="status"
 												className={cx(
 													styles['credit-indicator'],
 													creditBalance.positive ? styles.positive : '',
@@ -561,11 +564,40 @@ export default function AppShell({ children }: { children: ReactNode }) {
 								</div>
 								{authEnabled && (
 									<div className={styles['user-row']}>
-										<Link href="/profile" className={`${styles['user-email']} mono`}>
-											{user?.name || user?.email || ''}
+										<Link
+											href="/profile"
+											className={`${styles['user-email']} mono`}
+											aria-label="Profile"
+											title="Profile"
+										>
+											<span className={styles.avatar} aria-hidden="true">
+												{(user?.name || user?.email || '?').charAt(0).toUpperCase()}
+											</span>
+											<span className={styles['user-name']}>{user?.name || user?.email || ''}</span>
 										</Link>
-										<button className={`${styles['logout-btn']} mono`} onClick={handleLogout}>
-											LOGOUT
+										<button
+											className={`${styles['logout-btn']} mono`}
+											onClick={handleLogout}
+											aria-label="Log out"
+											title="Log out"
+										>
+											<svg
+												className={styles['logout-icon']}
+												width="16"
+												height="16"
+												viewBox="0 0 16 16"
+												fill="none"
+												aria-hidden="true"
+											>
+												<path
+													d="M6 2.5H3.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1H6M10.5 5l3 3-3 3M13.5 8H6"
+													stroke="currentColor"
+													strokeWidth="1.3"
+													strokeLinecap="round"
+													strokeLinejoin="round"
+												/>
+											</svg>
+											<span className={styles['logout-text']}>LOGOUT</span>
 										</button>
 									</div>
 								)}

@@ -13,6 +13,8 @@
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: var(--sp-2);
 }
 
 /* Upload modal */
@@ -84,7 +86,8 @@
 }
 .filter-search:focus { border-color: var(--accent); }
 .filter-search::placeholder { color: var(--text-tertiary); }
-.state-toggles { display: flex; gap: 2px; }
+.state-toggles { display: flex; gap: 2px; max-width: 100%; overflow-x: auto; scrollbar-width: thin; }
+.state-btn { flex-shrink: 0; }
 .state-btn {
 	padding: 4px 8px; font-size: 10px; letter-spacing: 0.04em;
 	background: var(--surface-2); border: 1px solid var(--border); color: var(--text-tertiary);
@@ -121,6 +124,7 @@
 
 .header-actions {
 	display: flex;
+	flex-wrap: wrap;
 	gap: var(--sp-2);
 	align-items: center;
 }
