@@ -56,18 +56,18 @@ Everything lives in a single `.env` file. Key rules:
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────┐
-│  Docker Network                                      │
-│                                                       │
-│  ┌─────────────┐  ┌──────────────┐  ┌─────────────┐ │
-│  │  supabase-db │  │ supabase-auth│  │ corridorkey │ │
-│  │  (Postgres)  │←─│   (GoTrue)   │  │    -web     │ │
-│  │  :5432       │  │  :9999       │←─│  :3000      │ │
-│  └──────────────┘  └──────────────┘  └──────┬──────┘ │
-│                                              │        │
-└──────────────────────────────────────────────┼────────┘
-                                               │
-                                          Port 3000
+┌─────────────────────────────────────────────────────────────────┐
+│ Docker Network                                                   │
+│                                                                   │
+│ ┌─────────────┐  ┌──────────────┐  ┌────────────┐  ┌──────────┐ │
+│ │ supabase-db │  │ supabase-auth│  │corridorkey │  │corridorkey│ │
+│ │ (Postgres)  │←─│   (GoTrue)   │←─│    -api    │←─│    -web   │ │
+│ │   :5432     │  │    :9999     │  │  FastAPI   │  │  Next.js  │ │
+│ │             │  │              │  │   :3000    │  │   :5173   │ │
+│ └─────────────┘  └──────────────┘  └────────────┘  └─────┬────┘ │
+└──────────────────────────────────────────────────────────┼───────┘
+                                                           │
+                                          Host port 3000
                                           (or via Caddy)
 ```
 
@@ -159,9 +159,10 @@ same-origin.
    ```
    Use the hostname only, with no scheme and no trailing slash. The
    frontend defaults to `https://` if no scheme is present.
-3. Rebuild the web image. The value is a Vite build-arg and gets baked
-   into `import.meta.env.CKWEB_FILE_BASE` at `npm run build` time, so the
-   container image must be rebuilt whenever you change `CKWEB_FILE_BASE`.
+3. Rebuild the web image. Compose passes `CKWEB_FILE_BASE` as the
+   `NEXT_PUBLIC_CKWEB_FILE_BASE` build argument, which Next.js bakes into the
+   frontend at `npm run build` time. Rebuild whenever you change
+   `CKWEB_FILE_BASE`.
    Pulling `ghcr.io/jamesnyevrguy/corridorkey-web:latest` gets an image
    that was built with the CI default (`files.corridorkey.cloud`); any
    other hostname requires a local build.
@@ -171,7 +172,7 @@ same-origin.
 
 ### Behavior after enabling
 
-- The SPA issues uploads and preview/download requests directly to the
+- The Next.js frontend issues uploads and preview/download requests directly to the
   file host (cross-origin). The main page still loads from the primary
   host.
 - CORS is handled automatically at startup: the file origin is appended
@@ -196,7 +197,7 @@ Two env vars control upload behavior on the backend:
 - `CK_CHUNK_SIZE_MB` — streaming read chunk size. Default 10. Larger
   values use more memory per in-flight request.
 
-Both are forwarded into the `corridorkey-web` container by
+Both are forwarded into the `corridorkey-api` container by
 `docker-compose.web.yml` and read at import time by
 `web/api/routes/upload.py`.
 
