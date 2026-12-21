@@ -108,6 +108,12 @@ def test_ensure_migrated_commits_and_releases_user_locks(postgres_dsn, monkeypat
         store._ensure_migrated()
         assert store._migrated
         assert app_conn.autocommit is True
+        app_conn.autocommit = False
+        with app_conn.cursor() as cur:
+            cur.execute("SHOW transaction_isolation")
+            assert cur.fetchone() == ("read committed",)
+        app_conn.rollback()
+        app_conn.autocommit = True
 
         with psycopg2.connect(postgres_dsn) as observer:
             with observer.cursor() as cur:
