@@ -125,9 +125,7 @@ class TestConflicts:
         extras_in_groups = [
             {entry["extra"] for entry in group} for group in conflicts if all("extra" in entry for entry in group)
         ]
-        assert {"cuda", "rocm"} in extras_in_groups, (
-            "Expected a conflict group containing the 'cuda' and 'rocm' extras"
-        )
+        assert {"cuda", "rocm"} in extras_in_groups, "Expected a conflict group containing the 'cuda' and 'rocm' extras"
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +179,8 @@ class TestV2Dependencies:
         excludes = pyproject["tool"]["ruff"]["extend-exclude"]
         assert "corridorkey/" in excludes
         assert "third_party/" in excludes
+        assert "gvm_core/" in excludes
+        assert "VideoMaMaInferenceModule/" in excludes
 
 
 # ---------------------------------------------------------------------------
