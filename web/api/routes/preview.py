@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 
 import cv2
@@ -49,8 +50,42 @@ _FORMAT_META: dict[str, tuple[str, str]] = {
 _REV_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 # Track video encode progress: key -> {status, current, total, error}
+_MAX_ENCODE_PROGRESS_ENTRIES = 128
+_ENCODE_PROGRESS_ERROR_TTL = 300.0
 _encode_progress: dict[str, dict] = {}
+_encode_progress_ts: dict[str, float] = {}
 _encode_progress_lock = threading.Lock()
+
+
+def _prune_encode_progress_locked(now: float) -> None:
+    stale = [
+        k
+        for k, v in _encode_progress.items()
+        if v.get("status") == "error" and now - _encode_progress_ts.get(k, 0.0) >= _ENCODE_PROGRESS_ERROR_TTL
+    ]
+    for k in stale:
+        _encode_progress.pop(k, None)
+        _encode_progress_ts.pop(k, None)
+    while len(_encode_progress) >= _MAX_ENCODE_PROGRESS_ENTRIES:
+        oldest = min(_encode_progress_ts, key=_encode_progress_ts.get, default=None)
+        if oldest is None:
+            break
+        _encode_progress.pop(oldest, None)
+        _encode_progress_ts.pop(oldest, None)
+
+
+def _set_encode_progress(key: str, value: dict) -> None:
+    now = time.monotonic()
+    with _encode_progress_lock:
+        _prune_encode_progress_locked(now)
+        _encode_progress[key] = value
+        _encode_progress_ts[key] = now
+
+
+def _pop_encode_progress(key: str) -> None:
+    with _encode_progress_lock:
+        _encode_progress.pop(key, None)
+        _encode_progress_ts.pop(key, None)
 
 
 def set_clips_dir(path: str) -> None:
@@ -384,7 +419,10 @@ def get_preview_frame(
     )
     tier_label = str(max_edge) if max_edge is not None else "full"
     variant = f"{pass_name}:{current_rev}:{tier_label}:{norm_fmt}"
-    etag = _compute_etag(fpath, variant)
+    try:
+        etag = _compute_etag(fpath, variant)
+    except OSError as e:
+        raise HTTPException(status_code=404, detail="Frame not found") from e
     headers = _preview_headers(etag, cache_control)
 
     if _etag_matches(request.headers.get("if-none-match"), etag):
@@ -394,7 +432,12 @@ def get_preview_frame(
     if max_edge is None and norm_fmt == "png" and _is_8bit_png(fpath, require_gray=(pass_name == "matte")):
         return FileResponse(fpath, media_type="image/png", headers=headers)
 
-    # Disk cache path for resized or transcoded previews (isolated inside clip_root).
+    # Skip caching full-res EXR/transcoded renders on disk to avoid doubling storage.
+    if max_edge is None:
+        data = _render_frame_bytes(fpath, pass_name, None, norm_fmt)
+        return Response(content=data, media_type=media_type, headers=headers)
+
+    # Disk cache path for resized previews (isolated inside clip_root).
     cache_path = _preview_cache_path(clip_root, pass_name, current_rev, max_edge, frame, norm_fmt)
     if current_rev and os.path.isfile(cache_path):
         return FileResponse(cache_path, media_type=media_type, headers=headers)
@@ -455,6 +498,7 @@ def get_video_progress(clip_name: str, pass_name: str, request: Request, fps: in
         return {"status": "ready"}
 
     with _encode_progress_lock:
+        _prune_encode_progress_locked(time.monotonic())
         progress = _encode_progress.get(key)
 
     if progress is None:
@@ -463,7 +507,10 @@ def get_video_progress(clip_name: str, pass_name: str, request: Request, fps: in
 
 
 def _serve_video_file(request: Request, cache_path: str, clip_name: str, pass_name: str, key: str) -> Response:
-    etag = _compute_etag(cache_path, f"video:{key}")
+    try:
+        etag = _compute_etag(cache_path, f"video:{key}")
+    except OSError as e:
+        raise HTTPException(status_code=404, detail="Preview video not found") from e
     headers = _preview_headers(etag)
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return _not_modified(etag)
@@ -506,8 +553,7 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
         raise HTTPException(status_code=500, detail="Concurrent encode failed")
 
     total_frames = len(files)
-    with _encode_progress_lock:
-        _encode_progress[key] = {"status": "encoding", "current": 0, "total": total_frames}
+    _set_encode_progress(key, {"status": "encoding", "current": 0, "total": total_frames})
 
     concat_path = os.path.join(_cache_dir, f"{key}_concat.txt")
     try:
@@ -530,11 +576,9 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
                         out = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
                         out_bgr = cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
                         cv2.imwrite(os.path.join(tmpdir, f"{i:06d}.png"), out_bgr)
-                    with _encode_progress_lock:
-                        _encode_progress[key] = {"status": "encoding", "current": i + 1, "total": total_frames}
+                    _set_encode_progress(key, {"status": "encoding", "current": i + 1, "total": total_frames})
 
-                with _encode_progress_lock:
-                    _encode_progress[key] = {"status": "stitching", "current": total_frames, "total": total_frames}
+                _set_encode_progress(key, {"status": "stitching", "current": total_frames, "total": total_frames})
 
                 cmd = [
                     "ffmpeg",
@@ -557,8 +601,7 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
                 if result.returncode != 0:
                     raise RuntimeError(result.stderr.decode()[-300:])
         else:
-            with _encode_progress_lock:
-                _encode_progress[key] = {"status": "stitching", "current": total_frames, "total": total_frames}
+            _set_encode_progress(key, {"status": "stitching", "current": total_frames, "total": total_frames})
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -584,16 +627,14 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
 
     except Exception as e:
         logger.error(f"Video stitch failed: {e}")
-        with _encode_progress_lock:
-            _encode_progress[key] = {"status": "error", "detail": "Video encoding failed"}
+        _set_encode_progress(key, {"status": "error", "detail": "Video encoding failed"})
         raise HTTPException(status_code=500, detail="Failed to create preview video") from e
     finally:
         encode_lock.release()
         if os.path.isfile(concat_path):
             os.unlink(concat_path)
 
-    with _encode_progress_lock:
-        _encode_progress.pop(key, None)
+    _pop_encode_progress(key)
 
     return _serve_video_file(request, cache_path, clip_name, pass_name, key)
 
@@ -602,17 +643,17 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
 
 _MAX_CONCURRENT_DOWNLOADS = int(os.environ.get("CK_MAX_CONCURRENT_DOWNLOADS", "2"))
 _DOWNLOAD_RATE_BYTES = int(os.environ.get("CK_DOWNLOAD_RATE_BYTES", str(10 * 1024 * 1024)))  # 10 MB/s default
-_download_slots: dict[str, list[float]] = {}  # {user_id: [start_timestamps]}
+_download_slots: dict[str, dict[str, float]] = {}  # {user_id: {slot_id: start_timestamp}}
 _download_lock = threading.Lock()
 _DOWNLOAD_SLOT_TIMEOUT = 600  # auto-release after 10 minutes
 
 
-def _acquire_download_slot(user_id: str) -> None:
-    """Acquire a download slot. Raises 429 if limit exceeded."""
+def _acquire_download_slot(user_id: str) -> str:
+    """Acquire a download slot and return its token. Raises 429 if limit exceeded."""
     now = time.time()
+    slot_id = uuid.uuid4().hex
     with _download_lock:
-        slots = _download_slots.get(user_id, [])
-        slots = [t for t in slots if now - t < _DOWNLOAD_SLOT_TIMEOUT]
+        slots = {k: t for k, t in _download_slots.get(user_id, {}).items() if now - t < _DOWNLOAD_SLOT_TIMEOUT}
         _download_slots[user_id] = slots
         if len(slots) >= _MAX_CONCURRENT_DOWNLOADS:
             raise HTTPException(
@@ -620,15 +661,17 @@ def _acquire_download_slot(user_id: str) -> None:
                 detail=f"Too many concurrent downloads (max {_MAX_CONCURRENT_DOWNLOADS}). "
                 "Wait for current downloads to finish.",
             )
-        slots.append(now)
+        slots[slot_id] = now
+    return slot_id
 
 
-def _release_download_slot(user_id: str) -> None:
-    """Release the oldest download slot."""
+def _release_download_slot(user_id: str, slot_id: str) -> None:
+    """Release the specific download slot identified by *slot_id*."""
     with _download_lock:
-        slots = _download_slots.get(user_id, [])
-        if slots:
-            slots.pop(0)
+        slots = _download_slots.get(user_id)
+        if slots is None:
+            return
+        slots.pop(slot_id, None)
         if not slots:
             _download_slots.pop(user_id, None)
 
@@ -681,8 +724,9 @@ def download_pass(clip_name: str, pass_name: str, request: Request):
         raise HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
 
     target_dir = _resolve_pass_dir(clip_root, pass_name)
-    files = natsorted(os.listdir(target_dir))
-    files = [f for f in files if not f.startswith(".")]
+    files = natsorted(
+        f for f in os.listdir(target_dir) if not f.startswith(".") and os.path.isfile(os.path.join(target_dir, f))
+    )
     if not files:
         raise HTTPException(status_code=404, detail=f"No files in {pass_name}")
 
@@ -715,7 +759,7 @@ def download_pass(clip_name: str, pass_name: str, request: Request):
         if user:
             user_id = user.user_id
     try:
-        _acquire_download_slot(user_id)
+        slot_id = _acquire_download_slot(user_id)
     except Exception:
         _remove_file_quiet(zip_path)
         raise
@@ -725,7 +769,7 @@ def download_pass(clip_name: str, pass_name: str, request: Request):
             async for chunk in _throttled_file_stream(zip_path):
                 yield chunk
         finally:
-            _release_download_slot(user_id)
+            _release_download_slot(user_id, slot_id)
             _remove_file_quiet(zip_path)
 
     return StreamingResponse(
