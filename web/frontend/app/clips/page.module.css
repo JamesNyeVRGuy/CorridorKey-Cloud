@@ -86,7 +86,7 @@
 }
 .filter-search:focus { border-color: var(--accent); }
 .filter-search::placeholder { color: var(--text-tertiary); }
-.state-toggles { display: flex; gap: 2px; max-width: 100%; overflow-x: auto; scrollbar-width: thin; }
+.state-toggles { display: flex; flex-wrap: wrap; gap: 2px; max-width: 100%; }
 .state-btn { flex-shrink: 0; }
 .state-btn {
 	padding: 4px 8px; font-size: 12px; letter-spacing: 0.04em;
