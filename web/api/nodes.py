@@ -124,6 +124,7 @@ class NodeInfo:
     capabilities: list[str] = field(default_factory=list)  # ["cuda", "mlx", "cpu"]
     shared_storage: str | None = None  # path if node has shared storage mounted
     org_id: str | None = None  # org this node belongs to (CRKY-53)
+    owner_user_id: str | None = None  # token creator; None for genuinely ownerless legacy nodes
     visibility: str = "private"  # "private" (org-only) or "shared" (all authenticated users)
     paused: bool = False
     schedule: NodeSchedule = field(default_factory=NodeSchedule)
@@ -223,6 +224,7 @@ class NodeInfo:
             "capabilities": self.capabilities,
             "shared_storage": self.shared_storage,
             "org_id": self.org_id,
+            "owner_user_id": self.owner_user_id,
             "visibility": self.visibility,
             "paused": self.paused,
             "schedule": {"enabled": self.schedule.enabled, "start": self.schedule.start, "end": self.schedule.end},
@@ -254,6 +256,7 @@ class NodeInfo:
             capabilities=d.get("capabilities", []),
             shared_storage=d.get("shared_storage"),
             org_id=d.get("org_id"),
+            owner_user_id=d.get("owner_user_id"),
             visibility=d.get("visibility", "private"),
             paused=d.get("paused", False),
             schedule=NodeSchedule.from_dict(sched),
@@ -325,6 +328,8 @@ class NodeRegistry:
                 # Always update org_id from the token (may change if re-registered with different token)
                 if info.org_id:
                     existing.org_id = info.org_id
+                if info.owner_user_id:
+                    existing.owner_user_id = info.owner_user_id
                 existing.agent_version = info.agent_version
                 existing.build_number = info.build_number
                 existing.status = "online"

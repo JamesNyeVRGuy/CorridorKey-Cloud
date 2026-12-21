@@ -59,11 +59,12 @@ def _check_node_auth(request: Request) -> None:
             if node_token.created_by and is_banned(node_token.created_by):
                 raise HTTPException(
                     status_code=403,
-                    detail="Node token owner is suspended; render nodes are disabled",
+                    detail="Node token owner is suspended",
                 )
             # Valid per-node token — store org_id and bound node_id
             request.state.node_org_id = node_token.org_id
             request.state.node_token = bearer
+            request.state.node_token_owner_id = node_token.created_by
             request.state.node_token_node_id = node_token.node_id  # may be None before registration
             return
 
@@ -71,6 +72,7 @@ def _check_node_auth(request: Request) -> None:
         if _AUTH_TOKEN and bearer == _AUTH_TOKEN:
             request.state.node_org_id = None
             request.state.node_token = None
+            request.state.node_token_owner_id = None
             request.state.node_token_node_id = None
             return
 
@@ -87,6 +89,7 @@ def _check_node_auth(request: Request) -> None:
             raise HTTPException(status_code=401, detail="Authentication required")
         request.state.node_org_id = None
         request.state.node_token = None
+        request.state.node_token_owner_id = None
         request.state.node_token_node_id = None
         return  # no auth configured, allow all
 
@@ -103,6 +106,36 @@ def _check_node_identity(request: Request, node_id: str) -> None:
     bound_node_id = getattr(request.state, "node_token_node_id", None)
     if bound_node_id is not None and bound_node_id != node_id:
         raise HTTPException(status_code=403, detail="Token not authorized for this node")
+    owner_id = _get_node_owner_id(request, node_id)
+    if owner_id and _is_user_banned(owner_id):
+        raise HTTPException(status_code=403, detail="Node token owner is suspended")
+
+
+def _is_user_banned(owner_id: str) -> bool:
+    from ..auth import is_banned
+
+    return is_banned(owner_id)
+
+
+def _get_node_owner_id(request: Request, node_id: str) -> str | None:
+    """Resolve registered ownership; ownerless legacy nodes keep legacy access."""
+    token_owner = getattr(request.state, "node_token_owner_id", None)
+    if token_owner:
+        return token_owner
+    node = get_node_state().get_node(node_id)
+    if node and node.owner_user_id:
+        return node.owner_user_id
+    # Older registrations may have only a token-to-node binding in storage.
+    from ..node_tokens import get_node_token_store
+
+    return next(
+        (
+            record.created_by
+            for record in get_node_token_store().list_all()
+            if record.node_id == node_id and record.created_by
+        ),
+        None,
+    )
 
 
 router = APIRouter(prefix="/api/nodes", tags=["nodes"], dependencies=[Depends(_check_node_auth)])
@@ -273,6 +306,9 @@ def register_node(req: NodeRegisterRequest, request: Request):
         )
 
     # --- Registration ---
+    owner_id = _get_node_owner_id(request, req.node_id)
+    if owner_id and _is_user_banned(owner_id):
+        raise HTTPException(status_code=403, detail="Node token owner is suspended")
     # Org from per-node token takes precedence; legacy auth cannot self-assign org
     org_id = getattr(request.state, "node_org_id", None)
     if not org_id and req.org_id:
@@ -295,6 +331,7 @@ def register_node(req: NodeRegisterRequest, request: Request):
         model_compiled=req.model_compiled,
         shared_storage=req.shared_storage,
         org_id=org_id,
+        owner_user_id=getattr(request.state, "node_token_owner_id", None) or owner_id,
         accepted_types=req.accepted_types,
         agent_version=req.security.agent_version,
         build_number=req.security.build_number,
@@ -511,6 +548,10 @@ async def get_next_job(node_id: str, request: Request):
     node = get_node_state().get_node(node_id)
     if not node or not node.is_alive:
         raise HTTPException(status_code=404, detail="Node not registered or offline")
+    # Defense in depth: the live ban check must precede every remote claim.
+    owner_id = node.owner_user_id or _get_node_owner_id(request, node_id)
+    if owner_id and _is_user_banned(owner_id):
+        raise HTTPException(status_code=403, detail="Node token owner is suspended")
 
     if not node.can_accept_jobs:
         return {"job": None, "reason": "paused" if node.paused else "outside_schedule"}
@@ -556,6 +597,9 @@ async def get_next_job(node_id: str, request: Request):
         exclude_orgs.update(get_orgs_disallowing_shared_nodes())
 
     claim_org = node.org_id if node.visibility != "shared" else None
+    owner_id = node.owner_user_id or _get_node_owner_id(request, node_id)
+    if owner_id and _is_user_banned(owner_id):
+        raise HTTPException(status_code=403, detail="Node token owner is suspended")
     job = queue.claim_job(
         node_id, accepted_types=node.accepted_types or None, org_id=claim_org, exclude_orgs=exclude_orgs or None
     )
