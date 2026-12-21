@@ -363,7 +363,7 @@ export default function ClipDetailPage() {
 								<Link href="/jobs" className={styles['text-link']}>View in Jobs</Link>
 							)}
 							{nextStep.kind === 'download' && (
-								<a href={downloadUrl(clip.name, 'processed')} className={cx(styles.btn, styles['btn-hero'], styles['download-hero'])} data-tour="clip-pipeline">
+								<a href={downloadUrl(clip.name, 'processed')} className={cx(styles.btn, styles['btn-hero'], styles['download-hero'])}>
 									{DOWNLOAD_ICON}
 									Download EXR
 								</a>
