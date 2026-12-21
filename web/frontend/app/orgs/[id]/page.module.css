@@ -6,13 +6,6 @@
 	max-width: 700px;
 }
 
-.loading {
-	text-align: center;
-	padding: var(--sp-8);
-	color: var(--text-tertiary);
-	font-size: 12px;
-}
-
 .page-header {
 	display: flex;
 	flex-direction: column;
