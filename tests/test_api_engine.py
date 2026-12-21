@@ -128,7 +128,11 @@ class TestWeights:
 
     def test_download_v2_starts_with_pinned_script(self, client, monkeypatch):
         calls = []
-        monkeypatch.setattr(system_routes, "_run_download", lambda name, cmd, target: calls.append((name, cmd)))
+        weights = "/tmp/api-custom-weights"
+        vms = "/tmp/api-custom-vms"
+        monkeypatch.setenv("CK_WEIGHTS_DIR", weights)
+        monkeypatch.setenv("CK_VMS_DIR", vms)
+        monkeypatch.setattr(system_routes, "_run_download", lambda name, cmd, target: calls.append((name, cmd, target)))
         r = client.post("/api/system/weights/download/rvm", params={"engine": "v2"})
         assert r.status_code == 200, r.text
         assert r.json()["engine"] == "v2" and r.json()["status"] == "started"
@@ -136,3 +140,5 @@ class TestWeights:
 
         time.sleep(0.2)
         assert calls and "download_rvm" in calls[0][1][-1]
+        assert calls[0][2] == os.path.join(vms, "rvm")
+        assert vms in calls[0][1][-1] and weights in calls[0][1][-1]
