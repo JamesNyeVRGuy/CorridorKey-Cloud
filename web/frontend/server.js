@@ -11,6 +11,7 @@
  * - prod image:  http://corridorkey-api:3000 (compose API service)
  */
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
 import { parse } from 'node:url';
 import httpProxy from 'http-proxy';
 import next from 'next';
@@ -19,6 +20,28 @@ const dev = process.env.NODE_ENV !== 'production';
 const hostname = process.env.HOST || '0.0.0.0';
 const port = parseInt(process.env.PORT || '5173', 10);
 const apiTarget = process.env.CK_API_PROXY || 'http://localhost:3000';
+const proxyTimeout = Number.parseInt(process.env.CK_API_PROXY_TIMEOUT_MS || '300000', 10);
+const requestTimeout = Number.parseInt(process.env.CK_PROXY_TIMEOUT_MS || '300000', 10);
+const trustedProxyEntries = (process.env.CK_TRUSTED_PROXIES || '127.0.0.1,::1,172.16.0.0/12')
+	.split(',')
+	.map((entry) => entry.trim())
+	.filter(Boolean);
+
+function isTrustedProxy(remoteAddress) {
+	const address = remoteAddress?.replace(/^::ffff:/, '') || '';
+	if (!isIP(address)) return false;
+	return trustedProxyEntries.some((entry) => {
+		const [network, prefix] = entry.split('/');
+		if (!isIP(network)) return false;
+		if (prefix === undefined) return address === network;
+		if (isIP(address) !== 4 || isIP(network) !== 4) return false;
+		const bits = Number.parseInt(prefix, 10);
+		if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+		const asInt = (ip) => ip.split('.').reduce((value, octet) => (value * 256) + Number(octet), 0) >>> 0;
+		const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+		return (asInt(address) & mask) === (asInt(network) & mask);
+	});
+}
 
 const app = next({ dev, hostname, port });
 const handle = app.getRequestHandler();
@@ -27,17 +50,26 @@ const proxy = httpProxy.createProxyServer({
 	target: apiTarget,
 	changeOrigin: true,
 	ws: true,
-	xfwd: true,
+	xfwd: false,
+	proxyTimeout,
+	timeout: requestTimeout,
 });
 
-// Use the actual connection scheme for upstream proxy-header handling. The
-// incoming Host is replaced by http-proxy's target Host (changeOrigin above).
+// Only accept forwarded headers from explicitly trusted ingress proxies.
+// changeOrigin replaces Host with the configured API target host.
 function setForwardedProto(proxyReq, req) {
-	const forwardedProto = req.headers['x-forwarded-proto'];
-	const proto = typeof forwardedProto === 'string' && /^(http|https)$/.test(forwardedProto)
-		? forwardedProto
+	const trustedProxy = isTrustedProxy(req.socket.remoteAddress);
+	const forwardedProto = trustedProxy ? req.headers['x-forwarded-proto'] : undefined;
+	const proto = typeof forwardedProto === 'string' && /^(http|https)$/.test(forwardedProto.trim())
+		? forwardedProto.trim()
 		: (req.socket.encrypted ? 'https' : 'http');
 	proxyReq.setHeader('X-Forwarded-Proto', proto);
+
+	const forwardedFor = trustedProxy ? req.headers['x-forwarded-for'] : undefined;
+	const clientAddress = typeof forwardedFor === 'string'
+		? forwardedFor.split(',').map((part) => part.trim()).filter(Boolean).at(-1)
+		: undefined;
+	proxyReq.setHeader('X-Forwarded-For', clientAddress || req.socket.remoteAddress || 'unknown');
 }
 proxy.on('proxyReq', setForwardedProto);
 proxy.on('proxyReqWs', setForwardedProto);
