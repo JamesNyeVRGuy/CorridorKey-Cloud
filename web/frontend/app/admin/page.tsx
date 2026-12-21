@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { adminFetch } from './adminFetch';
+import { LoadError, LoadingState } from '@/components/AsyncState';
 import styles from './page.module.css';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -50,14 +51,18 @@ export default function AdminOverviewPage() {
 	}, [loadAttempt]);
 
 	if (loading) {
-		return (
-			<>
-				<div className={`${styles.loading} mono`}>Loading...</div>
-			</>
-		);
+		return <LoadingState label="Loading admin overview" />;
 	}
 
-	if (loadError) return <div className={styles.loadError}>Could not load admin overview. <button className={`${styles.retryButton} mono`} onClick={() => setLoadAttempt((n) => n + 1)}>RETRY</button></div>;
+	if (loadError) {
+		return (
+			<LoadError
+				title="Could not load admin overview"
+				message="The admin API did not respond. Check the connection and try again."
+				onRetry={() => setLoadAttempt((n) => n + 1)}
+			/>
+		);
+	}
 
 	return (
 		<>
