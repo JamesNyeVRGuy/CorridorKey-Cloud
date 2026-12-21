@@ -40,6 +40,7 @@ def _flag_cache_key(records: list) -> tuple:
                     str(getattr(record, "user_id", "")),
                     str(getattr(record, "email", "")),
                     str(getattr(record, "name", "")),
+                    bool(getattr(record, "banned", False)),
                 )
                 for record in records
             )
