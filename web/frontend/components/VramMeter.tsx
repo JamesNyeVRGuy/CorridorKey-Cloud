@@ -1,0 +1,40 @@
+'use client';
+
+import { useSystem } from '@/lib/stores/system';
+import styles from './VramMeter.module.css';
+
+export default function VramMeter() {
+	const info = useSystem((s) => s.vram);
+
+	const pct = info && info.total > 0 ? (info.allocated / info.total) * 100 : 0;
+	const allocGb = info ? info.allocated.toFixed(1) : '0.0';
+	const totalGb = info ? info.total.toFixed(1) : '0.0';
+
+	const fillClasses = [styles['vram-fill']];
+	if (pct > 80) fillClasses.push(styles.warn);
+	if (pct > 95) fillClasses.push(styles.crit);
+
+	return (
+		<div className={styles.vram}>
+			<div className={styles['vram-header']}>
+				<span className={`${styles['vram-title']} mono`}>VRAM</span>
+				{info && info.available ? (
+					<span className={`${styles['vram-readout']} mono`}>
+						{allocGb}
+						<span className={styles.dim}>/{totalGb} GB</span>
+					</span>
+				) : (
+					<span className={`${styles['vram-readout']} mono ${styles.dim}`}>N/A</span>
+				)}
+			</div>
+			<div className={styles['vram-track']}>
+				<div className={fillClasses.join(' ')} style={{ width: `${pct}%` }} />
+				{/* Tick marks at 25%, 50%, 75% */}
+				<div className={styles.tick} style={{ left: '25%' }} />
+				<div className={styles.tick} style={{ left: '50%' }} />
+				<div className={styles.tick} style={{ left: '75%' }} />
+			</div>
+			{info?.name ? <span className={`${styles['vram-gpu']} mono`}>{info.name}</span> : null}
+		</div>
+	);
+}
