@@ -94,7 +94,11 @@ function setForwardedProto(proxyReq, req) {
 	const forwardedHost = trustedProxy
 		? req.headers.host
 		: configuredPublicHost;
-	proxyReq.setHeader('X-Forwarded-Host', forwardedHost || '');
+	if (forwardedHost) {
+		proxyReq.setHeader('X-Forwarded-Host', forwardedHost);
+	} else {
+		proxyReq.removeHeader('x-forwarded-host');
+	}
 
 	const forwardedFor = trustedProxy ? req.headers['x-forwarded-for'] : undefined;
 	const clientAddress = typeof forwardedFor === 'string'

@@ -88,6 +88,28 @@ try {
 			const body = await response.json();
 			assert.equal(response.status, 200);
 			assert.equal(body.forwardedFor, '203.0.113.9');
+			assert.match(body.forwardedHost ?? '', /^127\.0\.0\.1:\d+$/);
+			assert.equal(body.forwardedProto, 'http');
+		} finally {
+			child.kill('SIGTERM');
+		}
+	}
+
+	// Case 3: an untrusted client with no CK_PUBLIC_URL configured must not
+	// receive an empty X-Forwarded-Host header; the header is omitted.
+	{
+		const { child, ready } = startWebServer(echoPort, '10.255.255.1', '');
+		const port = await ready;
+		try {
+			const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
+				headers: {
+					'X-Forwarded-Host': 'attacker.example',
+					Host: 'attacker.example',
+				},
+			});
+			const body = await response.json();
+			assert.equal(response.status, 200);
+			assert.equal(body.forwardedHost, null);
 		} finally {
 			child.kill('SIGTERM');
 		}
