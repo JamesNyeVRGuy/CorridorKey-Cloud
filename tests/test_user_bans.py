@@ -267,3 +267,19 @@ class TestOverview:
             }
         ]
         assert body["flagged"][0]["user"]["user_id"] == "new"
+
+    def test_real_flag_accounts_unmocked(self, api, monkeypatch):
+        client, store, _ = api
+        now = time.time()
+        _member(store, "orig", "jane.doe@gmail.com", at=now - 20 * 86400)
+        _member(store, "dupe", "janedoe+x@gmail.com", at=now - 3600)
+        _member(store, "bannedtwin", "j.a.n.e.doe@gmail.com", at=now - 600)
+        store.ban_user("bannedtwin", "admin-1", "spam")
+        _member(store, "clean", "someone.else@acme.io", at=now - 5 * 86400)
+        monkeypatch.setattr("web.api.deps.get_queue", lambda: SimpleNamespace(running_jobs=[], history_snapshot=[]))
+
+        flagged = client.get("/api/admin/users/overview").json()["flagged"]
+        by_id = {f["user"]["user_id"]: f["reasons"] for f in flagged}
+        assert set(by_id) == {"orig", "dupe"}  # banned account neither flagged nor related
+        for uid, other in (("orig", "dupe"), ("dupe", "orig")):
+            assert [(r["code"], r["related_user_ids"]) for r in by_id[uid]] == [("similar_email", [other])]

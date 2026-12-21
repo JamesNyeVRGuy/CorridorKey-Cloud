@@ -440,3 +440,9 @@ def test_similar_email_large_bucket_skips_fuzzy_but_keeps_exact(monkeypatch):
     ]
     result = flag_accounts(accounts)
     assert set(result) == {"u1", "u3"}
+
+
+def test_signup_burst_ignores_unknown_signup_times():
+    names = ["Ann Alpha", "Bob Beta", "Carol Gamma"]
+    accounts = [_account(f"u{i}", f"p{i}@oldco.io", name=n, signed_up_at=0.0) for i, n in enumerate(names)]
+    assert flag_accounts(accounts) == {}

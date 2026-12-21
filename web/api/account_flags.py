@@ -360,7 +360,9 @@ def _signup_bursts(accounts: list[AccountInfo]) -> dict[str, list[Flag]]:
     by_domain: dict[str, list[AccountInfo]] = defaultdict(list)
     for account in accounts:
         domain = _split_email(account.email)[1]
-        if not domain or domain in _PUBLIC_EMAIL_DOMAINS:
+        # signed_up_at <= 0 means "unknown" (legacy rows); they would all look
+        # like one burst at the epoch.
+        if not domain or domain in _PUBLIC_EMAIL_DOMAINS or account.signed_up_at <= 0:
             continue
         by_domain[domain].append(account)
 
