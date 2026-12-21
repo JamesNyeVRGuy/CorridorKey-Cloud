@@ -229,6 +229,91 @@ def test_server_download_size_mismatch_preserves_final_and_removes_part(monkeypa
     assert not (dest.parent / "f.bin.part").exists()
 
 
+@pytest.mark.parametrize("size", [None, "3", True, -1, 3.0])
+def test_server_manifest_rejects_invalid_sizes_before_download(monkeypatch, tmp_path, size):
+    streams = []
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"files": [{"path": "file.bin", "size": size}]}
+
+        def raise_for_status(self): ...
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def iter_bytes(self, chunk_size=0):
+            yield b"data"
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url):
+            return Response()
+
+        def stream(self, *args, **kwargs):
+            streams.append(args)
+            return Response()
+
+    monkeypatch.setattr(weight_sync.httpx, "Client", Client)
+    with pytest.raises(ValueError, match="Invalid manifest size"):
+        weight_sync._download_from_server("http://server", "moge", str(tmp_path))
+    assert not streams
+    assert not (tmp_path / "file.bin").exists()
+
+
+def test_server_download_url_encodes_reserved_manifest_path(monkeypatch, tmp_path):
+    requested = []
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"files": [{"path": "folder/a#?% space.bin", "size": 0}]}
+
+        def raise_for_status(self): ...
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def iter_bytes(self, chunk_size=0):
+            return iter(())
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url):
+            return Response()
+
+        def stream(self, method, url):
+            requested.append(url)
+            return Response()
+
+    monkeypatch.setattr(weight_sync.httpx, "Client", Client)
+    weight_sync._download_from_server("http://server", "moge", str(tmp_path))
+    assert requested == ["http://server/api/system/weights/moge/file/folder/a%23%3F%25%20space.bin"]
+
+
 @pytest.mark.parametrize("expected, succeeds", [(3, True), (4, False)])
 def test_stream_download_expected_size(tmp_path, monkeypatch, expected, succeeds):
     _run_fake_stream(monkeypatch, tmp_path, b"abc", expected_size=expected, succeeds=succeeds)

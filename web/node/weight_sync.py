@@ -14,6 +14,7 @@ import hashlib
 import logging
 import os
 import re
+from urllib.parse import quote
 
 import httpx
 
@@ -222,14 +223,18 @@ def _download_from_server(main_url: str, name: str, abs_local: str) -> None:
         logger.debug(f"No files for '{name}' on server")
         return
 
-    validated = [(entry, _validated_manifest_path(entry["path"], abs_local)) for entry in remote_files]
-    to_download = []
-    for entry, local_path in validated:
+    validated = []
+    for entry in remote_files:
         size = entry.get("size")
-        if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
-            if os.path.isfile(local_path) and os.path.getsize(local_path) == size:
-                continue
-        to_download.append((entry, local_path))
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise ValueError(f"Invalid manifest size for {entry.get('path', '<unknown>')!r}")
+        validated.append((entry, _validated_manifest_path(entry["path"], abs_local), size))
+
+    to_download = []
+    for entry, local_path, size in validated:
+        if os.path.isfile(local_path) and os.path.getsize(local_path) == size:
+            continue
+        to_download.append((entry, local_path, size))
 
     if not to_download:
         logger.info(f"Weights '{name}' up to date from server ({len(remote_files)} files)")
@@ -239,15 +244,14 @@ def _download_from_server(main_url: str, name: str, abs_local: str) -> None:
 
     downloaded = 0
     with httpx.Client(timeout=600) as client:
-        for entry, _ in to_download:
+        for entry, _, expected_size in to_download:
             rel_path = entry["path"]
             local_path = _validated_manifest_path(rel_path, abs_local)
             os.makedirs(os.path.dirname(local_path), exist_ok=True)
-            url = f"{base}/api/system/weights/{name}/file/{rel_path}"
+            encoded_path = quote(rel_path, safe="/")
+            url = f"{base}/api/system/weights/{name}/file/{encoded_path}"
             part = local_path + ".part"
             dl_start = _time.time()
-            size = entry.get("size")
-            expected_size = size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else None
             try:
                 written = 0
                 with client.stream("GET", url) as resp:
@@ -335,8 +339,6 @@ def _stream_download(
         with client.stream("GET", url, headers=headers) as resp:
             if resume_from and resp.status_code == 416:
                 content_range = resp.headers.get("content-range", "")
-                import re
-
                 match = re.fullmatch(r"bytes \*/(\d+)", content_range.strip())
                 if match and int(match.group(1)) == os.path.getsize(part):
                     verify_and_replace()
