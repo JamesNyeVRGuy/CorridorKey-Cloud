@@ -34,7 +34,7 @@ _download_lock = threading.Lock()
 _V2_WEIGHT_FILES: dict[str, tuple[str, list[str], str]] = {
     # name: (relative dir, required files, size hint)
     "corridorkey2": ("weights", ["corridorkey_v2.safetensors", "foundation_stats.safetensors"], "~2 GB"),
-    "cradio": (os.path.join("vfms", "cradio", "C-RADIOv4-SO400M"), ["hf_model.py", "model.safetensors"], "~3 GB"),
+    "cradio": (os.path.join("vfms", "cradio", "C-RADIOv4-SO400M"), ["model.safetensors"], "~3 GB"),
     "moge": (os.path.join("vfms", "moge"), ["model.pt"], "~400 MB"),
     "rvm": (os.path.join("vfms", "rvm"), ["pretrain_rvm_small16_256_204031069.npz"], "~50 MB"),
 }
@@ -306,13 +306,22 @@ _WEIGHT_DIRS: dict[str, str] = {
 }
 
 
-def _walk_files(root: str) -> list[dict]:
+def _walk_files(root: str, only: list[str] | None = None) -> list[dict]:
     """Recursively list files under root with relative paths and sizes."""
     result = []
     if not os.path.isdir(root):
         return result
+    if only is not None:
+        for rel in only:
+            path = os.path.join(root, rel)
+            if os.path.isfile(path):
+                result.append({"path": rel, "size": os.path.getsize(path)})
+        return result
     for dirpath, _dirs, filenames in os.walk(root):
+        _dirs[:] = [name for name in _dirs if name != ".cache"]
         for fname in filenames:
+            if fname.endswith(".part"):
+                continue
             fpath = os.path.join(dirpath, fname)
             rel = os.path.relpath(fpath, root)
             result.append({"path": rel, "size": os.path.getsize(fpath)})
@@ -328,7 +337,8 @@ def get_weight_manifest(name: str):
     root = _v2_weight_dirs().get(name) if name in _V2_WEIGHT_FILES else _WEIGHT_DIRS.get(name)
     if root is None:
         raise HTTPException(status_code=400, detail=f"Unknown weight set: {name}")
-    files = _walk_files(root)
+    allowed = _V2_WEIGHT_FILES[name][1] if name in _V2_WEIGHT_FILES else None
+    files = _walk_files(root, allowed)
     total_bytes = sum(f["size"] for f in files)
     return {"name": name, "files": files, "total_bytes": total_bytes}
 

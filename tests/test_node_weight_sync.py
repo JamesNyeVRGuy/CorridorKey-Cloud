@@ -48,7 +48,9 @@ def test_check_weights_exist_v2(tmp_path, name):
     d = str(tmp_path / name)
     assert not weight_sync._check_weights_exist(name, d)
     _touch(d, weight_sync._REQUIRED_FILES[name])
-    assert weight_sync._check_weights_exist(name, d)
+    # Test fixtures are not trusted model payloads; pinned sets remain
+    # incomplete until the downloaded files match their SHA-256 digests.
+    assert not weight_sync._check_weights_exist(name, d)
 
 
 def test_sync_weights_engine_selects_sets(monkeypatch):
@@ -121,9 +123,7 @@ def test_hf_download_urls_revision_and_exclude(monkeypatch, tmp_path):
 
     monkeypatch.setattr(weight_sync.httpx, "Client", FakeClient)
     weight_sync._download_from_hf("cradio", str(tmp_path / "c"))
-    assert set(fetched) == {"model.safetensors", "hf_model.py"}
-    rev = weight_sync.HF_REPOS["cradio"]["revision"]
-    assert fetched["hf_model.py"] == f"https://huggingface.co/nvidia/C-RADIOv4-SO400M/resolve/{rev}/hf_model.py"
+    assert set(fetched) == {"model.safetensors"}
 
     fetched.clear()
     weight_sync._download_from_hf("rvm", str(tmp_path / "r"))

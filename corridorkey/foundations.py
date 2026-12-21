@@ -11,6 +11,7 @@ Outputs are normalized per-channel via precomputed mean/std (loaded via
 Stats are precomputed and shipped alongside the model weights.
 """
 
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -52,9 +53,12 @@ def _load_local_cradio_so400m(repo_path: Path):
     ~/.cache/huggingface/modules state while still using the official C-RADIO
     implementation and safetensors weights from the snapshot.
     """
-    hf_model_path = repo_path / "hf_model.py"
+    hf_model_path = Path(__file__).with_name("hf_model.py")
     if not hf_model_path.is_file():
         raise FileNotFoundError(f"C-RADIO snapshot is missing {hf_model_path}")
+    digest = hashlib.sha256(hf_model_path.read_bytes()).hexdigest()
+    if digest != "d28c0a0238ca8854a9af5a9f003761332bfc9182601b3b7466d9242be91ee96f":
+        raise RuntimeError("Bundled C-RADIO model code failed SHA-256 verification")
 
     package_name = "_corridorkey_cradio_snapshot"
     package = sys.modules.get(package_name)

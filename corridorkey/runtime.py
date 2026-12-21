@@ -233,7 +233,7 @@ def load_runtime_checkpoint(path: Path) -> dict:
             "metadata": json.loads(header.get("metadata", "{}")),
             "state_dict": load_file(str(path), device="cpu"),
         }
-    return torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
 
 
 def load_model(paths: RuntimePaths, device: str = "cuda") -> CorridorKeyV3:

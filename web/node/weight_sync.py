@@ -91,6 +91,7 @@ HF_REPOS: dict[str, dict] = {
     # --- v2 (pinned like scripts/download_weights.py) ---
     "corridorkey2": {
         "repo": "nikopueringer/CorridorKey2.0",
+        "revision": "cf44a8db3f024bb49fd59daa408848ccf05f7477",
         "files": ["corridorkey_v2.safetensors", "foundation_stats.safetensors"],
     },
     "cradio": {
@@ -122,10 +123,30 @@ _REQUIRED_FILES: dict[str, list[str]] = {
     ],
     "videomama": ["unet/config.json", "unet/diffusion_pytorch_model.safetensors"],
     "corridorkey2": ["corridorkey_v2.safetensors", "foundation_stats.safetensors"],
-    "cradio": ["hf_model.py", "config.json", "model.safetensors"],
+    "cradio": ["config.json", "model.safetensors"],
     "moge": ["model.pt"],
     "rvm": [_RVM_FILE],
 }
+
+# Pinned SHA-256 digests for model payloads. Checked on both HF and server
+# downloads, so the LAN fallback cannot replace executable/model payloads.
+_PINNED_SHA256 = {
+    ("corridorkey2", "corridorkey_v2.safetensors"): "c43596de98cc8866d577c8a9f9ea239acdf3f7a130ff24e25db4375a50590436",
+    ("corridorkey2", "foundation_stats.safetensors"): (
+        "924783ceddd293fd470126332ce328166faea6c4c8d2f36402d5b95187166af3"
+    ),
+    ("cradio", "model.safetensors"): "23e0c117de49d4ce909150fe6658d470829e6639647c7a5b035ce82e0d5b763c",
+    ("moge", "model.pt"): "16b8110e86d5dc5a849db120ca96ef3a223fd30b0c9146d1d81db504073da5f6",
+    ("rvm", _RVM_FILE): "11cfeeec91d188c4f6a4c70b496dedfeb28a90284daa2641ac39bf32da91b366",
+}
+
+
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def weight_sets_for(engine: str | None = None) -> dict[str, str]:
@@ -181,7 +202,10 @@ def sync_weights(main_url: str, weight_names: list[str] | None = None, engine: s
             logger.warning(f"HuggingFace download failed for '{name}': {e}, falling back to server")
 
         # Try 2: Main server (LAN fallback for air-gapped environments)
-        _download_from_server(main_url, name, abs_local)
+        try:
+            _download_from_server(main_url, name, abs_local)
+        except Exception as e:
+            logger.error("Server weight sync failed for '%s': %s", name, e)
 
 
 def _validated_manifest_path(rel_path: str, root: str) -> str:
@@ -206,6 +230,9 @@ def _validated_manifest_path(rel_path: str, root: str) -> str:
 
 def _download_from_server(main_url: str, name: str, abs_local: str) -> None:
     """Download weights from the main server."""
+    if name == "cradio":
+        logger.warning("Refusing server fallback for C-RADIO because the snapshot includes executable code")
+        return
     base = main_url.rstrip("/")
     try:
         with httpx.Client(timeout=30) as client:
@@ -232,7 +259,12 @@ def _download_from_server(main_url: str, name: str, abs_local: str) -> None:
 
     to_download = []
     for entry, local_path, size in validated:
-        if os.path.isfile(local_path) and os.path.getsize(local_path) == size:
+        pinned_digest = _PINNED_SHA256.get((name, entry["path"]))
+        if (
+            os.path.isfile(local_path)
+            and os.path.getsize(local_path) == size
+            and (pinned_digest is None or _sha256_file(local_path) == pinned_digest)
+        ):
             continue
         to_download.append((entry, local_path, size))
 
@@ -262,6 +294,9 @@ def _download_from_server(main_url: str, name: str, abs_local: str) -> None:
                             written += len(chunk)
                 if expected_size is not None and written != expected_size:
                     raise ValueError(f"Downloaded size {written} does not match manifest size {expected_size}")
+                pinned_digest = _PINNED_SHA256.get((name, entry["path"]))
+                if pinned_digest and _sha256_file(part) != pinned_digest:
+                    raise ValueError(f"SHA-256 mismatch for pinned asset {entry['path']!r}")
                 os.replace(part, local_path)
                 downloaded += 1
                 elapsed = _time.time() - dl_start
@@ -292,6 +327,13 @@ def _check_weights_exist(name: str, local_dir: str) -> bool:
             if not os.path.isfile(full_path):
                 logger.debug(f"Weight check '{name}': missing {rel_path}")
                 return False
+
+        for (set_name, rel_path), digest in _PINNED_SHA256.items():
+            if set_name == name:
+                full_path = os.path.join(local_dir, rel_path)
+                if not os.path.isfile(full_path) or _sha256_file(full_path) != digest:
+                    logger.warning("Weight check '%s': pinned SHA-256 mismatch for %s", name, rel_path)
+                    return False
         return True
 
     # Fallback for unknown weight sets: any model file exists
@@ -310,6 +352,7 @@ def _stream_download(
     follow_redirects: bool = True,
     expected_size: int | None = None,
     expected_md5_b64: str | None = None,
+    expected_sha256: str | None = None,
 ) -> None:
     """Download ``url`` to ``local_path`` via a ``.part`` file, resuming a partial one."""
     import time as _time
@@ -333,6 +376,9 @@ def _stream_download(
             if actual != expected_md5_b64:
                 os.remove(part)
                 raise ValueError("Downloaded MD5 digest does not match expected digest")
+        if expected_sha256 is not None and _sha256_file(part) != expected_sha256:
+            os.remove(part)
+            raise ValueError("Downloaded SHA-256 digest does not match pinned digest")
         os.replace(part, local_path)
 
     with httpx.Client(timeout=600, follow_redirects=follow_redirects) as client:
@@ -412,21 +458,27 @@ def _download_from_hf(name: str, local_dir: str) -> None:
         for rel_path in file_list:
             if exclude and rel_path.endswith(exclude):
                 continue
+            if name == "cradio" and rel_path == "hf_model.py":
+                continue  # the executable loader is shipped and hash-pinned in the package
             targets[rel_path] = f"https://huggingface.co/{repo}/resolve/{revision}/{rel_path}"
     else:
         logger.info(f"Downloading '{name}' from direct URL...")
 
     downloaded = 0
     for rel_path, url in targets.items():
-        local_path = os.path.join(local_dir, rel_path)
+        local_path = _validated_manifest_path(rel_path, local_dir)
+        pinned_digest = _PINNED_SHA256.get((name, rel_path))
         if os.path.isfile(local_path):
-            continue  # already have it
+            if pinned_digest is None or _sha256_file(local_path) == pinned_digest:
+                continue
+            os.remove(local_path)
         try:
             _stream_download(
                 url,
                 local_path,
                 rel_path,
                 expected_md5_b64=_RVM_MD5_B64 if name == "rvm" and rel_path == _RVM_FILE else None,
+                expected_sha256=_PINNED_SHA256.get((name, rel_path)),
             )
             downloaded += 1
             size_mb = os.path.getsize(local_path) / (1024 * 1024)
