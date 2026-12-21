@@ -21,6 +21,14 @@ const browser = await chromium.launch();
 async function measure(page, route, width, state) {
 	await page.setViewportSize({ width, height: 900 });
 	await page.goto(new URL(route, base).href, { waitUntil: 'domcontentloaded' });
+	if (/^\/clips\/[^/]+$/.test(route)) {
+		await page.waitForFunction(() => {
+			const viewport = document.querySelector('[class*=viewer-viewport]');
+			if (!viewport) return false;
+			const frame = [...viewport.querySelectorAll('img')].find((image) => image.alt.startsWith('Frame '));
+			return frame ? frame.complete && frame.naturalWidth > 0 : Boolean(viewport.querySelector('[class*=overlay], [class*=not-ready-overlay]'));
+		}, null, { timeout: 10000 });
+	}
 	await page.waitForTimeout(150);
 	const result = await page.evaluate(() => {
 		const vw = window.innerWidth;
@@ -45,10 +53,22 @@ async function measure(page, route, width, state) {
 				});
 			}
 		}
-		return { viewport: vw, bodyWidth: document.body.scrollWidth, offenders };
+		const controls = [...document.querySelectorAll('[class*=mode-actions], [class*=pass-tabs]')];
+		const clippedControls = controls.flatMap((group) => {
+			const style = getComputedStyle(group);
+			const rect = group.getBoundingClientRect();
+			const details = { clientWidth: group.clientWidth, scrollWidth: group.scrollWidth, overflowX: style.overflowX };
+			const scrolling = group.scrollWidth > group.clientWidth + 1 || ['auto', 'scroll'].includes(style.overflowX);
+			const outOfBounds = [...group.querySelectorAll('button, a')].some((el) => {
+				const control = el.getBoundingClientRect();
+				return control.left < rect.left - 1 || control.right > rect.right + 1;
+			});
+			return scrolling || outOfBounds ? [details] : [];
+		});
+		return { viewport: vw, bodyWidth: document.body.scrollWidth, offenders, clippedControls };
 	});
-	const failed = result.bodyWidth > width + 1 || result.offenders.length > 0;
-	console.log(`${state} ${route} ${width}px ${failed ? 'OVERFLOW' : 'ok'} body=${result.bodyWidth} offenders=${JSON.stringify(result.offenders.slice(0, 8))}`);
+	const failed = result.bodyWidth > width + 1 || result.offenders.length > 0 || result.clippedControls.length > 0;
+	console.log(`${state} ${route} ${width}px ${failed ? 'OVERFLOW' : 'ok'} body=${result.bodyWidth} offenders=${JSON.stringify(result.offenders.slice(0, 8))} clippedControls=${JSON.stringify(result.clippedControls)}`);
 	if (failed) failures.push({ state, route, width, bodyWidth: result.bodyWidth, offenders: result.offenders });
 }
 
