@@ -30,6 +30,7 @@ class ClipSchema(BaseModel):
     error_message: str | None = None
     folder_name: str | None = None
     project_name: str | None = None
+    preview_rev: str = ""
 
 
 class FolderSchema(BaseModel):
