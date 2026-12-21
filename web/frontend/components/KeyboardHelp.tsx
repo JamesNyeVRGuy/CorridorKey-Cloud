@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useDialogFocus } from '@/lib/useDialogFocus';
 import styles from './KeyboardHelp.module.css';
 
 const SHORTCUTS = [
@@ -13,6 +14,14 @@ const SHORTCUTS = [
 
 export default function KeyboardHelp() {
 	const [visible, setVisible] = useState(false);
+	const overlayRef = useRef<HTMLDivElement | null>(null);
+	const closeRef = useRef<HTMLButtonElement>(null);
+
+	useDialogFocus(overlayRef, {
+		open: visible,
+		onEscape: () => setVisible(false),
+		initialFocus: closeRef,
+	});
 
 	useEffect(() => {
 		function onKeydown(e: KeyboardEvent) {
@@ -24,11 +33,10 @@ export default function KeyboardHelp() {
 			)
 				return;
 			if (e.key === '?' && !e.ctrlKey && !e.metaKey) {
+				const openModal = document.querySelector('[aria-modal="true"]');
+				if (openModal && openModal !== overlayRef.current) return;
 				e.preventDefault();
 				setVisible((v) => !v);
-			}
-			if (e.key === 'Escape') {
-				setVisible(false);
 			}
 		}
 		window.addEventListener('keydown', onKeydown);
@@ -39,29 +47,23 @@ export default function KeyboardHelp() {
 
 	return (
 		<div
+			ref={overlayRef}
 			className={styles['kb-overlay']}
 			role="dialog"
 			aria-modal="true"
 			aria-label="Keyboard shortcuts"
 			tabIndex={-1}
 			onClick={() => setVisible(false)}
-			onKeyDown={(e) => {
-				if (e.key === 'Escape') setVisible(false);
-			}}
 		>
-			<div
-				className={styles['kb-panel']}
-				role="document"
-				onClick={(e) => e.stopPropagation()}
-				onKeyDown={(e) => e.stopPropagation()}
-			>
+			<div className={styles['kb-panel']} onClick={(e) => e.stopPropagation()}>
 				<div className={styles['kb-header']}>
 					<h2>Keyboard Shortcuts</h2>
 					<button
 						type="button"
+						ref={closeRef}
 						className={styles['kb-close']}
 						onClick={() => setVisible(false)}
-						aria-label="Close"
+						aria-label="Close keyboard shortcuts"
 					>
 						&times;
 					</button>
