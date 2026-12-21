@@ -26,16 +26,22 @@ services:
       - CK_NODE_GPUS=${CK_NODE_GPUS:-auto}
       - CK_SHARED_STORAGE=${CK_SHARED_STORAGE:-}
       - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
+      # HuggingFace cache — only used by the offline HF fallback loader
+      - HF_HOME=/app/.cache/huggingface
+      # Optional: HF token for gated repos (HF fallback path only)
+      - HF_TOKEN=${HF_TOKEN:-}
     volumes:
       # Mount shared projects directory if using shared storage.
       # Leave CK_SHARED_STORAGE empty to use HTTP file transfer instead.
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
-      # Persist downloaded weights across container restarts
-      - node-weights:/app/CorridorKeyModule/checkpoints
-      - node-weights-gvm:/app/gvm_core/weights
-      - node-weights-vm:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
+      # Persist v2 model weights (corridorkey_v2 + foundation_stats) across restarts
+      - node-weights-v2:/app/weights
+      # Persist v2 foundation models (C-RADIO, MoGe, RVM) — large, synced on first start
+      - node-weights-foundation:/app/vfms
+      # HuggingFace cache volume
+      - node-hf-cache:/app/.cache/huggingface
 
 volumes:
-  node-weights:
-  node-weights-gvm:
-  node-weights-vm:
+  node-weights-v2:
+  node-weights-foundation:
+  node-hf-cache:

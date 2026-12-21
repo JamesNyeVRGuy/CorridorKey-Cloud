@@ -43,3 +43,7 @@ deploy/weights/
 # Frontend build artifacts (node_modules, not the build output)
 web/frontend/node_modules/
 web/frontend/.svelte-kit/
+CorridorKeyModule/
+BiRefNetModule/
+gvm_core/
+VideoMaMaInferenceModule/

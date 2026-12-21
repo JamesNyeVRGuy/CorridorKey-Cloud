@@ -67,11 +67,19 @@ services:
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
+      # HuggingFace cache — only used by the offline HF fallback loader
+      - HF_HOME=/app/.cache/huggingface
+      # Optional: HF token for gated repos (HF fallback path only)
+      - HF_TOKEN=${HF_TOKEN:-}
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
-      - ${CK_WEIGHTS_DIR:-./weights}/corridorkey:/app/CorridorKeyModule/checkpoints
-      - ${CK_WEIGHTS_DIR:-./weights}/gvm:/app/gvm_core/weights
-      - ${CK_WEIGHTS_DIR:-./weights}/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
+      # v2 model weights — run scripts/download_weights.py on the host once
+      - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
+      # v2 foundation models (C-RADIO, MoGe, RVM)
+      - ${CK_VMS_DIR:-./vfms}:/app/vfms
+      # HuggingFace cache volume
+      - hf-cache:/app/.cache/huggingface
 
 volumes:
   redis-data:
+  hf-cache:

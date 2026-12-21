@@ -1,0 +1,164 @@
+# CorridorKey development stack — core services: db, redis, api, web.
+#
+# Quickstart:
+#   ./scripts/bootstrap.sh    one-time: .env + generated secrets + build + up
+#   ./scripts/up.sh           start (auto-builds missing images)
+#   ./scripts/logs.sh         follow all logs (./scripts/logs.sh api for one)
+#
+# Optional stacks (see scripts/up.sh and the Makefile):
+#   --auth   compose.supabase.yaml  Supabase auth (GoTrue, PostgREST, Studio)
+#   --gpu    compose.gpu.yaml       GPU access for the API
+#   --node   compose.node.yaml      node agent connecting to this API
+#
+# Profiles can also be set persistently via COMPOSE_PROFILES in .env.
+
+name: corridorkey-dev
+
+services:
+  # ─── Postgres (Supabase image, with CorridorKey init scripts) ─────
+
+  db:
+    image: ${SUPABASE_POSTGRES_IMAGE:-supabase/postgres:15.6.1.143}
+    restart: unless-stopped
+    ports:
+      - "${POSTGRES_PORT:-54322}:5432"
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-corridorkey}
+      JWT_SECRET: ${JWT_SECRET:-change_me}
+      JWT_EXP: ${JWT_EXPIRY:-3600}
+    volumes:
+      - supabase-db-data:/var/lib/postgresql/data
+      - ./scripts/db/init-roles.sql:/docker-entrypoint-initdb.d/00-init-roles.sql:ro
+      - ./scripts/db/init-passwords.sh:/docker-entrypoint-initdb.d/z_98-init-passwords.sh:ro
+      - ./scripts/db/init-db.sql:/docker-entrypoint-initdb.d/99-corridorkey.sql:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U supabase_admin -d ${POSTGRES_DB:-corridorkey}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Redis (shared state for multi-instance) ─────────────────────
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    command: redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── API (FastAPI; source bind-mounted for hot reload) ────────────
+
+  api:
+    build:
+      context: ..
+      dockerfile: develop/Dockerfile.api
+      args:
+        WITH_CUDA: ${WITH_CUDA:-false}
+    restart: unless-stopped
+    user: "${UID:-1000}:${GID:-1000}"
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${CK_PORT:-3000}:3000"
+    environment:
+      - OPENCV_IO_ENABLE_OPENEXR=1
+      - CK_CLIPS_DIR=/app/Projects
+      - CK_AUTH_ENABLED=${CK_AUTH_ENABLED:-false}
+      - CK_JWT_SECRET=${JWT_SECRET:-}
+      - CK_SUPABASE_URL=http://supabase-rest:3000
+      - CK_SUPABASE_SERVICE_KEY=${SERVICE_ROLE_KEY:-}
+      - CK_GOTRUE_URL=http://localhost:${GOTRUE_PORT:-54324}
+      - CK_GOTRUE_INTERNAL_URL=http://supabase-auth:9999
+      - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
+      # Container-internal port is always 5432 (the host-side port is the mapping).
+      - CK_DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-corridorkey}
+      - CK_MIGRATION_URL=postgresql://supabase_admin:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-corridorkey}
+      - CK_SENTRY_DSN=${CK_SENTRY_DSN:-}
+      - CK_METRICS_ENABLED=${CK_METRICS_ENABLED:-true}
+      - CK_ENVIRONMENT=${CK_ENVIRONMENT:-development}
+      - CK_LOG_FORMAT=${CK_LOG_FORMAT:-text}
+      - CK_DOCS_PUBLIC=${CK_DOCS_PUBLIC:-true}
+      - CK_STORAGE_BACKEND=${CK_STORAGE_BACKEND:-local}
+      - CK_S3_BUCKET=${CK_S3_BUCKET:-}
+      - CK_S3_PREFIX=${CK_S3_PREFIX:-}
+      - CK_S3_ENDPOINT_URL=${CK_S3_ENDPOINT_URL:-}
+      - CK_S3_REGION=${CK_S3_REGION:-us-east-1}
+      - CK_S3_ACCESS_KEY_ID=${CK_S3_ACCESS_KEY_ID:-}
+      - CK_S3_SECRET_ACCESS_KEY=${CK_S3_SECRET_ACCESS_KEY:-}
+      - CK_REDIS_URL=${CK_REDIS_URL:-redis://redis:6379/0}
+      - CK_SMTP_HOST=${SMTP_HOST:-}
+      - CK_SMTP_PORT=${SMTP_PORT:-587}
+      - CK_SMTP_USER=${SMTP_USER:-}
+      - CK_SMTP_PASS=${SMTP_PASS:-}
+      - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-noreply@corridorkey.cloud}
+      - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
+      - CK_SITE_URL=${SITE_URL:-http://localhost:5173}
+      # HuggingFace cache — only used by the offline HF fallback loader
+      - HF_HOME=/app/.cache/huggingface
+      # Optional: HF token for gated repos (HF fallback path only)
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      # Source hot-reload: all project code is bind-mounted (see Dockerfile.api).
+      # Dependency changes still require an image rebuild (make up-build).
+      - ../web:/app/web
+      - ../backend:/app/backend
+      - ../corridorkey:/app/corridorkey
+      - ../third_party:/app/third_party
+      - ../device_utils.py:/app/device_utils.py
+      - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
+      # v2 model weights — run scripts/download_weights.py on the host once
+      - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
+      # v2 foundation models (C-RADIO, MoGe, RVM)
+      - ${CK_VMS_DIR:-./vfms}:/app/vfms
+      # HuggingFace cache volume
+      - hf-cache:/app/.cache/huggingface
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/.venv/bin/python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:3000/api/health', timeout=5)",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # ─── Frontend dev server (Vite; source bind-mounted) ──────────────
+
+  web:
+    build:
+      context: ..
+      dockerfile: web/Dockerfile.dev
+    restart: unless-stopped
+    environment:
+      # Vite proxies /api and /ws to the API container instead of localhost.
+      - CK_API_PROXY=http://api:3000
+    ports:
+      - "${WEB_PORT:-5173}:5173"
+    volumes:
+      - ../web/frontend:/src
+      # node_modules is baked into the image; this named volume keeps it
+      # across source mounts. After changing package.json: make web-install
+      - web-node-modules:/src/node_modules
+
+volumes:
+  supabase-db-data:
+  redis-data:
+  web-node-modules:
+  hf-cache:
