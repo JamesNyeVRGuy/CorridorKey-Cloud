@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -21,7 +23,7 @@ from starlette.responses import StreamingResponse
 
 from backend.frame_io import read_image_frame
 from backend.natural_sort import natsorted
-from backend.project import is_image_file
+from backend.project import compute_pass_preview_rev, is_image_file
 
 from ..deps import get_service
 from ..org_isolation import resolve_clips_dir
@@ -35,7 +37,16 @@ _clips_dir: str = ""
 _cache_dir: str = ""
 
 _PREVIEW_CACHE_CONTROL = "private, max-age=3600, stale-while-revalidate=86400"
+_PREVIEW_IMMUTABLE_CACHE_CONTROL = "private, max-age=31536000, immutable"
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_ALLOWED_MAX_EDGES = (512, 720, 1280)
+_ALLOWED_FORMATS = ("webp", "jpg", "png")
+_FORMAT_META: dict[str, tuple[str, str]] = {
+    "webp": ("webp", "image/webp"),
+    "jpg": ("jpg", "image/jpeg"),
+    "png": ("png", "image/png"),
+}
+_REV_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 # Track video encode progress: key -> {status, current, total, error}
 _encode_progress: dict[str, dict] = {}
@@ -182,21 +193,178 @@ def _read_preview_image(fpath: str) -> np.ndarray | None:
 # --- Single frame preview ---
 
 
-def _resize_if_needed(img: np.ndarray, width: int | None) -> np.ndarray:
-    """Downscale image to target width, preserving aspect ratio. No-op if width is None or larger than image."""
-    if width is None or width <= 0:
+def _nearest_allowed_size(size: int) -> int:
+    return min(_ALLOWED_MAX_EDGES, key=lambda s: abs(s - size))
+
+
+def _resolve_tier_and_format(
+    max_edge: int | None,
+    width: int | None,
+    fmt: str | None,
+) -> tuple[int | None, str]:
+    """Validate and normalize multi-res query parameters."""
+    if fmt is not None:
+        norm_fmt = fmt.strip().lower()
+        if norm_fmt == "jpeg":
+            norm_fmt = "jpg"
+        if norm_fmt not in _ALLOWED_FORMATS:
+            raise HTTPException(status_code=400, detail=f"Unsupported fmt '{fmt}'. Valid: {list(_ALLOWED_FORMATS)}")
+    else:
+        norm_fmt = ""
+
+    resolved_max: int | None = None
+    if max_edge is not None:
+        if max_edge not in _ALLOWED_MAX_EDGES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported max '{max_edge}'. Valid: {list(_ALLOWED_MAX_EDGES)}",
+            )
+        resolved_max = max_edge
+    elif width is not None and width > 0:
+        resolved_max = _nearest_allowed_size(width)
+
+    if not norm_fmt:
+        norm_fmt = "webp" if resolved_max is not None else "png"
+    return resolved_max, norm_fmt
+
+
+def _resize_max_edge(img: np.ndarray, max_edge: int | None) -> np.ndarray:
+    """Downscale image so its longest edge is at most *max_edge*. No-op if larger than image."""
+    if max_edge is None or max_edge <= 0:
         return img
     h, w = img.shape[:2]
-    if width >= w:
+    longest = max(h, w)
+    if max_edge >= longest:
         return img
-    new_h = int(h * width / w)
-    return cv2.resize(img, (width, new_h), interpolation=cv2.INTER_AREA)
+    scale = max_edge / longest
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    return cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+
+def _encode_preview_bytes(img: np.ndarray, fmt: str, *, max_edge: int | None = None, is_matte: bool = False) -> bytes:
+    """Encode an RGB/RGBA/gray image array to WebP, JPEG, or PNG bytes."""
+    if img.dtype == np.float32 or img.dtype == np.float64:
+        img = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
+    if fmt == "png" and not is_matte:
+        return _frame_to_png_bytes(img)
+
+    if is_matte:
+        cv_img = img
+    elif img.ndim == 3 and img.shape[2] == 4:
+        cv_img = cv2.cvtColor(img, cv2.COLOR_RGBA2BGRA)
+    elif img.ndim == 3 and img.shape[2] >= 3:
+        cv_img = cv2.cvtColor(img[:, :, :3], cv2.COLOR_RGB2BGR)
+    else:
+        cv_img = img
+
+    if fmt == "webp":
+        quality = 85 if is_matte or max_edge is None else (80 if max_edge >= 1280 else 78)
+        ok, buf = cv2.imencode(".webp", cv_img, [cv2.IMWRITE_WEBP_QUALITY, quality])
+    elif fmt == "jpg":
+        bgr = cv_img[:, :, :3] if cv_img.ndim == 3 and cv_img.shape[2] == 4 else cv_img
+        ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    else:
+        ok, buf = cv2.imencode(".png", cv_img)
+    if not ok:
+        raise RuntimeError(f"{fmt.upper()} encode failed")
+    return buf.tobytes()
+
+
+def _prune_stale_revs(pass_cache_dir: str, keep_rev: str) -> None:
+    """Remove cached preview directories from previous revisions of the same pass."""
+    try:
+        for entry in os.listdir(pass_cache_dir):
+            if entry == keep_rev or entry.startswith("."):
+                continue
+            stale = os.path.join(pass_cache_dir, entry)
+            if os.path.isdir(stale):
+                shutil.rmtree(stale, ignore_errors=True)
+    except OSError:
+        logger.debug("Failed to prune stale preview cache under %s", pass_cache_dir, exc_info=True)
+
+
+def _preview_cache_path(clip_root: str, pass_name: str, rev: str, max_edge: int | None, frame: int, fmt: str) -> str:
+    tier = str(max_edge) if max_edge is not None else "full"
+    ext, _ = _FORMAT_META[fmt]
+    return os.path.join(clip_root, ".preview_cache", pass_name, rev, tier, f"{frame:06d}.{ext}")
+
+
+def _write_cache_atomic(cache_path: str, data: bytes, pass_cache_dir: str, rev: str) -> None:
+    tier_dir = os.path.dirname(cache_path)
+    os.makedirs(tier_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=os.path.splitext(cache_path)[1], dir=tier_dir)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, cache_path)
+    except Exception:
+        _remove_file_quiet(tmp_path)
+        raise
+    _prune_stale_revs(pass_cache_dir, rev)
+
+
+def _render_frame_bytes(fpath: str, pass_name: str, max_edge: int | None, fmt: str) -> bytes:
+    is_matte = pass_name == "matte"
+    if is_matte:
+        os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
+        img = cv2.imread(fpath, cv2.IMREAD_ANYDEPTH | cv2.IMREAD_UNCHANGED)
+        if img is None:
+            raise HTTPException(status_code=500, detail="Failed to read matte frame")
+        if img.ndim == 3:
+            img = img[:, :, 0]
+        if img.dtype != np.uint8:
+            img = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
+        img = _resize_max_edge(img, max_edge)
+        return _encode_preview_bytes(img, fmt, max_edge=max_edge, is_matte=True)
+
+    img = _read_preview_image(fpath)
+    if img is None:
+        raise HTTPException(status_code=500, detail="Failed to read frame")
+    img = _resize_max_edge(img, max_edge)
+    return _encode_preview_bytes(img, fmt, max_edge=max_edge, is_matte=False)
+
+
+def generate_clip_thumbnail(clip_root: str, pass_name: str = "input", frame: int = 0) -> str | None:
+    """Generate and cache the 512px max-edge WebP thumbnail for *clip_root*."""
+    try:
+        target_dir = _resolve_pass_dir(clip_root, pass_name)
+    except HTTPException:
+        return None
+    files = natsorted([f for f in os.listdir(target_dir) if is_image_file(f)])
+    if not files or frame < 0 or frame >= len(files):
+        return None
+    rev = compute_pass_preview_rev(target_dir)
+    if not rev:
+        return None
+    cache_path = _preview_cache_path(clip_root, pass_name, rev, 512, frame, "webp")
+    if os.path.isfile(cache_path):
+        return cache_path
+    fpath = os.path.join(target_dir, files[frame])
+    data = _render_frame_bytes(fpath, pass_name, 512, "webp")
+    pass_cache_dir = os.path.join(clip_root, ".preview_cache", pass_name)
+    _write_cache_atomic(cache_path, data, pass_cache_dir, rev)
+    return cache_path
 
 
 @router.get("/{clip_name}/{pass_name}/{frame:int}")
-def get_preview_frame(clip_name: str, pass_name: str, frame: int, request: Request, width: int | None = None):
+def get_preview_frame(
+    clip_name: str,
+    pass_name: str,
+    frame: int,
+    request: Request,
+    width: int | None = None,
+    max: int | None = Query(None, alias="max"),
+    fmt: str | None = None,
+    rev: str | None = None,
+):
     if pass_name not in _PASS_MAP:
         raise HTTPException(status_code=400, detail=f"Unknown pass: {pass_name}. Valid: {list(_PASS_MAP.keys())}")
+    if rev is not None and not _REV_RE.match(rev):
+        raise HTTPException(status_code=400, detail="Invalid rev parameter")
+
+    max_edge, norm_fmt = _resolve_tier_and_format(max, width, fmt)
+    _, media_type = _FORMAT_META[norm_fmt]
 
     clip_root = _find_clip_root(clip_name, resolve_clips_dir(request))
     if clip_root is None:
@@ -210,39 +378,35 @@ def get_preview_frame(clip_name: str, pass_name: str, frame: int, request: Reque
         raise HTTPException(status_code=404, detail=f"Frame {frame} out of range (0-{len(files) - 1})")
 
     fpath = os.path.join(target_dir, files[frame])
-    no_resize = width is None or width <= 0
-    variant = f"{pass_name}:raw" if no_resize else f"{pass_name}:w={width}"
+    current_rev = compute_pass_preview_rev(target_dir)
+    cache_control = (
+        _PREVIEW_IMMUTABLE_CACHE_CONTROL if (rev and current_rev and rev == current_rev) else _PREVIEW_CACHE_CONTROL
+    )
+    tier_label = str(max_edge) if max_edge is not None else "full"
+    variant = f"{pass_name}:{current_rev}:{tier_label}:{norm_fmt}"
     etag = _compute_etag(fpath, variant)
-    headers = _preview_headers(etag)
+    headers = _preview_headers(etag, cache_control)
 
     if _etag_matches(request.headers.get("if-none-match"), etag):
-        return _not_modified(etag)
+        return _not_modified(etag, cache_control)
 
-    # Fast path: stream stored 8-bit PNGs directly without float32 round-trip/re-encode.
-    if no_resize and _is_8bit_png(fpath, require_gray=(pass_name == "matte")):
+    # Fast path: stream stored 8-bit PNGs directly when full-res PNG is requested.
+    if max_edge is None and norm_fmt == "png" and _is_8bit_png(fpath, require_gray=(pass_name == "matte")):
         return FileResponse(fpath, media_type="image/png", headers=headers)
 
-    if pass_name == "matte":
-        os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
-        img = cv2.imread(fpath, cv2.IMREAD_ANYDEPTH | cv2.IMREAD_UNCHANGED)
-        if img is None:
-            raise HTTPException(status_code=500, detail="Failed to read matte frame")
-        if img.ndim == 3:
-            img = img[:, :, 0]
-        if img.dtype != np.uint8:
-            img = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
-        img = _resize_if_needed(img, width)
-        success, buf = cv2.imencode(".png", img)
-        if not success:
-            raise HTTPException(status_code=500, detail="PNG encode failed")
-        return Response(content=buf.tobytes(), media_type="image/png", headers=headers)
+    # Disk cache path for resized or transcoded previews (isolated inside clip_root).
+    cache_path = _preview_cache_path(clip_root, pass_name, current_rev, max_edge, frame, norm_fmt)
+    if current_rev and os.path.isfile(cache_path):
+        return FileResponse(cache_path, media_type=media_type, headers=headers)
 
-    img = _read_preview_image(fpath)
-    if img is None:
-        raise HTTPException(status_code=500, detail="Failed to read frame")
-
-    img = _resize_if_needed(img, width)
-    return Response(content=_frame_to_png_bytes(img), media_type="image/png", headers=headers)
+    data = _render_frame_bytes(fpath, pass_name, max_edge, norm_fmt)
+    if current_rev:
+        pass_cache_dir = os.path.join(clip_root, ".preview_cache", pass_name)
+        try:
+            _write_cache_atomic(cache_path, data, pass_cache_dir, current_rev)
+        except OSError:
+            logger.warning("Failed to write preview cache %s", cache_path, exc_info=True)
+    return Response(content=data, media_type=media_type, headers=headers)
 
 
 # --- Video preview (stitched MP4) ---

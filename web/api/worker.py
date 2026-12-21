@@ -206,6 +206,13 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
     )
     logger.info(f"Extracted {count} frames for clip '{clip.name}'")
 
+    try:
+        from .routes.preview import generate_clip_thumbnail
+
+        generate_clip_thumbnail(clip.root_path)
+    except Exception:
+        logger.warning("Failed to generate preview thumbnail for clip '%s'", clip.name, exc_info=True)
+
     clip.input_asset = ClipAsset(frames_dir, "sequence")
     try:
         clip.transition_to(ClipState.RAW)
