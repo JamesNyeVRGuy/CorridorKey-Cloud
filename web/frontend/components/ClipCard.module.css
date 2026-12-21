@@ -83,6 +83,10 @@
 	text-shadow: 0 0 8px var(--badge-color);
 }
 
+.state-badge-error {
+	background: rgba(255, 82, 82, 0.2);
+}
+
 .card-body {
 	padding: var(--sp-3) var(--sp-4);
 	display: flex;

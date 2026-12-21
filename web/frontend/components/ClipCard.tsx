@@ -52,7 +52,7 @@ export default function ClipCard({ clip }: ClipCardProps) {
 					</div>
 				)}
 				<span
-					className={`${styles['state-badge']} mono`}
+					className={`${styles['state-badge']} ${clip.state === 'ERROR' ? styles['state-badge-error'] : ''} mono`}
 					style={{ '--badge-color': color } as CSSProperties}
 				>
 					{clip.state}
