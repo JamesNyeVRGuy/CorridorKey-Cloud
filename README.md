@@ -9,6 +9,8 @@ AI-powered green screen keying for professional VFX pipelines, running on a comm
 
 **[corridorkey.cloud](https://corridorkey.cloud)**
 
+Self-hosted deployments use two containers: `corridorkey-web` runs the Next.js UI server and proxies `/api` and `/ws` to `corridorkey-api`, which runs the FastAPI backend with GPU access. The web service is published on port 3000 by default, so browser and render-node URLs stay on the same origin. See [deploy/DEPLOY.md](deploy/DEPLOY.md) for setup details.
+
 ## How It Works
 
 Traditional keyers struggle with semi-transparent pixels — motion blur, hair, out-of-focus edges. They force you into hours of garbage mattes and manual rotoscoping. CorridorKey's neural network solves the *unmixing* problem: for every pixel, it predicts the true foreground color and a clean linear alpha channel, as if the green screen was never there.
