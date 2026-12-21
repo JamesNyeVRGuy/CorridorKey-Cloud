@@ -8,7 +8,7 @@ export const metadata: Metadata = {
 	// social crawlers resolve against the site root. metadataBase makes
 	// Next.js emit the same absolute URLs in production.
 	metadataBase: new URL('https://corridorkey.cloud'),
-	title: 'CorridorKey',
+	title: 'CorridorKey Cloud — AI Green Screen Keying',
 	description:
 		'Neural green screen keyer for professional VFX pipelines. AI-powered alpha extraction, foreground recovery, and compositing-ready EXR output.',
 	openGraph: {

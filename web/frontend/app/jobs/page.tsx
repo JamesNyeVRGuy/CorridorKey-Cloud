@@ -91,10 +91,6 @@ export default function JobsPage() {
 	// Resolved after mount: reads localStorage, so it must not run during first render.
 	const [isAdmin, setIsAdmin] = useState(false);
 
-	useEffect(() => {
-		document.title = 'Jobs — CorridorKey';
-	}, []);
-
 	// Load orgs for admin filter
 	useEffect(() => {
 		const admin = getStoredUser()?.tier === 'platform_admin';

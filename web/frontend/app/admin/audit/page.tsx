@@ -78,7 +78,6 @@ export default function AdminAuditPage() {
 	if (loading) {
 		return (
 			<>
-				<title>Audit Log — Admin — CorridorKey</title>
 				<div className={`${styles.loading} mono`}>Loading audit log...</div>
 			</>
 		);
@@ -86,7 +85,6 @@ export default function AdminAuditPage() {
 
 	return (
 		<>
-			<title>Audit Log — Admin — CorridorKey</title>
 			<div className={styles['audit-controls']}>
 				<select
 					className={`${styles['filter-select']} mono`}

@@ -327,7 +327,6 @@ export default function AdminUsersPage() {
 	if (loading) {
 		return (
 			<>
-				<title>Users — Admin — CorridorKey</title>
 				<div className={`${styles.loading} mono`}>Loading users...</div>
 			</>
 		);
@@ -335,7 +334,6 @@ export default function AdminUsersPage() {
 
 	return (
 		<>
-			<title>Users — Admin — CorridorKey</title>
 			{actionError && (
 				<div className={`${styles['action-error']} mono`} role="alert">
 					<span>{actionError}</span>

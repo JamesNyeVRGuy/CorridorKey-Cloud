@@ -22,7 +22,6 @@ export default function Home() {
 	}, []);
 
 	useEffect(() => {
-		document.title = 'CorridorKey Cloud — AI Green Screen Keying';
 		// The app shell sets body overflow:hidden; the landing page is a normal
 		// scrollable document.
 		const prev = document.body.style.overflow;

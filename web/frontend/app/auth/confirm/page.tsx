@@ -68,7 +68,6 @@ function ConfirmView() {
 
 	return (
 		<>
-			<title>Confirming Email — CorridorKey</title>
 			<div className={styles['auth-page']}>
 				<div className={styles['auth-card']}>
 					{/* eslint-disable-next-line @next/next/no-img-element -- static SVG logo */}

@@ -45,7 +45,6 @@ export default function AdminOverviewPage() {
 	if (loading) {
 		return (
 			<>
-				<title>Admin — CorridorKey</title>
 				<div className={`${styles.loading} mono`}>Loading...</div>
 			</>
 		);
@@ -53,8 +52,6 @@ export default function AdminOverviewPage() {
 
 	return (
 		<>
-			<title>Admin — CorridorKey</title>
-
 			{/* Quick stats cards */}
 			<div className={styles['stat-grid']}>
 				<button className={styles['stat-card']} onClick={() => router.push('/admin/users')}>
