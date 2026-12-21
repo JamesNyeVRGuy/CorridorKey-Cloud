@@ -112,6 +112,19 @@ docker compose -f docker-compose.dev.yml -f docker-compose.monitoring.yml --env-
 docker compose -f docker-compose.web.yml -f docker-compose.caddy.yml --env-file .env up -d
 ```
 
+## Upgrading from the single-service layout
+
+CI now publishes `corridorkey-web` as the Next.js-only image, so pulling `:latest` or `:cloud` on an old single-service compose file starts a container that listens on port 5173 with no FastAPI behind it. Upgrade a pre-split host like this:
+
+1. Back up: `deploy/backup.sh` and `deploy/backup-db.sh`.
+2. Replace the old compose file with the current `deploy/docker-compose.web.yml`, or merge it into yours: move every `CK_*`/DB/SMTP/S3 env var, the Projects and weights volumes, and the GPU reservation from the old `corridorkey-web` service to a new `corridorkey-api` service.
+3. Add `CK_API_PROXY`, `CK_TRUSTED_PROXIES` and the timeout vars to `.env` from `deploy/.env.example`. Hosts that already set a wide `CK_TRUSTED_PROXIES` range (e.g. `172.16.0.0/12`) keep it unless they use the Caddy overlay, which overrides it with the fixed Caddy address.
+4. Pull both images: `docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env pull`.
+5. `docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env up -d --remove-orphans`.
+6. Verify: `curl -fsS http://localhost:${CK_PORT:-3000}/api/health` and log in.
+
+Unchanged: browser and render-node URLs (host port 3000), the Projects data and the database. To roll back, pin both services to the previous image digest/tag and restore the old compose file.
+
 ## First-Time Setup
 
 ### 1. Generate Supabase API Keys
@@ -230,12 +243,8 @@ comma-separated list; it overrides the derived default. The
 
 ## Docker Swarm Deployment
 
-The examples in this legacy section describe the former single-container
-layout and are not valid for the split web/API images. The supported split
-Compose deployment is `docker-compose.web.yml`; Swarm deployments must define
-separate `corridorkey-web` and `corridorkey-api` services, use the published
-`corridorkey-web:cloud` and `corridorkey-api:cloud` images, and route port 3000
-to web port 5173. Rework of the complete Swarm example is deferred.
+Swarm deployments run the same two services as `docker-compose.web.yml`:
+`corridorkey-api` (GPU) and `corridorkey-web` (port 3000 to web port 5173).
 
 The `prod-up.sh` and `prod-down.sh` scripts use `docker compose`, not Swarm.
 Swarm uses `docker stack deploy` which handles env vars, volumes, and
@@ -252,6 +261,7 @@ networking differently. This section covers the gotchas.
 docker pull supabase/postgres:15.6.1.143
 docker pull supabase/gotrue:v2.170.0
 docker pull ghcr.io/jamesnyevrguy/corridorkey-web:cloud
+docker pull ghcr.io/jamesnyevrguy/corridorkey-api:cloud
 
 # 3. Deploy
 docker stack deploy -c docker-compose.dev.yml corridorkey
@@ -389,6 +399,7 @@ docker pull supabase/postgres:15.6.1.143
 docker pull supabase/gotrue:v2.170.0
 docker pull postgrest/postgrest:v12.2.3
 docker pull ghcr.io/jamesnyevrguy/corridorkey-web:cloud
+docker pull ghcr.io/jamesnyevrguy/corridorkey-api:cloud
 ```
 
 ### Example: Minimal Swarm-Compatible Compose
@@ -430,8 +441,22 @@ services:
       restart_policy:
         condition: any
 
-  corridorkey-web:
-    image: ghcr.io/jamesnyevrguy/corridorkey-web:cloud
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    deploy:
+      restart_policy:
+        condition: any
+
+  corridorkey-api:
+    image: ghcr.io/jamesnyevrguy/corridorkey-api:cloud
     env_file: [.env]
     environment:
       OPENCV_IO_ENABLE_OPENEXR: "1"
@@ -439,8 +464,8 @@ services:
       CK_GOTRUE_INTERNAL_URL: http://supabase-auth:9999
       CK_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
       CK_MIGRATION_URL: postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
-    ports:
-      - "3000:3000"
+      CK_REDIS_URL: redis://redis:6379/0
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,::1,172.16.0.0/12}
     volumes:
       - projects:/app/Projects
     deploy:
@@ -453,8 +478,25 @@ services:
               count: all
               capabilities: [gpu]
 
+  corridorkey-web:
+    image: ghcr.io/jamesnyevrguy/corridorkey-web:cloud
+    env_file: [.env]
+    environment:
+      NODE_ENV: production
+      PORT: "5173"
+      HOST: 0.0.0.0
+      CK_API_PROXY: http://corridorkey-api:3000
+      CK_TRUSTED_PROXIES: "127.0.0.1,::1"
+    ports:
+      - "3000:5173"
+    deploy:
+      restart_policy:
+        condition: any
+
 volumes:
   supabase-db-data:
+    driver: local
+  redis-data:
     driver: local
   projects:
 ```

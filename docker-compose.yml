@@ -36,6 +36,11 @@ services:
     stdin_open: true
     tty: true
 
+  # LEGACY (pre-split): this profile still describes the single FastAPI+UI
+  # container. web/Dockerfile.web now builds the Next.js server only (port
+  # 5173), so `--profile web` does not work. Use deploy/docker-compose.web.yml
+  # (via deploy/prod-up.sh) or deploy/docker-compose.dev.yml. The node
+  # profile's CK_MAIN_URL default below assumes the legacy service.
   corridorkey-web:
     profiles: ["web"]
     build:
@@ -73,6 +78,7 @@ services:
       - OPENCV_IO_ENABLE_OPENEXR=1
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
       - NVIDIA_DRIVER_CAPABILITIES=${NVIDIA_DRIVER_CAPABILITIES:-compute,utility,video}
+      # Assumes the legacy single-service layout above; set CK_MAIN_URL for the split stack.
       - CK_MAIN_URL=${CK_MAIN_URL:-http://corridorkey-web:3000}
       - CK_NODE_NAME=${CK_NODE_NAME:-docker-node}
       - CK_NODE_GPUS=${CK_NODE_GPUS:-auto}
