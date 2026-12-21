@@ -76,6 +76,8 @@ services:
       - "${CK_PORT:-3000}:3000"
     environment:
       - OPENCV_IO_ENABLE_OPENEXR=1
+      # Cloud inference engine: v1 or v2 (v1 stays default until v2 is validated on canary nodes)
+      - CK_ENGINE_VERSION=${CK_ENGINE_VERSION:-v1}
       - CK_CLIPS_DIR=/app/Projects
       - CK_AUTH_ENABLED=${CK_AUTH_ENABLED:-false}
       - CK_JWT_SECRET=${JWT_SECRET:-}
