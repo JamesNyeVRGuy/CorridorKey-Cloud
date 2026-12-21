@@ -1,8 +1,9 @@
 # CorridorKey development API image.
 #
-# Only dependencies are baked into the image — the web/ source tree is
-# bind-mounted over /app/web at runtime (see develop/compose.yaml), so code
-# changes hot-reload without rebuilding. Rebuild only when dependencies change.
+# Only dependencies are baked into the image — the project source (web/,
+# backend/, corridorkey/, third_party/, device_utils.py) is bind-mounted over
+# /app at runtime (see develop/compose.yaml), so code changes hot-reload
+# without rebuilding. Rebuild only when dependencies change.
 #
 # Build args:
 #   WITH_CUDA=true  install the CUDA torch extra (GPU inference from the API).
@@ -28,8 +29,8 @@ ARG WITH_CUDA=false
 COPY pyproject.toml uv.lock ./
 COPY alembic.ini ./
 
-# The API imports web.* from the working directory; the project itself is not
-# installed (web/api does not import the top-level inference packages).
+# The API imports web.*, backend.* and corridorkey from the working directory
+# (all bind-mounted at runtime); the project itself is not installed here.
 RUN --mount=type=cache,target=/root/.cache/uv \
     if [ "$WITH_CUDA" = "true" ]; then \
         uv sync --frozen --no-dev --no-install-project --extra web --extra cuda; \
@@ -44,4 +45,4 @@ ENV OPENCV_IO_ENABLE_OPENEXR=1
 
 EXPOSE 3000
 
-CMD ["/app/.venv/bin/uvicorn", "web.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "3000", "--reload", "--reload-dir", "web", "--timeout-keep-alive", "300"]
+CMD ["/app/.venv/bin/uvicorn", "web.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "3000", "--reload", "--reload-dir", "web", "--reload-dir", "backend", "--reload-dir", "corridorkey", "--timeout-keep-alive", "300"]

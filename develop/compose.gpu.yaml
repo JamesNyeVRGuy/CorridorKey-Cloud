@@ -5,6 +5,10 @@
 #   ./scripts/up.sh --gpu --build
 #
 # Without the CUDA extra the API still starts, but torch is CPU-only.
+#
+# GPU inference also needs the v2 weights on the host — run
+# scripts/download_weights.py once (they are mounted from ${CK_WEIGHTS_DIR}
+# and ${CK_VMS_DIR} by develop/compose.yaml).
 
 services:
   api:
