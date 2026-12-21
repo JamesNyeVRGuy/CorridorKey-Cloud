@@ -41,6 +41,8 @@ class FakeEngine:
 
     def run_clip(self, model, clip, params, output_config, **kwargs):
         self.calls.append(f"run_clip:{model}")
+        self.params = params
+        self.output_config = output_config
         self.kwargs = kwargs
         return ClipRun(results=[FrameResult(0, "00000", True)], complete=self.complete)
 
@@ -164,6 +166,18 @@ def test_v2_prepass_aliases_run_inference(engines, clip, monkeypatch):
     svc.run_gvm(clip)
     svc.run_videomama(clip)
     assert engines["v2"].calls.count("run_clip:model-v2") == 2
+
+
+def test_prepass_aliases_preserve_per_job_params_and_outputs(engines, clip, monkeypatch):
+    svc = CorridorKeyService()
+    params = InferenceParams(engine="v2", despill_strength=0.4)
+    output_config = OutputConfig(fg_enabled=True, comp_enabled=False)
+
+    svc.run_gvm(clip, params=params, output_config=output_config)
+
+    assert list(engines) == ["v2"]
+    assert engines["v2"].params is params
+    assert engines["v2"].output_config is output_config
 
 
 def test_v2_reprocess_single_frame_unavailable(engines, clip, monkeypatch):

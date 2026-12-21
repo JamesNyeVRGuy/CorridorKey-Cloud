@@ -435,6 +435,8 @@ class CorridorKeyService:
         on_progress: Callable[[str, int, int], None] | None = None,
         on_warning: Callable[[str], None] | None = None,
         frame_range: tuple[int, int] | None = None,
+        params: InferenceParams | None = None,
+        output_config: OutputConfig | None = None,
     ) -> None:
         """GVM auto alpha generation (v1: RAW → READY).
 
@@ -443,8 +445,10 @@ class CorridorKeyService:
         existing job payloads and call sites (web/api/worker.py,
         web/node/agent.py, web/shared/gpu_subprocess.py) work with both engines.
         """
+        params = params or InferenceParams()
+        version = self._resolve_version(params)
         with self._gpu_lock:
-            impl = self._select_impl()
+            impl = self._select_impl(version)
         if isinstance(impl, PrepassEngine):
             impl.run_gvm(
                 clip,
@@ -462,11 +466,12 @@ class CorridorKeyService:
         )
         self.run_inference(
             clip,
-            InferenceParams(),
+            params,
             job=job,
             on_progress=on_progress,
             on_warning=on_warning,
             frame_range=frame_range,
+            output_config=output_config,
         )
 
     def run_videomama(
@@ -477,6 +482,8 @@ class CorridorKeyService:
         on_warning: Callable[[str], None] | None = None,
         on_status: Callable[[str], None] | None = None,
         chunk_size: int = 50,
+        params: InferenceParams | None = None,
+        output_config: OutputConfig | None = None,
     ) -> None:
         """VideoMaMa guided alpha generation (v1: MASKED → READY).
 
@@ -484,8 +491,10 @@ class CorridorKeyService:
         full v2 inference instead; ``on_status`` and ``chunk_size`` are
         accepted and ignored.
         """
+        params = params or InferenceParams()
+        version = self._resolve_version(params)
         with self._gpu_lock:
-            impl = self._select_impl()
+            impl = self._select_impl(version)
         if isinstance(impl, PrepassEngine):
             impl.run_videomama(
                 clip,
@@ -504,8 +513,9 @@ class CorridorKeyService:
         )
         self.run_inference(
             clip,
-            InferenceParams(),
+            params,
             job=job,
             on_progress=on_progress,
             on_warning=on_warning,
+            output_config=output_config,
         )

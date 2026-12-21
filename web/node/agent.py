@@ -423,7 +423,7 @@ class NodeAgent:
             with self._busy_lock:
                 self._busy_gpus.discard(gpu_index)
 
-    def _verify_output_produced(self, job_type: str, clip_dir: str) -> None:
+    def _verify_output_produced(self, job_type: str, clip_dir: str, engine: str | None = None) -> None:
         """Raise if the expected output directory is empty after a run.
 
         Catches the "finished successfully but produced no frames" silent-
@@ -432,9 +432,9 @@ class NodeAgent:
         input frames. Without this guard those jobs ride the normal completion
         path and show up as "completed 0 frames" in the user's UI.
         """
-        if job_type in ("gvm_alpha", "videomama_alpha"):
+        if job_type in ("gvm_alpha", "videomama_alpha") and (engine or self._job_engine({"params": {}})) == "v1":
             out_dir = os.path.join(clip_dir, "AlphaHint")
-        elif job_type == "inference":
+        elif job_type == "inference" or job_type in ("gvm_alpha", "videomama_alpha"):
             # Inference writes at least one of FG/Matte/Comp/Processed. Consider
             # the run successful if any of these has content.
             candidates = [os.path.join(clip_dir, "Output", sub) for sub in ("Processed", "Matte", "FG", "Comp")]
@@ -471,6 +471,11 @@ class NodeAgent:
 
         logger.info(f"Processing job {job_id}: {job_data['job_type']} for '{clip_name}' on GPU {gpu_index}")
 
+        # A node may receive jobs for either engine. Ensure that engine's
+        # weights exist before transferring footage or invoking inference.
+        requested_engine = self._job_engine(job_data)
+        sync_weights(self.main_url, engine=requested_engine)
+
         # Set job context for org-scoped file resolution (survives server restarts)
         self.file_transfer.set_job_id(job_id)
 
@@ -497,7 +502,7 @@ class NodeAgent:
         # Catches silent failures (e.g. torch op skipped on unsupported GPU,
         # libs crash after emitting success, empty input shard).
         clip_output_dir = os.path.join(clips_dir, clip_name)
-        self._verify_output_produced(job_data.get("job_type", ""), clip_output_dir)
+        self._verify_output_produced(job_data.get("job_type", ""), clip_output_dir, self._job_engine(job_data))
 
         # Check cancellation before uploading (avoid wasting bandwidth)
         if self._is_cancelled(job_id):
@@ -526,6 +531,7 @@ class NodeAgent:
                 job_type=job_data.get("job_type", ""),
                 job_id=job_id,
                 enabled_outputs=enabled_outputs,
+                engine=self._job_engine(job_data),
             )
             if ul_stats.mbps > 0:
                 logger.info(f"Upload complete: {ul_stats.mbps:.1f} MB/s")
@@ -610,6 +616,7 @@ class NodeAgent:
         job_type: str = "",
         job_id: str = "",
         enabled_outputs: list[str] | None = None,
+        engine: str = "v1",
     ):
         """Upload output files back to the main machine. Checks cancellation between passes."""
         from .file_transfer import TransferStats
@@ -635,7 +642,7 @@ class NodeAgent:
             logger.info("Skipping comp pass upload (server generates previews on demand)")
 
         # Only upload alpha hints for jobs that generate them (GVM/VideoMaMa)
-        if job_type in ("gvm_alpha", "videomama_alpha"):
+        if job_type in ("gvm_alpha", "videomama_alpha") and engine == "v1":
             output_map["alpha"] = os.path.join(clip_dir, "AlphaHint")
 
         cancel_fn = (lambda: self._is_cancelled(job_id)) if job_id else None
@@ -723,17 +730,31 @@ class NodeAgent:
                 )
             elif job_type == JobType.GVM_ALPHA:
                 gvm_frame_range = params.get("frame_range")
+                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_data.get("engine"):
+                    inf_params.engine = job_data["engine"]
                 service.run_gvm(
                     clip,
                     job=job,
                     on_progress=on_progress,
                     on_warning=on_warning,
                     frame_range=tuple(gvm_frame_range) if gvm_frame_range else None,
+                    params=inf_params,
+                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
                 )
             elif job_type == JobType.VIDEOMAMA_ALPHA:
                 chunk_size = params.get("chunk_size", 50)
+                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_data.get("engine"):
+                    inf_params.engine = job_data["engine"]
                 service.run_videomama(
-                    clip, job=job, on_progress=on_progress, on_warning=on_warning, chunk_size=chunk_size
+                    clip,
+                    job=job,
+                    on_progress=on_progress,
+                    on_warning=on_warning,
+                    chunk_size=chunk_size,
+                    params=inf_params,
+                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
                 )
 
             # Don't report completed here — _process_job reports after upload

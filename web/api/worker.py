@@ -250,6 +250,8 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
             frame_range=tuple(frame_range) if frame_range else None,
         )
     elif job.job_type == JobType.GVM_ALPHA:
+        params = InferenceParams.from_dict(job.params.get("inference_params", {}))
+        output_config = OutputConfig.from_dict(job.params.get("output_config", {}))
         gvm_frame_range = job.params.get("frame_range")
         service.run_gvm(
             clip,
@@ -257,10 +259,22 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
             on_progress=on_progress,
             on_warning=on_warning,
             frame_range=tuple(gvm_frame_range) if gvm_frame_range else None,
+            params=params,
+            output_config=output_config,
         )
     elif job.job_type == JobType.VIDEOMAMA_ALPHA:
         chunk_size = job.params.get("chunk_size", 50)
-        service.run_videomama(clip, job=job, on_progress=on_progress, on_warning=on_warning, chunk_size=chunk_size)
+        params = InferenceParams.from_dict(job.params.get("inference_params", {}))
+        output_config = OutputConfig.from_dict(job.params.get("output_config", {}))
+        service.run_videomama(
+            clip,
+            job=job,
+            on_progress=on_progress,
+            on_warning=on_warning,
+            chunk_size=chunk_size,
+            params=params,
+            output_config=output_config,
+        )
 
     manager.send_clip_state_changed(job.clip_name, clip.state.value, org_id=job.org_id)
 
