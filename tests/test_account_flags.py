@@ -6,7 +6,8 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from web.api.account_flags import AccountInfo, Flag, canonical_email, flag_accounts
+from web.api.account_flags import AccountInfo, Flag, _levenshtein, _levenshtein_banded, canonical_email, flag_accounts
+from web.api.routes.admin_users import _flag_cache_key
 
 T0 = 1_700_000_000.0
 
@@ -17,6 +18,77 @@ def _account(user_id: str, email: str, name: str = "Test User", signed_up_at: fl
 
 def _codes(result: dict[str, list[Flag]], user_id: str) -> list[str]:
     return [flag.code for flag in result.get(user_id, [])]
+
+
+def test_banded_levenshtein_matches_plain_distance_within_bound():
+    values = ["", "cat", "cart", "cut", "cast", "dog"]
+    for left in values:
+        for right in values:
+            distance = _levenshtein(left, right)
+            if distance <= 2:
+                assert _levenshtein_banded(left, right, 2) == distance
+
+
+def test_banded_levenshtein_caps_distance_above_bound():
+    assert _levenshtein_banded("abcdef", "uvwxyz", 2) == 3
+
+
+def test_overview_flag_cache_key_tracks_count_and_max_timestamps():
+    class Record:
+        def __init__(self, signed_up_at: float, banned_at: float, user_id="u", email="u@example.com", name="User"):
+            self.signed_up_at = signed_up_at
+            self.banned_at = banned_at
+            self.user_id = user_id
+            self.email = email
+            self.name = name
+
+    baseline = _flag_cache_key([Record(1, 0), Record(3, 2)])
+    assert baseline[:3] == (2, 3.0, 2.0)
+    assert baseline != _flag_cache_key([Record(1, 0), Record(3, 2, email="edited@example.com")])
+    assert baseline != _flag_cache_key([Record(1, 0), Record(3, 2, name="Edited")])
+
+
+def test_similar_email_exact_pair_is_not_relabelled_by_recent_scan_order():
+    now = T0 + 100 * 86400
+    old = _account("old", "john.smithson@gmail.com", "Older Person", now - 60 * 86400)
+    recent = _account("recent", "johnsmithson+x@gmail.com", "Recent Person", now - 60)
+
+    flags = flag_accounts([old, recent], now=now)
+
+    detail = next(flag.detail for flag in flags["old"] if flag.code == "similar_email")
+    assert detail.startswith("Same mailbox")
+    assert "distance 0" not in detail
+
+
+def test_flag_coverage_reports_truncation_separately_from_skips(monkeypatch):
+    monkeypatch.setattr("web.api.account_flags._MAX_RECENT_ACCOUNTS", 1)
+    now = T0 + 100 * 86400
+    rows = [
+        _account("old", "old@example.test", "Old Person", now - 60 * 86400),
+        _account("new1", "new1@example.test", "New One", now - 100),
+        _account("new2", "new2@example.test", "New Two", now - 50),
+    ]
+
+    _, coverage = flag_accounts(rows, now=now, with_metadata=True)
+
+    assert coverage == {
+        "skipped_rules": [],
+        "truncated_rules": ["similar_email", "similar_name"],
+        "recent_window": {"days": 30, "cap": 1, "scanned": 1},
+    }
+
+
+def test_flag_coverage_reports_rules_that_do_not_run():
+    now = T0 + 100 * 86400
+    rows = [
+        _account(f"old-{i}", f"member{i}@domain{i}.example", f"Older Name {i}", now - 60 * 86400) for i in range(5001)
+    ]
+
+    _, coverage = flag_accounts(rows, now=now, with_metadata=True)
+
+    assert coverage["skipped_rules"] == ["similar_name"]
+    assert "similar_name" not in coverage["truncated_rules"]
+    assert coverage["recent_window"] == {"days": 30, "cap": 80, "scanned": 0}
 
 
 # --- canonical_email ---------------------------------------------------------
@@ -446,3 +518,18 @@ def test_signup_burst_ignores_unknown_signup_times():
     names = ["Ann Alpha", "Bob Beta", "Carol Gamma"]
     accounts = [_account(f"u{i}", f"p{i}@oldco.io", name=n, signed_up_at=0.0) for i, n in enumerate(names)]
     assert flag_accounts(accounts) == {}
+
+
+def test_planted_recent_lookalike_pair_flagged_at_5000():
+    from web.api.account_flags import AccountInfo, flag_accounts
+
+    now = 1_800_000_000.0
+    accounts = [AccountInfo(f"u{i}", f"member{i}@gmail.com", f"Person Name{i}", now - 60 * 86400) for i in range(4998)]
+    accounts.extend(
+        (
+            AccountInfo("planted-a", "johnny.appleseed@gmail.com", "Johnny Appleseed", now - 3600),
+            AccountInfo("planted-b", "johnny.appleseeb@gmail.com", "Johnny Appleseeb", now - 60),
+        )
+    )
+    flagged = flag_accounts(accounts, now=now)
+    assert {"similar_email", "similar_name"} <= {f.code for uid in ("planted-a", "planted-b") for f in flagged[uid]}

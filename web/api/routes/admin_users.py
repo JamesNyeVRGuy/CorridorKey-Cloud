@@ -25,6 +25,26 @@ router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(re
 _DAY = 86400.0
 _TOP_USERS = 20
 _NEW_ACCOUNTS = 50
+_FLAG_CACHE_TTL = 300.0
+_flag_cache: tuple[tuple, float, tuple[dict[str, list], dict]] | None = None
+
+
+def _flag_cache_key(records: list) -> tuple:
+    return (
+        len(records),
+        max((float(getattr(record, "signed_up_at", 0) or 0) for record in records), default=0.0),
+        max((float(getattr(record, "banned_at", 0) or 0) for record in records), default=0.0),
+        tuple(
+            sorted(
+                (
+                    str(getattr(record, "user_id", "")),
+                    str(getattr(record, "email", "")),
+                    str(getattr(record, "name", "")),
+                )
+                for record in records
+            )
+        ),
+    )
 
 
 class BanRequest(BaseModel):
@@ -46,9 +66,8 @@ def ban_user_by_admin(user_id: str, reason: str, request: Request) -> dict:
     if target.tier == "platform_admin":
         raise HTTPException(status_code=400, detail="Platform admins cannot be banned")
     updated = store.ban_user(user_id, admin.user_id, reason)
-    from ..ws import manager
-
-    manager.close_user_sync(user_id, 4003)
+    global _flag_cache
+    _flag_cache = None
     audit.audit_from_request(
         "user.banned", request, target_type="user", target_id=user_id, details={"email": target.email, "reason": reason}
     )
@@ -68,6 +87,8 @@ def unban_user(user_id: str, request: Request):
     if target is None:
         raise HTTPException(status_code=404, detail="User not found")
     updated = store.unban_user(user_id)
+    global _flag_cache
+    _flag_cache = None
     audit.audit_from_request(
         "user.unbanned", request, target_type="user", target_id=user_id, details={"email": target.email}
     )
@@ -137,11 +158,20 @@ def users_overview(days: int = Query(30, ge=1, le=365)):
     }
     new_accounts = [u.to_dict() for u in store.list_users(since=week_ago, limit=_NEW_ACCOUNTS)]
 
-    candidates = [u for u in store.list_users() if not u.banned]
+    all_users = store.list_users()
+    candidates = [u for u in all_users if not u.banned]
     by_id = {u.user_id: u for u in candidates}
-    infos = [AccountInfo(u.user_id, u.email, u.name, u.signed_up_at) for u in candidates]
+    key = _flag_cache_key(all_users)
+    global _flag_cache
+    cached = _flag_cache
+    if cached is not None and cached[0] == key and now - cached[1] < _FLAG_CACHE_TTL:
+        flagged_map, coverage = cached[2]
+    else:
+        infos = [AccountInfo(u.user_id, u.email, u.name, u.signed_up_at) for u in candidates]
+        flagged_map, coverage = flag_accounts(infos, now=now, with_metadata=True)
+        _flag_cache = (key, now, (flagged_map, coverage))
     flagged = []
-    for uid, flags in flag_accounts(infos, now=now).items():
+    for uid, flags in flagged_map.items():
         rec = by_id.get(uid)
         if rec is None or not flags:
             continue
@@ -159,4 +189,5 @@ def users_overview(days: int = Query(30, ge=1, le=365)):
         "top_users": _top_users(store, now - days * _DAY),
         "new_accounts": new_accounts,
         "flagged": flagged,
+        **coverage,
     }

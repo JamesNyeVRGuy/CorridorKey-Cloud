@@ -149,6 +149,8 @@ _SIMILAR_EMAIL_MIN_LOCAL_LEN = 6
 _SIMILAR_EMAIL_MIN_STRIPPED_LEN = 4
 _MAX_FUZZY_BUCKET = 5000  # per-domain cap for pairwise Levenshtein on local parts
 _MAX_SIMILAR_NAME_ACCOUNTS = 5000  # similar_name is O(n^2); skipped above this
+_RECENT_SIGNUP_SECONDS = 30 * 86400.0
+_MAX_RECENT_ACCOUNTS = 80
 _SIMILAR_NAME_MAX_DISTANCE = 1
 _SIMILAR_NAME_MIN_LEN = 5
 _RANDOM_LOCAL_MIN_LEN = 10
@@ -194,7 +196,7 @@ def canonical_email(email: str) -> str:
     return f"{local}@{domain}"
 
 
-def flag_accounts(accounts: list[AccountInfo], *, now: float | None = None) -> dict[str, list[Flag]]:
+def flag_accounts(accounts: list[AccountInfo], *, now: float | None = None, with_metadata: bool = False):
     """Return per-user flags for every account that has at least one.
 
     ``now`` is the scan time; accounts with ``signed_up_at`` after it are
@@ -204,14 +206,51 @@ def flag_accounts(accounts: list[AccountInfo], *, now: float | None = None) -> d
     accounts = list({a.user_id: a for a in accounts}.values())
     if now is not None:
         accounts = [a for a in accounts if a.signed_up_at <= now]
+    comparison_now = now if now is not None else max((a.signed_up_at for a in accounts), default=0.0)
+    recent = sorted(
+        (a for a in accounts if a.signed_up_at >= comparison_now - _RECENT_SIGNUP_SECONDS),
+        key=lambda a: a.signed_up_at,
+        reverse=True,
+    )
+    skipped_rules = []
+    truncated_rules = []
+    if len(recent) > _MAX_RECENT_ACCOUNTS:
+        recent = recent[:_MAX_RECENT_ACCOUNTS]
+        truncated_rules.extend(("similar_email", "similar_name"))
+    recent_ids = {a.user_id for a in recent}
+
+    email_bucket_counts: dict[str, int] = defaultdict(int)
+    for account in accounts:
+        canonical = canonical_email(account.email)
+        if "@" in canonical:
+            email_bucket_counts[_split_email(canonical)[1]] += 1
+    if any(count > _MAX_FUZZY_BUCKET for count in email_bucket_counts.values()):
+        truncated_rules.append("similar_email")
+    if len(accounts) > _MAX_SIMILAR_NAME_ACCOUNTS:
+        skipped_rules.append("similar_name")
+    truncated_rules = sorted(set(truncated_rules) - set(skipped_rules))
+    recent_window = {
+        "days": int(_RECENT_SIGNUP_SECONDS / 86400),
+        "cap": _MAX_RECENT_ACCOUNTS,
+        "scanned": len(recent),
+    }
 
     flags: dict[str, list[Flag]] = defaultdict(list)
-    for rule in (_similar_emails, _similar_names, _disposable_domains, _signup_bursts, _random_local_parts):
+    for rule in (_disposable_domains, _signup_bursts, _random_local_parts):
         for user_id, user_flags in rule(accounts).items():
+            flags[user_id].extend(user_flags)
+    for rule in (_similar_emails, _similar_names):
+        for user_id, user_flags in rule(accounts, recent_ids).items():
             flags[user_id].extend(user_flags)
 
     # ``defaultdict`` would leak empty lists; rebuild keeping account order.
-    return {account.user_id: flags[account.user_id] for account in accounts if flags[account.user_id]}
+    result = {account.user_id: flags[account.user_id] for account in accounts if flags[account.user_id]}
+    metadata = {
+        "skipped_rules": skipped_rules,
+        "truncated_rules": truncated_rules,
+        "recent_window": recent_window,
+    }
+    return (result, metadata) if with_metadata else result
 
 
 def _split_email(email: str) -> tuple[str, str]:
@@ -238,6 +277,31 @@ def _levenshtein(a: str, b: str) -> int:
     return previous[-1]
 
 
+def _levenshtein_banded(a: str, b: str, max_distance: int) -> int:
+    """Return exact edit distance up to max_distance, otherwise max_distance + 1."""
+    if abs(len(a) - len(b)) > max_distance:
+        return max_distance + 1
+    if len(a) > len(b):
+        a, b = b, a
+    previous = {j: j for j in range(min(len(b), max_distance) + 1)}
+    for i, char_a in enumerate(a, 1):
+        lo, hi = max(0, i - max_distance), min(len(b), i + max_distance)
+        current = {}
+        for j in range(lo, hi + 1):
+            if j == 0:
+                current[j] = i
+            else:
+                current[j] = min(
+                    previous.get(j, max_distance + 1) + 1,
+                    current.get(j - 1, max_distance + 1) + 1,
+                    previous.get(j - 1, max_distance + 1) + (char_a != b[j - 1]),
+                )
+        if min(current.values(), default=max_distance + 1) > max_distance:
+            return max_distance + 1
+        previous = current
+    return min(previous.get(len(b), max_distance + 1), max_distance + 1)
+
+
 def _normalise_name(name: str) -> str:
     """Lowercase, drop trailing digits, keep letters only."""
     stripped = _TRAILING_DIGITS_RE.sub("", name.strip().casefold())
@@ -261,7 +325,7 @@ def _merge_related(related: dict[str, dict[str, str]], code: str) -> dict[str, l
     return flags
 
 
-def _similar_emails(accounts: list[AccountInfo]) -> dict[str, list[Flag]]:
+def _similar_emails(accounts: list[AccountInfo], recent_ids: set[str] | None = None) -> dict[str, list[Flag]]:
     by_domain: dict[str, list[tuple[AccountInfo, str]]] = defaultdict(list)
     for account in accounts:
         canonical = canonical_email(account.email)
@@ -289,22 +353,30 @@ def _similar_emails(accounts: list[AccountInfo]) -> dict[str, list[Flag]]:
             for pair in combinations(members, 2):
                 pairs.setdefault(pair, ("Same mailbox", "(trailing digits removed)"))
 
-        # Levenshtein is pairwise, so skip it for oversized buckets.
+        # Fuzzy comparisons are bounded within each domain bucket.
         if len(group) <= _MAX_FUZZY_BUCKET:
-            for i, (_, a_local) in enumerate(group):
+            recent_indexes = [
+                i for i, (account, _) in enumerate(group) if recent_ids is None or account.user_id in recent_ids
+            ]
+            seen_pairs: set[tuple[int, int]] = set()
+            for i in recent_indexes:
+                account, a_local = group[i]
                 if len(a_local) < _SIMILAR_EMAIL_MIN_LOCAL_LEN:
                     continue
-                for j in range(i + 1, len(group)):
-                    b_local = group[j][1]
+                for j, (_, b_local) in enumerate(group):
+                    pair = tuple(sorted((i, j)))
+                    if i == j or pair in seen_pairs:
+                        continue
+                    seen_pairs.add(pair)
                     if (
                         len(b_local) < _SIMILAR_EMAIL_MIN_LOCAL_LEN
-                        or (i, j) in pairs
+                        or tuple(sorted((i, j))) in pairs
                         or not _fuzzy_prefilter(a_local, b_local, _SIMILAR_EMAIL_MAX_DISTANCE)
                     ):
                         continue
-                    distance = _levenshtein(a_local, b_local)
+                    distance = _levenshtein_banded(a_local, b_local, _SIMILAR_EMAIL_MAX_DISTANCE)
                     if distance <= _SIMILAR_EMAIL_MAX_DISTANCE:
-                        pairs[(i, j)] = ("Similar mailbox", f"(local-part distance {distance})")
+                        pairs[tuple(sorted((i, j)))] = ("Similar mailbox", f"(local-part distance {distance})")
 
         for (i, j), (prefix, detail) in sorted(pairs.items()):
             a, b = group[i][0], group[j][0]
@@ -314,7 +386,7 @@ def _similar_emails(accounts: list[AccountInfo]) -> dict[str, list[Flag]]:
     return _merge_related(related, "similar_email")
 
 
-def _similar_names(accounts: list[AccountInfo]) -> dict[str, list[Flag]]:
+def _similar_names(accounts: list[AccountInfo], recent_ids: set[str] | None = None) -> dict[str, list[Flag]]:
     # Pairwise Levenshtein over every account is O(n^2); beyond this size the
     # rule would stall the admin overview, so it is skipped entirely.
     if len(accounts) > _MAX_SIMILAR_NAME_ACCOUNTS:
@@ -327,11 +399,20 @@ def _similar_names(accounts: list[AccountInfo]) -> dict[str, list[Flag]]:
             candidates.append((account, norm))
 
     related: dict[str, dict[str, str]] = defaultdict(dict)
-    for i, (account, norm_a) in enumerate(candidates):
-        for other, norm_b in candidates[i + 1 :]:
+    recent_indexes = [
+        i for i, (account, _) in enumerate(candidates) if recent_ids is None or account.user_id in recent_ids
+    ]
+    seen_pairs: set[tuple[int, int]] = set()
+    for i in recent_indexes:
+        account, norm_a = candidates[i]
+        for j, (other, norm_b) in enumerate(candidates):
+            pair = tuple(sorted((i, j)))
+            if i == j or pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
             if not _fuzzy_prefilter(norm_a, norm_b, _SIMILAR_NAME_MAX_DISTANCE):
                 continue
-            distance = 0 if norm_a == norm_b else _levenshtein(norm_a, norm_b)
+            distance = _levenshtein_banded(norm_a, norm_b, _SIMILAR_NAME_MAX_DISTANCE)
             if distance > _SIMILAR_NAME_MAX_DISTANCE:
                 continue
             related[account.user_id].setdefault(other.user_id, f"Similar name to {other.name}")
