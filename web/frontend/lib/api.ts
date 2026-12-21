@@ -181,6 +181,7 @@ export interface Job {
 	shard_total: number;
 	queue_position: number | null;
 	estimated_wait_seconds: number | null;
+	org_id?: string;
 	upload_pass?: string | null;
 }
 
