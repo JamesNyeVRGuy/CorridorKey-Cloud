@@ -110,11 +110,30 @@ def gpu_worker_main(gpu_index: int, task_queue: Queue, result_queue: Queue) -> N
                     frame_range=tuple(frame_range) if frame_range else None,
                 )
             elif job_type == JobType.GVM_ALPHA:
-                service.run_gvm(clip, job=job, on_progress=on_progress, on_warning=on_warning)
+                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_dict.get("engine"):
+                    inf_params.engine = job_dict["engine"]
+                service.run_gvm(
+                    clip,
+                    job=job,
+                    on_progress=on_progress,
+                    on_warning=on_warning,
+                    params=inf_params,
+                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
+                )
             elif job_type == JobType.VIDEOMAMA_ALPHA:
                 chunk_size = params.get("chunk_size", 50)
+                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_dict.get("engine"):
+                    inf_params.engine = job_dict["engine"]
                 service.run_videomama(
-                    clip, job=job, on_progress=on_progress, on_warning=on_warning, chunk_size=chunk_size
+                    clip,
+                    job=job,
+                    on_progress=on_progress,
+                    on_warning=on_warning,
+                    chunk_size=chunk_size,
+                    params=inf_params,
+                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
                 )
             else:
                 err = f"Unsupported job type: {job_type.value}"

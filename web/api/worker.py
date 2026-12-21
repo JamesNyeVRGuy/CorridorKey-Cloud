@@ -320,8 +320,14 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
 
     next_jobs: list[GPUJob] = []
     frame_count = clip.input_asset.frame_count if clip.input_asset else 0
+    inference_params = InferenceParams.from_dict(params.get("inference_params", {}))
+    from backend.engine import engine_version, normalize_engine
 
-    if state == "RAW":
+    effective_engine = normalize_engine(inference_params.engine) or engine_version()
+
+    if effective_engine == "v2" and state in ("RAW", "MASKED") and job.job_type != JobType.INFERENCE:
+        next_jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=job.clip_name, params=params)]
+    elif state == "RAW":
         # Guard: if we just ran an alpha generation step and the clip is still RAW,
         # the alpha output is incomplete (partial upload, frame mismatch, etc.).
         # Do NOT re-submit the same step — that would loop forever.
