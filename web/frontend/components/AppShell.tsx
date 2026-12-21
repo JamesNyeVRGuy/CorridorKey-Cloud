@@ -420,7 +420,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 							className={cx(styles.sidebar, navOpen && styles.open, navCollapsed && styles.collapsed)}
 						>
 							<div className={styles['sidebar-top']}>
-								<Link href="/clips" className={styles.logo}>
+								<Link href="/clips" className={styles.logo} onClick={closeNav}>
 									<img
 										className={styles['logo-img']}
 										src="/Corridor_Digital_Logo.svg"
@@ -458,9 +458,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											key={item.href}
 											href={item.href}
 											className={cx(styles['nav-link'], isActive(item.href) && styles.active)}
-											aria-current={isActive(item.href) ? 'page' : undefined}
-											title={navCollapsed ? item.label : undefined}
-										>
+										aria-current={isActive(item.href) ? 'page' : undefined}
+										title={navCollapsed ? item.label : undefined}
+										onClick={closeNav}
+									>
 											<span className={styles['nav-icon']}>
 												<NavIcon icon={item.icon} />
 											</span>
