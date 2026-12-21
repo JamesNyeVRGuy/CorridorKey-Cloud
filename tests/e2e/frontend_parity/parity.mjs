@@ -15,6 +15,7 @@ const EXPECTED = {
 	'/pending': 'auth v2 contract (pending = unconfirmed email)',
 	'/auth/confirm': 'auth v2 contract (new route, no old equivalent)',
 	'/admin/users': 'admin users page is now a user overview',
+	'/admin/audit': 'paginated actor lookup across /api/admin/users and /api/admin/users/pending',
 	'/admin': 'admin overview reads /api/admin/users/overview (pending confirmation instead of pending approval)',
 	'/does-not-exist': 'new styled not-found page (old app rendered a blank shell)',
 };
