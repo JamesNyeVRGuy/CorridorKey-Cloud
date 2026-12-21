@@ -52,6 +52,15 @@ def _check_node_auth(request: Request) -> None:
         store = get_node_token_store()
         node_token = store.validate(bearer)
         if node_token:
+            # A banned owner cannot run nodes. The ban is read live on every
+            # request, so unbanning restores the same token without re-issue.
+            from ..auth import is_banned
+
+            if node_token.created_by and is_banned(node_token.created_by):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Node token owner is suspended; render nodes are disabled",
+                )
             # Valid per-node token — store org_id and bound node_id
             request.state.node_org_id = node_token.org_id
             request.state.node_token = bearer
