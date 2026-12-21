@@ -7,9 +7,12 @@ import os
 import subprocess
 import sys
 import threading
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
+
+from backend.engine import engine_version
 
 from ..deps import get_service
 from ..schemas import DeviceResponse, VRAMResponse
@@ -26,8 +29,36 @@ _download_status: dict[str, dict] = {}
 _download_lock = threading.Lock()
 
 
-def _weights_info() -> dict:
-    """Check which weights are installed."""
+# v2 weights/VFMs live where corridorkey.runtime.RuntimePaths expects them.
+_V2_WEIGHT_FILES: dict[str, tuple[str, list[str], str]] = {
+    # name: (relative dir, required files, size hint)
+    "corridorkey2": ("weights", ["corridorkey_v2.safetensors", "foundation_stats.safetensors"], "~2 GB"),
+    "cradio": (os.path.join("vfms", "cradio", "C-RADIOv4-SO400M"), ["hf_model.py", "model.safetensors"], "~3 GB"),
+    "moge": (os.path.join("vfms", "moge"), ["model.pt"], "~400 MB"),
+    "rvm": (os.path.join("vfms", "rvm"), ["pretrain_rvm_small16_256_204031069.npz"], "~50 MB"),
+}
+
+
+def _selected_engine(engine: str | None) -> str:
+    return engine or engine_version()
+
+
+def _weights_info(engine: str | None = None) -> dict:
+    """Check which weights are installed for ``engine`` (default: the selected engine)."""
+    engine = _selected_engine(engine)
+    if engine == "v2":
+        info = {}
+        for name, (rel, required, hint) in _V2_WEIGHT_FILES.items():
+            d = os.path.join(_BASE_DIR, rel)
+            ok = all(os.path.isfile(os.path.join(d, f)) for f in required)
+            info[name] = {
+                "installed": ok,
+                "path": d,
+                "detail": ", ".join(required) if ok else None,
+                "size_hint": hint,
+                "engine": "v2",
+            }
+        return info
     ck_dir = os.path.join(_BASE_DIR, "CorridorKeyModule", "checkpoints")
     ck_files = [f for f in os.listdir(ck_dir) if f.endswith(".pth")] if os.path.isdir(ck_dir) else []
 
@@ -44,18 +75,21 @@ def _weights_info() -> dict:
             "path": ck_dir,
             "detail": ck_files[0] if ck_files else None,
             "size_hint": "~300 MB",
+            "engine": "v1",
         },
         "gvm": {
             "installed": gvm_config,
             "path": gvm_dir,
             "detail": "vae + unet + scheduler" if gvm_config else None,
             "size_hint": "~10 GB",
+            "engine": "v1",
         },
         "videomama": {
             "installed": vm_exists,
             "path": vm_dir,
             "detail": f"{len(os.listdir(vm_dir))} files" if vm_exists else None,
             "size_hint": "~5 GB",
+            "engine": "v1",
         },
     }
 
@@ -232,9 +266,9 @@ def get_storage_backend():
 
 
 @router.get("/weights")
-def get_weights():
-    """Check installed weights status."""
-    info = _weights_info()
+def get_weights(engine: Literal["v1", "v2"] | None = None):
+    """Check installed weights status for the selected engine (``engine`` query overrides CK_ENGINE_VERSION)."""
+    info = _weights_info(engine)
     # Merge in download status
     with _download_lock:
         for key, status in _download_status.items():
@@ -251,6 +285,7 @@ _WEIGHT_DIRS: dict[str, str] = {
     "corridorkey": os.path.join(_BASE_DIR, "CorridorKeyModule", "checkpoints"),
     "gvm": os.path.join(_BASE_DIR, "gvm_core", "weights"),
     "videomama": os.path.join(_BASE_DIR, "VideoMaMaInferenceModule", "checkpoints", "VideoMaMa"),
+    **{name: os.path.join(_BASE_DIR, rel) for name, (rel, _req, _hint) in _V2_WEIGHT_FILES.items()},
 }
 
 
@@ -355,8 +390,14 @@ def _hf_bin() -> str:
 
 
 @router.post("/weights/download/{name}", dependencies=[Depends(require_admin)])
-def download_weights(name: str):
-    """Start downloading weights for a model. Runs in the background."""
+def download_weights(name: str, engine: Literal["v1", "v2"] | None = None):
+    """Start downloading weights for a model of the selected engine. Runs in the background."""
+    engine = _selected_engine(engine)
+    valid = list(_V2_WEIGHT_FILES) if engine == "v2" else ["corridorkey", "gvm", "videomama"]
+    if name not in valid:
+        raise HTTPException(
+            status_code=400, detail=f"Unknown weight set: {name}. Valid for {engine}: {', '.join(valid)}"
+        )
     with _download_lock:
         if name in _download_status and _download_status[name].get("status") == "downloading":
             return {"status": "already_downloading"}
@@ -380,26 +421,42 @@ def download_weights(name: str):
             cmd.extend(extra_args)
         return cmd
 
+    if engine == "v2":
+        target = _WEIGHT_DIRS[name]
+        # Reuse the pinned downloaders from scripts/download_weights.py
+        fn = {"corridorkey2": "download_corridorkey", "cradio": "download_cradio", "moge": "download_moge"}.get(
+            name, "download_rvm"
+        )
+        arg = "root, d.CORRIDORKEY_REPO, None" if name == "corridorkey2" else "root"
+        code = (
+            "import sys; from pathlib import Path; sys.path.insert(0, 'scripts'); "
+            f"import download_weights as d; root = Path('.').resolve(); d.{fn}({arg})"
+        )
+        cmd = [python_bin, "-c", code]
+        thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
+        thread.start()
+        return {"status": "started", "size_hint": _V2_WEIGHT_FILES[name][2], "engine": "v2"}
+
     if name == "corridorkey":
         target = os.path.join(_BASE_DIR, "CorridorKeyModule", "checkpoints")
         cmd = _dl_cmd("nikopueringer/CorridorKey_v1.0", target, ["CorridorKey_v1.0.pth"])
         thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
         thread.start()
-        return {"status": "started", "size_hint": "~300 MB"}
+        return {"status": "started", "size_hint": "~300 MB", "engine": "v1"}
 
     elif name == "gvm":
         target = os.path.join(_BASE_DIR, "gvm_core", "weights")
         cmd = _dl_cmd("geyongtao/gvm", target)
         thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
         thread.start()
-        return {"status": "started", "size_hint": "~10 GB"}
+        return {"status": "started", "size_hint": "~10 GB", "engine": "v1"}
 
     elif name == "videomama":
         target = os.path.join(_BASE_DIR, "VideoMaMaInferenceModule", "checkpoints", "VideoMaMa")
         cmd = _dl_cmd("SammyLim/VideoMaMa", target)
         thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
         thread.start()
-        return {"status": "started", "size_hint": "~5 GB"}
+        return {"status": "started", "size_hint": "~5 GB", "engine": "v1"}
 
     else:
         raise HTTPException(status_code=400, detail=f"Unknown weight set: {name}. Valid: corridorkey, gvm, videomama")
