@@ -21,9 +21,24 @@ os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 import cv2
 import numpy as np
 
-from corridorkey.color_utils import linear_to_srgb
-
 from .validators import normalize_mask_channels, normalize_mask_dtype
+
+
+def _linear_to_srgb(x: np.ndarray) -> np.ndarray:
+    """sRGB-encode scene-linear data with the selected engine's color_utils.
+
+    Imported lazily so that importing this module never pulls in either
+    engine package: v1 uses CorridorKeyModule, v2 uses the vendored
+    corridorkey package.
+    """
+    from .engine import engine_version
+
+    if engine_version() == "v2":
+        from corridorkey.color_utils import linear_to_srgb
+    else:
+        from CorridorKeyModule.core.color_utils import linear_to_srgb
+    return linear_to_srgb(x)
+
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +77,7 @@ def read_image_frame(fpath: str, gamma_correct_exr: bool = False) -> np.ndarray 
         img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         result = np.maximum(img_rgb, 0.0).astype(np.float32)
         if gamma_correct_exr:
-            result = linear_to_srgb(result).astype(np.float32)
+            result = _linear_to_srgb(result).astype(np.float32)
         return result
     else:
         img = cv2.imread(fpath)

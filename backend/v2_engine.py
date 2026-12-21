@@ -27,6 +27,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -47,7 +48,8 @@ from corridorkey.runtime import (
     run_inference as _v2_run_inference,
 )
 
-from .errors import FrameReadError, JobCancelledError
+from .engine import ClipRun, FrameResult, safe_offload
+from .errors import CorridorKeyError, FrameReadError, JobCancelledError
 from .validators import ensure_output_dirs, validate_write
 
 logger = logging.getLogger(__name__)
@@ -262,3 +264,112 @@ def publish_outputs(scratch_dir: Path, clip_root: str, output_config, clip_name:
             continue
         published[dir_key] = _publish_sequence(src_dir, dirs[dir_key], fmt, clip_name, srgb)
     return published
+
+
+class V2InferenceEngine:
+    """:class:`backend.engine.InferenceEngine` adapter over the functions above.
+
+    Behaviour is exactly what ``CorridorKeyService`` did inline before the
+    engine switch: whole-clip single-pass inference into a scratch directory,
+    then publication into the cloud ``Output/`` layout.
+    """
+
+    version = "v2"
+
+    def __init__(self) -> None:
+        self._model = None
+        self._device = "cpu"
+
+    def check_clip(self, clip) -> None:
+        if clip.input_asset is None:
+            raise CorridorKeyError(f"Clip '{clip.name}' missing input asset")
+
+    def load_model(self, device: str):
+        """Lazily load the CorridorKey v2 runtime model (caller holds the GPU lock).
+
+        Raises RuntimeError (via RuntimePaths.validate()) when weights have
+        not been downloaded yet.
+        """
+        self._device = device
+        if self._model is None:
+            logger.info("Loading CorridorKey v2 runtime model on %s", device)
+            t0 = time.monotonic()
+            self._model = load_runtime_model(device=device)
+            logger.info("CorridorKey v2 runtime loaded in %.1fs", time.monotonic() - t0)
+        return self._model
+
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    def unload(self) -> None:
+        safe_offload(self._model)
+        self._model = None
+
+    def run_clip(
+        self,
+        model,
+        clip,
+        params,
+        output_config,
+        *,
+        gpu_lock,
+        job=None,
+        on_progress=None,
+        on_warning=None,
+        skip_stems=None,
+        frame_range=None,
+    ) -> ClipRun:
+        total = clip.input_asset.frame_count
+        if total <= 0:
+            logger.warning("Clip '%s': input reports 0 frames", clip.name)
+        if skip_stems:
+            logger.warning(
+                "Clip '%s': skip_stems ignored — CorridorKey v2 processes whole clips "
+                "(resume is handled by the output manifest)",
+                clip.name,
+            )
+        if frame_range:
+            logger.warning(
+                "Clip '%s': frame_range %s ignored — CorridorKey v2 processes whole clips",
+                clip.name,
+                frame_range,
+            )
+
+        def _progress(frames_done: int) -> None:
+            if on_progress is not None:
+                on_progress(clip.name, min(frames_done, total), total)
+
+        t_start = time.monotonic()
+        with gpu_lock:
+            scratch = make_scratch_dir(clip.name)
+            run_clip_inference(
+                model,
+                clip.input_asset.path,
+                scratch,
+                params=params,
+                output_config=output_config,
+                clip_name=clip.name,
+                on_progress=_progress,
+                should_cancel=lambda: bool(job and job.is_cancelled),
+            )
+        return ClipRun(
+            results=[FrameResult(frame_index=i, input_stem=f"{i:05d}", success=True) for i in range(total)],
+            complete=True,
+            handle=(scratch, t_start),
+        )
+
+    def publish_outputs(self, run: ClipRun, clip, output_config) -> dict[str, int]:
+        scratch, t_start = run.handle
+        published = publish_outputs(scratch, clip.root_path, output_config, clip.name)
+        # Scratch is disposable once published (make_scratch_dir clears it on
+        # the next run); drop it so large EXR sequences don't linger in the
+        # temp dir between jobs.
+        shutil.rmtree(scratch, ignore_errors=True)
+        logger.info(
+            "Clip '%s': CorridorKey v2 inference complete — %d frame(s) published across %d output(s) in %.1fs",
+            clip.name,
+            len(run.results),
+            len(published),
+            time.monotonic() - t_start,
+        )
+        return published

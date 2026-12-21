@@ -1,28 +1,30 @@
-"""Backend service — scan clips, run CorridorKey v2 inference, publish outputs.
+"""Backend service — scan clips, run inference, publish outputs.
 
 This module is the single entry point used by the API job worker
 (``web/api/worker.py``), the node agent (``web/node/agent.py``), and the
 subprocess shim (``web/shared/gpu_subprocess.py``).
 
-CorridorKey v2 integration notes:
-    * All inference runs through the vendored ``corridorkey`` package via
-      :mod:`backend.v2_engine`. Clips are processed whole in a single pass —
-      CorridorKey v2 produces alpha, foreground, cutout and checker-comp
-      outputs natively, so the old GVM and VideoMaMa pre-pass stages no
-      longer exist.
-    * ``run_gvm`` and ``run_videomama`` remain as thin aliases of
-      ``run_inference`` so existing job types keep working; each logs that
-      the pre-pass was folded into the v2 inference.
-    * ``skip_stems`` and ``frame_range`` are accepted for backward
-      compatibility but ignored — v2 processes whole clips and resumes via
-      the output manifest instead.
-    * The v2 stack (torch + corridorkey) is imported lazily — this module
-      never imports torch at import time, so API-server processes stay
-      lightweight until a GPU job actually runs.
+Engine selection:
+    Inference runs through one of two engines behind the
+    :class:`backend.engine.InferenceEngine` protocol, chosen by
+    ``CK_ENGINE_VERSION`` (:func:`backend.engine.engine_version`, default
+    ``v1``) — or per job via ``InferenceParams.engine``:
+
+    * ``v1`` — :mod:`backend.v1_engine`: CorridorKeyModule frame-by-frame
+      inference with an AlphaHint matte, plus the GVM / VideoMaMa pre-passes.
+    * ``v2`` — :mod:`backend.v2_engine`: the vendored ``corridorkey`` package.
+      Clips are processed whole in a single pass and produce alpha, fg,
+      cutout and checker-comp natively, so ``run_gvm`` / ``run_videomama``
+      become aliases of ``run_inference``; ``skip_stems`` and ``frame_range``
+      are accepted but ignored (resume goes through the output manifest).
+
+    Engines are imported lazily when the model is first loaded, so v1 never
+    imports ``corridorkey`` and v2 never imports ``CorridorKeyModule``, and
+    API-server processes never import torch until a GPU job actually runs.
 
 Model Residency Policy:
-    Only ONE heavy model is loaded at a time (the v2 runtime).
-    ``unload_engines()`` offloads it and clears the device cache.
+    Only ONE heavy model is loaded at a time. ``unload_engines()`` offloads
+    it and clears the device cache.
 """
 
 from __future__ import annotations
@@ -30,9 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import threading
-import time
 from dataclasses import asdict, dataclass
 from typing import Callable
 
@@ -40,11 +40,25 @@ from typing import Callable
 os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 
 from .clip_state import ClipEntry, ClipState, scan_clips_dir
-from .errors import CorridorKeyError, JobCancelledError
+from .engine import (
+    EngineVersion,
+    FrameResult,
+    InferenceEngine,
+    PrepassEngine,
+    create_engine,
+    engine_version,
+    normalize_engine,
+    safe_offload,
+    vram_allocated_mb,
+)
 from .job_queue import GPUJob, GPUJobQueue
 from .validators import ensure_output_dirs
 
+__all__ = ["CorridorKeyService", "FrameResult", "InferenceParams", "OutputConfig"]
+
 logger = logging.getLogger(__name__)
+
+_engine_logged = False
 
 
 @dataclass
@@ -52,9 +66,10 @@ class InferenceParams:
     """Frozen parameters for a single inference job.
 
     ``input_is_linear`` and ``despill_strength`` map onto CorridorKey v2's
-    InferenceConfig; the rest are legacy v1 knobs kept so existing job
-    payloads keep validating (v2 handles despilling and matting internally —
-    backend.v2_engine warns when a legacy knob is set to a non-default value).
+    InferenceConfig; the rest are v1 knobs (v2 handles despilling and matting
+    internally — backend.v2_engine warns when one is set to a non-default
+    value). ``engine`` optionally overrides ``CK_ENGINE_VERSION`` for this
+    job (``"v1"`` / ``"v2"``, case-insensitive); ``None`` uses the env default.
     """
 
     input_is_linear: bool = False
@@ -62,9 +77,13 @@ class InferenceParams:
     auto_despeckle: bool = True
     despeckle_size: int = 400
     refiner_scale: float = 1.0
+    engine: str | None = None
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        if d["engine"] is None:
+            del d["engine"]  # keep payloads/manifests identical when no override is set
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "InferenceParams":
@@ -113,16 +132,6 @@ class OutputConfig:
         return out
 
 
-@dataclass
-class FrameResult:
-    """Result summary for a single processed frame (no numpy in this struct)."""
-
-    frame_index: int
-    input_stem: str
-    success: bool
-    warning: str | None = None
-
-
 class CorridorKeyService:
     """Main backend service — scan, validate, process, write.
 
@@ -137,11 +146,16 @@ class CorridorKeyService:
     """
 
     def __init__(self):
-        self._engine = None
+        self._impl: InferenceEngine | None = None
+        self._impl_version: EngineVersion | None = None
         self._device: str = "cpu"
         self._job_queue: GPUJobQueue | None = None
         # GPU mutex — serializes ALL model operations (Codex: thread safety)
         self._gpu_lock = threading.Lock()
+        global _engine_logged
+        if not _engine_logged:
+            _engine_logged = True
+            logger.info("Inference engine: %s (CK_ENGINE_VERSION default)", engine_version())
 
     @property
     def job_queue(self) -> GPUJobQueue:
@@ -190,62 +204,68 @@ class CorridorKeyService:
     @staticmethod
     def _vram_allocated_mb() -> float:
         """Return current VRAM allocated in MB, or 0 if unavailable."""
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                return torch.cuda.memory_allocated(0) / (1024**2)
-        except Exception:
-            pass
-        return 0.0
+        return vram_allocated_mb()
 
     @staticmethod
     def _safe_offload(obj: object) -> None:
-        """Move a model's GPU tensors to CPU before dropping the reference.
+        """Move a model's GPU tensors to CPU before dropping the reference."""
+        safe_offload(obj)
 
-        Handles diffusers pipelines (.to('cpu')), plain nn.Modules (.cpu()),
-        and objects with an explicit unload() method.
+    @staticmethod
+    def _resolve_version(params: InferenceParams | None = None) -> EngineVersion:
+        """Engine for a job: ``params.engine`` if valid, else ``CK_ENGINE_VERSION``."""
+        requested = getattr(params, "engine", None)
+        if requested is not None:
+            version = normalize_engine(requested)
+            if version is not None:
+                return version
+            logger.warning("Ignoring invalid per-job engine %r — using the environment default", requested)
+        return engine_version()
+
+    def _select_impl(self, version: EngineVersion | None = None) -> InferenceEngine:
+        """Return the engine for ``version`` (default: the environment's).
+
+        The engine module is imported here, at model-load time. Switching
+        versions unloads the previous engine first (single-model residency).
+        The caller must hold ``_gpu_lock`` when a switch may happen.
         """
-        if obj is None:
-            return
-        logger.debug(f"Offloading model: {type(obj).__name__}")
-        try:
-            if hasattr(obj, "unload"):
-                obj.unload()
-            elif hasattr(obj, "to"):
-                obj.to("cpu")
-            elif hasattr(obj, "cpu"):
-                obj.cpu()
-        except Exception as e:
-            logger.debug(f"Model offload warning: {e}")
+        version = version or engine_version()
+        if self._impl is not None and self._impl_version == version:
+            return self._impl
+        if self._impl is not None:
+            logger.info("Switching inference engine %s -> %s", self._impl_version, version)
+            self._impl.unload()
+            self._clear_device_cache()
+        self._impl = create_engine(version)
+        self._impl_version = version
+        logger.info("Selected CorridorKey inference engine: %s", version)
+        return self._impl
 
-    def _get_engine(self):
-        """Lazily load the CorridorKey v2 runtime model.
+    def _get_engine(self, version: EngineVersion | None = None):
+        """Lazily load the inference model of the selected engine.
 
-        The caller must hold ``_gpu_lock``. The v2 stack is imported here —
-        not at module import — so API-server processes never load torch
-        unless a GPU job actually runs. Raises RuntimeError (via
-        RuntimePaths.validate()) when weights have not been downloaded yet.
+        The caller must hold ``_gpu_lock``. Raises RuntimeError when the
+        engine's package or weights are missing.
         """
-        if self._engine is None:
-            from . import v2_engine
+        return self._select_impl(version).load_model(self._device)
 
-            logger.info("Loading CorridorKey v2 runtime model on %s", self._device)
-            t0 = time.monotonic()
-            self._engine = v2_engine.load_runtime_model(device=self._device)
-            logger.info("CorridorKey v2 runtime loaded in %.1fs", time.monotonic() - t0)
-        return self._engine
+    def is_engine_loaded(self) -> bool:
+        """True if the inference model is already loaded in VRAM."""
+        return self._impl is not None and self._impl.is_loaded()
 
-    def unload_engines(self) -> None:
-        """Free GPU memory by unloading all engines."""
-        self._safe_offload(self._engine)
-        self._engine = None
+    def _clear_device_cache(self) -> None:
         try:
             from device_utils import clear_device_cache
 
             clear_device_cache(self._device)
         except ImportError:
-            logger.debug("device_utils not available for cache clear during unload")
+            logger.debug("device_utils not available for cache clear")
+
+    def unload_engines(self) -> None:
+        """Free GPU memory by unloading all engines."""
+        if self._impl is not None:
+            self._impl.unload()
+        self._clear_device_cache()
         logger.info("All engines unloaded, VRAM freed")
 
     # --- Clip Scanning ---
@@ -318,87 +338,53 @@ class CorridorKeyService:
         output_config: OutputConfig | None = None,
         frame_range: tuple[int, int] | None = None,
     ) -> list[FrameResult]:
-        """Run CorridorKey v2 inference on a single clip (whole clip, one pass).
+        """Run CorridorKey inference on a single clip with the selected engine.
 
         Args:
-            clip: Must have an input_asset (Frames/ sequence or Source/ video).
-                CorridorKey v2 produces alpha natively, so no alpha_asset or
-                pre-pass model is required.
-            params: Frozen inference parameters.
+            clip: v1 needs input and alpha assets (AlphaHint); v2 needs only
+                an input asset (it produces alpha natively).
+            params: Frozen inference parameters (``params.engine`` optionally
+                overrides ``CK_ENGINE_VERSION`` for this job).
             job: Optional GPUJob for cancel checking.
             on_progress: Called with (clip_name, frames_done, total_frames).
             on_warning: Called with warning messages for non-fatal issues.
-            skip_stems: Accepted for backward compatibility; ignored — v2
-                processes whole clips and resumes via the output manifest.
+            skip_stems: v1: frame stems to skip (resume). v2: ignored.
             output_config: Which outputs to write and their formats.
-            frame_range: Accepted for backward compatibility; ignored — v2
-                processes whole clips in a single pass.
+            frame_range: v1: [start, end) subset (sharding). v2: ignored.
 
         Returns:
-            List of FrameResult, one per input frame.
+            List of FrameResult for each frame.
 
         Raises:
             JobCancelledError: If job.is_cancelled becomes True.
-            CorridorKeyError: If the clip has no input asset.
-            RuntimeError: If v2 weights are missing or inference fails.
+            CorridorKeyError: Missing assets or other fatal clip problems.
+            RuntimeError: If the engine package or weights are missing.
         """
-        if clip.input_asset is None:
-            raise CorridorKeyError(f"Clip '{clip.name}' missing input asset")
-
         cfg = output_config or OutputConfig()
-        total = clip.input_asset.frame_count
-        if total <= 0:
-            logger.warning("Clip '%s': input reports 0 frames", clip.name)
-
-        if skip_stems:
-            logger.warning(
-                "Clip '%s': skip_stems ignored — CorridorKey v2 processes whole clips "
-                "(resume is handled by the output manifest)",
-                clip.name,
-            )
-        if frame_range:
-            logger.warning(
-                "Clip '%s': frame_range %s ignored — CorridorKey v2 processes whole clips",
-                clip.name,
-                frame_range,
-            )
-
-        # Import here so the heavy v2 stack (torch) only loads when a job runs.
-        from . import v2_engine
-
-        t_start = time.monotonic()
+        version = self._resolve_version(params)
 
         with self._gpu_lock:
-            engine = self._get_engine()
+            impl = self._select_impl(version)
+            impl.check_clip(clip)
+            model = impl.load_model(self._device)
 
-            dirs = ensure_output_dirs(clip.root_path)
-            # Write run manifest (Codex: resume must know which outputs were enabled)
-            self._write_manifest(dirs["root"], cfg, params)
+        dirs = ensure_output_dirs(clip.root_path)
+        # Write run manifest (Codex: resume must know which outputs were enabled)
+        self._write_manifest(dirs["root"], cfg, params)
 
-            scratch = v2_engine.make_scratch_dir(clip.name)
-
-            def _progress(frames_done: int) -> None:
-                if job is not None and job.is_cancelled:
-                    raise JobCancelledError(clip.name, frames_done)
-                if on_progress is not None:
-                    on_progress(clip.name, min(frames_done, total), total)
-
-            v2_engine.run_clip_inference(
-                engine,
-                clip.input_asset.path,
-                scratch,
-                params=params,
-                output_config=cfg,
-                clip_name=clip.name,
-                on_progress=_progress,
-                should_cancel=lambda: bool(job and job.is_cancelled),
-            )
-
-            published = v2_engine.publish_outputs(scratch, clip.root_path, cfg, clip.name)
-            # Scratch is disposable once published (make_scratch_dir clears it on
-            # the next run); drop it so large EXR sequences don't linger in the
-            # temp dir between jobs.
-            shutil.rmtree(scratch, ignore_errors=True)
+        run = impl.run_clip(
+            model,
+            clip,
+            params,
+            cfg,
+            gpu_lock=self._gpu_lock,
+            job=job,
+            on_progress=on_progress,
+            on_warning=on_warning,
+            skip_stems=skip_stems,
+            frame_range=frame_range,
+        )
+        published = impl.publish_outputs(run, clip, cfg)
 
         for dir_key, count in published.items():
             if count == 0:
@@ -407,23 +393,40 @@ class CorridorKeyService:
                 else:
                     logger.warning("Clip '%s': no frames published for '%s'", clip.name, dir_key)
 
-        try:
-            clip.transition_to(ClipState.COMPLETE)
-        except Exception as e:
-            logger.warning(f"Clip '{clip.name}': state transition to COMPLETE failed: {e}")
+        if run.complete:
+            try:
+                clip.transition_to(ClipState.COMPLETE)
+            except Exception as e:
+                logger.warning(f"Clip '{clip.name}': state transition to COMPLETE failed: {e}")
 
-        t_total = time.monotonic() - t_start
-        logger.info(
-            "Clip '%s': CorridorKey v2 inference complete — %d frame(s) published across %d output(s) in %.1fs",
-            clip.name,
-            total,
-            len(published),
-            t_total,
-        )
+        return run.results
 
-        return [FrameResult(frame_index=i, input_stem=f"{i:05d}", success=True) for i in range(total)]
+    # --- Single-Frame Reprocess (Preview, v1 only) ---
 
-    # --- Backward-compat aliases (pre-passes folded into v2 inference) ---
+    def reprocess_single_frame(
+        self,
+        clip: ClipEntry,
+        params: InferenceParams,
+        frame_index: int,
+        job: GPUJob | None = None,
+    ) -> dict | None:
+        """Reprocess a single frame with current params (in memory, no disk writes).
+
+        v1 only — returns None under v2, which has no per-frame preview path.
+        """
+        version = self._resolve_version(params)
+        with self._gpu_lock:
+            impl = self._select_impl(version)
+        if not isinstance(impl, PrepassEngine):
+            logger.warning("reprocess_single_frame is not available with engine %s", version)
+            return None
+        if clip.input_asset is None or clip.alpha_asset is None or (job and job.is_cancelled):
+            return None
+        with self._gpu_lock:
+            model = self._select_impl(version).load_model(self._device)
+        return impl.reprocess_frame(model, clip, params, frame_index, gpu_lock=self._gpu_lock, job=job)
+
+    # --- Alpha pre-passes (v1) / backward-compat aliases (v2) ---
 
     def run_gvm(
         self,
@@ -433,13 +436,26 @@ class CorridorKeyService:
         on_warning: Callable[[str], None] | None = None,
         frame_range: tuple[int, int] | None = None,
     ) -> None:
-        """Alias of run_inference — the GVM pre-pass no longer exists.
+        """GVM auto alpha generation (v1: RAW → READY).
 
-        CorridorKey v2 produces alpha natively, so GVM_ALPHA jobs run the
-        full v2 inference instead. Kept so existing job payloads and call
-        sites (web/api/worker.py, web/node/agent.py,
-        web/shared/gpu_subprocess.py) keep working.
+        Under v2 the GVM pre-pass no longer exists: CorridorKey v2 produces
+        alpha natively, so this runs the full v2 inference instead. Kept so
+        existing job payloads and call sites (web/api/worker.py,
+        web/node/agent.py, web/shared/gpu_subprocess.py) work with both engines.
         """
+        with self._gpu_lock:
+            impl = self._select_impl()
+        if isinstance(impl, PrepassEngine):
+            impl.run_gvm(
+                clip,
+                self._device,
+                gpu_lock=self._gpu_lock,
+                job=job,
+                on_progress=on_progress,
+                on_warning=on_warning,
+                frame_range=frame_range,
+            )
+            return
         logger.info(
             "Clip '%s': run_gvm called — GVM pre-pass removed in CorridorKey v2; running full v2 inference",
             clip.name,
@@ -462,12 +478,26 @@ class CorridorKeyService:
         on_status: Callable[[str], None] | None = None,
         chunk_size: int = 50,
     ) -> None:
-        """Alias of run_inference — the VideoMaMa pre-pass no longer exists.
+        """VideoMaMa guided alpha generation (v1: MASKED → READY).
 
-        CorridorKey v2 produces alpha natively, so VIDEOMAMA_ALPHA jobs run
-        the full v2 inference instead. ``on_status`` and ``chunk_size`` are
-        accepted and ignored — v2 has no chunked pre-pass.
+        Under v2 the VideoMaMa pre-pass no longer exists, so this runs the
+        full v2 inference instead; ``on_status`` and ``chunk_size`` are
+        accepted and ignored.
         """
+        with self._gpu_lock:
+            impl = self._select_impl()
+        if isinstance(impl, PrepassEngine):
+            impl.run_videomama(
+                clip,
+                self._device,
+                gpu_lock=self._gpu_lock,
+                job=job,
+                on_progress=on_progress,
+                on_warning=on_warning,
+                on_status=on_status,
+                chunk_size=chunk_size,
+            )
+            return
         logger.info(
             "Clip '%s': run_videomama called — VideoMaMa pre-pass removed in CorridorKey v2; running full v2 inference",
             clip.name,
