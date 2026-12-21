@@ -1,0 +1,51 @@
+/* NOTE: Svelte scoped these styles to the component via [svelte-xxx]
+   attribute selectors. In CSS Modules bare element selectors (h1, p, a,
+   …) stay GLOBAL once loaded, so every element selector below is scoped
+   under .legal (and class selectors nested as .legal .class) to keep the
+   original specificity relationships without leaking to other routes. */
+.legal {
+	max-width: 700px;
+	margin: 0 auto;
+	padding: 40px 24px 80px;
+	color: var(--text-secondary);
+	line-height: 1.7;
+}
+.legal .back-link {
+	font-size: 13px;
+	color: var(--text-tertiary);
+	display: inline-block;
+	margin-bottom: 24px;
+}
+.legal .back-link:hover {
+	color: var(--accent);
+}
+.legal h1 {
+	font-size: 28px;
+	color: var(--text-primary);
+	margin-bottom: 8px;
+}
+.legal .updated {
+	font-size: 11px;
+	color: var(--text-tertiary);
+	margin-bottom: 32px;
+}
+.legal h2 {
+	font-size: 16px;
+	color: var(--text-primary);
+	margin-top: 28px;
+	margin-bottom: 8px;
+}
+.legal p {
+	margin-bottom: 12px;
+	font-size: 14px;
+}
+.legal ul {
+	margin: 8px 0 12px 20px;
+	font-size: 14px;
+}
+.legal li {
+	margin-bottom: 4px;
+}
+.legal a {
+	color: var(--accent);
+}
