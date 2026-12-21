@@ -26,7 +26,7 @@ export default function AdminShell({ children }: { children: ReactNode }) {
 
 	function isActive(href: string): boolean {
 		if (href === '/admin') return pathname === '/admin';
-		return pathname.startsWith(href);
+		return pathname === href || pathname.startsWith(href + '/');
 	}
 
 	if (checked && !authorized) {
@@ -48,11 +48,12 @@ export default function AdminShell({ children }: { children: ReactNode }) {
 		<div className={styles['admin-shell']}>
 			<header className={styles['admin-header']}>
 				<h1 className={styles['admin-title']}>Admin</h1>
-				<nav className={styles['admin-nav']}>
+				<nav className={styles['admin-nav']} aria-label="Admin sections">
 					{navItems.map((item) => (
 						<Link
 							key={item.href}
 							href={item.href}
+							aria-current={isActive(item.href) ? 'page' : undefined}
 							className={`${styles['nav-item']} mono${isActive(item.href) ? ` ${styles.active}` : ''}`}
 						>
 							{item.label}
