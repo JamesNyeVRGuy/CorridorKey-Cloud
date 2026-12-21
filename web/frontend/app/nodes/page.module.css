@@ -3,8 +3,11 @@
 .pageHeader { display: flex; justify-content: space-between; align-items: flex-start; }
 .headerLeft { display: flex; flex-direction: column; gap: var(--sp-1); }
 .pageTitle { font-family: var(--font-sans); font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
-.fleetStats { display: flex; gap: var(--sp-3); font-size: 11px; color: var(--text-tertiary); }
-.stat { display: flex; align-items: center; gap: 4px; }
+.fleetStats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--sp-2); font-size: 12px; color: var(--text-tertiary); margin-top: var(--sp-2); }
+.stat { min-height: 58px; display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.stat strong, .stat small { display: block; }
+.stat strong { color: var(--text-primary); font-size: 16px; }
+.stat small { color: var(--text-tertiary); font-size: 11px; margin-top: 2px; }
 .statDot { width: 6px; height: 6px; border-radius: 50%; }
 .statDot.online { background: var(--state-complete); }
 .statDot.busy { background: var(--accent); }
