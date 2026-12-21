@@ -1,0 +1,124 @@
+"""Real PostgreSQL coverage for the one-shot auth v2 migration."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import time
+import uuid
+from contextlib import contextmanager
+
+import psycopg2
+import pytest
+
+from web.api import database
+from web.api.users import UserStore
+
+
+@pytest.fixture(scope="module")
+def postgres_dsn():
+    configured = os.environ.get("CK_TEST_PG_DSN")
+    if configured:
+        yield configured
+        return
+    if not shutil.which("docker"):
+        pytest.skip("set CK_TEST_PG_DSN or install Docker for the PostgreSQL migration test")
+
+    container_id = subprocess.check_output(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-d",
+            "-e",
+            "POSTGRES_PASSWORD=ck-test-password",
+            "-p",
+            "127.0.0.1::5432",
+            "postgres:17",
+        ],
+        text=True,
+    ).strip()
+    try:
+        mapping = subprocess.check_output(["docker", "port", container_id, "5432/tcp"], text=True).strip()
+        port = mapping.rsplit(":", 1)[1]
+        dsn = f"postgresql://postgres:ck-test-password@127.0.0.1:{port}/postgres"
+        deadline = time.monotonic() + 45
+        while True:
+            try:
+                conn = psycopg2.connect(dsn)
+                conn.close()
+                break
+            except psycopg2.OperationalError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
+        yield dsn
+    finally:
+        subprocess.run(["docker", "rm", "-f", container_id], check=False, capture_output=True)
+
+
+def test_ensure_migrated_commits_and_releases_user_locks(postgres_dsn, monkeypatch):
+    app_conn = psycopg2.connect(postgres_dsn, application_name="ck-auth-regression")
+    app_conn.autocommit = True
+    with app_conn.cursor() as cur:
+        cur.execute("DROP SCHEMA IF EXISTS ck CASCADE; DROP SCHEMA IF EXISTS auth CASCADE")
+        cur.execute("CREATE SCHEMA ck; CREATE SCHEMA auth")
+        cur.execute(
+            """CREATE TABLE auth.users (
+                id uuid PRIMARY KEY, email text, raw_app_meta_data jsonb,
+                raw_user_meta_data jsonb, created_at timestamptz DEFAULT now()
+            )"""
+        )
+        cur.execute("CREATE TABLE ck.settings (key text PRIMARY KEY, value jsonb)")
+        cur.execute(
+            """CREATE TABLE ck.users (
+                user_id text PRIMARY KEY, email text NOT NULL, tier text NOT NULL DEFAULT 'pending',
+                name text NOT NULL DEFAULT '', company text NOT NULL DEFAULT '', role text NOT NULL DEFAULT '',
+                use_case text NOT NULL DEFAULT '', signed_up_at double precision NOT NULL DEFAULT 0,
+                approved_at double precision NOT NULL DEFAULT 0, approved_by text NOT NULL DEFAULT '',
+                banned_at double precision, banned_by text, ban_reason text
+            )"""
+        )
+        cur.execute(
+            """CREATE TABLE ck.legacy_user_approvals (
+                user_id text PRIMARY KEY, email text, legacy_tier text, signed_up_at double precision,
+                approved_at double precision, approved_by text, migrated_at double precision
+            )"""
+        )
+        user_id = str(uuid.uuid4())
+        cur.execute(
+            "INSERT INTO auth.users(id, email, raw_app_meta_data) VALUES (%s, %s, %s::jsonb)",
+            (user_id, "existing@example.test", '{"tier":"member"}'),
+        )
+        cur.execute(
+            """INSERT INTO ck.users(user_id, email, tier, approved_at, approved_by)
+               VALUES (%s, %s, 'member', 1, 'admin')""",
+            (user_id, "existing@example.test"),
+        )
+
+    @contextmanager
+    def get_test_pg_conn():
+        yield app_conn
+
+    monkeypatch.setattr(database, "get_pg_conn", get_test_pg_conn)
+    store = UserStore()
+    store._use_pg = True
+    try:
+        store._ensure_migrated()
+        assert store._migrated
+        assert app_conn.autocommit is True
+
+        with psycopg2.connect(postgres_dsn) as observer:
+            with observer.cursor() as cur:
+                cur.execute("SELECT 1 FROM ck.settings WHERE key = 'auth_v2_migrated'")
+                assert cur.fetchone() == (1,)
+                cur.execute("SET lock_timeout = '2s'")
+                cur.execute("UPDATE ck.users SET banned_at = 1 WHERE user_id = %s", (user_id,))
+                cur.execute(
+                    """SELECT count(*) FROM pg_stat_activity
+                       WHERE application_name = 'ck-auth-regression' AND state = 'idle in transaction'"""
+                )
+                assert cur.fetchone() == (0,)
+    finally:
+        app_conn.close()
