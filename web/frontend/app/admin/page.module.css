@@ -1,0 +1,64 @@
+.loading { text-align: center; padding: var(--sp-8); color: var(--text-tertiary); font-size: 12px; }
+
+.stat-grid {
+	display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+	gap: var(--sp-3);
+}
+
+.stat-card {
+	position: relative;
+	background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-md);
+	padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-1);
+	text-align: left; font: inherit; color: inherit; cursor: default; transition: all 0.15s;
+}
+button.stat-card { cursor: pointer; }
+button.stat-card:hover { border-color: var(--accent); background: var(--surface-3); }
+
+.stat-value {
+	font-family: var(--font-sans); font-size: 28px; font-weight: 700;
+	color: var(--text-primary); letter-spacing: -0.02em; line-height: 1;
+}
+.stat-sub { font-size: 16px; color: var(--text-tertiary); font-weight: 400; }
+.stat-label { font-size: 9px; letter-spacing: 0.1em; color: var(--text-tertiary); }
+
+.stat-alert {
+	position: absolute; top: 12px; right: 12px; width: 8px; height: 8px;
+	border-radius: 50%; background: var(--accent);
+	box-shadow: 0 0 8px var(--accent);
+	animation: pulse 2s ease-in-out infinite;
+}
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+
+.section-grid {
+	display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+	gap: var(--sp-3);
+}
+
+.section-card {
+	background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-md);
+	padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3);
+}
+
+.section-title {
+	font-size: 10px; letter-spacing: 0.1em; color: var(--text-tertiary); font-weight: 600;
+}
+
+.tier-list { display: flex; flex-direction: column; gap: var(--sp-2); }
+.tier-row {
+	display: flex; justify-content: space-between; align-items: center;
+	font-size: 13px; color: var(--text-secondary);
+}
+.tier-count { color: var(--text-primary); font-weight: 600; }
+
+.tier-badge {
+	font-size: 10px; padding: 2px 8px; border-radius: 3px; letter-spacing: 0.06em;
+}
+.tier-badge[data-tier="pending"] { background: rgba(255, 242, 3, 0.12); color: var(--accent); }
+.tier-badge[data-tier="member"] { background: rgba(61, 184, 255, 0.12); color: var(--state-ready); }
+.tier-badge[data-tier="contributor"] { background: rgba(93, 216, 121, 0.12); color: var(--state-complete); }
+.tier-badge[data-tier="org_admin"] { background: rgba(206, 147, 216, 0.12); color: var(--state-masked); }
+.tier-badge[data-tier="platform_admin"] { background: rgba(255, 82, 82, 0.12); color: var(--state-error); }
+
+.credit-stats { display: flex; flex-direction: column; gap: var(--sp-2); }
+.credit-row { display: flex; justify-content: space-between; font-size: 13px; color: var(--text-secondary); }
+.credit-value { font-weight: 600; }
