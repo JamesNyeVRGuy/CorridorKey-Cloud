@@ -55,12 +55,16 @@ async function start() {
 		handle(req, res, parse(req.url || '/', true));
 	});
 
+	// Only /ws and /api upgrades go to the API backend. Every other upgrade
+	// (notably the dev-mode HMR websocket under /_next/) belongs to Next.js;
+	// destroying it leaves the dev client unable to hydrate.
+	const handleNextUpgrade = app.getUpgradeHandler();
 	server.on('upgrade', (req, socket, head) => {
 		const { pathname } = parse(req.url || '/', true);
-		if (pathname.startsWith('/ws')) {
+		if (pathname.startsWith('/ws') || pathname.startsWith('/api/')) {
 			proxy.ws(req, socket, head);
 		} else {
-			socket.destroy();
+			handleNextUpgrade(req, socket, head);
 		}
 	});
 
