@@ -42,8 +42,16 @@ export default function AdminAuditPage() {
 
 	async function loadUsers() {
 		const map = new Map<string, { name: string; email: string }>();
-		const res = await adminFetch('/api/admin/users');
-		for (const u of res.users) map.set(u.user_id, { name: u.name, email: u.email });
+		for (const tier of ['', 'pending']) {
+			let offset = 0;
+			for (let page = 0; page < 100; page++) {
+				const endpoint = tier ? '/api/admin/users/pending' : '/api/admin/users';
+				const res = await adminFetch(`${endpoint}?limit=200&offset=${offset}`);
+				for (const u of res.users) map.set(u.user_id, { name: u.name, email: u.email });
+				if (res.users.length < 200 || offset + res.users.length >= res.total) break;
+				offset += 200;
+			}
+		}
 		setUserLookup(map);
 	}
 
