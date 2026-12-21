@@ -161,8 +161,8 @@ class UserStore:
                     return
 
                 # Keep the snapshot and completion marker atomic. If any
-                # backfill statement fails, the pool rolls this transaction
-                # back and a retry starts from the same pre-migration state.
+                # backfill statement fails, get_pg_conn rolls this transaction
+                # back before returning its connection to the pool.
                 cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
 
                 # The legacy approval migration (snapshot + rejected -> banned)
@@ -213,6 +213,8 @@ class UserStore:
 
                 # Step 0: preserve the legacy approval state before anything
                 # below changes a row. First snapshot wins.
+                # Older pre-fix v2 signups lack auth_v2_signup metadata and
+                # cannot be distinguished from legacy pending rows on retry.
                 fresh_rejected: set[str] = set()
                 if legacy_pending:
                     fresh_rejected |= self._snapshot_legacy(cur, rejected_uids, new_v2_uids)

@@ -38,6 +38,8 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 MIN_PASSWORD_LENGTH = 8
 _resend_lock = threading.Lock()
+# This bounded cooldown is process-local; multi-worker deployments need a
+# shared atomic TTL store to enforce it across workers.
 _resend_cooldowns: dict[str, float] = {}
 
 
