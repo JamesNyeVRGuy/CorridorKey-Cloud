@@ -50,6 +50,21 @@ def test_available_engines_requires_gpu_packages_and_verified_weight_sets(monkey
     assert weight_sync.available_engines(has_gpu=False) == []
 
 
+def test_v1_capability_needs_only_corridorkey_checkpoint(monkeypatch, tmp_path):
+    monkeypatch.setattr(weight_sync.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(weight_sync, "_repo_root", lambda: str(tmp_path))
+    checked = []
+
+    def check(name, path):
+        checked.append((name, path))
+        return name == "corridorkey"
+
+    monkeypatch.setattr(weight_sync, "_check_weights_exist", check)
+    assert weight_sync.available_engines(has_gpu=True) == ["v1"]
+    assert "corridorkey" in [name for name, _ in checked]
+    assert not {"gvm", "videomama"} & {name for name, _ in checked}
+
+
 @pytest.mark.parametrize("name", ["corridorkey2", "cradio", "moge", "rvm"])
 def test_check_weights_exist_v2(tmp_path, name):
     d = str(tmp_path / name)

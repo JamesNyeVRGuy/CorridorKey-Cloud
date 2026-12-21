@@ -57,6 +57,8 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_VMS_DIR`         | `./vfms`    | Path to the v2 foundation models (C-RADIO, MoGe, RVM) |
 | `HF_TOKEN`           | unset   | HuggingFace token — only needed for gated repos on the HF fallback path |
 
+Jobs without an explicit `engine` use the API server's `CK_ENGINE_VERSION` and carry that selection to the worker. Setting `CK_ENGINE_VERSION=v2` on a node alone does not make default jobs v2; submit `engine: "v2"` for canary jobs after a capable node advertises verified v2 weights.
+
 ## Model Weights (CorridorKey v1 and v2)
 
 The images ship both engines, and `CK_ENGINE_VERSION` (default `v1`) selects

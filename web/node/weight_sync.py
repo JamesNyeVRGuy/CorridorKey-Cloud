@@ -173,7 +173,8 @@ def available_engines(has_gpu: bool = True) -> list[str]:
                 os.path.isdir(frozen_moge) or os.path.isdir(source_moge)
             ):
                 continue
-        sets = weight_sets_for(engine)
+        sets = {"corridorkey": weight_sets_for("v1")["corridorkey"]} if engine == "v1" else weight_sets_for(engine)
+        sets = {name: path if os.path.isabs(path) else os.path.join(_repo_root(), path) for name, path in sets.items()}
         if all(_check_weights_exist(name, path) for name, path in sets.items()):
             available.append(engine)
     return available

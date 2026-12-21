@@ -78,6 +78,11 @@ local function contains(arr, val)
     return false
 end
 
+local function engine_bearing(job_type)
+    return job_type == "inference" or job_type == "gvm_alpha"
+        or job_type == "videomama_alpha" or job_type == "preview_reprocess"
+end
+
 local function is_null(v)
     return v == nil or v == cjson.null or v == ""
 end
@@ -97,7 +102,7 @@ for _, job_id in ipairs(job_ids) do
         if not skip and #accepted_types > 0 and not contains(accepted_types, job.job_type) then
             skip = true
         end
-        if not skip and filter_engines then
+        if not skip and filter_engines and engine_bearing(job.job_type) then
             local params = job.params or {}
             local inf = params.inference_params or {}
             local requested_engine = job.engine or params.engine or inf.engine or default_engine

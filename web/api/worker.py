@@ -502,6 +502,9 @@ def worker_loop(
     """
     global _running_gpu_count
 
+    from backend.engine import engine_version
+    from web.node.weight_sync import available_engines
+
     if max_gpu_workers <= 0:
         max_gpu_workers = _detect_local_gpu_count()
 
@@ -615,7 +618,12 @@ def worker_loop(
             if not gpu_subprocess_pool.has_idle_gpu():
                 stop_event.wait(0.5)
                 continue
-            job = queue.claim_job("local", accepted_types=_gpu_types)
+            job = queue.claim_job(
+                "local",
+                accepted_types=_gpu_types,
+                engines=available_engines(has_gpu=max_gpu_workers > 0),
+                default_engine=engine_version(),
+            )
             if job is None:
                 continue
             if not gpu_subprocess_pool.submit(job, clips_dir):
@@ -627,7 +635,12 @@ def worker_loop(
             claimed_job = None
             with _running_gpu_lock:
                 if _running_gpu_count < 1 and _can_start_gpu_job():
-                    claimed_job = queue.claim_job("local", accepted_types=_gpu_types)
+                    claimed_job = queue.claim_job(
+                        "local",
+                        accepted_types=_gpu_types,
+                        engines=available_engines(has_gpu=max_gpu_workers > 0),
+                        default_engine=engine_version(),
+                    )
                     if claimed_job is not None:
                         _running_gpu_count += 1
 

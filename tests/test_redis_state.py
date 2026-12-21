@@ -356,6 +356,21 @@ class TestRedisJobState:
         assert claimed is not None
         assert claimed.id == v2_job.id
 
+    def test_empty_capability_does_not_filter_non_engine_jobs(self, job_state):
+        inference = _make_job(job_type=JobType.INFERENCE)
+        extract = _make_job(job_type=JobType.VIDEO_EXTRACT)
+        job_state.submit(inference)
+        job_state.submit(extract)
+        claimed = job_state.claim_job("local", engines=[])
+        assert claimed is not None and claimed.id == extract.id
+
+    def test_legacy_node_v1_capability_claims_inference(self, job_state):
+        node = NodeInfo.from_dict({"node_id": "legacy", "name": "legacy", "host": "localhost"})
+        job = _make_job(job_type=JobType.INFERENCE)
+        job_state.submit(job)
+        claimed = job_state.claim_job("legacy-node", engines=node.engines, default_engine="v1")
+        assert claimed is not None and claimed.id == job.id
+
     def test_claim_respects_org_isolation(self, job_state):
         job = _make_job(org_id="org-A")
         job_state.submit(job)

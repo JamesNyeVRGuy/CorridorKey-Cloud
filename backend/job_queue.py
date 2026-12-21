@@ -41,6 +41,9 @@ class JobType(Enum):
     VIDEO_STITCH = "video_stitch"
 
 
+ENGINE_JOB_TYPES = {JobType.INFERENCE, JobType.GVM_ALPHA, JobType.VIDEOMAMA_ALPHA, JobType.PREVIEW_REPROCESS}
+
+
 class JobStatus(Enum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -281,7 +284,11 @@ class GPUJobQueue:
                 # Skip jobs this claimer can't handle
                 if accepted_types and job.job_type.value not in accepted_types:
                     continue
-                if engines is not None and _job_engine(job, default_engine) not in engines:
+                if (
+                    engines is not None
+                    and job.job_type in ENGINE_JOB_TYPES
+                    and _job_engine(job, default_engine) not in engines
+                ):
                     continue
                 # Skip jobs from other orgs (CRKY-19)
                 if org_id and job.org_id and job.org_id != org_id:

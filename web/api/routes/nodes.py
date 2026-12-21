@@ -190,7 +190,7 @@ class NodeRegisterRequest(BaseModel):
     vram_total_gb: float = 0.0
     vram_free_gb: float = 0.0
     capabilities: list[str] = []
-    engines: list[str] = []
+    engines: list[str] | None = None
     model_compiled: bool = False
     shared_storage: str | None = None
     org_id: str | None = None
@@ -294,7 +294,7 @@ def register_node(req: NodeRegisterRequest, request: Request):
         vram_total_gb=req.vram_total_gb,
         vram_free_gb=req.vram_free_gb,
         capabilities=req.capabilities,
-        engines=req.engines,
+        engines=req.engines if req.engines is not None else ["v1"],
         model_compiled=req.model_compiled,
         shared_storage=req.shared_storage,
         org_id=org_id,
@@ -573,12 +573,20 @@ async def get_next_job(node_id: str, request: Request):
     )
     if job is None:
         queued = queue.next_job()
-        required = _effective_job_engine(queued) if queued else None
-        if required and required not in node.engines:
+        from backend.job_queue import ENGINE_JOB_TYPES
+
+        required = _effective_job_engine(queued) if queued and queued.job_type in ENGINE_JOB_TYPES else None
+        capable_online = [n for n in get_node_state().list_nodes() if n.status != "offline" and required in n.engines]
+        if required and required not in node.engines and not capable_online:
+            message = f"Waiting for a node with {required} engine capability"
+            if queued and queued.error_message != message:
+                queued.error_message = message
+                queue.update_job(queued)
+                manager.send_job_warning(queued.id, message, org_id=queued.org_id)
             return {
                 "job": None,
                 "reason": "engine_unavailable",
-                "message": f"Waiting for a node with {required} engine capability",
+                "message": message,
             }
         return {"job": None}
 

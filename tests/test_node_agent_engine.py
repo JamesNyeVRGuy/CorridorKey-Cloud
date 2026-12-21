@@ -139,6 +139,29 @@ def test_queue_uses_server_engine_as_default_for_node_routing(monkeypatch):
     assert queue.claim_job("node-v1", engines=["v1"], default_engine="v2") is None
     assert job.status.value == "queued"
 
+
+def test_empty_capability_does_not_filter_non_engine_jobs():
+    queue = GPUJobQueue()
+    inference = GPUJob(JobType.INFERENCE, "inference")
+    extract = GPUJob(JobType.VIDEO_EXTRACT, "extract")
+    queue.submit(inference)
+    queue.submit(extract)
+    claimed = queue.claim_job("local", engines=[])
+    assert claimed is not None and claimed.id == extract.id
+
+
+def test_legacy_register_without_engines_is_accepted_as_missing():
+    from web.api.nodes import NodeInfo
+    from web.api.routes.nodes import NodeRegisterRequest
+
+    request = NodeRegisterRequest(node_id="legacy", name="legacy", host="localhost")
+    assert request.engines is None
+    legacy = NodeInfo.from_dict({"node_id": "legacy", "name": "legacy", "host": "localhost"})
+    queue = GPUJobQueue()
+    job = GPUJob(JobType.INFERENCE, "clip")
+    queue.submit(job)
+    assert queue.claim_job("legacy", engines=legacy.engines, default_engine="v1") is job
+
     def test_process_job_on_gpu_serialises_engines(self, monkeypatch):
         a = _agent()
         order = []
