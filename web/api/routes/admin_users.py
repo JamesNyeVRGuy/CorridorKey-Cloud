@@ -26,14 +26,24 @@ _DAY = 86400.0
 _TOP_USERS = 20
 _NEW_ACCOUNTS = 50
 _FLAG_CACHE_TTL = 300.0
-_flag_cache: tuple[tuple[int, float, float], float, dict[str, list]] | None = None
+_flag_cache: tuple[tuple, float, tuple[dict[str, list], dict]] | None = None
 
 
-def _flag_cache_key(records: list) -> tuple[int, float, float]:
+def _flag_cache_key(records: list) -> tuple:
     return (
         len(records),
         max((float(getattr(record, "signed_up_at", 0) or 0) for record in records), default=0.0),
         max((float(getattr(record, "banned_at", 0) or 0) for record in records), default=0.0),
+        tuple(
+            sorted(
+                (
+                    str(getattr(record, "user_id", "")),
+                    str(getattr(record, "email", "")),
+                    str(getattr(record, "name", "")),
+                )
+                for record in records
+            )
+        ),
     )
 
 
@@ -46,8 +56,6 @@ def ban_user_by_admin(user_id: str, reason: str, request: Request) -> dict:
 
     Admins cannot ban themselves or a platform_admin (400).
     """
-    global _flag_cache
-    _flag_cache = None
     admin = _get_admin(request)
     store = users.get_user_store()
     target = store.get_user(user_id)
@@ -58,6 +66,8 @@ def ban_user_by_admin(user_id: str, reason: str, request: Request) -> dict:
     if target.tier == "platform_admin":
         raise HTTPException(status_code=400, detail="Platform admins cannot be banned")
     updated = store.ban_user(user_id, admin.user_id, reason)
+    global _flag_cache
+    _flag_cache = None
     audit.audit_from_request(
         "user.banned", request, target_type="user", target_id=user_id, details={"email": target.email, "reason": reason}
     )
@@ -71,14 +81,14 @@ def ban_user(user_id: str, req: BanRequest, request: Request):
 
 @router.post("/users/{user_id}/unban")
 def unban_user(user_id: str, request: Request):
-    global _flag_cache
-    _flag_cache = None
     _get_admin(request)
     store = users.get_user_store()
     target = store.get_user(user_id)
     if target is None:
         raise HTTPException(status_code=404, detail="User not found")
     updated = store.unban_user(user_id)
+    global _flag_cache
+    _flag_cache = None
     audit.audit_from_request(
         "user.unbanned", request, target_type="user", target_id=user_id, details={"email": target.email}
     )
@@ -155,11 +165,11 @@ def users_overview(days: int = Query(30, ge=1, le=365)):
     global _flag_cache
     cached = _flag_cache
     if cached is not None and cached[0] == key and now - cached[1] < _FLAG_CACHE_TTL:
-        flagged_map, skipped_rules = cached[2]
+        flagged_map, coverage = cached[2]
     else:
         infos = [AccountInfo(u.user_id, u.email, u.name, u.signed_up_at) for u in candidates]
-        flagged_map, skipped_rules = flag_accounts(infos, now=now, with_skipped_rules=True)
-        _flag_cache = (key, now, (flagged_map, skipped_rules))
+        flagged_map, coverage = flag_accounts(infos, now=now, with_metadata=True)
+        _flag_cache = (key, now, (flagged_map, coverage))
     flagged = []
     for uid, flags in flagged_map.items():
         rec = by_id.get(uid)
@@ -179,5 +189,5 @@ def users_overview(days: int = Query(30, ge=1, le=365)):
         "top_users": _top_users(store, now - days * _DAY),
         "new_accounts": new_accounts,
         "flagged": flagged,
-        "skipped_rules": skipped_rules,
+        **coverage,
     }

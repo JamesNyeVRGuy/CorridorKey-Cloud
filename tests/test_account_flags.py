@@ -35,11 +35,60 @@ def test_banded_levenshtein_caps_distance_above_bound():
 
 def test_overview_flag_cache_key_tracks_count_and_max_timestamps():
     class Record:
-        def __init__(self, signed_up_at: float, banned_at: float):
+        def __init__(self, signed_up_at: float, banned_at: float, user_id="u", email="u@example.com", name="User"):
             self.signed_up_at = signed_up_at
             self.banned_at = banned_at
+            self.user_id = user_id
+            self.email = email
+            self.name = name
 
-    assert _flag_cache_key([Record(1, 0), Record(3, 2)]) == (2, 3.0, 2.0)
+    baseline = _flag_cache_key([Record(1, 0), Record(3, 2)])
+    assert baseline[:3] == (2, 3.0, 2.0)
+    assert baseline != _flag_cache_key([Record(1, 0), Record(3, 2, email="edited@example.com")])
+    assert baseline != _flag_cache_key([Record(1, 0), Record(3, 2, name="Edited")])
+
+
+def test_similar_email_exact_pair_is_not_relabelled_by_recent_scan_order():
+    now = T0 + 100 * 86400
+    old = _account("old", "john.smithson@gmail.com", "Older Person", now - 60 * 86400)
+    recent = _account("recent", "johnsmithson+x@gmail.com", "Recent Person", now - 60)
+
+    flags = flag_accounts([old, recent], now=now)
+
+    detail = next(flag.detail for flag in flags["old"] if flag.code == "similar_email")
+    assert detail.startswith("Same mailbox")
+    assert "distance 0" not in detail
+
+
+def test_flag_coverage_reports_truncation_separately_from_skips(monkeypatch):
+    monkeypatch.setattr("web.api.account_flags._MAX_RECENT_ACCOUNTS", 1)
+    now = T0 + 100 * 86400
+    rows = [
+        _account("old", "old@example.test", "Old Person", now - 60 * 86400),
+        _account("new1", "new1@example.test", "New One", now - 100),
+        _account("new2", "new2@example.test", "New Two", now - 50),
+    ]
+
+    _, coverage = flag_accounts(rows, now=now, with_metadata=True)
+
+    assert coverage == {
+        "skipped_rules": [],
+        "truncated_rules": ["similar_email", "similar_name"],
+        "recent_window": {"days": 30, "cap": 1, "scanned": 1},
+    }
+
+
+def test_flag_coverage_reports_rules_that_do_not_run():
+    now = T0 + 100 * 86400
+    rows = [
+        _account(f"old-{i}", f"member{i}@domain{i}.example", f"Older Name {i}", now - 60 * 86400) for i in range(5001)
+    ]
+
+    _, coverage = flag_accounts(rows, now=now, with_metadata=True)
+
+    assert coverage["skipped_rules"] == ["similar_name"]
+    assert "similar_name" not in coverage["truncated_rules"]
+    assert coverage["recent_window"] == {"days": 30, "cap": 80, "scanned": 0}
 
 
 # --- canonical_email ---------------------------------------------------------

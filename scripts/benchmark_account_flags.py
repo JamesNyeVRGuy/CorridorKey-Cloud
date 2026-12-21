@@ -76,13 +76,13 @@ def main() -> None:
     for size in (1000, 3200, 5000):
         rows = population(size, now)
         started = time.perf_counter()
-        flags, skipped = flag_accounts(rows, now=now, with_skipped_rules=True)
+        flags, coverage = flag_accounts(rows, now=now, with_metadata=True)
         elapsed = time.perf_counter() - started
         planted = all(
             any(f.code in ("similar_email", "similar_name") for f in flags.get(uid, ()))
             for uid in ("planted-a", "planted-b")
         )
-        print(f"{size} users: {elapsed:.3f}s; {len(flags)} flagged; planted pair={planted}; skipped={skipped}")
+        print(f"{size} users: {elapsed:.3f}s; {len(flags)} flagged; planted pair={planted}; coverage={coverage}")
 
 
 if __name__ == "__main__":

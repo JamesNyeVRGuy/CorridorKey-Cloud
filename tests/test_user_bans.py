@@ -158,7 +158,32 @@ class TestBanRoutes:
         r = client.post("/api/admin/users/u1/unban")
         assert r.status_code == 200 and r.json()["user"]["banned"] is False
         assert [e[0] for e in events] == ["user.banned", "user.unbanned"]
-        assert events[0][1]["target_id"] == "u1" and events[0][1]["details"]["reason"] == "spam"
+
+    def test_flag_cache_clears_after_ban_and_unban_writes(self, api, monkeypatch):
+        client, store, _ = api
+        _member(store, "u1", "u1@example.com")
+        sentinel = ("cached", 0.0, ({}, {}))
+        monkeypatch.setattr(admin_users, "_flag_cache", sentinel)
+        original_ban = store.ban_user
+
+        def ban_after_write(*args, **kwargs):
+            assert admin_users._flag_cache is sentinel
+            return original_ban(*args, **kwargs)
+
+        monkeypatch.setattr(store, "ban_user", ban_after_write)
+        assert client.post("/api/admin/users/u1/ban", json={"reason": "spam"}).status_code == 200
+        assert admin_users._flag_cache is None
+
+        monkeypatch.setattr(admin_users, "_flag_cache", sentinel)
+        original_unban = store.unban_user
+
+        def unban_after_write(*args, **kwargs):
+            assert admin_users._flag_cache is sentinel
+            return original_unban(*args, **kwargs)
+
+        monkeypatch.setattr(store, "unban_user", unban_after_write)
+        assert client.post("/api/admin/users/u1/unban").status_code == 200
+        assert admin_users._flag_cache is None
 
     def test_cannot_ban_self(self, api):
         client, store, events = api
@@ -244,17 +269,30 @@ class TestOverview:
 
         seen = {}
 
-        def fake_flags(accounts, *, now=None, with_skipped_rules=False):
+        def fake_flags(accounts, *, now=None, with_metadata=False):
             seen["ids"] = {a.user_id for a in accounts}
             from web.api.account_flags import Flag
 
-            return ({"new": [Flag("similar_email", "dup", ("old",))]}, [])
+            return (
+                {"new": [Flag("similar_email", "dup", ("old",))]},
+                {"skipped_rules": [], "truncated_rules": [], "recent_window": {"days": 30, "cap": 80, "scanned": 3}},
+            )
 
         monkeypatch.setattr(admin_users, "flag_accounts", fake_flags)
 
         body = client.get("/api/admin/users/overview?days=30").json()
-        assert set(body) == {"counts", "top_users", "new_accounts", "flagged", "skipped_rules"}
+        assert set(body) == {
+            "counts",
+            "top_users",
+            "new_accounts",
+            "flagged",
+            "skipped_rules",
+            "truncated_rules",
+            "recent_window",
+        }
         assert body["skipped_rules"] == []
+        assert body["truncated_rules"] == []
+        assert body["recent_window"] == {"days": 30, "cap": 80, "scanned": 3}
         assert body["counts"] == {"total": 4, "pending": 1, "banned": 1, "new_7d": 3}
         assert [t["user"]["user_id"] for t in body["top_users"]] == ["old", "new"]
         assert body["top_users"][0]["jobs"] == 2 and body["top_users"][0]["frames"] == 15

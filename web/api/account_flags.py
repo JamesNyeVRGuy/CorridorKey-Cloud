@@ -196,7 +196,7 @@ def canonical_email(email: str) -> str:
     return f"{local}@{domain}"
 
 
-def flag_accounts(accounts: list[AccountInfo], *, now: float | None = None, with_skipped_rules: bool = False):
+def flag_accounts(accounts: list[AccountInfo], *, now: float | None = None, with_metadata: bool = False):
     """Return per-user flags for every account that has at least one.
 
     ``now`` is the scan time; accounts with ``signed_up_at`` after it are
@@ -213,10 +213,27 @@ def flag_accounts(accounts: list[AccountInfo], *, now: float | None = None, with
         reverse=True,
     )
     skipped_rules = []
+    truncated_rules = []
     if len(recent) > _MAX_RECENT_ACCOUNTS:
         recent = recent[:_MAX_RECENT_ACCOUNTS]
-        skipped_rules.extend(("similar_email", "similar_name"))
+        truncated_rules.extend(("similar_email", "similar_name"))
     recent_ids = {a.user_id for a in recent}
+
+    email_bucket_counts: dict[str, int] = defaultdict(int)
+    for account in accounts:
+        canonical = canonical_email(account.email)
+        if "@" in canonical:
+            email_bucket_counts[_split_email(canonical)[1]] += 1
+    if any(count > _MAX_FUZZY_BUCKET for count in email_bucket_counts.values()):
+        truncated_rules.append("similar_email")
+    if len(accounts) > _MAX_SIMILAR_NAME_ACCOUNTS:
+        skipped_rules.append("similar_name")
+    truncated_rules = sorted(set(truncated_rules) - set(skipped_rules))
+    recent_window = {
+        "days": int(_RECENT_SIGNUP_SECONDS / 86400),
+        "cap": _MAX_RECENT_ACCOUNTS,
+        "scanned": len(recent),
+    }
 
     flags: dict[str, list[Flag]] = defaultdict(list)
     for rule in (_disposable_domains, _signup_bursts, _random_local_parts):
@@ -228,7 +245,12 @@ def flag_accounts(accounts: list[AccountInfo], *, now: float | None = None, with
 
     # ``defaultdict`` would leak empty lists; rebuild keeping account order.
     result = {account.user_id: flags[account.user_id] for account in accounts if flags[account.user_id]}
-    return (result, skipped_rules) if with_skipped_rules else result
+    metadata = {
+        "skipped_rules": skipped_rules,
+        "truncated_rules": truncated_rules,
+        "recent_window": recent_window,
+    }
+    return (result, metadata) if with_metadata else result
 
 
 def _split_email(email: str) -> tuple[str, str]:
@@ -348,7 +370,7 @@ def _similar_emails(accounts: list[AccountInfo], recent_ids: set[str] | None = N
                     seen_pairs.add(pair)
                     if (
                         len(b_local) < _SIMILAR_EMAIL_MIN_LOCAL_LEN
-                        or (i, j) in pairs
+                        or tuple(sorted((i, j))) in pairs
                         or not _fuzzy_prefilter(a_local, b_local, _SIMILAR_EMAIL_MAX_DISTANCE)
                     ):
                         continue
