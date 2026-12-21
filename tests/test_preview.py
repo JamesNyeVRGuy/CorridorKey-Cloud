@@ -401,3 +401,173 @@ class TestMultiResPreviewAndCache:
         schema = _clip_to_schema(_Clip())
         assert schema.preview_rev == compute_clip_preview_rev(str(clip_root))
         assert len(schema.preview_rev) == 12
+
+
+class TestReviewFixes:
+    def test_preview_rev_memoized_and_invalidates_on_change(self, preview_env: Path):
+        from backend.project import _PASS_REV_CACHE, compute_clip_preview_rev, invalidate_preview_rev
+
+        arr = np.full((64, 64, 3), 80, dtype=np.uint8)
+        clip_root = _make_clip(preview_env / "org_a", "memo_clip", arr)
+        frames_dir = clip_root / "Frames"
+        _PASS_REV_CACHE.clear()
+
+        rev1 = compute_clip_preview_rev(str(clip_root))
+        assert rev1
+        # Warm hit avoids calling os.scandir.
+        with patch("backend.project.os.scandir", side_effect=AssertionError("should use memoized rev")):
+            assert compute_clip_preview_rev(str(clip_root)) == rev1
+
+        # In-place overwrite of frame_000000.png invalidates via sample stat check.
+        arr2 = np.full((64, 64, 3), 180, dtype=np.uint8)
+        _write_png(frames_dir / "frame_000000.png", arr2)
+        rev2 = compute_clip_preview_rev(str(clip_root))
+        assert rev2 != rev1
+
+        # Adding a new frame changes dir mtime_ns and updates rev.
+        _write_png(frames_dir / "frame_000001.png", arr2)
+        rev3 = compute_clip_preview_rev(str(clip_root))
+        assert rev3 != rev2
+
+        # Explicit invalidation evicts cached entries beneath clip_root.
+        invalidate_preview_rev(str(clip_root))
+        assert str(frames_dir.resolve()) not in _PASS_REV_CACHE
+
+    def test_full_res_transcode_skips_disk_cache(self, preview_env: Path):
+        arr = np.full((64, 64, 3), 90, dtype=np.uint8)
+        clip_root = _make_clip(preview_env / "org_a", "full_nocache", arr)
+
+        class _Svc:
+            def scan_clips(self, d):
+                return _fake_scan(d)
+
+        app = _make_app()
+        client = TestClient(app)
+        user = UserContext(user_id="u1", email="u1@example.test", tier="member", org_ids=["org_a"])
+
+        with (
+            patch("web.api.routes.preview.get_service", return_value=_Svc()),
+            patch("web.api.org_isolation.get_current_user", return_value=user),
+            patch("web.api.org_isolation.get_org_store") as mock_store,
+        ):
+            mock_store.return_value.is_member.return_value = True
+            r = client.get("/api/preview/full_nocache/input/0?fmt=webp", headers={"X-Org-Id": "org_a"})
+            assert r.status_code == 200
+            assert r.headers["content-type"] == "image/webp"
+            assert not (clip_root / ".preview_cache").exists()
+
+    def test_source_change_changes_etag(self, preview_env: Path):
+        arr1 = np.full((64, 64, 3), 50, dtype=np.uint8)
+        clip_root = _make_clip(preview_env / "org_a", "etag_clip", arr1)
+
+        class _Svc:
+            def scan_clips(self, d):
+                return _fake_scan(d)
+
+        app = _make_app()
+        client = TestClient(app)
+        user = UserContext(user_id="u1", email="u1@example.test", tier="member", org_ids=["org_a"])
+
+        with (
+            patch("web.api.routes.preview.get_service", return_value=_Svc()),
+            patch("web.api.org_isolation.get_current_user", return_value=user),
+            patch("web.api.org_isolation.get_org_store") as mock_store,
+        ):
+            mock_store.return_value.is_member.return_value = True
+            r1 = client.get("/api/preview/etag_clip/input/0?max=512", headers={"X-Org-Id": "org_a"})
+            assert r1.status_code == 200
+            etag1 = r1.headers["etag"]
+
+            arr2 = np.full((64, 64, 3), 220, dtype=np.uint8)
+            _write_png(clip_root / "Frames" / "frame_000000.png", arr2)
+
+            r2 = client.get(
+                "/api/preview/etag_clip/input/0?max=512",
+                headers={"X-Org-Id": "org_a", "If-None-Match": etag1},
+            )
+            assert r2.status_code == 200
+            assert r2.headers["etag"] != etag1
+
+    def test_download_slot_429_out_of_order_release_and_zip_skips_dirs(self, preview_env: Path):
+        arr = np.full((16, 16, 3), 100, dtype=np.uint8)
+        clip_root = _make_clip(preview_env / "org_a", "dl_clip", arr, fname="frame_0.png")
+        (clip_root / "Frames" / "nested_empty_dir").mkdir()
+
+        # Verify out-of-order release removes only the targeted slot.
+        preview._download_slots.clear()
+        s1 = preview._acquire_download_slot("anon_test")
+        s2 = preview._acquire_download_slot("anon_test")
+        assert len(preview._download_slots["anon_test"]) == 2
+        preview._release_download_slot("anon_test", s2)
+        assert list(preview._download_slots["anon_test"].keys()) == [s1]
+        preview._release_download_slot("anon_test", s1)
+        assert "anon_test" not in preview._download_slots
+
+        class _Svc:
+            def scan_clips(self, d):
+                return _fake_scan(d)
+
+        app = _make_app()
+        client = TestClient(app)
+        user = UserContext(user_id="u_lim", email="u@example.test", tier="member", org_ids=["org_a"])
+
+        # Pre-fill 2 slots for "anonymous" (AUTH_ENABLED=False in fixture) -> 3rd gets 429 and cleans temp ZIP.
+        h1 = preview._acquire_download_slot("anonymous")
+        h2 = preview._acquire_download_slot("anonymous")
+        try:
+            with (
+                patch("web.api.routes.preview.get_service", return_value=_Svc()),
+                patch("web.api.org_isolation.get_current_user", return_value=user),
+                patch("web.api.org_isolation.get_org_store") as mock_store,
+            ):
+                mock_store.return_value.is_member.return_value = True
+                r429 = client.get("/api/preview/dl_clip/input/download", headers={"X-Org-Id": "org_a"})
+            assert r429.status_code == 429
+            dl_root = Path(preview._cache_dir) / "downloads"
+            assert list(dl_root.rglob("*.zip")) == []
+        finally:
+            preview._release_download_slot("anonymous", h1)
+            preview._release_download_slot("anonymous", h2)
+
+        # Verify directory entries are excluded from the downloaded ZIP.
+        with (
+            patch("web.api.routes.preview.get_service", return_value=_Svc()),
+            patch("web.api.org_isolation.get_current_user", return_value=user),
+            patch("web.api.org_isolation.get_org_store") as mock_store,
+        ):
+            mock_store.return_value.is_member.return_value = True
+            rz = client.get("/api/preview/dl_clip/input/download", headers={"X-Org-Id": "org_a"})
+        assert rz.status_code == 200
+        assert zipfile.ZipFile(io.BytesIO(rz.content)).namelist() == ["input/frame_0.png"]
+
+    def test_encode_progress_bounded_on_errors(self):
+        preview._encode_progress.clear()
+        preview._encode_progress_ts.clear()
+        for i in range(preview._MAX_ENCODE_PROGRESS_ENTRIES + 20):
+            preview._set_encode_progress(f"err_{i}", {"status": "error", "detail": "boom"})
+        assert len(preview._encode_progress) <= preview._MAX_ENCODE_PROGRESS_ENTRIES
+        assert len(preview._encode_progress_ts) == len(preview._encode_progress)
+        preview._encode_progress.clear()
+        preview._encode_progress_ts.clear()
+
+    def test_compute_etag_race_returns_404(self, preview_env: Path):
+        arr = np.full((16, 16, 3), 100, dtype=np.uint8)
+        _make_clip(preview_env / "org_a", "race_clip", arr)
+
+        class _Svc:
+            def scan_clips(self, d):
+                return _fake_scan(d)
+
+        app = _make_app()
+        client = TestClient(app)
+        user = UserContext(user_id="u1", email="u1@example.test", tier="member", org_ids=["org_a"])
+
+        with (
+            patch("web.api.routes.preview.get_service", return_value=_Svc()),
+            patch("web.api.org_isolation.get_current_user", return_value=user),
+            patch("web.api.org_isolation.get_org_store") as mock_store,
+            patch("web.api.routes.preview._compute_etag", side_effect=FileNotFoundError("vanished")),
+        ):
+            mock_store.return_value.is_member.return_value = True
+            r = client.get("/api/preview/race_clip/input/0", headers={"X-Org-Id": "org_a"})
+        assert r.status_code == 404
