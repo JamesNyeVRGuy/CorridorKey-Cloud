@@ -2,7 +2,10 @@
 #
 # Caddy auto-provisions Let's Encrypt certificates. Zero config for HTTPS.
 #
-# Run: docker compose -f docker-compose.caddy.yml up -d
+# Run together with the rest of the stack (the CaddyFile proxies by Compose
+# service name, so all files must be in one project):
+#   docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml \
+#     -f docker-compose.caddy.yml --env-file .env up -d
 #
 # Requires:
 #   - CK_DOMAIN set in .env (e.g., corridorkey.yourdomain.com)
@@ -25,7 +28,30 @@ services:
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE:?Set CKWEB_FILE_BASE in .env}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - ck-edge
+
+  # Override merged when this file is composed with docker-compose.web.yml:
+  # trust forwarded headers only from the fixed Caddy address on ck-edge
+  # (prod-up.sh --with-tls also binds the published web port to loopback via
+  # CK_BIND_ADDR). The docker-proxy gateway stays untrusted.
+  corridorkey-web:
+    environment:
+      - CK_TRUSTED_PROXIES=127.0.0.1,::1,${CK_CADDY_IP:-172.31.250.2}
+    networks:
+      - default
+      - ck-edge
 
 volumes:
   caddy-data:
   caddy-config:
+
+networks:
+  default: {}
+  ck-edge:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: "${CK_EDGE_SUBNET:-172.31.250.0/29}"

@@ -87,13 +87,13 @@ services:
       corridorkey-api:
         condition: service_healthy
     ports:
-      - "${CK_PORT:-3000}:5173"
+      - "${CK_BIND_ADDR:-0.0.0.0}:${CK_PORT:-3000}:5173"
     environment:
       - NODE_ENV=production
       - PORT=5173
       - HOST=0.0.0.0
       - CK_API_PROXY=${CK_API_PROXY:-http://corridorkey-api:3000}
-      - CK_TRUSTED_PROXIES=${CK_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}
+      - CK_TRUSTED_PROXIES=${CK_TRUSTED_PROXIES:-127.0.0.1,::1}
       - CK_API_PROXY_TIMEOUT_MS=${CK_API_PROXY_TIMEOUT_MS:-300000}
       - CK_PROXY_TIMEOUT_MS=${CK_PROXY_TIMEOUT_MS:-300000}
       - CK_REQUEST_TIMEOUT_MS=${CK_REQUEST_TIMEOUT_MS:-0}

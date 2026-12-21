@@ -65,6 +65,37 @@ must not exceed a positive `CK_REQUEST_TIMEOUT_MS` (Node requires
 `headersTimeout <= requestTimeout`); if it does, the server logs a warning and
 clamps `headersTimeout` down to `CK_REQUEST_TIMEOUT_MS`.
 
+### Trusted proxies
+
+`CK_TRUSTED_PROXIES` lists the addresses and CIDRs allowed to supply the
+`X-Forwarded-For`/`X-Forwarded-Proto` headers to the web server. Requests
+from any other source have those headers ignored and overwritten from the
+socket address, so clients cannot spoof the address the API uses for rate
+limits, org IP allowlists and audit logs. The default (`127.0.0.1,::1`)
+trusts only loopback, which is correct when the port is reached directly.
+Entries are exact IPv4 or IPv6 addresses, or IPv4 CIDRs; IPv6 entries match
+exact addresses only (IPv6 CIDR matching is not supported).
+
+`./prod-up.sh --with-tls` publishes the web port as `127.0.0.1:${CK_PORT}`
+and overrides `CK_TRUSTED_PROXIES` inside the web container with
+`127.0.0.1,::1,<CK_CADDY_IP>` (default `172.31.250.2`; override with
+`CK_CADDY_IP`). Caddy attaches to the fixed `ck-edge` address on the
+`172.31.250.0/29` subnet (override with `CK_EDGE_SUBNET` if it clashes), so
+only Caddy can reach that address and the docker-proxy gateway stays
+untrusted.
+
+If you run your own reverse proxy on the host instead of Caddy, bind the web
+port to `127.0.0.1` and trust the proxy's source address — usually the
+Docker bridge gateway:
+
+```sh
+docker network inspect <project>_default -f '{{(index .IPAM.Config 0).Gateway}}'
+```
+
+Org IP allowlists and audit IPs are only reliable in this configuration:
+behind a trusted proxy the API sees the real client address, while a spoofed
+`X-Forwarded-For` from outside the trusted range is dropped.
+
 ## Architecture
 
 ```

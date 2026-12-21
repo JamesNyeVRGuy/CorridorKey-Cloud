@@ -12,7 +12,6 @@
  */
 import { createServer, STATUS_CODES } from 'node:http';
 import { isIP } from 'node:net';
-import { parse } from 'node:url';
 import httpProxy from 'http-proxy';
 import next from 'next';
 
@@ -40,11 +39,13 @@ if (requestTimeoutMs > 0 && headersTimeoutMs > requestTimeoutMs) {
 	);
 	headersTimeoutMs = requestTimeoutMs;
 }
-const trustedProxyEntries = (process.env.CK_TRUSTED_PROXIES || '127.0.0.1,::1,172.16.0.0/12')
+const trustedProxyEntries = (process.env.CK_TRUSTED_PROXIES || '127.0.0.1,::1')
 	.split(',')
 	.map((entry) => entry.trim())
 	.filter(Boolean);
 
+// Trusted entries are exact addresses (IPv4 or IPv6) or IPv4 CIDRs; IPv6
+// entries match exact addresses only (IPv6 CIDR matching is not supported).
 function isTrustedProxy(remoteAddress) {
 	const address = remoteAddress?.replace(/^::ffff:/, '') || '';
 	if (!isIP(address)) return false;
@@ -112,7 +113,7 @@ async function start() {
 
 	const server = createServer({ requestTimeout: requestTimeoutMs, headersTimeout: headersTimeoutMs }, (req, res) => {
 		try {
-			const parsedUrl = parse(req.url || '/', true);
+			const parsedUrl = new URL(req.url || '/', 'http://localhost');
 			const pathname = parsedUrl.pathname;
 			if (!pathname) {
 				res.writeHead(400).end('Bad Request');
@@ -125,7 +126,10 @@ async function start() {
 				proxy.web(req, res, { target: apiTarget });
 				return;
 			}
-			Promise.resolve(handle(req, res, parsedUrl)).catch((err) => {
+			// Never forward parsedUrl here: Next re-serializes it onto req.url, so a
+			// base-derived host (http://localhost/) would leak into origin-form
+			// requests and trigger a redirect to port 80. Next parses req.url itself.
+			Promise.resolve(handle(req, res)).catch((err) => {
 				console.error('[server] request error:', err);
 				if (!res.headersSent) res.writeHead(400).end('Bad Request');
 				else res.destroy();
@@ -143,7 +147,7 @@ async function start() {
 	const handleNextUpgrade = app.getUpgradeHandler();
 	server.on('upgrade', (req, socket, head) => {
 		try {
-			const pathname = parse(req.url || '/', true).pathname;
+			const pathname = new URL(req.url || '/', 'http://localhost').pathname;
 			if (!pathname) {
 				socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
 			} else if (pathname === '/ws' || pathname.startsWith('/ws/') || pathname === '/api' || pathname.startsWith('/api/')) {
