@@ -189,6 +189,8 @@ class TestBanStore:
                 self.statements = []
                 self.committed = False
                 self.rolled_back = False
+                self.autocommit = True
+                self.isolation_level = None
 
             def cursor(self):
                 return Cursor(self)
@@ -198,6 +200,9 @@ class TestBanStore:
 
             def rollback(self):
                 self.rolled_back = True
+
+            def set_session(self, isolation_level):
+                self.isolation_level = isolation_level
 
         new_auth_row = ("new", "new@example.com", {"tier": "pending", "auth_v2_signup": True}, {}, None)
         first, second = Connection([], fail_marker=True), Connection([new_auth_row])
@@ -219,7 +224,9 @@ class TestBanStore:
         store._ensure_migrated()
         assert store._migrated and second.committed
         assert second.snapshot_params[0][2] == ["new"]
-        assert second.statements.index("BEGIN ISOLATION LEVEL REPEATABLE READ") < next(
+        assert second.isolation_level == "REPEATABLE READ"
+        assert second.autocommit is True
+        assert second.statements.index("SELECT value FROM ck.settings WHERE key = 'users'") < next(
             i for i, sql in enumerate(second.statements) if "INSERT INTO ck.legacy_user_approvals" in sql
         )
 

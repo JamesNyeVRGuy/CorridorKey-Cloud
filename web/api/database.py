@@ -424,6 +424,19 @@ def get_pg_conn() -> Generator:
             raise
         finally:
             if conn is not None:
-                backend._pool.putconn(conn)
+                # psycopg2's rollback() is a no-op while autocommit is enabled.
+                # A caller may have left an explicit transaction open, so end
+                # it with SQL before returning the connection to the pool.
+                try:
+                    if conn.info.transaction_status != 0:  # TRANSACTION_STATUS_IDLE
+                        with conn.cursor() as cur:
+                            cur.execute("ROLLBACK")
+                    conn.autocommit = True
+                except Exception:
+                    logger.exception("Could not clean pooled Postgres connection; discarding it")
+                    backend._pool.putconn(conn, close=True)
+                    conn = None
+                if conn is not None:
+                    backend._pool.putconn(conn)
     else:
         yield None
