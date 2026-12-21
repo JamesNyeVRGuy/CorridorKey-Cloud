@@ -67,6 +67,9 @@ def ban_user_by_admin(user_id: str, reason: str, request: Request) -> dict:
     if target.tier == "platform_admin":
         raise HTTPException(status_code=400, detail="Platform admins cannot be banned")
     updated = store.ban_user(user_id, admin.user_id, reason)
+    from ..ws import manager
+
+    manager.close_user_sync(user_id, 4003)
     global _flag_cache
     _flag_cache = None
     audit.audit_from_request(
