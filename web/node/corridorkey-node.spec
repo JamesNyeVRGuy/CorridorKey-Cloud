@@ -49,6 +49,8 @@ _hidden = (
     + collect_submodules("transformers")
     + collect_submodules("accelerate")
     + collect_submodules("peft")
+    + collect_submodules("corridorkey")
+    + collect_submodules("moge")
 )
 
 # Runtime metadata lookups: transformers/huggingface-hub/diffusers call
@@ -108,6 +110,8 @@ a = Analysis(
     datas=[
         # App icon for tray
         (str(ROOT / "web" / "node" / "icon.png"), "web/node/"),
+        (str(ROOT / "corridorkey"), "corridorkey/"),
+        (str(ROOT / "third_party" / "MoGe" / "moge"), "moge/"),
     ]
     + (
         [
