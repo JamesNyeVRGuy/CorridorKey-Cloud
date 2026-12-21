@@ -46,6 +46,8 @@ def ban_user_by_admin(user_id: str, reason: str, request: Request) -> dict:
 
     Admins cannot ban themselves or a platform_admin (400).
     """
+    global _flag_cache
+    _flag_cache = None
     admin = _get_admin(request)
     store = users.get_user_store()
     target = store.get_user(user_id)
@@ -69,6 +71,8 @@ def ban_user(user_id: str, req: BanRequest, request: Request):
 
 @router.post("/users/{user_id}/unban")
 def unban_user(user_id: str, request: Request):
+    global _flag_cache
+    _flag_cache = None
     _get_admin(request)
     store = users.get_user_store()
     target = store.get_user(user_id)
@@ -151,11 +155,11 @@ def users_overview(days: int = Query(30, ge=1, le=365)):
     global _flag_cache
     cached = _flag_cache
     if cached is not None and cached[0] == key and now - cached[1] < _FLAG_CACHE_TTL:
-        flagged_map = cached[2]
+        flagged_map, skipped_rules = cached[2]
     else:
         infos = [AccountInfo(u.user_id, u.email, u.name, u.signed_up_at) for u in candidates]
-        flagged_map = flag_accounts(infos, now=now)
-        _flag_cache = (key, now, flagged_map)
+        flagged_map, skipped_rules = flag_accounts(infos, now=now, with_skipped_rules=True)
+        _flag_cache = (key, now, (flagged_map, skipped_rules))
     flagged = []
     for uid, flags in flagged_map.items():
         rec = by_id.get(uid)
@@ -175,4 +179,5 @@ def users_overview(days: int = Query(30, ge=1, le=365)):
         "top_users": _top_users(store, now - days * _DAY),
         "new_accounts": new_accounts,
         "flagged": flagged,
+        "skipped_rules": skipped_rules,
     }

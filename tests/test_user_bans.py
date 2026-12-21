@@ -244,16 +244,17 @@ class TestOverview:
 
         seen = {}
 
-        def fake_flags(accounts, *, now=None):
+        def fake_flags(accounts, *, now=None, with_skipped_rules=False):
             seen["ids"] = {a.user_id for a in accounts}
             from web.api.account_flags import Flag
 
-            return {"new": [Flag("similar_email", "dup", ("old",))]}
+            return ({"new": [Flag("similar_email", "dup", ("old",))]}, [])
 
         monkeypatch.setattr(admin_users, "flag_accounts", fake_flags)
 
         body = client.get("/api/admin/users/overview?days=30").json()
-        assert set(body) == {"counts", "top_users", "new_accounts", "flagged"}
+        assert set(body) == {"counts", "top_users", "new_accounts", "flagged", "skipped_rules"}
+        assert body["skipped_rules"] == []
         assert body["counts"] == {"total": 4, "pending": 1, "banned": 1, "new_7d": 3}
         assert [t["user"]["user_id"] for t in body["top_users"]] == ["old", "new"]
         assert body["top_users"][0]["jobs"] == 2 and body["top_users"][0]["frames"] == 15

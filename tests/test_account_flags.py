@@ -469,3 +469,18 @@ def test_signup_burst_ignores_unknown_signup_times():
     names = ["Ann Alpha", "Bob Beta", "Carol Gamma"]
     accounts = [_account(f"u{i}", f"p{i}@oldco.io", name=n, signed_up_at=0.0) for i, n in enumerate(names)]
     assert flag_accounts(accounts) == {}
+
+
+def test_planted_recent_lookalike_pair_flagged_at_5000():
+    from web.api.account_flags import AccountInfo, flag_accounts
+
+    now = 1_800_000_000.0
+    accounts = [AccountInfo(f"u{i}", f"member{i}@gmail.com", f"Person Name{i}", now - 60 * 86400) for i in range(4998)]
+    accounts.extend(
+        (
+            AccountInfo("planted-a", "johnny.appleseed@gmail.com", "Johnny Appleseed", now - 3600),
+            AccountInfo("planted-b", "johnny.appleseeb@gmail.com", "Johnny Appleseeb", now - 60),
+        )
+    )
+    flagged = flag_accounts(accounts, now=now)
+    assert {"similar_email", "similar_name"} <= {f.code for uid in ("planted-a", "planted-b") for f in flagged[uid]}
