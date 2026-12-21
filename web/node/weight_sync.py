@@ -296,9 +296,19 @@ def _stream_download(url: str, local_path: str, label: str, *, follow_redirects:
     with httpx.Client(timeout=600, follow_redirects=follow_redirects) as client:
         with client.stream("GET", url, headers=headers) as resp:
             if resume_from and resp.status_code == 416:
-                # Already fully downloaded
-                os.replace(part, local_path)
-                return
+                content_range = resp.headers.get("content-range", "")
+                import re
+
+                match = re.fullmatch(r"bytes \*/(\d+)", content_range.strip())
+                if match and int(match.group(1)) == os.path.getsize(part):
+                    os.replace(part, local_path)
+                    return
+                os.remove(part)
+                raise httpx.HTTPStatusError(
+                    "Range request rejected and partial file size could not be verified",
+                    request=resp.request,
+                    response=resp,
+                )
             resp.raise_for_status()
             if resume_from and resp.status_code != 206:
                 resume_from = 0  # server ignored Range; restart

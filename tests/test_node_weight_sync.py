@@ -166,3 +166,51 @@ def test_stream_download_resumes_part(monkeypatch, tmp_path):
     assert seen["headers"] == {"Range": "bytes=3-"}
     assert open(dest, "rb").read() == b"abcdef"
     assert not os.path.exists(dest + ".part")
+
+
+@pytest.mark.parametrize(
+    "content_range, succeeds",
+    [("bytes */3", True), ("bytes */4", False), (None, False), ("garbage", False)],
+)
+def test_stream_download_416_requires_matching_content_range(tmp_path, monkeypatch, content_range, succeeds):
+    import httpx
+
+    dest = str(tmp_path / "file.bin")
+    part = dest + ".part"
+    with open(part, "wb") as f:
+        f.write(b"abc")
+
+    class Resp:
+        status_code = 416
+        headers = {"content-range": content_range} if content_range is not None else {}
+        request = httpx.Request("GET", "http://u")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return Resp()
+
+    monkeypatch.setattr(weight_sync.httpx, "Client", Client)
+    if succeeds:
+        weight_sync._stream_download("http://u", dest, "f.bin")
+        assert open(dest, "rb").read() == b"abc"
+        assert not os.path.exists(part)
+    else:
+        with pytest.raises(httpx.HTTPStatusError):
+            weight_sync._stream_download("http://u", dest, "f.bin")
+        assert not os.path.exists(part)
+        assert not os.path.exists(dest)
