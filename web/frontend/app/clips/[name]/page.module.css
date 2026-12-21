@@ -274,3 +274,58 @@
 
 .page :global(button), .page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea), .page :global([role="tab"]) { min-height: var(--control-h); }
 .page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea) { border-color: var(--border-control); }
+
+@media (max-width: 899px) {
+	.page {
+		padding: var(--sp-4);
+	}
+
+	.page-header {
+		flex-wrap: wrap;
+	}
+
+	.page-title {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+
+	.detail-layout {
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-4);
+		min-width: 0;
+	}
+
+	.detail-main,
+	.detail-sidebar {
+		width: 100%;
+		min-width: 0;
+		box-sizing: border-box;
+	}
+
+	.detail-sidebar {
+		padding: var(--sp-4);
+	}
+
+	.info-row {
+		flex-wrap: wrap;
+		gap: var(--sp-1) var(--sp-3);
+	}
+
+	.info-val {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+}
+
+@media (max-width: 899px) {
+	.btn,
+	.pass-dl {
+		min-height: var(--control-h);
+	}
+	.pass-dl {
+		display: inline-flex;
+		align-items: center;
+		box-sizing: border-box;
+	}
+}
