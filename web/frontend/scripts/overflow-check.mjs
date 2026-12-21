@@ -7,7 +7,7 @@ if (!playwrightPath) {
 }
 const { chromium } = require(playwrightPath);
 const base = process.env.OVERFLOW_BASE_URL || 'http://localhost:3300';
-const widths = [320, 375, 414, 768];
+const widths = [320, 375, 414, 768, 1280];
 const publicRoutes = ['/', '/login', '/signup', '/pending', '/auth/confirm', '/privacy', '/terms', '/status', '/does-not-exist'];
 const authenticatedRoutes = [
 	'/clips', '/jobs', '/nodes', '/nodes/setup', '/orgs', '/profile', '/settings',
