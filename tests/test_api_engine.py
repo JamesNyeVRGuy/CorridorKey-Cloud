@@ -102,6 +102,24 @@ class TestWeights:
         assert client.get("/api/system/weights/moge/manifest").status_code == 200
         assert client.get("/api/system/weights/bogus/manifest").status_code == 400
 
+    @pytest.mark.parametrize("overrides", [True, False])
+    def test_v2_paths_follow_weight_and_vms_overrides(self, monkeypatch, tmp_path, overrides):
+        if overrides:
+            weights = tmp_path / "custom-weights"
+            vms = tmp_path / "custom-vms"
+            monkeypatch.setenv("CK_WEIGHTS_DIR", str(weights))
+            monkeypatch.setenv("CK_VMS_DIR", str(vms))
+        else:
+            monkeypatch.delenv("CK_WEIGHTS_DIR", raising=False)
+            monkeypatch.delenv("CK_VMS_DIR", raising=False)
+            weights, vms = system_routes._BASE_DIR, os.path.join(system_routes._BASE_DIR, "vfms")
+        paths = system_routes._v2_weight_dirs()
+        assert paths["corridorkey2"] == os.path.join(str(weights), "weights")
+        assert paths["moge"] == os.path.join(str(vms), "moge")
+        monkeypatch.setenv("CK_ENGINE_VERSION", "v2")
+        assert system_routes._weights_info()["moge"]["path"] == paths["moge"]
+        assert system_routes._WEIGHT_DIRS["moge"] == paths["moge"]
+
     def test_download_rejects_other_engine_names(self, client, monkeypatch):
         monkeypatch.setenv("CK_ENGINE_VERSION", "v2")
         assert client.post("/api/system/weights/download/gvm").status_code == 400

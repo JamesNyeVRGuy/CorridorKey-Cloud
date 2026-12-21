@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import threading
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -39,6 +40,22 @@ _V2_WEIGHT_FILES: dict[str, tuple[str, list[str], str]] = {
 }
 
 
+def _v2_weight_dirs() -> dict[str, str]:
+    """Resolve v2 weight directories using the backend and node sync overrides."""
+    weights_root = os.environ.get("CK_WEIGHTS_DIR", "").strip() or _BASE_DIR
+    vms_root = os.environ.get("CK_VMS_DIR", "").strip()
+    result = {}
+    for name, (rel, _required, _hint) in _V2_WEIGHT_FILES.items():
+        if vms_root and rel.startswith("vfms" + os.sep):
+            path = os.path.join(vms_root, rel[len("vfms") + 1 :])
+        else:
+            path = os.path.join(weights_root, rel)
+        result[name] = str(Path(path).resolve())
+    if "_WEIGHT_DIRS" in globals():
+        _WEIGHT_DIRS.update(result)
+    return result
+
+
 def _selected_engine(engine: str | None) -> str:
     return engine or engine_version()
 
@@ -48,8 +65,9 @@ def _weights_info(engine: str | None = None) -> dict:
     engine = _selected_engine(engine)
     if engine == "v2":
         info = {}
-        for name, (rel, required, hint) in _V2_WEIGHT_FILES.items():
-            d = os.path.join(_BASE_DIR, rel)
+        paths = _v2_weight_dirs()
+        for name, (_rel, required, hint) in _V2_WEIGHT_FILES.items():
+            d = paths[name]
             ok = all(os.path.isfile(os.path.join(d, f)) for f in required)
             info[name] = {
                 "installed": ok,
@@ -285,7 +303,7 @@ _WEIGHT_DIRS: dict[str, str] = {
     "corridorkey": os.path.join(_BASE_DIR, "CorridorKeyModule", "checkpoints"),
     "gvm": os.path.join(_BASE_DIR, "gvm_core", "weights"),
     "videomama": os.path.join(_BASE_DIR, "VideoMaMaInferenceModule", "checkpoints", "VideoMaMa"),
-    **{name: os.path.join(_BASE_DIR, rel) for name, (rel, _req, _hint) in _V2_WEIGHT_FILES.items()},
+    **_v2_weight_dirs(),
 }
 
 
@@ -308,7 +326,7 @@ def get_weight_manifest(name: str):
 
     Used by remote nodes to determine what to download.
     """
-    root = _WEIGHT_DIRS.get(name)
+    root = _v2_weight_dirs().get(name) if name in _V2_WEIGHT_FILES else _WEIGHT_DIRS.get(name)
     if root is None:
         raise HTTPException(status_code=400, detail=f"Unknown weight set: {name}")
     files = _walk_files(root)
@@ -319,7 +337,7 @@ def get_weight_manifest(name: str):
 @weights_router.get("/weights/{name}/file/{file_path:path}")
 def download_weight_file(name: str, file_path: str):
     """Download a single weight file. Used by remote nodes for weight sync."""
-    root = _WEIGHT_DIRS.get(name)
+    root = _v2_weight_dirs().get(name) if name in _V2_WEIGHT_FILES else _WEIGHT_DIRS.get(name)
     if root is None:
         raise HTTPException(status_code=400, detail=f"Unknown weight set: {name}")
 
@@ -422,15 +440,19 @@ def download_weights(name: str, engine: Literal["v1", "v2"] | None = None):
         return cmd
 
     if engine == "v2":
-        target = _WEIGHT_DIRS[name]
+        target = _v2_weight_dirs()[name]
         # Reuse the pinned downloaders from scripts/download_weights.py
         fn = {"corridorkey2": "download_corridorkey", "cradio": "download_cradio", "moge": "download_moge"}.get(
             name, "download_rvm"
         )
         arg = "root, d.CORRIDORKEY_REPO, None" if name == "corridorkey2" else "root"
+        resolved_root = os.environ.get("CK_WEIGHTS_DIR", "").strip() or _BASE_DIR
+        resolved_vms = os.environ.get("CK_VMS_DIR", "").strip()
         code = (
             "import sys; from pathlib import Path; sys.path.insert(0, 'scripts'); "
-            f"import download_weights as d; root = Path('.').resolve(); d.{fn}({arg})"
+            f"import download_weights as d; root = Path({resolved_root!r}).resolve(); "
+            f"vfms = Path({resolved_vms!r}).resolve() if {bool(resolved_vms)!r} else None; "
+            f"d.{fn}({arg}{', vfms_root=vfms' if name != 'corridorkey2' else ''})"
         )
         cmd = [python_bin, "-c", code]
         thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)

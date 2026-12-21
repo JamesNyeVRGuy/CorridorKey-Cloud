@@ -52,23 +52,23 @@ def download_corridorkey(root: Path, repo: str, revision: str | None) -> None:
         hf_hub_download(repo, name, revision=revision, local_dir=root / "weights")
 
 
-def download_cradio(root: Path) -> None:
+def download_cradio(root: Path, vfms_root: Path | None = None) -> None:
     print(f"[c-radio] {CRADIO_REPO}@{CRADIO_REVISION[:7]}")
     snapshot_download(
         CRADIO_REPO, revision=CRADIO_REVISION,
-        local_dir=root / "vfms/cradio/C-RADIOv4-SO400M",
+        local_dir=(vfms_root or root / "vfms") / "cradio/C-RADIOv4-SO400M",
         # The half-precision .pth.tar duplicates model.safetensors and is unused.
         ignore_patterns=["*.pth.tar"],
     )
 
 
-def download_moge(root: Path) -> None:
+def download_moge(root: Path, vfms_root: Path | None = None) -> None:
     print(f"[moge] {MOGE_REPO}@{MOGE_REVISION[:7]}")
-    hf_hub_download(MOGE_REPO, "model.pt", revision=MOGE_REVISION, local_dir=root / "vfms/moge")
+    hf_hub_download(MOGE_REPO, "model.pt", revision=MOGE_REVISION, local_dir=(vfms_root or root / "vfms") / "moge")
 
 
-def download_rvm(root: Path) -> None:
-    dst = root / "vfms/rvm" / RVM_FILE
+def download_rvm(root: Path, vfms_root: Path | None = None) -> None:
+    dst = (vfms_root or root / "vfms") / "rvm" / RVM_FILE
     if dst.is_file() and _md5_b64(dst) == RVM_MD5_B64:
         print(f"[rvm] {RVM_FILE} already present")
         return
