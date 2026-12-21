@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent, KeyboardEvent, MouseEvent } from 'react';
 import { useRouter } from 'next/navigation';
+import { LoadError, LoadingState } from '@/components/AsyncState';
 import ClipCard from '@/components/ClipCard';
 import ContextMenu from '@/components/ContextMenu';
 import type { MenuItem } from '@/components/ContextMenu';
@@ -584,8 +585,10 @@ export default function ClipsPage() {
 					</div>
 				)}
 
-				{(error || uploadError) && (
-					<div className={cx(styles['error-banner'], 'mono')}>{error || uploadError}</div>
+				{(uploadError || (error && projects.length > 0)) && (
+					<div className={cx(styles['error-banner'], 'mono')} role="alert">
+						{uploadError || error}
+					</div>
 				)}
 
 				{uploading && (
@@ -604,7 +607,11 @@ export default function ClipsPage() {
 					</div>
 				)}
 
-				{filteredProjects.length === 0 && !loading ? (
+				{loading ? (
+					<LoadingState label="Loading clips" />
+				) : error && projects.length === 0 ? (
+					<LoadError title="Could not load clips" message={error} onRetry={reloadAll} />
+				) : filteredProjects.length === 0 ? (
 					<div className={styles['empty-state']}>
 						{searchQuery || stateFilter !== 'all' ? (
 							<>
