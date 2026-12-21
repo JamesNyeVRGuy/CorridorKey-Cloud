@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -732,7 +733,8 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
 
 def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                   writer_cfg: WriterConfig, *, initial_hint_path: str | None,
-                  hint_video_path: str | None):
+                  hint_video_path: str | None,
+                  on_progress: Callable[[int], None] | None = None):
     input_path = str(input_path)
     output_dir = str(output_dir)
     cfg.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -892,6 +894,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 rendered = render_fn(meta, cfg.outputs, checker_t, logits[0])
                 for name, frames in rendered.items():
                     writers[name].write_many(frames)
+                if on_progress is not None:
+                    on_progress(sub[-1][0])
                 del logits, baton_t, rgb_t, baton_np, rendered
 
         hann_stage1_stream(

@@ -27,3 +27,7 @@ def test_import_videomama():
 
 def test_import_videomama_inference():
     from VideoMaMaInferenceModule import inference  # noqa: F401
+
+
+def test_import_v2_engine():
+    import backend.v2_engine  # noqa: F401

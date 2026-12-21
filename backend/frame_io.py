@@ -12,12 +12,16 @@ _load_frames_for_videomama, _load_mask_frames_for_videomama).
 from __future__ import annotations
 
 import logging
+import os
 from typing import Callable
+
+# Enable OpenEXR support (must be before cv2 import)
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 
 import cv2
 import numpy as np
 
-from CorridorKeyModule.core.color_utils import linear_to_srgb
+from corridorkey.color_utils import linear_to_srgb
 
 from .validators import normalize_mask_channels, normalize_mask_dtype
 

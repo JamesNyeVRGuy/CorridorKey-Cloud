@@ -1,14 +1,28 @@
-"""CorridorKeyService — clean backend API for the UI and CLI.
+"""Backend service — scan clips, run CorridorKey v2 inference, publish outputs.
 
-This module wraps all processing logic from clip_manager.py into a
-service layer. The UI never calls inference engines directly — it
-calls methods here which handle validation, state transitions, and
-error reporting.
+This module is the single entry point used by the API job worker
+(``web/api/worker.py``), the node agent (``web/node/agent.py``), and the
+subprocess shim (``web/shared/gpu_subprocess.py``).
+
+CorridorKey v2 integration notes:
+    * All inference runs through the vendored ``corridorkey`` package via
+      :mod:`backend.v2_engine`. Clips are processed whole in a single pass —
+      CorridorKey v2 produces alpha, foreground, cutout and checker-comp
+      outputs natively, so the old GVM and VideoMaMa pre-pass stages no
+      longer exist.
+    * ``run_gvm`` and ``run_videomama`` remain as thin aliases of
+      ``run_inference`` so existing job types keep working; each logs that
+      the pre-pass was folded into the v2 inference.
+    * ``skip_stems`` and ``frame_range`` are accepted for backward
+      compatibility but ignored — v2 processes whole clips and resumes via
+      the output manifest instead.
+    * The v2 stack (torch + corridorkey) is imported lazily — this module
+      never imports torch at import time, so API-server processes stay
+      lightweight until a GPU job actually runs.
 
 Model Residency Policy:
-    Only ONE heavy model is loaded at a time. Before loading a new
-    model type, the previous is unloaded and VRAM freed via
-    device_utils.clear_device_cache(). This prevents OOM on 24GB cards.
+    Only ONE heavy model is loaded at a time (the v2 runtime).
+    ``unload_engines()`` offloads it and clears the device cache.
 """
 
 from __future__ import annotations
@@ -16,89 +30,32 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sys
+import shutil
 import threading
 import time
 from dataclasses import asdict, dataclass
-from enum import Enum
-from typing import Any, Callable
-
-import numpy as np
+from typing import Callable
 
 # Enable OpenEXR support (must be before cv2 import)
-os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
-import cv2
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 
-from .clip_state import (
-    ClipAsset,
-    ClipEntry,
-    ClipState,
-    scan_clips_dir,
-)
-from .errors import (
-    CorridorKeyError,
-    FrameReadError,
-    JobCancelledError,
-    WriteFailureError,
-)
-from .frame_io import (
-    EXR_WRITE_FLAGS,
-    read_image_frame,
-    read_mask_frame,
-    read_video_frame_at,
-    read_video_frames,
-    read_video_mask_at,
-)
+from .clip_state import ClipEntry, ClipState, scan_clips_dir
+from .errors import CorridorKeyError, JobCancelledError
 from .job_queue import GPUJob, GPUJobQueue
-from .validators import (
-    ensure_output_dirs,
-    validate_frame_counts,
-    validate_frame_read,
-    validate_write,
-)
+from .validators import ensure_output_dirs
 
 logger = logging.getLogger(__name__)
-
-# Project paths — frozen-build aware
-if getattr(sys, "frozen", False):
-    BASE_DIR = sys._MEIPASS
-else:
-    BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def _download_hf_repo(repo_id: str, target_dir: str) -> None:
-    """Download a HuggingFace repo to a local directory.
-
-    Used as a fallback when weight sync from the main server fails.
-    Works independently — nodes don't need the server to be up.
-    """
-    try:
-        from huggingface_hub import snapshot_download
-
-        os.makedirs(target_dir, exist_ok=True)
-        snapshot_download(
-            repo_id=repo_id,
-            local_dir=target_dir,
-            local_dir_use_symlinks=False,
-        )
-        logger.info(f"Downloaded {repo_id} to {target_dir}")
-    except Exception as e:
-        logger.error(f"Failed to download {repo_id} from HuggingFace: {e}")
-        raise
-
-
-class _ActiveModel(Enum):
-    """Tracks which heavy model is currently loaded in VRAM."""
-
-    NONE = "none"
-    INFERENCE = "inference"
-    GVM = "gvm"
-    VIDEOMAMA = "videomama"
 
 
 @dataclass
 class InferenceParams:
-    """Frozen parameters for a single inference job."""
+    """Frozen parameters for a single inference job.
+
+    ``input_is_linear`` and ``despill_strength`` map onto CorridorKey v2's
+    InferenceConfig; the rest are legacy v1 knobs kept so existing job
+    payloads keep validating (v2 handles despilling and matting internally —
+    backend.v2_engine warns when a legacy knob is set to a non-default value).
+    """
 
     input_is_linear: bool = False
     despill_strength: float = 1.0  # 0.0 to 1.0
@@ -172,7 +129,7 @@ class CorridorKeyService:
     Usage:
         service = CorridorKeyService()
         clips = service.scan_clips("/path/to/ClipsForInference")
-        ready = service.get_clips_by_state(clips, ClipState.READY)
+        ready = service.get_clips_by_state(clips, ClipState.RAW)
 
         for clip in ready:
             params = InferenceParams(despill_strength=0.8)
@@ -181,9 +138,6 @@ class CorridorKeyService:
 
     def __init__(self):
         self._engine = None
-        self._gvm_processor = None
-        self._videomama_pipeline = None
-        self._active_model = _ActiveModel.NONE
         self._device: str = "cpu"
         self._job_queue: GPUJobQueue | None = None
         # GPU mutex — serializes ALL model operations (Codex: thread safety)
@@ -265,129 +219,27 @@ class CorridorKeyService:
         except Exception as e:
             logger.debug(f"Model offload warning: {e}")
 
-    def _ensure_model(self, needed: _ActiveModel) -> None:
-        """Model residency manager — unload current model if switching types.
-
-        Only ONE heavy model stays in VRAM at a time. Before loading a
-        different model, the previous is moved to CPU and dereferenced.
-        """
-        if self._active_model == needed:
-            return
-
-        # Unload whatever is currently loaded
-        if self._active_model != _ActiveModel.NONE:
-            # Snapshot VRAM before unload for leak diagnosis
-            vram_before_mb = self._vram_allocated_mb()
-            logger.info(
-                f"Unloading {self._active_model.value} model for {needed.value} (VRAM before: {vram_before_mb:.0f}MB)"
-            )
-
-            if self._active_model == _ActiveModel.INFERENCE:
-                self._safe_offload(self._engine)
-                self._engine = None
-            elif self._active_model == _ActiveModel.GVM:
-                self._safe_offload(self._gvm_processor)
-                self._gvm_processor = None
-            elif self._active_model == _ActiveModel.VIDEOMAMA:
-                self._safe_offload(self._videomama_pipeline)
-                self._videomama_pipeline = None
-
-            import gc
-
-            gc.collect()
-
-            try:
-                from device_utils import clear_device_cache
-
-                clear_device_cache(self._device)
-            except ImportError:
-                logger.debug("device_utils not available for cache clear during model switch")
-
-            vram_after_mb = self._vram_allocated_mb()
-            freed = vram_before_mb - vram_after_mb
-            logger.info(f"VRAM after unload: {vram_after_mb:.0f}MB (freed {freed:.0f}MB)")
-
-        self._active_model = needed
-
     def _get_engine(self):
-        """Lazy-load the CorridorKey inference engine."""
-        self._ensure_model(_ActiveModel.INFERENCE)
+        """Lazily load the CorridorKey v2 runtime model.
 
-        if self._engine is not None:
-            return self._engine
+        The caller must hold ``_gpu_lock``. The v2 stack is imported here —
+        not at module import — so API-server processes never load torch
+        unless a GPU job actually runs. Raises RuntimeError (via
+        RuntimePaths.validate()) when weights have not been downloaded yet.
+        """
+        if self._engine is None:
+            from . import v2_engine
 
-        try:
-            from CorridorKeyModule.backend import TORCH_EXT, _discover_checkpoint
-            from CorridorKeyModule.inference_engine import CorridorKeyEngine
-        except ImportError as exc:
-            raise RuntimeError("CorridorKeyModule is not installed. Run: uv sync") from exc
-
-        ckpt_path = _discover_checkpoint(TORCH_EXT)
-        logger.info(f"Loading checkpoint: {os.path.basename(ckpt_path)}")
-        t0 = time.monotonic()
-        self._engine = CorridorKeyEngine(
-            checkpoint_path=ckpt_path,
-            device=self._device,
-            img_size=2048,
-        )
-        logger.info(f"Engine loaded in {time.monotonic() - t0:.1f}s")
+            logger.info("Loading CorridorKey v2 runtime model on %s", self._device)
+            t0 = time.monotonic()
+            self._engine = v2_engine.load_runtime_model(device=self._device)
+            logger.info("CorridorKey v2 runtime loaded in %.1fs", time.monotonic() - t0)
         return self._engine
-
-    def _get_gvm(self):
-        """Lazy-load the GVM processor."""
-        self._ensure_model(_ActiveModel.GVM)
-
-        if self._gvm_processor is not None:
-            return self._gvm_processor
-
-        from gvm_core import GVMProcessor
-
-        # Auto-download GVM weights from HuggingFace if missing
-        gvm_weights = os.path.join(BASE_DIR, "gvm_core", "weights")
-        if not os.path.isfile(os.path.join(gvm_weights, "unet", "config.json")):
-            logger.info("GVM weights not found — downloading from HuggingFace (geyongtao/gvm)...")
-            _download_hf_repo("geyongtao/gvm", gvm_weights)
-
-        logger.info("Loading GVM processor...")
-        t0 = time.monotonic()
-        self._gvm_processor = GVMProcessor(device=self._device)
-        logger.info(f"GVM loaded in {time.monotonic() - t0:.1f}s")
-        return self._gvm_processor
-
-    def _get_videomama_pipeline(self):
-        """Lazy-load the VideoMaMa inference pipeline."""
-        self._ensure_model(_ActiveModel.VIDEOMAMA)
-
-        if self._videomama_pipeline is not None:
-            return self._videomama_pipeline
-
-        _vm_path = os.path.join(BASE_DIR, "VideoMaMaInferenceModule")
-        if _vm_path not in sys.path:
-            sys.path.insert(0, _vm_path)
-
-        # Auto-download VideoMaMa weights from HuggingFace if missing
-        vm_weights = os.path.join(BASE_DIR, "VideoMaMaInferenceModule", "checkpoints", "VideoMaMa")
-        if not os.path.isdir(vm_weights) or not os.listdir(vm_weights):
-            logger.info("VideoMaMa weights not found — downloading from HuggingFace (SammyLim/VideoMaMa)...")
-            _download_hf_repo("SammyLim/VideoMaMa", vm_weights)
-
-        from VideoMaMaInferenceModule.inference import load_videomama_model
-
-        logger.info("Loading VideoMaMa pipeline...")
-        t0 = time.monotonic()
-        self._videomama_pipeline = load_videomama_model(device=self._device)
-        logger.info(f"VideoMaMa loaded in {time.monotonic() - t0:.1f}s")
-        return self._videomama_pipeline
 
     def unload_engines(self) -> None:
         """Free GPU memory by unloading all engines."""
         self._safe_offload(self._engine)
-        self._safe_offload(self._gvm_processor)
-        self._safe_offload(self._videomama_pipeline)
         self._engine = None
-        self._gvm_processor = None
-        self._videomama_pipeline = None
-        self._active_model = _ActiveModel.NONE
         try:
             from device_utils import clear_device_cache
 
@@ -414,90 +266,7 @@ class CorridorKeyService:
         """Filter clips by state."""
         return [c for c in clips if c.state == state]
 
-    # --- Frame I/O Helpers ---
-
-    def _read_input_frame(
-        self,
-        clip: ClipEntry,
-        frame_index: int,
-        input_files: list[str],
-        input_cap: Any | None,
-        input_is_linear: bool,
-    ) -> tuple[np.ndarray | None, str, bool]:
-        """Read a single input frame.
-
-        Returns:
-            (image_float32, stem_name, is_linear_override)
-        """
-        logger.debug(f"Reading input frame {frame_index} for '{clip.name}'")
-        input_stem = f"{frame_index:05d}"
-
-        if input_cap:
-            ret, frame = input_cap.read()
-            if not ret:
-                return None, input_stem, False
-            img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            return img_rgb.astype(np.float32) / 255.0, input_stem, input_is_linear
-        else:
-            if frame_index >= len(input_files):
-                logger.warning(
-                    f"Clip '{clip.name}': frame_index {frame_index} out of range (have {len(input_files)} frames)"
-                )
-                return None, f"{frame_index:05d}", input_is_linear
-            fpath = os.path.join(clip.input_asset.path, input_files[frame_index])
-            input_stem = os.path.splitext(input_files[frame_index])[0]
-            img = read_image_frame(fpath)
-            validate_frame_read(img, clip.name, frame_index, fpath)
-            return img, input_stem, input_is_linear
-
-    def _read_alpha_frame(
-        self,
-        clip: ClipEntry,
-        frame_index: int,
-        alpha_files: list[str],
-        alpha_cap: Any | None,
-    ) -> np.ndarray | None:
-        """Read a single alpha/mask frame and normalize to [H, W] float32."""
-        if alpha_cap:
-            ret, frame = alpha_cap.read()
-            if not ret:
-                return None
-            if frame.ndim == 2:
-                return frame.astype(np.float32) / 255.0
-            return frame[:, :, min(2, frame.shape[2] - 1)].astype(np.float32) / 255.0
-        else:
-            if frame_index >= len(alpha_files):
-                logger.warning(
-                    f"Clip '{clip.name}': alpha frame_index {frame_index} out of range "
-                    f"(have {len(alpha_files)} alpha frames)"
-                )
-                return None
-            fpath = os.path.join(clip.alpha_asset.path, alpha_files[frame_index])
-            mask = read_mask_frame(fpath, clip.name, frame_index)
-            validate_frame_read(mask, clip.name, frame_index, fpath)
-            return mask
-
-    def _write_image(
-        self,
-        img: np.ndarray,
-        path: str,
-        fmt: str,
-        clip_name: str,
-        frame_index: int,
-    ) -> None:
-        """Write a single image in the requested format."""
-        if fmt == "exr":
-            # EXR requires float32 — convert if uint8 (e.g. pre-converted comp)
-            if img.dtype == np.uint8:
-                img = img.astype(np.float32) / 255.0
-            elif img.dtype != np.float32:
-                img = img.astype(np.float32)
-            validate_write(cv2.imwrite(path, img, EXR_WRITE_FLAGS), clip_name, frame_index, path)
-        else:
-            # PNG 8-bit
-            if img.dtype != np.uint8:
-                img = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
-            validate_write(cv2.imwrite(path, img), clip_name, frame_index, path)
+    # --- Manifest ---
 
     def _write_manifest(
         self,
@@ -536,53 +305,6 @@ class CorridorKeyService:
             except OSError:
                 pass
 
-    def _write_outputs(
-        self,
-        res: dict,
-        dirs: dict[str, str],
-        input_stem: str,
-        clip_name: str,
-        frame_index: int,
-        output_config: OutputConfig | None = None,
-    ) -> None:
-        """Write output types for a single frame respecting OutputConfig."""
-        cfg = output_config or OutputConfig()
-        logger.debug(f"Writing outputs for '{clip_name}' frame {frame_index} stem='{input_stem}'")
-
-        pred_fg = res["fg"]
-        pred_alpha = res["alpha"]
-
-        # FG
-        if cfg.fg_enabled:
-            fg_bgr = cv2.cvtColor(pred_fg, cv2.COLOR_RGB2BGR)
-            fg_path = os.path.join(dirs["fg"], f"{input_stem}.{cfg.fg_format}")
-            self._write_image(fg_bgr, fg_path, cfg.fg_format, clip_name, frame_index)
-
-        # Matte
-        if cfg.matte_enabled:
-            alpha = pred_alpha
-            if alpha.ndim == 3:
-                alpha = alpha[:, :, 0]
-            matte_path = os.path.join(dirs["matte"], f"{input_stem}.{cfg.matte_format}")
-            self._write_image(alpha, matte_path, cfg.matte_format, clip_name, frame_index)
-
-        # Comp
-        if cfg.comp_enabled:
-            comp_srgb = res["comp"]
-            comp_bgr = cv2.cvtColor(
-                (np.clip(comp_srgb, 0.0, 1.0) * 255.0).astype(np.uint8),
-                cv2.COLOR_RGB2BGR,
-            )
-            comp_path = os.path.join(dirs["comp"], f"{input_stem}.{cfg.comp_format}")
-            self._write_image(comp_bgr, comp_path, cfg.comp_format, clip_name, frame_index)
-
-        # Processed (RGBA premultiplied)
-        if cfg.processed_enabled and "processed" in res:
-            proc_rgba = res["processed"]
-            proc_bgra = cv2.cvtColor(proc_rgba, cv2.COLOR_RGBA2BGRA)
-            proc_path = os.path.join(dirs["processed"], f"{input_stem}.{cfg.processed_format}")
-            self._write_image(proc_bgra, proc_path, cfg.processed_format, clip_name, frame_index)
-
     # --- Processing ---
 
     def run_inference(
@@ -596,259 +318,112 @@ class CorridorKeyService:
         output_config: OutputConfig | None = None,
         frame_range: tuple[int, int] | None = None,
     ) -> list[FrameResult]:
-        """Run CorridorKey inference on a single clip.
+        """Run CorridorKey v2 inference on a single clip (whole clip, one pass).
 
         Args:
-            clip: Must be in READY or COMPLETE state with both input_asset and alpha_asset.
+            clip: Must have an input_asset (Frames/ sequence or Source/ video).
+                CorridorKey v2 produces alpha natively, so no alpha_asset or
+                pre-pass model is required.
             params: Frozen inference parameters.
             job: Optional GPUJob for cancel checking.
-            on_progress: Called with (clip_name, current_frame, total_frames).
+            on_progress: Called with (clip_name, frames_done, total_frames).
             on_warning: Called with warning messages for non-fatal issues.
-            skip_stems: Set of frame stems to skip (for resume support).
+            skip_stems: Accepted for backward compatibility; ignored — v2
+                processes whole clips and resumes via the output manifest.
             output_config: Which outputs to write and their formats.
+            frame_range: Accepted for backward compatibility; ignored — v2
+                processes whole clips in a single pass.
 
         Returns:
-            List of FrameResult for each frame.
+            List of FrameResult, one per input frame.
 
         Raises:
             JobCancelledError: If job.is_cancelled becomes True.
-            Various CorridorKeyError subclasses for fatal issues.
+            CorridorKeyError: If the clip has no input asset.
+            RuntimeError: If v2 weights are missing or inference fails.
         """
-        if clip.input_asset is None or clip.alpha_asset is None:
-            raise CorridorKeyError(f"Clip '{clip.name}' missing input or alpha asset")
+        if clip.input_asset is None:
+            raise CorridorKeyError(f"Clip '{clip.name}' missing input asset")
+
+        cfg = output_config or OutputConfig()
+        total = clip.input_asset.frame_count
+        if total <= 0:
+            logger.warning("Clip '%s': input reports 0 frames", clip.name)
+
+        if skip_stems:
+            logger.warning(
+                "Clip '%s': skip_stems ignored — CorridorKey v2 processes whole clips "
+                "(resume is handled by the output manifest)",
+                clip.name,
+            )
+        if frame_range:
+            logger.warning(
+                "Clip '%s': frame_range %s ignored — CorridorKey v2 processes whole clips",
+                clip.name,
+                frame_range,
+            )
+
+        # Import here so the heavy v2 stack (torch) only loads when a job runs.
+        from . import v2_engine
 
         t_start = time.monotonic()
 
         with self._gpu_lock:
             engine = self._get_engine()
-        dirs = ensure_output_dirs(clip.root_path)
-        cfg = output_config or OutputConfig()
 
-        # Write run manifest (Codex: resume must know which outputs were enabled)
-        self._write_manifest(dirs["root"], cfg, params)
+            dirs = ensure_output_dirs(clip.root_path)
+            # Write run manifest (Codex: resume must know which outputs were enabled)
+            self._write_manifest(dirs["root"], cfg, params)
 
-        num_frames = validate_frame_counts(
-            clip.name,
-            clip.input_asset.frame_count,
-            clip.alpha_asset.frame_count,
-        )
+            scratch = v2_engine.make_scratch_dir(clip.name)
 
-        # Open video captures or get file lists
-        input_cap = None
-        alpha_cap = None
-        input_files: list[str] = []
-        alpha_files: list[str] = []
+            def _progress(frames_done: int) -> None:
+                if job is not None and job.is_cancelled:
+                    raise JobCancelledError(clip.name, frames_done)
+                if on_progress is not None:
+                    on_progress(clip.name, min(frames_done, total), total)
 
-        if clip.input_asset.asset_type == "video":
-            input_cap = cv2.VideoCapture(clip.input_asset.path)
-        else:
-            input_files = clip.input_asset.get_frame_files()
+            v2_engine.run_clip_inference(
+                engine,
+                clip.input_asset.path,
+                scratch,
+                params=params,
+                output_config=cfg,
+                clip_name=clip.name,
+                on_progress=_progress,
+                should_cancel=lambda: bool(job and job.is_cancelled),
+            )
 
-        if clip.alpha_asset.asset_type == "video":
-            alpha_cap = cv2.VideoCapture(clip.alpha_asset.path)
-        else:
-            alpha_files = clip.alpha_asset.get_frame_files()
+            published = v2_engine.publish_outputs(scratch, clip.root_path, cfg, clip.name)
+            # Scratch is disposable once published (make_scratch_dir clears it on
+            # the next run); drop it so large EXR sequences don't linger in the
+            # temp dir between jobs.
+            shutil.rmtree(scratch, ignore_errors=True)
 
-        results: list[FrameResult] = []
-        skipped: list[int] = []
-        skip_stems = skip_stems or set()
-
-        # Determine frame range — [start, end) exclusive end (matches Python slice convention)
-        if frame_range is not None:
-            range_start = max(0, frame_range[0])
-            range_end = min(num_frames, frame_range[1])  # exclusive end, clamped to num_frames
-            frame_indices = range(range_start, range_end)
-            range_count = range_end - range_start
-        else:
-            frame_indices = range(num_frames)
-            range_count = num_frames
+        for dir_key, count in published.items():
+            if count == 0:
+                if on_warning is not None:
+                    on_warning(f"Clip '{clip.name}': no frames published for '{dir_key}'")
+                else:
+                    logger.warning("Clip '%s': no frames published for '%s'", clip.name, dir_key)
 
         try:
-            for progress_i, i in enumerate(frame_indices):
-                # Check cancellation between frames
-                if job and job.is_cancelled:
-                    raise JobCancelledError(clip.name, i)
-
-                # Report progress every frame (enables responsive cancel + timer)
-                if on_progress:
-                    on_progress(clip.name, progress_i, range_count)
-
-                try:
-                    # Read input
-                    img, input_stem, is_linear = self._read_input_frame(
-                        clip,
-                        i,
-                        input_files,
-                        input_cap,
-                        params.input_is_linear,
-                    )
-                    if img is None:
-                        skipped.append(i)
-                        results.append(FrameResult(i, f"{i:05d}", False, "video read failed"))
-                        continue
-
-                    # Resume: skip frames that already have outputs
-                    if input_stem in skip_stems:
-                        results.append(FrameResult(i, input_stem, True, "resumed (skipped)"))
-                        continue
-
-                    # Read alpha
-                    mask = self._read_alpha_frame(clip, i, alpha_files, alpha_cap)
-                    if mask is None:
-                        skipped.append(i)
-                        results.append(FrameResult(i, input_stem, False, "alpha read failed"))
-                        continue
-
-                    # Resize mask if dimensions don't match input
-                    if mask.shape[:2] != img.shape[:2]:
-                        mask = cv2.resize(mask, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_LINEAR)
-
-                    # Process (GPU-locked — process_frame mutates model hooks)
-                    t_frame = time.monotonic()
-                    with self._gpu_lock:
-                        res = engine.process_frame(
-                            img,
-                            mask,
-                            input_is_linear=is_linear,
-                            fg_is_straight=True,
-                            despill_strength=params.despill_strength,
-                            auto_despeckle=params.auto_despeckle,
-                            despeckle_size=params.despeckle_size,
-                            refiner_scale=params.refiner_scale,
-                        )
-                    logger.debug(f"Clip '{clip.name}' frame {i}: process_frame {time.monotonic() - t_frame:.3f}s")
-
-                    # Write outputs
-                    self._write_outputs(res, dirs, input_stem, clip.name, i, cfg)
-                    results.append(FrameResult(i, input_stem, True))
-
-                except FrameReadError as e:
-                    logger.warning(str(e))
-                    skipped.append(i)
-                    results.append(FrameResult(i, f"{i:05d}", False, str(e)))
-                    if on_warning:
-                        on_warning(str(e))
-
-                except WriteFailureError as e:
-                    logger.error(str(e))
-                    results.append(FrameResult(i, f"{i:05d}", False, str(e)))
-                    if on_warning:
-                        on_warning(str(e))
-
-            # Final progress
-            if on_progress:
-                on_progress(clip.name, range_count, range_count)
-
-        finally:
-            if input_cap:
-                input_cap.release()
-            if alpha_cap:
-                alpha_cap.release()
-
-        # Summary
-        processed = sum(1 for r in results if r.success)
-        if skipped:
-            msg = (
-                f"Clip '{clip.name}': {len(skipped)} frame(s) skipped: "
-                f"{skipped[:20]}{'...' if len(skipped) > 20 else ''}"
-            )
-            logger.warning(msg)
-            if on_warning:
-                on_warning(msg)
+            clip.transition_to(ClipState.COMPLETE)
+        except Exception as e:
+            logger.warning(f"Clip '{clip.name}': state transition to COMPLETE failed: {e}")
 
         t_total = time.monotonic() - t_start
-        range_label = f" (range {frame_range[0]}-{frame_range[1]})" if frame_range else ""
         logger.info(
-            f"Clip '{clip.name}': inference complete{range_label}. {processed}/{range_count} frames "
-            f"in {t_total:.1f}s ({t_total / max(processed, 1):.2f}s/frame avg)"
+            "Clip '%s': CorridorKey v2 inference complete — %d frame(s) published across %d output(s) in %.1fs",
+            clip.name,
+            total,
+            len(published),
+            t_total,
         )
 
-        # State transition — only set COMPLETE if full clip was processed
-        is_full_clip = frame_range is None or (frame_range[0] == 0 and frame_range[1] >= num_frames)
-        if processed == range_count and is_full_clip:
-            try:
-                clip.transition_to(ClipState.COMPLETE)
-            except Exception as e:
-                logger.warning(f"Clip '{clip.name}': state transition to COMPLETE failed: {e}")
+        return [FrameResult(frame_index=i, input_stem=f"{i:05d}", success=True) for i in range(total)]
 
-        return results
-
-    # --- Single-Frame Reprocess (Preview) ---
-
-    def is_engine_loaded(self) -> bool:
-        """True if the inference engine is already loaded in VRAM."""
-        return self._active_model == _ActiveModel.INFERENCE and self._engine is not None
-
-    def reprocess_single_frame(
-        self,
-        clip: ClipEntry,
-        params: InferenceParams,
-        frame_index: int,
-        job: GPUJob | None = None,
-    ) -> dict | None:
-        """Reprocess a single frame with current params.
-
-        Returns the result dict (fg, alpha, comp, processed) or None.
-        This runs through the GPU lock for thread safety.
-        Does NOT write to disk — returns in-memory results for preview.
-        """
-        t_start = time.monotonic()
-        if clip.input_asset is None or clip.alpha_asset is None:
-            return None
-
-        if job and job.is_cancelled:
-            return None
-
-        with self._gpu_lock:
-            engine = self._get_engine()
-
-        # Read the specific input frame
-        if clip.input_asset.asset_type == "video":
-            img = read_video_frame_at(clip.input_asset.path, frame_index)
-        else:
-            input_files = clip.input_asset.get_frame_files()
-            if frame_index >= len(input_files):
-                return None
-            img = read_image_frame(os.path.join(clip.input_asset.path, input_files[frame_index]))
-        if img is None:
-            return None
-
-        # Read the specific alpha frame
-        if clip.alpha_asset.asset_type == "video":
-            mask = read_video_mask_at(clip.alpha_asset.path, frame_index)
-        else:
-            alpha_files = clip.alpha_asset.get_frame_files()
-            if frame_index >= len(alpha_files):
-                return None
-            mask = read_mask_frame(
-                os.path.join(clip.alpha_asset.path, alpha_files[frame_index]),
-                clip.name,
-                frame_index,
-            )
-        if mask is None:
-            return None
-
-        if mask.shape[:2] != img.shape[:2]:
-            mask = cv2.resize(mask, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_LINEAR)
-
-        if job and job.is_cancelled:
-            return None
-
-        with self._gpu_lock:
-            res = engine.process_frame(
-                img,
-                mask,
-                input_is_linear=params.input_is_linear,
-                fg_is_straight=True,
-                despill_strength=params.despill_strength,
-                auto_despeckle=params.auto_despeckle,
-                despeckle_size=params.despeckle_size,
-                refiner_scale=params.refiner_scale,
-            )
-        logger.debug(f"Clip '{clip.name}' frame {frame_index}: reprocess {time.monotonic() - t_start:.3f}s")
-        return res
-
-    # --- GVM Alpha Generation ---
+    # --- Backward-compat aliases (pre-passes folded into v2 inference) ---
 
     def run_gvm(
         self,
@@ -858,135 +433,25 @@ class CorridorKeyService:
         on_warning: Callable[[str], None] | None = None,
         frame_range: tuple[int, int] | None = None,
     ) -> None:
-        """Run GVM auto alpha generation for a clip.
+        """Alias of run_inference — the GVM pre-pass no longer exists.
 
-        Transitions clip: RAW → READY (creates AlphaHint directory).
-
-        Args:
-            clip: Must be in RAW state with input_asset.
-            job: Optional GPUJob for cancel checking.
-            on_progress: Progress callback.
-            on_warning: Warning callback.
-            frame_range: Optional (start, end) to process a subset of frames (for sharding).
+        CorridorKey v2 produces alpha natively, so GVM_ALPHA jobs run the
+        full v2 inference instead. Kept so existing job payloads and call
+        sites (web/api/worker.py, web/node/agent.py,
+        web/shared/gpu_subprocess.py) keep working.
         """
-        if clip.input_asset is None:
-            raise CorridorKeyError(f"Clip '{clip.name}' missing input asset for GVM")
-
-        t_start = time.monotonic()
-
-        with self._gpu_lock:
-            gvm = self._get_gvm()
-
-        alpha_dir = os.path.join(clip.root_path, "AlphaHint")
-        os.makedirs(alpha_dir, exist_ok=True)
-
-        # Get input path — if frame_range is given, create a temp dir with only those frames
-        input_path = clip.input_asset.path
-        is_sequence = os.path.isdir(input_path)
-        temp_dir = None
-
-        if frame_range and is_sequence:
-            input_path, temp_dir = self._subset_frames(input_path, frame_range)
-
-        try:
-            self._run_gvm_single(
-                gvm,
-                clip,
-                input_path,
-                alpha_dir,
-                job,
-                on_progress,
-                on_warning,
-            )
-        finally:
-            if temp_dir:
-                import shutil
-
-                shutil.rmtree(temp_dir, ignore_errors=True)
-
-        # Refresh alpha asset
-        clip.alpha_asset = ClipAsset(alpha_dir, "sequence")
-
-        # Report final progress with actual frame count
-        if on_progress and clip.alpha_asset:
-            fc = clip.alpha_asset.frame_count
-            on_progress(clip.name, fc, fc)
-
-        # Transition RAW → READY
-        try:
-            clip.transition_to(ClipState.READY)
-        except Exception as e:
-            if on_warning:
-                on_warning(f"State transition after GVM: {e}")
-
-        elapsed = time.monotonic() - t_start
-        logger.info(f"GVM complete for '{clip.name}': {clip.alpha_asset.frame_count} alpha frames in {elapsed:.1f}s")
-
-    def _subset_frames(self, input_path: str, frame_range: tuple[int, int]) -> tuple[str, str]:
-        """Create a temp directory with symlinks to a subset of input frames.
-
-        Returns (subset_dir, temp_base) — caller must clean up temp_base.
-        """
-        import tempfile
-
-        from .natural_sort import natsorted
-        from .project import is_image_file
-
-        all_frames = natsorted([f for f in os.listdir(input_path) if is_image_file(f)])
-        start, end = frame_range
-        subset = all_frames[start:end]
-
-        temp_base = tempfile.mkdtemp(prefix="ck-gvm-range-")
-        subset_dir = os.path.join(temp_base, "frames")
-        os.makedirs(subset_dir)
-
-        for fname in subset:
-            os.symlink(os.path.join(input_path, fname), os.path.join(subset_dir, fname))
-
-        logger.info(f"GVM frame range [{start}:{end}] — {len(subset)} of {len(all_frames)} frames")
-        return subset_dir, temp_base
-
-    def _run_gvm_single(self, gvm, clip, input_path, alpha_dir, job, on_progress, on_warning):
-        """Run GVM on all frames sequentially (batch=1, one frame at a time)."""
-        # Count frames to report accurate progress
-        if os.path.isdir(input_path):
-            from .project import is_image_file
-
-            frame_count = len([f for f in os.listdir(input_path) if is_image_file(f)])
-        else:
-            frame_count = 0
-        if on_progress:
-            on_progress(clip.name, 0, frame_count)
-
-        if job and job.is_cancelled:
-            raise JobCancelledError(clip.name, 0)
-
-        def _gvm_progress(batch_idx: int, total_batches: int) -> None:
-            if on_progress:
-                on_progress(clip.name, batch_idx, total_batches)
-            if job and job.is_cancelled:
-                raise JobCancelledError(clip.name, batch_idx)
-
-        try:
-            gvm.process_sequence(
-                input_path=input_path,
-                output_dir=clip.root_path,
-                num_frames_per_batch=1,
-                decode_chunk_size=1,
-                denoise_steps=1,
-                mode="matte",
-                write_video=False,
-                direct_output_dir=alpha_dir,
-                progress_callback=_gvm_progress,
-            )
-        except JobCancelledError:
-            raise
-        except Exception as e:
-            if job and job.is_cancelled:
-                raise JobCancelledError(clip.name, 0) from None
-            raise CorridorKeyError(f"GVM failed for '{clip.name}': {e}") from e
-
-    # --- VideoMaMa Alpha Generation ---
+        logger.info(
+            "Clip '%s': run_gvm called — GVM pre-pass removed in CorridorKey v2; running full v2 inference",
+            clip.name,
+        )
+        self.run_inference(
+            clip,
+            InferenceParams(),
+            job=job,
+            on_progress=on_progress,
+            on_warning=on_warning,
+            frame_range=frame_range,
+        )
 
     def run_videomama(
         self,
@@ -997,222 +462,20 @@ class CorridorKeyService:
         on_status: Callable[[str], None] | None = None,
         chunk_size: int = 50,
     ) -> None:
-        """Run VideoMaMa guided alpha generation for a clip.
+        """Alias of run_inference — the VideoMaMa pre-pass no longer exists.
 
-        Transitions clip: MASKED → READY (creates AlphaHint directory).
-
-        Args:
-            clip: Must be in MASKED state with input_asset and mask_asset.
-            job: Optional GPUJob for cancel checking.
-            on_progress: Progress callback with per-chunk updates.
-            on_warning: Warning callback.
-            on_status: Phase status callback (e.g. "Loading model...").
-            chunk_size: Frames per chunk (lower = less RAM, default 50).
+        CorridorKey v2 produces alpha natively, so VIDEOMAMA_ALPHA jobs run
+        the full v2 inference instead. ``on_status`` and ``chunk_size`` are
+        accepted and ignored — v2 has no chunked pre-pass.
         """
-        if clip.input_asset is None:
-            raise CorridorKeyError(f"Clip '{clip.name}' missing input asset for VideoMaMa")
-        if clip.mask_asset is None:
-            raise CorridorKeyError(f"Clip '{clip.name}' missing mask asset for VideoMaMa")
-
-        def _status(msg: str) -> None:
-            logger.info(f"VideoMaMa [{clip.name}]: {msg}")
-            if on_status:
-                on_status(msg)
-
-        def _check_cancel(phase: str = "") -> None:
-            if job and job.is_cancelled:
-                raise JobCancelledError(clip.name, 0)
-
-        t_start = time.monotonic()
-
-        # ── Phase 1: Load model ──
-        _status("Loading model...")
-        with self._gpu_lock:
-            pipeline = self._get_videomama_pipeline()
-        _check_cancel("model load")
-
-        alpha_dir = os.path.join(clip.root_path, "AlphaHint")
-        os.makedirs(alpha_dir, exist_ok=True)
-
-        # Don't report progress yet — phase status is showing in the status bar.
-        # Sending on_progress(0, N) would switch the status bar to frame-counter
-        # mode and overwrite the phase text on every tick.
-
-        # ── Phase 2: Load input frames ──
-        _status("Loading frames...")
-        input_frames = self._load_frames_for_videomama(
-            clip.input_asset,
+        logger.info(
+            "Clip '%s': run_videomama called — VideoMaMa pre-pass removed in CorridorKey v2; running full v2 inference",
             clip.name,
-            job=job,
-            on_status=on_status,
         )
-        _check_cancel("frame load")
-
-        # ── Phase 3: Load + stem-match masks ──
-        _status("Loading masks...")
-        mask_stems: dict[str, np.ndarray] = {}
-        if clip.mask_asset.asset_type == "sequence":
-            mask_files = clip.mask_asset.get_frame_files()
-            for _i, fname in enumerate(mask_files):
-                _check_cancel("mask load")
-                fpath = os.path.join(clip.mask_asset.path, fname)
-                m = cv2.imread(fpath, cv2.IMREAD_GRAYSCALE)
-                if m is not None:
-                    _, binary = cv2.threshold(m, 10, 255, cv2.THRESH_BINARY)
-                    stem = os.path.splitext(fname)[0]
-                    mask_stems[stem] = binary
-        else:
-            raw_masks = self._load_mask_frames_for_videomama(clip.mask_asset, clip.name)
-            for i, m in enumerate(raw_masks):
-                mask_stems[f"frame_{i:06d}"] = m
-
-        # Build output filenames from input stems
-        if clip.input_asset and clip.input_asset.asset_type == "sequence":
-            input_names = clip.input_asset.get_frame_files()
-        else:
-            input_names = [f"frame_{i:06d}.png" for i in range(len(input_frames))]
-
-        # Align masks to input frames by stem, defaulting to all-black
-        num_frames = len(input_frames)
-        mask_frames = []
-        for fname in input_names:
-            stem = os.path.splitext(fname)[0]
-            if stem in mask_stems:
-                mask_frames.append(mask_stems[stem])
-            else:
-                h_m, w_m = input_frames[0].shape[:2] if input_frames else (4, 4)
-                mask_frames.append(np.zeros((h_m, w_m), dtype=np.uint8))
-
-        # ── Resume logic ──
-        existing_alpha = []
-        if os.path.isdir(alpha_dir):
-            existing_alpha = [f for f in os.listdir(alpha_dir) if f.lower().endswith((".png", ".jpg", ".jpeg"))]
-        n_existing = len(existing_alpha)
-        completed_chunks = n_existing // chunk_size
-        start_chunk = max(0, completed_chunks - 1)
-        start_frame = start_chunk * chunk_size
-        if start_frame > 0:
-            keep = set()
-            for i in range(start_frame):
-                if i < len(input_names):
-                    stem = os.path.splitext(input_names[i])[0]
-                    keep.add(f"{stem}.png")
-            for fname in existing_alpha:
-                if fname not in keep:
-                    os.remove(os.path.join(alpha_dir, fname))
-            logger.info(
-                f"VideoMaMa resuming for '{clip.name}': {n_existing} alpha frames existed, "
-                f"rolling back to chunk {start_chunk} (frame {start_frame})"
-            )
-
-        # ── Phase 4: Inference (per-chunk) ──
-        _vm_path = os.path.join(BASE_DIR, "VideoMaMaInferenceModule")
-        if _vm_path not in sys.path:
-            sys.path.insert(0, _vm_path)
-        from VideoMaMaInferenceModule.inference import run_inference
-
-        total_chunks = (num_frames + chunk_size - 1) // chunk_size
-        _status(f"Running inference (chunk 1/{total_chunks})...")
-        frames_written = start_frame
-        for chunk_idx, chunk_output in enumerate(
-            run_inference(pipeline, input_frames, mask_frames, chunk_size=chunk_size)
-        ):
-            _check_cancel("inference")
-
-            # Skip already-completed chunks (resume)
-            if chunk_idx < start_chunk:
-                frames_written += len(chunk_output)
-                if on_progress:
-                    on_progress(clip.name, frames_written, num_frames)
-                continue
-
-            _status(f"Processing chunk {chunk_idx + 1}/{total_chunks}...")
-
-            # Write chunk frames
-            t_chunk = time.monotonic()
-            for frame in chunk_output:
-                out_bgr = cv2.cvtColor(
-                    (np.clip(frame, 0.0, 1.0) * 255.0).astype(np.uint8),
-                    cv2.COLOR_RGB2BGR,
-                )
-                if frames_written < len(input_names):
-                    stem = os.path.splitext(input_names[frames_written])[0]
-                    out_name = f"{stem}.png"
-                else:
-                    out_name = f"frame_{frames_written:06d}.png"
-                out_path = os.path.join(alpha_dir, out_name)
-                cv2.imwrite(out_path, out_bgr)
-                frames_written += 1
-            chunk_elapsed = time.monotonic() - t_chunk
-            logger.debug(f"Clip '{clip.name}' chunk {chunk_idx}: {len(chunk_output)} frames in {chunk_elapsed:.3f}s")
-
-            if on_progress:
-                on_progress(clip.name, frames_written, num_frames)
-
-        # Refresh alpha asset
-        clip.alpha_asset = ClipAsset(alpha_dir, "sequence")
-
-        # Transition MASKED → READY
-        try:
-            clip.transition_to(ClipState.READY)
-        except Exception as e:
-            if on_warning:
-                on_warning(f"State transition after VideoMaMa: {e}")
-
-        elapsed = time.monotonic() - t_start
-        logger.info(f"VideoMaMa complete for '{clip.name}': {frames_written} alpha frames in {elapsed:.1f}s")
-
-    def _load_frames_for_videomama(
-        self,
-        asset: ClipAsset,
-        clip_name: str,
-        job: GPUJob | None = None,
-        on_status: Callable[[str], None] | None = None,
-    ) -> list[np.ndarray]:
-        """Load input frames for VideoMaMa as uint8 RGB [0, 255].
-
-        The VideoMaMa inference code expects uint8 arrays for PIL conversion.
-        Reports loading progress via on_status and checks cancel via job.
-        """
-        if asset.asset_type == "video":
-            raw = read_video_frames(asset.path)
-            return [(np.clip(f, 0.0, 1.0) * 255.0).astype(np.uint8) for f in raw]
-        frames = []
-        files = asset.get_frame_files()
-        total = len(files)
-        for i, fname in enumerate(files):
-            if job and job.is_cancelled:
-                from .errors import JobCancelledError
-
-                raise JobCancelledError(clip_name, i)
-            fpath = os.path.join(asset.path, fname)
-            img = read_image_frame(fpath, gamma_correct_exr=True)
-            if img is not None:
-                frames.append((np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8))
-            if on_status and i % 20 == 0 and i > 0:
-                on_status(f"Loading frames ({i}/{total})...")
-        return frames
-
-    def _load_mask_frames_for_videomama(self, asset: ClipAsset, clip_name: str) -> list[np.ndarray]:
-        """Load mask frames for VideoMaMa as uint8 grayscale [0, 255].
-
-        The VideoMaMa inference code expects uint8 arrays for PIL conversion.
-        Binary threshold at 10: anything above → 255 (foreground), else → 0.
-        """
-
-        def _threshold_mask(bgr_frame: np.ndarray) -> np.ndarray:
-            gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
-            _, binary = cv2.threshold(gray, 10, 255, cv2.THRESH_BINARY)
-            return binary  # uint8
-
-        if asset.asset_type == "video":
-            return read_video_frames(asset.path, processor=_threshold_mask)
-        masks = []
-        for fname in asset.get_frame_files():
-            fpath = os.path.join(asset.path, fname)
-            mask = cv2.imread(fpath, cv2.IMREAD_GRAYSCALE)
-            if mask is None:
-                continue
-            _, binary = cv2.threshold(mask, 10, 255, cv2.THRESH_BINARY)
-            masks.append(binary)  # uint8
-        return masks
+        self.run_inference(
+            clip,
+            InferenceParams(),
+            job=job,
+            on_progress=on_progress,
+            on_warning=on_warning,
+        )
