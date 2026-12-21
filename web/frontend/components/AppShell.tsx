@@ -514,7 +514,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 										{creditBalance && (
 											<div
 												title="GPU credits"
-												aria-label="GPU credits"
+												aria-label={`GPU credits: ${creditBalance.positive ? '+' : ''}${creditBalance.hours} hours`}
 												role="status"
 												className={cx(
 													styles['credit-indicator'],
@@ -568,7 +568,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 										<Link
 											href="/profile"
 											className={`${styles['user-email']} mono`}
-											aria-label="Profile"
+											aria-label={navCollapsed ? 'Profile' : undefined}
 											title="Profile"
 										>
 											<span className={styles.avatar} aria-hidden="true">
