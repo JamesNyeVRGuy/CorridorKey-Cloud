@@ -73,14 +73,17 @@ Everything lives in a single `.env` file. Key rules:
 
 - **supabase-db**: Postgres 15 with Supabase extensions. Stores auth users and CK app state.
 - **supabase-auth**: GoTrue — handles login, signup, JWT issuance.
-- **corridorkey-web**: FastAPI server + Svelte SPA. All browser traffic goes here.
+- **corridorkey-web**: Next.js server on port 5173, published as host port 3000 by default. It serves the UI and proxies `/api` and `/ws` to the API service.
+- **corridorkey-api**: FastAPI + uvicorn on the private Docker network at port 3000. This service owns GPU access, Projects and model-weight mounts, and API environment settings.
+
+The split keeps the existing browser and render-node URLs on port 3000. The Next.js container does not request a GPU; only the API container does. `web/Dockerfile.web` builds the Next.js production server and `web/Dockerfile.api` builds FastAPI.
 
 ## Docker Compose Files
 
 | File                               | Purpose                                        |
 | ---------------------------------- | ---------------------------------------------- |
 | `docker-compose.dev.yml`           | Full stack: CK + Supabase (builds from source) |
-| `docker-compose.web.yml`           | CK web server only (uses pre-built image)      |
+| `docker-compose.web.yml`           | Split Next.js web and FastAPI API services     |
 | `docker-compose.node.yml`          | Render farm node agent                         |
 | `docker-compose.node-hardened.yml` | Hardened node (read-only, dropped caps)        |
 | `docker-compose.monitoring.yml`    | Prometheus + Grafana + Loki                    |
