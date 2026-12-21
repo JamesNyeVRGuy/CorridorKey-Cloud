@@ -58,7 +58,12 @@ upstream inactivity limits. `CK_REQUEST_TIMEOUT_MS` controls Node's incoming
 request body deadline and defaults to `0` (disabled) so slow large uploads can
 finish; set a positive millisecond value to enforce a total body deadline.
 `CK_HEADERS_TIMEOUT_MS` defaults to `60000` milliseconds and limits receipt of
-request headers. These options are passed to Node's HTTP server.
+request headers. These options are passed to Node's HTTP server. Both timeout
+variables must be non-negative integers; an invalid value logs a warning and
+falls back to the default instead of stopping the server. `CK_HEADERS_TIMEOUT_MS`
+must not exceed a positive `CK_REQUEST_TIMEOUT_MS` (Node requires
+`headersTimeout <= requestTimeout`); if it does, the server logs a warning and
+clamps `headersTimeout` down to `CK_REQUEST_TIMEOUT_MS`.
 
 ## Architecture
 

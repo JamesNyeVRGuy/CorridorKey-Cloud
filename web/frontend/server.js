@@ -22,8 +22,24 @@ const port = parseInt(process.env.PORT || '5173', 10);
 const apiTarget = process.env.CK_API_PROXY || 'http://localhost:3000';
 const apiProxyTimeoutMs = Number.parseInt(process.env.CK_API_PROXY_TIMEOUT_MS || '300000', 10);
 const proxyTimeoutMs = Number.parseInt(process.env.CK_PROXY_TIMEOUT_MS || '300000', 10);
-const requestTimeoutMs = Number.parseInt(process.env.CK_REQUEST_TIMEOUT_MS || '0', 10);
-const headersTimeoutMs = Number.parseInt(process.env.CK_HEADERS_TIMEOUT_MS || '60000', 10);
+function parseTimeoutMs(name, raw, fallback) {
+	if (raw === undefined) return fallback;
+	const value = Number.parseInt(raw, 10);
+	if (!Number.isSafeInteger(value) || value < 0) {
+		console.warn(`[server] ${name}="${raw}" is not a non-negative integer; using ${fallback}.`);
+		return fallback;
+	}
+	return value;
+}
+
+const requestTimeoutMs = parseTimeoutMs('CK_REQUEST_TIMEOUT_MS', process.env.CK_REQUEST_TIMEOUT_MS, 0);
+let headersTimeoutMs = parseTimeoutMs('CK_HEADERS_TIMEOUT_MS', process.env.CK_HEADERS_TIMEOUT_MS, 60000);
+if (requestTimeoutMs > 0 && headersTimeoutMs > requestTimeoutMs) {
+	console.warn(
+		`[server] CK_HEADERS_TIMEOUT_MS (${headersTimeoutMs}) must be <= CK_REQUEST_TIMEOUT_MS (${requestTimeoutMs}); clamping headersTimeout to ${requestTimeoutMs}.`
+	);
+	headersTimeoutMs = requestTimeoutMs;
+}
 const trustedProxyEntries = (process.env.CK_TRUSTED_PROXIES || '127.0.0.1,::1,172.16.0.0/12')
 	.split(',')
 	.map((entry) => entry.trim())
