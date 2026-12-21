@@ -10,7 +10,12 @@
 
 .viewer-viewport {
 	position: relative;
-	aspect-ratio: 16 / 9;
+	width: 100%;
+	height: auto;
+	aspect-ratio: var(--frame-aspect-ratio, 16 / 9);
+	max-width: var(--frame-max-width, 100%);
+	max-height: 70vh;
+	margin-inline: auto;
 	background: var(--bg, repeating-conic-gradient(var(--surface-3) 0% 25%, var(--surface-2) 0% 50%) 0 0 / 16px 16px);
 	overflow: hidden;
 }
@@ -514,7 +519,7 @@
 
 .viewer-viewport {
 	width: 100%;
-	max-width: 100%;
+	max-width: var(--frame-max-width, 100%);
 	box-sizing: border-box;
 }
 
@@ -558,10 +563,26 @@
 		box-sizing: border-box;
 	}
 
-	.controls-row,
+	.viewer-viewport {
+		max-height: 70vh;
+	}
+
+	.controls-row {
+		flex-direction: column;
+		align-items: stretch;
+	}
+
+	.pass-tabs,
+	.mode-actions {
+		width: 100%;
+		max-width: 100%;
+		box-sizing: border-box;
+	}
+
 	.mode-actions,
 	.compare-controls {
 		flex-wrap: wrap;
+		flex-shrink: 1;
 		justify-content: flex-start;
 	}
 
@@ -581,4 +602,14 @@
 
 .encode-bar {
 	max-width: calc(100% - 32px);
+}
+
+@supports (height: 70svh) {
+	.viewer-viewport { max-height: 70svh; }
+}
+
+.dl-btn {
+	min-height: 36px;
+	height: auto;
+	box-sizing: border-box;
 }
