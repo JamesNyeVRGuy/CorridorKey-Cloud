@@ -165,6 +165,11 @@ vfms/
     a fallback only, reading from the HF cache (`HF_HOME`, default
     `/app/.cache/huggingface` in containers). `HF_TOKEN` is only needed for
     gated repos on that fallback path.
+*   **Process-level `CK_WEIGHTS_DIR` / `CK_VMS_DIR` (v2).** When set in the
+    process environment, `backend/v2_engine.build_runtime_paths` and
+    `web/node/weight_sync.py` agree: `CK_WEIGHTS_DIR` is a root holding `weights/` and
+    `vfms/` (default: the repo root), and `CK_VMS_DIR` overrides the `vfms/` dir. The
+    compose files only use these as host paths and do not export them into containers.
 *   **Container mounts (v2).** Node/dev compose files mount `${CK_WEIGHTS_DIR:-./weights}:/app/weights`,
     `${CK_VMS_DIR:-./vfms}:/app/vfms`, and an HF-cache volume
     (`node-hf-cache` / `hf-cache`) at `/app/.cache/huggingface`, passing

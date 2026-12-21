@@ -55,7 +55,17 @@ _WEIGHT_SUBDIRS_V2: dict[str, str] = {
 }
 
 WEIGHT_SETS_V1: dict[str, str] = {k: os.path.join(_weights_root(), v) for k, v in _WEIGHT_SUBDIRS.items()}
-WEIGHT_SETS_V2: dict[str, str] = {k: os.path.join(_weights_root(), v) for k, v in _WEIGHT_SUBDIRS_V2.items()}
+
+
+def _v2_weight_path(key: str, rel: str) -> str:
+    """v2 location for a weight set; vfms sets honour CK_VMS_DIR (same rule as backend.v2_engine)."""
+    vms = os.environ.get("CK_VMS_DIR", "").strip()
+    if vms and rel.startswith("vfms" + os.sep):
+        return os.path.join(vms, rel[len("vfms") + 1 :])
+    return os.path.join(_weights_root(), rel)
+
+
+WEIGHT_SETS_V2: dict[str, str] = {k: _v2_weight_path(k, v) for k, v in _WEIGHT_SUBDIRS_V2.items()}
 # Backwards-compatible alias: the original (v1) mapping.
 WEIGHT_SETS: dict[str, str] = WEIGHT_SETS_V1
 

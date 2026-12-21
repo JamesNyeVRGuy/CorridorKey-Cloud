@@ -22,6 +22,7 @@ BGR(A) order, which matches cv2.imwrite's expectation — no channel swap.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import shutil
@@ -76,12 +77,26 @@ _LEGACY_KNOB_DEFAULTS = {"auto_despeckle": True, "despeckle_size": 400, "refiner
 
 
 def build_runtime_paths() -> RuntimePaths:
-    """Resolve v2 runtime asset paths against the repo root.
+    """Resolve v2 runtime asset paths.
 
-    RuntimePaths.from_package() expects the project root (which contains
-    ``weights/`` and ``vfms/``), not the corridorkey/ package directory.
+    Uses the same locations the node weight sync writes to: ``CK_WEIGHTS_DIR``
+    is the root holding ``weights/`` and ``vfms/`` (default: the repo root), and
+    ``CK_VMS_DIR``, when set, is the directory holding ``cradio/``, ``moge/``
+    and ``rvm/`` directly. RuntimePaths.from_package() expects such a root,
+    not the corridorkey/ package directory.
     """
-    return RuntimePaths.from_package(BASE_DIR)
+    custom_root = os.environ.get("CK_WEIGHTS_DIR", "").strip()
+    paths = RuntimePaths.from_package(custom_root or BASE_DIR)
+    custom_vfms = os.environ.get("CK_VMS_DIR", "").strip()
+    if custom_vfms:
+        vfms = Path(custom_vfms).resolve()
+        paths = dataclasses.replace(
+            paths,
+            rvm_ckpt=vfms / "rvm" / paths.rvm_ckpt.name,
+            moge_checkpoint=vfms / "moge" / paths.moge_checkpoint.name,
+            cradio_dir=vfms / "cradio" / paths.cradio_dir.name,
+        )
+    return paths
 
 
 def load_runtime_model(device: str = "cuda"):
