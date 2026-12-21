@@ -93,6 +93,10 @@ async function start() {
 
 	const server = createServer((req, res) => {
 		const { pathname } = parse(req.url || '/', true);
+		if (!pathname) {
+			res.writeHead(400).end('Bad Request');
+			return;
+		}
 		if (pathname.startsWith('/api/') || pathname === '/api' || (pathname === '/ws' || pathname.startsWith('/ws/'))) {
 			proxy.web(req, res, { target: apiTarget });
 			return;
@@ -106,6 +110,10 @@ async function start() {
 	const handleNextUpgrade = app.getUpgradeHandler();
 	server.on('upgrade', (req, socket, head) => {
 		const { pathname } = parse(req.url || '/', true);
+		if (!pathname) {
+			socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+			return;
+		}
 		if (pathname === '/ws' || pathname.startsWith('/ws/') || pathname === '/api' || pathname.startsWith('/api/')) {
 			proxy.ws(req, socket, head);
 		} else {
