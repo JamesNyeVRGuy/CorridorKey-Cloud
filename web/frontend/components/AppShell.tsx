@@ -281,6 +281,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			setAuthChecked(true);
 		}
 
+		// Fetch banner on all pages (public API, no auth needed)
+		fetchBanner();
+
 		// Check auth status and persist GoTrue URL (CRKY-63)
 		void (async () => {
 			try {
@@ -313,9 +316,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			if (cancelled) return;
 
 			setAuthChecked(true);
-
-			// Fetch banner on all pages (public API, no auth needed)
-			fetchBanner();
 
 			// Only connect and refresh stores on app pages, not login/signup/pending
 			if (isPublic) return;
