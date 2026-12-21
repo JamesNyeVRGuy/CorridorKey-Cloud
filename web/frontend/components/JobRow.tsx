@@ -5,8 +5,13 @@ import type { KeyboardEvent } from 'react';
 import { api } from '@/lib/api';
 import type { Job } from '@/lib/api';
 import { dismissJob, refreshJobs } from '@/lib/stores/jobs';
+import { toast } from '@/lib/stores/toasts';
 import ProgressBar from './ProgressBar';
 import styles from './JobRow.module.css';
+
+function errMsg(e: unknown): string {
+	return e instanceof Error ? e.message : String(e);
+}
 
 function formatDuration(seconds: number): string {
 	if (seconds <= 0) return '—';
@@ -58,30 +63,46 @@ export default function JobRow({
 	const statusColor = statusColors[job.status] ?? 'var(--text-tertiary)';
 
 	async function handleCancel() {
-		if (job.shard_group && job.shard_total > 1) {
-			await api.jobs.cancelShardGroup(job.shard_group);
-		} else {
-			await api.jobs.cancel(job.id);
+		try {
+			if (job.shard_group && job.shard_total > 1) {
+				await api.jobs.cancelShardGroup(job.shard_group);
+			} else {
+				await api.jobs.cancel(job.id);
+			}
+			refreshJobs();
+		} catch (e) {
+			toast.error(errMsg(e));
 		}
-		refreshJobs();
 	}
 
 	async function handleRetryShards() {
 		if (!job.shard_group) return;
-		await api.jobs.retryShardGroup(job.shard_group);
-		refreshJobs();
+		try {
+			await api.jobs.retryShardGroup(job.shard_group);
+			refreshJobs();
+		} catch (e) {
+			toast.error(errMsg(e));
+		}
 	}
 
 	async function moveUp() {
 		if (queueIndex > 0) {
-			await api.jobs.move(job.id, queueIndex - 1);
-			refreshJobs();
+			try {
+				await api.jobs.move(job.id, queueIndex - 1);
+				refreshJobs();
+			} catch (e) {
+				toast.error(errMsg(e));
+			}
 		}
 	}
 
 	async function moveDown() {
-		await api.jobs.move(job.id, queueIndex + 1);
-		refreshJobs();
+		try {
+			await api.jobs.move(job.id, queueIndex + 1);
+			refreshJobs();
+		} catch (e) {
+			toast.error(errMsg(e));
+		}
 	}
 
 	async function toggleLog() {
