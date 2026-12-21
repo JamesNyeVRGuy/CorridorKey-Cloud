@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 
 import pytest
@@ -168,6 +170,83 @@ def test_stream_download_resumes_part(monkeypatch, tmp_path):
     assert not os.path.exists(dest + ".part")
 
 
+@pytest.mark.parametrize("path", ["../../evil", "/etc/passwd", "a\\\\b", "C:/foo", "./x", ""])
+def test_manifest_path_rejects_unsafe_paths(tmp_path, path):
+    with pytest.raises(ValueError):
+        weight_sync._validated_manifest_path(path, str(tmp_path))
+
+
+def test_manifest_path_rejects_symlink_escape(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root = tmp_path / "weights"
+    root.mkdir()
+    (root / "escape").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError):
+        weight_sync._validated_manifest_path("escape/file", str(root))
+
+
+@pytest.mark.parametrize("expected, succeeds", [(3, True), (4, False)])
+def test_stream_download_expected_size(tmp_path, monkeypatch, expected, succeeds):
+    _run_fake_stream(monkeypatch, tmp_path, b"abc", expected_size=expected, succeeds=succeeds)
+
+
+@pytest.mark.parametrize(
+    "digest, succeeds",
+    [
+        (base64.b64encode(hashlib.md5(b"abc").digest()).decode(), True),
+        (base64.b64encode(hashlib.md5(b"bad").digest()).decode(), False),
+    ],
+)
+def test_stream_download_expected_digest(tmp_path, monkeypatch, digest, succeeds):
+    _run_fake_stream(monkeypatch, tmp_path, b"abc", expected_md5_b64=digest, succeeds=succeeds)
+
+
+def _run_fake_stream(monkeypatch, tmp_path, content, *, expected_size=None, expected_md5_b64=None, succeeds):
+    dest = str(tmp_path / "f.bin")
+
+    class Resp:
+        status_code = 200
+        headers = {"content-length": str(len(content))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self): ...
+        def iter_bytes(self, chunk_size=0):
+            yield content
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return Resp()
+
+    monkeypatch.setattr(weight_sync.httpx, "Client", Client)
+    if succeeds:
+        weight_sync._stream_download(
+            "http://u", dest, "f.bin", expected_size=expected_size, expected_md5_b64=expected_md5_b64
+        )
+        assert open(dest, "rb").read() == content
+    else:
+        with pytest.raises(ValueError):
+            weight_sync._stream_download(
+                "http://u", dest, "f.bin", expected_size=expected_size, expected_md5_b64=expected_md5_b64
+            )
+        assert not os.path.exists(dest)
+        assert not os.path.exists(dest + ".part")
+
+
 @pytest.mark.parametrize(
     "content_range, succeeds",
     [("bytes */3", True), ("bytes */4", False), (None, False), ("garbage", False)],
@@ -206,7 +285,12 @@ def test_stream_download_416_requires_matching_content_range(tmp_path, monkeypat
 
     monkeypatch.setattr(weight_sync.httpx, "Client", Client)
     if succeeds:
-        weight_sync._stream_download("http://u", dest, "f.bin")
+        weight_sync._stream_download(
+            "http://u",
+            dest,
+            "f.bin",
+            expected_md5_b64=base64.b64encode(hashlib.md5(b"abc").digest()).decode() if succeeds else None,
+        )
         assert open(dest, "rb").read() == b"abc"
         assert not os.path.exists(part)
     else:

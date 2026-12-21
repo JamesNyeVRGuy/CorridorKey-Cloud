@@ -9,8 +9,11 @@ Checks which weights are installed locally and pulls missing ones.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
 import os
+import re
 
 import httpx
 
@@ -70,6 +73,7 @@ WEIGHT_SETS_V2: dict[str, str] = {k: _v2_weight_path(k, v) for k, v in _WEIGHT_S
 WEIGHT_SETS: dict[str, str] = WEIGHT_SETS_V1
 
 _RVM_FILE = "pretrain_rvm_small16_256_204031069.npz"
+_RVM_MD5_B64 = "ZJb6kj8+tasiJbVeplXu7Q=="
 
 # HuggingFace repos for direct download fallback
 HF_REPOS: dict[str, dict] = {
@@ -179,8 +183,28 @@ def sync_weights(main_url: str, weight_names: list[str] | None = None, engine: s
         _download_from_server(main_url, name, abs_local)
 
 
+def _validated_manifest_path(rel_path: str, root: str) -> str:
+    """Return a contained destination for a normalized relative POSIX path."""
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise ValueError("Invalid manifest path")
+    if rel_path.startswith("/") or "\\" in rel_path or re.match(r"^[A-Za-z]:", rel_path):
+        raise ValueError("Invalid manifest path")
+    parts = rel_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("Invalid manifest path")
+    resolved_root = os.path.realpath(os.path.abspath(root))
+    resolved_dest = os.path.realpath(os.path.join(resolved_root, *parts))
+    try:
+        common = os.path.commonpath([resolved_root, resolved_dest])
+    except ValueError as exc:
+        raise ValueError("Invalid manifest path") from exc
+    if common != resolved_root or resolved_dest == resolved_root:
+        raise ValueError("Invalid manifest path")
+    return resolved_dest
+
+
 def _download_from_server(main_url: str, name: str, abs_local: str) -> None:
-    """Download weights from the main CorridorKey server."""
+    """Download weights from the main server."""
     base = main_url.rstrip("/")
     try:
         with httpx.Client(timeout=30) as client:
@@ -198,63 +222,53 @@ def _download_from_server(main_url: str, name: str, abs_local: str) -> None:
         logger.debug(f"No files for '{name}' on server")
         return
 
-    # Determine what's missing locally
+    validated = [(entry, _validated_manifest_path(entry["path"], abs_local)) for entry in remote_files]
     to_download = []
-    for entry in remote_files:
-        rel_path = entry["path"]
-        local_path = os.path.join(abs_local, rel_path)
-        if os.path.isfile(local_path):
-            local_size = os.path.getsize(local_path)
-            if local_size == entry["size"]:
+    for entry, local_path in validated:
+        size = entry.get("size")
+        if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+            if os.path.isfile(local_path) and os.path.getsize(local_path) == size:
                 continue
-        to_download.append(entry)
+        to_download.append((entry, local_path))
 
     if not to_download:
         logger.info(f"Weights '{name}' up to date from server ({len(remote_files)} files)")
         return
 
-    total_mb = sum(f["size"] for f in to_download) / (1024 * 1024)
-    logger.info(f"Downloading {len(to_download)} files for '{name}' from server ({total_mb:.0f} MB)...")
-
     import time as _time
 
     downloaded = 0
     with httpx.Client(timeout=600) as client:
-        for entry in to_download:
+        for entry, _ in to_download:
             rel_path = entry["path"]
-            local_path = os.path.join(abs_local, rel_path)
+            local_path = _validated_manifest_path(rel_path, abs_local)
             os.makedirs(os.path.dirname(local_path), exist_ok=True)
-
             url = f"{base}/api/system/weights/{name}/file/{rel_path}"
+            part = local_path + ".part"
+            dl_start = _time.time()
+            size = entry.get("size")
+            expected_size = size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else None
             try:
-                dl_start = _time.time()
-                total_size = entry["size"]
-                total_mb = total_size / (1024 * 1024)
                 written = 0
-                last_pct = -1
                 with client.stream("GET", url) as resp:
                     resp.raise_for_status()
-                    with open(local_path, "wb") as f:
+                    with open(part, "wb") as f:
                         for chunk in resp.iter_bytes(chunk_size=8 * 1024 * 1024):
                             f.write(chunk)
                             written += len(chunk)
-                            if total_size > 10 * 1024 * 1024:
-                                pct = int(written / total_size * 100)
-                                if pct >= last_pct + 10:
-                                    elapsed = _time.time() - dl_start
-                                    speed = written / max(1, elapsed)
-                                    logger.info(
-                                        f"  {rel_path}: {written / (1024 * 1024):.0f}/{total_mb:.0f} MB "
-                                        f"({pct}%, {speed / (1024 * 1024):.1f} MB/s)"
-                                    )
-                                    last_pct = pct
+                if expected_size is not None and written != expected_size:
+                    raise ValueError(f"Downloaded size {written} does not match manifest size {expected_size}")
+                os.replace(part, local_path)
                 downloaded += 1
                 elapsed = _time.time() - dl_start
-                avg_speed = total_mb / max(1, elapsed)
-                logger.info(f"  [{downloaded}/{len(to_download)}] {rel_path} ({total_mb:.1f} MB, {avg_speed:.1f} MB/s)")
+                mb = written / (1024 * 1024)
+                logger.info(
+                    f"  [{downloaded}/{len(to_download)}] {rel_path} ({mb:.1f} MB, {mb / max(1, elapsed):.1f} MB/s)"
+                )
             except Exception as e:
+                if os.path.exists(part):
+                    os.remove(part)
                 logger.error(f"  Failed to download {rel_path}: {e}")
-
     logger.info(f"Server weight sync for '{name}': {downloaded}/{len(to_download)} files")
 
 
@@ -284,7 +298,15 @@ def _check_weights_exist(name: str, local_dir: str) -> bool:
     return False
 
 
-def _stream_download(url: str, local_path: str, label: str, *, follow_redirects: bool = True) -> None:
+def _stream_download(
+    url: str,
+    local_path: str,
+    label: str,
+    *,
+    follow_redirects: bool = True,
+    expected_size: int | None = None,
+    expected_md5_b64: str | None = None,
+) -> None:
     """Download ``url`` to ``local_path`` via a ``.part`` file, resuming a partial one."""
     import time as _time
 
@@ -292,6 +314,22 @@ def _stream_download(url: str, local_path: str, label: str, *, follow_redirects:
     os.makedirs(os.path.dirname(local_path), exist_ok=True)
     resume_from = os.path.getsize(part) if os.path.isfile(part) else 0
     headers = {"Range": f"bytes={resume_from}-"} if resume_from else {}
+
+    def verify_and_replace() -> None:
+        size = os.path.getsize(part)
+        if expected_size is not None and size != expected_size:
+            os.remove(part)
+            raise ValueError(f"Downloaded size {size} does not match expected size {expected_size}")
+        if expected_md5_b64 is not None:
+            digest = hashlib.md5()
+            with open(part, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(chunk)
+            actual = base64.b64encode(digest.digest()).decode()
+            if actual != expected_md5_b64:
+                os.remove(part)
+                raise ValueError("Downloaded MD5 digest does not match expected digest")
+        os.replace(part, local_path)
 
     with httpx.Client(timeout=600, follow_redirects=follow_redirects) as client:
         with client.stream("GET", url, headers=headers) as resp:
@@ -301,7 +339,7 @@ def _stream_download(url: str, local_path: str, label: str, *, follow_redirects:
 
                 match = re.fullmatch(r"bytes \*/(\d+)", content_range.strip())
                 if match and int(match.group(1)) == os.path.getsize(part):
-                    os.replace(part, local_path)
+                    verify_and_replace()
                     return
                 os.remove(part)
                 raise httpx.HTTPStatusError(
@@ -330,7 +368,7 @@ def _stream_download(url: str, local_path: str, label: str, *, follow_redirects:
                                 f"({pct}%, {speed / (1024 * 1024):.1f} MB/s)"
                             )
                             last_pct = pct
-    os.replace(part, local_path)
+    verify_and_replace()
 
 
 def _download_from_hf(name: str, local_dir: str) -> None:
@@ -382,7 +420,12 @@ def _download_from_hf(name: str, local_dir: str) -> None:
         if os.path.isfile(local_path):
             continue  # already have it
         try:
-            _stream_download(url, local_path, rel_path)
+            _stream_download(
+                url,
+                local_path,
+                rel_path,
+                expected_md5_b64=_RVM_MD5_B64 if name == "rvm" and rel_path == _RVM_FILE else None,
+            )
             downloaded += 1
             size_mb = os.path.getsize(local_path) / (1024 * 1024)
             logger.info(f"  [{downloaded}] {rel_path} ({size_mb:.1f} MB)")
