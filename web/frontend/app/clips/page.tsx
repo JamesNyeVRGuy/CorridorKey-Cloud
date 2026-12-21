@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { DragEvent, KeyboardEvent, MouseEvent } from 'react';
+import type { ChangeEvent, DragEvent, KeyboardEvent, MouseEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import ClipCard from '@/components/ClipCard';
 import ContextMenu from '@/components/ContextMenu';
@@ -13,6 +13,8 @@ import { refreshJobs } from '@/lib/stores/jobs';
 import { useOrgs } from '@/lib/stores/orgs';
 import { useAutoShard, useDefaultOutputConfig, useDefaultParams } from '@/lib/stores/settings';
 import { toast } from '@/lib/stores/toasts';
+import UploadModal from './UploadModal';
+import { useClipUpload } from './useClipUpload';
 import styles from './page.module.css';
 
 const STATES = ['RAW', 'READY', 'COMPLETE', 'ERROR', 'EXTRACTING', 'MASKED'];
@@ -54,7 +56,7 @@ export default function ClipsPage() {
 	const [projects, setProjects] = useState<Project[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
-	const [uploadError, setUploadError] = useState<string | null>(null);
+	const [dragOver, setDragOver] = useState(false);
 	const [creatingProject, setCreatingProject] = useState(false);
 	const [newProjectName, setNewProjectName] = useState('');
 	const [showCreateForm, setShowCreateForm] = useState(false);
@@ -93,6 +95,9 @@ export default function ClipsPage() {
 			setLoading(false);
 		}
 	}, []);
+
+	const upload = useClipUpload(projects, loadProjects);
+	const { uploading, uploadProgress, uploadError, setUploadError, handleFiles } = upload;
 
 	const reloadAll = useCallback(() => Promise.all([loadProjects(), refreshClips()]), [loadProjects]);
 
@@ -370,6 +375,20 @@ export default function ClipsPage() {
 		return true;
 	}
 
+	function onDrop(e: DragEvent) {
+		e.preventDefault();
+		setDragOver(false);
+		if (e.dataTransfer?.files.length) handleFiles(e.dataTransfer.files);
+	}
+
+	function onFileInput(e: ChangeEvent<HTMLInputElement>) {
+		const input = e.target;
+		if (input.files?.length) {
+			handleFiles(input.files);
+			input.value = '';
+		}
+	}
+
 	function onCreateKeydown(e: KeyboardEvent<HTMLInputElement>) {
 		if (e.key === 'Enter') createProject();
 		if (e.key === 'Escape') setShowCreateForm(false);
@@ -462,7 +481,15 @@ export default function ClipsPage() {
 
 	return (
 		<>
-			<div className={styles.page}>
+			<div
+				className={cx(styles.page, dragOver && styles['drag-over'])}
+				onDrop={onDrop}
+				onDragOver={(e) => {
+					e.preventDefault();
+					setDragOver(true);
+				}}
+				onDragLeave={() => setDragOver(false)}
+			>
 				<div className={styles['page-header']}>
 					<div className={styles['header-left']}>
 						<h1 className={styles['page-title']}>Projects</h1>
@@ -477,6 +504,18 @@ export default function ClipsPage() {
 							<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
 							New Project
 						</button>
+						<label className={cx(styles['btn-accent'], uploading && styles.disabled)}>
+							<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v8M3 6l4-4 4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /><path d="M2 11h10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
+							{uploading ? `Uploading ${uploadProgress}%` : 'Upload'}
+							<input
+								type="file"
+								accept=".mp4,.mov,.avi,.mkv,.mxf,.webm,.m4v,.zip,.png,.jpg,.jpeg,.exr,.tif,.tiff,.bmp,.dpx"
+								multiple
+								hidden
+								onChange={onFileInput}
+								disabled={uploading}
+							/>
+						</label>
 						<button type="button" className={styles['btn-ghost']} onClick={loadProjects} disabled={loading} aria-label="Refresh clips">
 							<svg width="14" height="14" viewBox="0 0 14 14" fill="none" className={loading ? styles.spinning : undefined}><path d="M12 7a5 5 0 11-1.5-3.5M12 2v3h-3" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" /></svg>
 						</button>
@@ -538,6 +577,22 @@ export default function ClipsPage() {
 
 				{(error || uploadError) && (
 					<div className={cx(styles['error-banner'], 'mono')}>{error || uploadError}</div>
+				)}
+
+				{uploading && (
+					<div className={styles['upload-bar']}>
+						<div className={styles['upload-bar-fill']} style={{ width: `${uploadProgress}%` }} />
+						<span className={cx(styles['upload-bar-text'], 'mono')}>Uploading {uploadProgress}%</span>
+					</div>
+				)}
+
+				{dragOver && (
+					<div className={styles['drop-overlay']}>
+						<div className={styles['drop-content']}>
+							<svg width="36" height="36" viewBox="0 0 36 36" fill="none"><path d="M18 6v18M10 14l8-8 8 8" stroke="var(--accent)" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" /><path d="M5 28h26" stroke="var(--accent)" strokeWidth="2.5" strokeLinecap="round" /></svg>
+							<span className={styles['drop-text']}>Drop videos or zipped frames</span>
+						</div>
+					</div>
 				)}
 
 				{filteredProjects.length === 0 && !loading ? (
@@ -633,7 +688,8 @@ export default function ClipsPage() {
 											onDrop={async (e) => {
 												e.preventDefault();
 												setDropTargetClips(null);
-												// Handle clip move (dragging an existing clip between projects)
+												// Handle clip move (dragging an existing clip between projects).
+												// File drops bubble up to the page-level handler, which opens the upload dialog.
 												await dropClipOnProject(e, project);
 											}}
 										>
@@ -686,6 +742,8 @@ export default function ClipsPage() {
 				y={ctx.y}
 				items={ctx.items}
 			/>
+
+			<UploadModal upload={upload} projects={projects} />
 		</>
 	);
 }
