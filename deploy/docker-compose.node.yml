@@ -19,8 +19,6 @@ services:
               capabilities: [gpu]
     environment:
       - OPENCV_IO_ENABLE_OPENEXR=1
-      # Cloud inference engine: v1 or v2 (v1 stays default until v2 is validated on canary nodes)
-      - CK_ENGINE_VERSION=${CK_ENGINE_VERSION:-v1}
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
       - CK_MAIN_URL=${CK_MAIN_URL:?Set CK_MAIN_URL to the main server address}
@@ -38,19 +36,12 @@ services:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
       # Persist v2 model weights (corridorkey_v2 + foundation_stats) across restarts
       - node-weights-v2:/app/weights
-      # v1 model weights (CK_ENGINE_VERSION=v1, the default) — needed until v2 is validated
-      - node-weights:/app/CorridorKeyModule/checkpoints
-      - node-weights-gvm:/app/gvm_core/weights
-      - node-weights-vm:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
       # Persist v2 foundation models (C-RADIO, MoGe, RVM) — large, synced on first start
       - node-weights-foundation:/app/vfms
       # HuggingFace cache volume
       - node-hf-cache:/app/.cache/huggingface
 
 volumes:
-  node-weights:
   node-weights-v2:
-  node-weights-gvm:
-  node-weights-vm:
   node-weights-foundation:
   node-hf-cache:

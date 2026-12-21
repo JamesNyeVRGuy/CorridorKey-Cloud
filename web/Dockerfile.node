@@ -1,7 +1,6 @@
 # Lightweight node agent image for CorridorKey distributed processing.
 #
-# Both engines ship in the image (v1 default, v2 via CK_ENGINE_VERSION=v2).
-# Weights are NOT baked in — the node auto-downloads them from the main
+# The v2 engine ships in the image. Weights are NOT baked in — the node downloads them from the main
 # server on first start. Just set CK_MAIN_URL and run.
 #
 # Security: runs as non-root (uid 1000), agent refuses to run as root.
@@ -70,7 +69,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     if [ "$GPU_VENDOR" = "amd" ]; then \
-        uv sync --frozen --no-dev --extra v1 --no-install-project \
+        uv sync --frozen --no-dev --no-install-project \
             --inexact \
             --no-install-package torch --no-install-package torchvision && \
         uv pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/rocm6.3 && \
@@ -79,21 +78,16 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         # Creates venv with system package access
         # Installs project dependencies and reconciles environment with uv dependency graph ignoring torch and torchvision
         uv venv --python "$(python3 -c 'import sys; print(sys.executable)')" --system-site-packages .venv && \
-        uv sync --no-dev --extra v1 --no-install-project \
+        uv sync --no-dev --no-install-project \
             --no-install-package torch --no-install-package torchvision; \
     else \
-        uv sync --frozen --no-dev --extra cuda --extra v1 --no-install-project; \
+        uv sync --frozen --no-dev --extra cuda --no-install-project; \
     fi
 
 # Copy project source code with nodeuser ownership (avoids expensive chown layer)
 COPY --chown=nodeuser:nodeuser backend/ backend/
 COPY --chown=nodeuser:nodeuser device_utils.py ./
-# v1 engine (CK_ENGINE_VERSION=v1, the default) — kept next to v2 until v2 is validated
-COPY --chown=nodeuser:nodeuser CorridorKeyModule/ CorridorKeyModule/
-COPY --chown=nodeuser:nodeuser gvm_core/ gvm_core/
-COPY --chown=nodeuser:nodeuser VideoMaMaInferenceModule/ VideoMaMaInferenceModule/
-COPY --chown=nodeuser:nodeuser BiRefNetModule/ BiRefNetModule/
-# v2 engine (CK_ENGINE_VERSION=v2 or per-job engine=v2)
+# CorridorKey 2.0 engine
 COPY --chown=nodeuser:nodeuser corridorkey/ corridorkey/
 COPY --chown=nodeuser:nodeuser third_party/ third_party/
 COPY --chown=nodeuser:nodeuser web/__init__.py web/__init__.py
@@ -104,24 +98,21 @@ COPY --chown=nodeuser:nodeuser README.md ./
 # Install the project itself (without re-installing torch)
 RUN --mount=type=cache,target=/root/.cache/uv \
     if [ "$GPU_VENDOR" = "amd" ]; then \
-        uv sync --frozen --no-dev --extra v1 --inexact \
+        uv sync --frozen --no-dev --inexact \
             --no-install-package torch --no-install-package torchvision; \
     elif [ "$GPU_VENDOR" = "nvidia-ngc" ]; then \
         # Should match dependency installation sync without --no-install-package
-        uv sync --no-dev --extra v1 \
+        uv sync --no-dev \
             --no-install-package torch --no-install-package torchvision; \
     else \
-        uv sync --frozen --no-dev --extra cuda --extra v1; \
+        uv sync --frozen --no-dev --extra cuda; \
     fi
 
 
 # Ensure weights, cache and temp dirs exist with correct ownership
-# (v2: /app/weights + /app/vfms; v1: the three checkpoint dirs)
+# CorridorKey 2.0 model weights and foundation models
 RUN mkdir -p /app/weights \
     /app/vfms \
-    CorridorKeyModule/checkpoints \
-    gvm_core/weights \
-    VideoMaMaInferenceModule/checkpoints \
     /app/.cache/corridorkey \
     /app/.cache/huggingface \
     /app/.cache/matplotlib \
@@ -129,9 +120,6 @@ RUN mkdir -p /app/weights \
     chown -R nodeuser:nodeuser \
     /app/weights \
     /app/vfms \
-    CorridorKeyModule/checkpoints \
-    gvm_core/weights \
-    VideoMaMaInferenceModule/checkpoints \
     /tmp/ck-work \
     /app/.cache/corridorkey \
     /app/.cache/huggingface \

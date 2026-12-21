@@ -170,6 +170,7 @@ class TestV2Dependencies:
         names = {_dep_name(d) for d in pyproject["project"]["dependencies"]}
         for removed in ("diffusers", "accelerate", "peft", "PIMS", "easydict", "imageio", "kornia", "matplotlib", "av"):
             assert removed not in names, f"v1 pipeline dep should be removed: {removed}"
+        assert "v1" not in pyproject["project"]["optional-dependencies"]
 
     def test_wheel_packages_is_corridorkey_only(self, pyproject: dict) -> None:
         packages = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"]

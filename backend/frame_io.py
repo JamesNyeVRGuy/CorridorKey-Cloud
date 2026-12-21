@@ -25,18 +25,9 @@ from .validators import normalize_mask_channels, normalize_mask_dtype
 
 
 def _linear_to_srgb(x: np.ndarray) -> np.ndarray:
-    """sRGB-encode scene-linear data with the selected engine's color_utils.
+    """sRGB-encode scene-linear data with CorridorKey 2.0 color utilities."""
+    from corridorkey.color_utils import linear_to_srgb
 
-    Imported lazily so that importing this module never pulls in either
-    engine package: v1 uses CorridorKeyModule, v2 uses the vendored
-    corridorkey package.
-    """
-    from .engine import engine_version
-
-    if engine_version() == "v2":
-        from corridorkey.color_utils import linear_to_srgb
-    else:
-        from CorridorKeyModule.core.color_utils import linear_to_srgb
     return linear_to_srgb(x)
 
 

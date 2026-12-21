@@ -41,7 +41,6 @@ class JobType(Enum):
     VIDEO_STITCH = "video_stitch"
 
 
-ENGINE_JOB_TYPES = {JobType.INFERENCE, JobType.GVM_ALPHA, JobType.VIDEOMAMA_ALPHA, JobType.PREVIEW_REPROCESS}
 _WAITING_ENGINE_PREFIX = "Waiting for a node with "
 
 
@@ -284,12 +283,6 @@ class GPUJobQueue:
                     continue
                 # Skip jobs this claimer can't handle
                 if accepted_types and job.job_type.value not in accepted_types:
-                    continue
-                if (
-                    engines is not None
-                    and job.job_type in ENGINE_JOB_TYPES
-                    and _job_engine(job, default_engine) not in engines
-                ):
                     continue
                 # Skip jobs from other orgs (CRKY-19)
                 if org_id and job.org_id and job.org_id != org_id:
@@ -587,11 +580,3 @@ class GPUJobQueue:
             result.extend(self._queue)
             result.extend(self._history)
             return result
-
-
-def _job_engine(job: GPUJob, default_engine: str | None = None) -> str:
-    from .engine import engine_version, normalize_engine
-
-    params = job.params or {}
-    requested = params.get("engine") or (params.get("inference_params") or {}).get("engine")
-    return normalize_engine(requested) or default_engine or engine_version()

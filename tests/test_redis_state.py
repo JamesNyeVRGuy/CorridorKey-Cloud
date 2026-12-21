@@ -345,24 +345,11 @@ class TestRedisJobState:
         claimed = job_state.claim_job("node-1", accepted_types=["gvm_alpha"])
         assert claimed is not None
 
-    def test_claim_respects_engine_capability(self, job_state):
-        v2_job = _make_job()
-        v2_job.params = {"inference_params": {"engine": "v2"}}
-        job_state.submit(v2_job)
-
-        assert job_state.claim_job("v1-node", engines=["v1"], default_engine="v1") is None
-        claimed = job_state.claim_job("v2-node", engines=["v2"], default_engine="v1")
-
-        assert claimed is not None
-        assert claimed.id == v2_job.id
-
-    def test_empty_capability_does_not_filter_non_engine_jobs(self, job_state):
+    def test_claim_ignores_legacy_engine_capability_fields(self, job_state):
         inference = _make_job(job_type=JobType.INFERENCE)
-        extract = _make_job(job_type=JobType.VIDEO_EXTRACT)
         job_state.submit(inference)
-        job_state.submit(extract)
-        claimed = job_state.claim_job("local", engines=[])
-        assert claimed is not None and claimed.id == extract.id
+        claimed = job_state.claim_job("legacy-node", engines=[], default_engine="v1")
+        assert claimed is not None and claimed.id == inference.id
 
     def test_claim_clears_only_transient_waiting_warning(self, job_state):
         waiting = _make_job(
@@ -371,18 +358,18 @@ class TestRedisJobState:
         real_error = _make_job(clip_name="real-error", error_message="Previous processing error")
         job_state.submit(waiting)
         job_state.submit(real_error)
-        claimed = job_state.claim_job("node", engines=["v1"], default_engine="v1")
+        claimed = job_state.claim_job("node")
         assert claimed is not None and claimed.id == waiting.id
         assert claimed.error_message is None
-        claimed_real_error = job_state.claim_job("node", engines=["v1"], default_engine="v1")
+        claimed_real_error = job_state.claim_job("node")
         assert claimed_real_error is not None and claimed_real_error.id == real_error.id
         assert claimed_real_error.error_message == "Previous processing error"
 
-    def test_legacy_node_v1_capability_claims_inference(self, job_state):
+    def test_legacy_node_payload_claims_inference_without_filter(self, job_state):
         node = NodeInfo.from_dict({"node_id": "legacy", "name": "legacy", "host": "localhost"})
         job = _make_job(job_type=JobType.INFERENCE)
         job_state.submit(job)
-        claimed = job_state.claim_job("legacy-node", engines=node.engines, default_engine="v1")
+        claimed = job_state.claim_job("legacy-node", engines=node.engines)
         assert claimed is not None and claimed.id == job.id
 
     def test_claim_respects_org_isolation(self, job_state):

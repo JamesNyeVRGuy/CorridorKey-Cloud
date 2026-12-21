@@ -22,7 +22,7 @@ from device_utils import check_gpu_available, check_gpu_torch_compat, enumerate_
 from . import config
 from .file_transfer import FileTransfer
 from .log_buffer import buffer as log_buffer
-from .weight_sync import available_engines, sync_weights
+from .weight_sync import sync_weights
 
 # Use 'spawn' start method to avoid CUDA re-initialization errors on Linux/Docker.
 # fork() copies the parent's CUDA context, which can't be re-initialized in children.
@@ -127,9 +127,6 @@ class NodeAgent:
         self._busy_gpus: set[int] = set()  # GPU indices currently processing
         self._busy_lock = threading.Lock()
         # Engine guard: one service must not run mixed-engine jobs concurrently.
-        self._engine_cond = threading.Condition()
-        self._active_engine: str | None = None
-        self._active_engine_jobs = 0
 
         if self.tray:
             self.tray.set_server_url(self.main_url)
@@ -154,11 +151,8 @@ class NodeAgent:
             svc = CorridorKeyService()
             svc.detect_device()
             # Access the engine to trigger model loading
-            from backend.engine import engine_version
-
-            version = engine_version()
-            logger.info(f"Pre-warming inference engine {version}")
-            engine = svc._get_engine(version)
+            logger.info("Pre-warming CorridorKey 2.0")
+            engine = svc._get_engine()
             self._model_compiled = getattr(engine, "compiled", False)
             elapsed = _time.monotonic() - t0
             logger.info(f"Model pre-warmed in {elapsed:.1f}s (compiled={self._model_compiled})")
@@ -210,7 +204,6 @@ class NodeAgent:
             "vram_total_gb": first_gpu.get("vram_total_gb", 0),
             "vram_free_gb": first_gpu.get("vram_free_gb", 0),
             "capabilities": ["cuda"] if gpu_slots else ["cpu"],
-            "engines": available_engines(bool(gpu_slots)),
             "model_compiled": getattr(self, "_model_compiled", False),
             "shared_storage": self.shared_storage,
             "accepted_types": [t.strip() for t in config.ACCEPTED_TYPES.split(",") if t.strip()],
@@ -285,7 +278,6 @@ class NodeAgent:
                     "status": status,
                     "logs": new_logs,
                     "cpu_stats": cpu.to_dict(),
-                    "engines": available_engines(bool(self._gpu_indices)),
                 },
             )
             if r.status_code == 410:
@@ -372,51 +364,12 @@ class NodeAgent:
         except Exception as e:
             logger.error(f"Failed to report result for {job_id}: {e}")
 
-    @staticmethod
-    def _job_engine(job_data: dict) -> str:
-        """Effective engine for a job: its ``engine`` (top-level or in inference_params), else CK_ENGINE_VERSION."""
-        from backend.engine import engine_version, normalize_engine
-
-        params = job_data.get("params") or {}
-        inf = params.get("inference_params") or {}
-        requested = job_data.get("engine") or inf.get("engine")
-        return normalize_engine(requested) or engine_version()
-
-    def _acquire_engine(self, engine: str) -> bool:
-        """Block until no job of a different engine is running, then claim ``engine``.
-
-        Jobs of the same engine run concurrently; a job for another engine is
-        queued here until the running ones finish. Returns False if the agent
-        is stopped while waiting.
-        """
-        with self._engine_cond:
-            while self._active_engine_jobs and self._active_engine != engine:
-                if self._stop.is_set():
-                    return False
-                logger.info(f"Waiting for {self._active_engine} jobs to finish before starting a {engine} job")
-                self._engine_cond.wait(timeout=5)
-            self._active_engine = engine
-            self._active_engine_jobs += 1
-            return True
-
-    def _release_engine(self) -> None:
-        with self._engine_cond:
-            self._active_engine_jobs = max(0, self._active_engine_jobs - 1)
-            if not self._active_engine_jobs:
-                self._active_engine = None
-            self._engine_cond.notify_all()
-
     def _process_job_on_gpu(self, job_data: dict, gpu_index: int) -> None:
         """Process a job on a specific GPU, then release the GPU slot."""
         from .file_transfer import TransferCancelled
 
         try:
-            if not self._acquire_engine(self._job_engine(job_data)):
-                raise RuntimeError("Node stopped before the job could start")
-            try:
-                self._process_job(job_data, gpu_index)
-            finally:
-                self._release_engine()
+            self._process_job(job_data, gpu_index)
         except TransferCancelled:
             logger.info(f"Job {job_data['id']} cancelled during file transfer")
             self._report_result(job_data["id"], "cancelled")
@@ -427,7 +380,7 @@ class NodeAgent:
             with self._busy_lock:
                 self._busy_gpus.discard(gpu_index)
 
-    def _verify_output_produced(self, job_type: str, clip_dir: str, engine: str | None = None) -> None:
+    def _verify_output_produced(self, job_type: str, clip_dir: str) -> None:
         """Raise if the expected output directory is empty after a run.
 
         Catches the "finished successfully but produced no frames" silent-
@@ -436,9 +389,7 @@ class NodeAgent:
         input frames. Without this guard those jobs ride the normal completion
         path and show up as "completed 0 frames" in the user's UI.
         """
-        if job_type in ("gvm_alpha", "videomama_alpha") and (engine or self._job_engine({"params": {}})) == "v1":
-            out_dir = os.path.join(clip_dir, "AlphaHint")
-        elif job_type == "inference" or job_type in ("gvm_alpha", "videomama_alpha"):
+        if job_type == "inference" or job_type in ("gvm_alpha", "videomama_alpha"):
             # Inference writes at least one of FG/Matte/Comp/Processed. Consider
             # the run successful if any of these has content.
             candidates = [os.path.join(clip_dir, "Output", sub) for sub in ("Processed", "Matte", "FG", "Comp")]
@@ -450,20 +401,7 @@ class NodeAgent:
                 f"Output/{{FG,Matte,Comp,Processed}} under '{clip_dir}'. "
                 "Likely a silent failure in the inference path."
             )
-        else:
-            return  # unknown job_type, skip the check
-        if not os.path.isdir(out_dir):
-            raise RuntimeError(
-                f"Job finished but output directory '{out_dir}' was never created. "
-                "Likely a silent failure before any frame was written."
-            )
-        has_files = any(os.path.isfile(os.path.join(out_dir, f)) for f in os.listdir(out_dir))
-        if not has_files:
-            raise RuntimeError(
-                f"Job finished but output directory '{out_dir}' is empty. "
-                "Likely a silent failure (unsupported GPU op, crashed library, "
-                "or empty input shard)."
-            )
+        return  # unknown job_type, skip the check
 
     def _process_job(self, job_data: dict, gpu_index: int = 0) -> None:
         """Process a job -- run inference using a GPU subprocess or in-process."""
@@ -501,7 +439,7 @@ class NodeAgent:
         # Catches silent failures (e.g. torch op skipped on unsupported GPU,
         # libs crash after emitting success, empty input shard).
         clip_output_dir = os.path.join(clips_dir, clip_name)
-        self._verify_output_produced(job_data.get("job_type", ""), clip_output_dir, self._job_engine(job_data))
+        self._verify_output_produced(job_data.get("job_type", ""), clip_output_dir)
 
         # Check cancellation before uploading (avoid wasting bandwidth)
         if self._is_cancelled(job_id):
@@ -530,7 +468,6 @@ class NodeAgent:
                 job_type=job_data.get("job_type", ""),
                 job_id=job_id,
                 enabled_outputs=enabled_outputs,
-                engine=self._job_engine(job_data),
             )
             if ul_stats.mbps > 0:
                 logger.info(f"Upload complete: {ul_stats.mbps:.1f} MB/s")
@@ -615,7 +552,6 @@ class NodeAgent:
         job_type: str = "",
         job_id: str = "",
         enabled_outputs: list[str] | None = None,
-        engine: str = "v1",
     ):
         """Upload output files back to the main machine. Checks cancellation between passes."""
         from .file_transfer import TransferStats
@@ -641,9 +577,6 @@ class NodeAgent:
             logger.info("Skipping comp pass upload (server generates previews on demand)")
 
         # Only upload alpha hints for jobs that generate them (GVM/VideoMaMa)
-        if job_type in ("gvm_alpha", "videomama_alpha") and engine == "v1":
-            output_map["alpha"] = os.path.join(clip_dir, "AlphaHint")
-
         cancel_fn = (lambda: self._is_cancelled(job_id)) if job_id else None
 
         total_bytes = 0
@@ -714,8 +647,6 @@ class NodeAgent:
         try:
             if job_type == JobType.INFERENCE:
                 inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
-                if job_data.get("engine"):
-                    inf_params.engine = job_data["engine"]
                 output_config = OutputConfig.from_dict(params.get("output_config", {}))
                 frame_range = params.get("frame_range")
                 service.run_inference(

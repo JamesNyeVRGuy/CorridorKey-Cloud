@@ -53,8 +53,6 @@ local org_id = ARGV[3]
 local local_only_json = ARGV[4]
 local now = tonumber(ARGV[5])
 local exclude_orgs_json = ARGV[6]
-local engines_json = ARGV[7]
-local default_engine = ARGV[8]
 
 local accepted_types = {}
 if accepted_types_json ~= "" then
@@ -65,22 +63,11 @@ local exclude_orgs = {}
 if exclude_orgs_json ~= nil and exclude_orgs_json ~= "" then
     exclude_orgs = cjson.decode(exclude_orgs_json)
 end
-local engines = {}
-local filter_engines = engines_json ~= nil and engines_json ~= ""
-if engines_json ~= nil and engines_json ~= "" then
-    engines = cjson.decode(engines_json)
-end
-
 local function contains(arr, val)
     for _, v in ipairs(arr) do
         if v == val then return true end
     end
     return false
-end
-
-local function engine_bearing(job_type)
-    return job_type == "inference" or job_type == "gvm_alpha"
-        or job_type == "videomama_alpha" or job_type == "preview_reprocess"
 end
 
 local function is_null(v)
@@ -101,12 +88,6 @@ for _, job_id in ipairs(job_ids) do
         end
         if not skip and #accepted_types > 0 and not contains(accepted_types, job.job_type) then
             skip = true
-        end
-        if not skip and filter_engines and engine_bearing(job.job_type) then
-            local params = job.params or {}
-            local inf = params.inference_params or {}
-            local requested_engine = job.engine or params.engine or inf.engine or default_engine
-            if not contains(engines, requested_engine) then skip = true end
         end
         if not skip and #exclude_orgs > 0 and not is_null(job.org_id) and contains(exclude_orgs, job.org_id) then
             skip = true
@@ -444,8 +425,6 @@ class RedisJobState:
                 json.dumps(_LOCAL_ONLY_TYPES),
                 str(time.time()),
                 json.dumps(list(exclude_orgs)) if exclude_orgs else "",
-                json.dumps(engines) if engines is not None else "",
-                default_engine or "v1",
             ],
         )
         if job_id is None:

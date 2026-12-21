@@ -325,59 +325,8 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
 
     next_jobs: list[GPUJob] = []
     frame_count = clip.input_asset.frame_count if clip.input_asset else 0
-    inference_params = InferenceParams.from_dict(params.get("inference_params", {}))
-    from backend.engine import engine_version, normalize_engine
-
-    effective_engine = normalize_engine(inference_params.engine) or engine_version()
-
-    if effective_engine == "v2" and state in ("RAW", "MASKED") and job.job_type != JobType.INFERENCE:
+    if state in ("RAW", "MASKED", "READY") and job.job_type != JobType.INFERENCE:
         next_jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=job.clip_name, params=params)]
-    elif state == "RAW":
-        # Guard: if we just ran an alpha generation step and the clip is still RAW,
-        # the alpha output is incomplete (partial upload, frame mismatch, etc.).
-        # Do NOT re-submit the same step — that would loop forever.
-        if job.job_type in (JobType.GVM_ALPHA, JobType.VIDEOMAMA_ALPHA):
-            alpha_count = clip.alpha_asset.frame_count if clip.alpha_asset else 0
-            logger.warning(
-                f"Pipeline chain: clip '{job.clip_name}' still RAW after {job.job_type.value} "
-                f"(alpha={alpha_count}/{frame_count}). Stopping pipeline to prevent loop."
-            )
-            manager.send_job_warning(
-                job.id,
-                f"Pipeline stopped: alpha generation produced {alpha_count}/{frame_count} frames. "
-                f"Check node connectivity and retry.",
-                org_id=job.org_id,
-            )
-            return
-
-        # Extraction done → need alpha generation
-        alpha_method = params.get("alpha_method", "gvm")
-        if alpha_method == "videomama":
-            next_jobs = [
-                GPUJob(
-                    job_type=JobType.VIDEOMAMA_ALPHA,
-                    clip_name=job.clip_name,
-                    params={**params, "chunk_size": 50},
-                )
-            ]
-        else:
-            from .routes.jobs import _build_gvm_jobs
-            from .tier_limits import get_user_concurrent_limit
-
-            tier_cap = get_user_concurrent_limit(user_id=job.submitted_by) if job.submitted_by else 0
-            next_jobs = _build_gvm_jobs(
-                job.clip_name, frame_count, extra_params=params, org_id=job.org_id, tier_concurrent_limit=tier_cap
-            )
-    elif state == "READY" and job.job_type != JobType.INFERENCE:
-        # Alpha done → need inference (shard across available GPUs)
-        # Guard: don't chain inference→inference (clip should be COMPLETE after inference)
-        from .routes.jobs import _build_inference_shards
-        from .tier_limits import get_user_concurrent_limit
-
-        tier_cap = get_user_concurrent_limit(user_id=job.submitted_by) if job.submitted_by else 0
-        next_jobs = _build_inference_shards(
-            job.clip_name, frame_count, params, org_id=job.org_id, tier_concurrent_limit=tier_cap
-        )
 
     # Check credit balance before chaining (the initial pipeline submission
     # estimated the full cost, but the estimate may have been wrong)
@@ -507,9 +456,6 @@ def worker_loop(
     """
     global _running_gpu_count
 
-    from backend.engine import engine_version
-    from web.node.weight_sync import available_engines
-
     if max_gpu_workers <= 0:
         max_gpu_workers = _detect_local_gpu_count()
 
@@ -626,8 +572,6 @@ def worker_loop(
             job = queue.claim_job(
                 "local",
                 accepted_types=_gpu_types,
-                engines=available_engines(has_gpu=max_gpu_workers > 0),
-                default_engine=engine_version(),
             )
             if job is None:
                 _wait_for_job_claim(stop_event)
@@ -644,8 +588,6 @@ def worker_loop(
                     claimed_job = queue.claim_job(
                         "local",
                         accepted_types=_gpu_types,
-                        engines=available_engines(has_gpu=max_gpu_workers > 0),
-                        default_engine=engine_version(),
                     )
                     if claimed_job is not None:
                         _running_gpu_count += 1

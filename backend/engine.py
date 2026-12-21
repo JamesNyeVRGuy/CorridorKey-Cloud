@@ -1,20 +1,8 @@
-"""Inference engine selection for the backend service.
-
-CorridorKey-Cloud can run clips through either the original v1 pipeline
-(``CorridorKeyModule`` + GVM / VideoMaMa pre-passes, see
-:mod:`backend.v1_engine`) or CorridorKey 2.0 (the vendored ``corridorkey``
-package, see :mod:`backend.v2_engine`).
-
-``CK_ENGINE_VERSION`` picks the default (``v1`` until v2 is validated on
-canary nodes). This module is deliberately dependency-free — it imports
-neither engine package nor torch — so API-server and node processes can read
-:func:`engine_version` cheaply.
-"""
+"""Shared inference types and fixed CorridorKey 2.0 engine selection."""
 
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, runtime_checkable
@@ -25,36 +13,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-EngineVersion = Literal["v1", "v2"]
-ENGINE_ENV_VAR = "CK_ENGINE_VERSION"
-DEFAULT_ENGINE: EngineVersion = "v1"
-_VALID: tuple[EngineVersion, ...] = ("v1", "v2")
+EngineVersion = Literal["v2"]
+DEFAULT_ENGINE: EngineVersion = "v2"
 
 
 def normalize_engine(value: object) -> EngineVersion | None:
-    """Return ``"v1"``/``"v2"`` for a case-insensitive value, else ``None``."""
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip().lower()
-    return cleaned if cleaned in _VALID else None  # type: ignore[return-value]
+    """Accept legacy engine values while resolving every valid choice to v2."""
+    if isinstance(value, str) and value.strip().lower() in {"v1", "v2"}:
+        return "v2"
+    return None
 
 
 def engine_version() -> EngineVersion:
-    """Selected inference engine from ``CK_ENGINE_VERSION`` (default ``v1``).
-
-    Case-insensitive. An unset/empty variable means the default; any other
-    unrecognised value logs a warning and falls back to ``v1``.
-    """
-    raw = os.environ.get(ENGINE_ENV_VAR)
-    if raw is None or not raw.strip():
-        return DEFAULT_ENGINE
-    version = normalize_engine(raw)
-    if version is None:
-        logger.warning(
-            "Invalid %s=%r (expected 'v1' or 'v2') — falling back to %s", ENGINE_ENV_VAR, raw, DEFAULT_ENGINE
-        )
-        return DEFAULT_ENGINE
-    return version
+    """Return the only supported inference engine."""
+    return DEFAULT_ENGINE
 
 
 @dataclass
@@ -141,31 +113,11 @@ class InferenceEngine(Protocol):
         ...
 
 
-@runtime_checkable
-class PrepassEngine(Protocol):
-    """Optional capabilities only v1 has (alpha pre-passes, frame preview)."""
+def create_engine(version: EngineVersion = "v2") -> InferenceEngine:
+    """Instantiate the sole supported engine; legacy values resolve to v2."""
+    from .v2_engine import V2InferenceEngine
 
-    def run_gvm(self, clip: ClipEntry, device: str, **kwargs: Any) -> None: ...
-
-    def run_videomama(self, clip: ClipEntry, device: str, **kwargs: Any) -> None: ...
-
-    def reprocess_frame(self, model: Any, clip: ClipEntry, params: Any, frame_index: int, **kwargs: Any) -> Any: ...
-
-
-def create_engine(version: EngineVersion) -> InferenceEngine:
-    """Instantiate the engine for ``version`` with a lazy import.
-
-    Only the selected engine's module (and therefore only its model package)
-    is ever imported: v1 never loads ``corridorkey``, v2 never loads
-    ``CorridorKeyModule``.
-    """
-    if version == "v2":
-        from .v2_engine import V2InferenceEngine
-
-        return V2InferenceEngine()
-    from .v1_engine import V1InferenceEngine
-
-    return V1InferenceEngine()
+    return V2InferenceEngine()
 
 
 def safe_offload(obj: object) -> None:

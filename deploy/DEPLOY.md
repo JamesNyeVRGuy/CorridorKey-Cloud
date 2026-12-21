@@ -52,34 +52,18 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_LOG_FORMAT`      | `text`  | `json` for Loki/structured logging         |
 | `CK_DOCS_PUBLIC`     | auto    | `true`/`false` to override API docs access |
 | `CK_STORAGE_BACKEND` | `local` | `s3` for S3-compatible storage             |
-| `CK_ENGINE_VERSION`  | `v1`    | Inference engine for the api and node services: `v1` or `v2`. Stays `v1` until v2 is validated on canary nodes; jobs may override it with `engine`. Do not mix engines within one service |
-| `CK_WEIGHTS_DIR`     | `./weights` | Host weights dir: v2 weights at its root; v1 weights in `corridorkey/`, `gvm/`, `videomama/` subdirs (see below) |
-| `CK_VMS_DIR`         | `./vfms`    | Path to the v2 foundation models (C-RADIO, MoGe, RVM) |
+| `CK_WEIGHTS_DIR`     | `./weights` | Host directory for CorridorKey 2.0 model weights |
+| `CK_VMS_DIR`         | `./vfms`    | Path to the CorridorKey 2.0 foundation models (C-RADIO, MoGe, RVM) |
 | `HF_TOKEN`           | unset   | HuggingFace token — only needed for gated repos on the HF fallback path |
 
-Jobs without an explicit `engine` use the API server's `CK_ENGINE_VERSION` and carry that selection to the worker. Setting `CK_ENGINE_VERSION=v2` on a node alone does not make default jobs v2; submit `engine: "v2"` for canary jobs after a capable node advertises verified v2 weights.
+## Model Weights (CorridorKey 2.0)
 
-## Model Weights (CorridorKey v1 and v2)
-
-The images ship both engines, and `CK_ENGINE_VERSION` (default `v1`) selects
-one. **Both weight sets are needed while v1 is the default.**
-
-Cloud v2 inference processes each clip as one whole sequence. v2 currently
+Cloud inference processes each clip as one whole sequence. The v2 engine
 ignores `frame_range`, so inference and pipeline jobs using v2 are unsharded
 and use one GPU per clip. A batch of different clips can still use multiple
 GPUs or nodes; a single v2 clip cannot be split across them safely.
 
-**v1 weights** (used when the engine is `v1`) live under the v1 package dirs.
-On the web/dev stacks they come from `${CK_WEIGHTS_DIR}/corridorkey`, `/gvm`
-and `/videomama`, mounted at `CorridorKeyModule/checkpoints`,
-`gvm_core/weights` and `VideoMaMaInferenceModule/checkpoints/VideoMaMa`. Node
-compose files use the named volumes `node-weights`, `node-weights-gvm` and
-`node-weights-vm` (the same names and container paths as before v2, so an
-existing deployment keeps its v1 weights), which the node agent fills on first start
-(`web/node/weight_sync.py`; GVM and VideoMaMa fall back to HuggingFace).
-
-**v2 weights** (used when the engine is `v2`) are provisioned on the host in
-two directories:
+CorridorKey 2.0 weights are stored in two directories:
 
 ```
 weights/
@@ -102,6 +86,12 @@ Downloads come from HuggingFace (`nikopueringer/CorridorKey2.0`,
 representations4d checkpoint storage. Point `CK_WEIGHTS_DIR` / `CK_VMS_DIR`
 at these directories (compose defaults: `./weights` and `./vfms`, relative
 to `deploy/`).
+
+After the node image/code update rolls out, upgraded nodes sync these v2
+weights automatically on first start and then run every inference and pipeline
+job with CorridorKey 2.0. Keep the `weights/` and `vfms/` mounts or named
+volumes persistent. Once every node has completed rollout and verified its v2
+weights, the old v1 checkpoint and GVM/VideoMaMa volumes can be deleted.
 
 - **Nodes do not bundle the download script.** The node image intentionally
   omits `scripts/download_weights.py`; the node agent fetches weights at
@@ -176,8 +166,8 @@ logged per clip ("Auto VRAM: ...") — no operator action is required.
 | File                               | Purpose                                        |
 | ---------------------------------- | ---------------------------------------------- |
 | `docker-compose.dev.yml`           | Full stack: CK + Supabase (builds from source) |
-| `docker-compose.web.yml`           | CK web server only (pre-built image; GPU inference; mounts v1 + v2 weights, vfms, HF cache) |
-| `docker-compose.node.yml`          | Render farm node agent (mounts v1 + v2 weights, vfms, HF cache) |
+| `docker-compose.web.yml`           | CK web server only (pre-built image; GPU inference; mounts v2 weights, vfms, HF cache) |
+| `docker-compose.node.yml`          | Render farm node agent (mounts v2 weights, vfms, HF cache) |
 | `docker-compose.node-hardened.yml` | Hardened node (read-only, dropped caps)        |
 | `docker-compose.monitoring.yml`    | Prometheus + Grafana + Loki                    |
 | `docker-compose.caddy.yml`         | TLS/HTTPS via Caddy                            |
@@ -517,11 +507,7 @@ services:
       - "3000:3000"
     volumes:
       - projects:/app/Projects
-      # v1 model weights (CK_ENGINE_VERSION=v1, the default)
-      - /path/to/weights/corridorkey:/app/CorridorKeyModule/checkpoints
-      - /path/to/weights/gvm:/app/gvm_core/weights
-      - /path/to/weights/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
-      # v2 model weights — run scripts/download_weights.py on the host once
+      # CorridorKey 2.0 model weights
       - /path/to/weights:/app/weights
       # v2 foundation models (C-RADIO, MoGe, RVM)
       - /path/to/vfms:/app/vfms

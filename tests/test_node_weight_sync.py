@@ -1,4 +1,4 @@
-"""Engine-aware weight sync for the node (v1 and v2 weight sets)."""
+"""CorridorKey 2.0-only weight sync and integrity protections."""
 
 from __future__ import annotations
 
@@ -19,13 +19,7 @@ def _touch(base, rels):
             f.write(b"x")
 
 
-def test_v1_sets_unchanged():
-    assert set(weight_sync.WEIGHT_SETS_V1) == {"corridorkey", "gvm", "videomama"}
-    assert weight_sync.WEIGHT_SETS is weight_sync.WEIGHT_SETS_V1
-    assert weight_sync.HF_REPOS["corridorkey"]["files"] == ["CorridorKey_v1.0.pth"]
-
-
-def test_v2_sets_follow_runtime_layout():
+def test_only_v2_sets_follow_runtime_layout():
     assert set(weight_sync.WEIGHT_SETS_V2) == {"corridorkey2", "cradio", "moge", "rvm"}
     norm = {k: v.replace(os.sep, "/") for k, v in weight_sync.WEIGHT_SETS_V2.items()}
     assert norm["corridorkey2"].endswith("weights")
@@ -35,34 +29,9 @@ def test_v2_sets_follow_runtime_layout():
     assert weight_sync.HF_REPOS["corridorkey2"]["repo"] == "nikopueringer/CorridorKey2.0"
 
 
-def test_weight_sets_for_follows_env(monkeypatch):
-    monkeypatch.delenv("CK_ENGINE_VERSION", raising=False)
-    assert weight_sync.weight_sets_for() is weight_sync.WEIGHT_SETS_V1
-    monkeypatch.setenv("CK_ENGINE_VERSION", "v2")
+def test_weight_sets_always_v2_even_for_legacy_engine(monkeypatch):
+    monkeypatch.setenv("CK_ENGINE_VERSION", "v1")
     assert weight_sync.weight_sets_for() is weight_sync.WEIGHT_SETS_V2
-    assert weight_sync.weight_sets_for("v1") is weight_sync.WEIGHT_SETS_V1
-
-
-def test_available_engines_requires_gpu_packages_and_verified_weight_sets(monkeypatch):
-    monkeypatch.setattr(weight_sync.importlib.util, "find_spec", lambda _name: object())
-    monkeypatch.setattr(weight_sync, "_check_weights_exist", lambda _name, _path: True)
-    assert weight_sync.available_engines(has_gpu=True) == ["v1", "v2"]
-    assert weight_sync.available_engines(has_gpu=False) == []
-
-
-def test_v1_capability_needs_only_corridorkey_checkpoint(monkeypatch, tmp_path):
-    monkeypatch.setattr(weight_sync.importlib.util, "find_spec", lambda _name: object())
-    monkeypatch.setattr(weight_sync, "_repo_root", lambda: str(tmp_path))
-    checked = []
-
-    def check(name, path):
-        checked.append((name, path))
-        return name == "corridorkey"
-
-    monkeypatch.setattr(weight_sync, "_check_weights_exist", check)
-    assert weight_sync.available_engines(has_gpu=True) == ["v1"]
-    assert "corridorkey" in [name for name, _ in checked]
-    assert not {"gvm", "videomama"} & {name for name, _ in checked}
 
 
 @pytest.mark.parametrize("name", ["corridorkey2", "cradio", "moge", "rvm"])
@@ -75,19 +44,15 @@ def test_check_weights_exist_v2(tmp_path, name):
     assert not weight_sync._check_weights_exist(name, d)
 
 
-def test_sync_weights_engine_selects_sets(monkeypatch):
+def test_sync_weights_downloads_only_v2_sets_even_for_legacy_engine(monkeypatch):
     seen = []
     monkeypatch.setattr(weight_sync, "_check_weights_exist", lambda n, d: False)
     monkeypatch.setattr(weight_sync, "_download_from_hf", lambda n, d: seen.append(("hf", n)))
     monkeypatch.setattr(weight_sync, "_download_from_server", lambda u, n, d: seen.append(("srv", n)))
 
-    monkeypatch.setenv("CK_ENGINE_VERSION", "v2")
-    weight_sync.sync_weights("http://x")
-    assert [n for _, n in seen if _ == "srv"] == ["corridorkey2", "cradio", "moge", "rvm"]
-
-    seen.clear()
     weight_sync.sync_weights("http://x", engine="v1")
-    assert [n for k, n in seen if k == "srv"] == ["corridorkey", "gvm", "videomama"]
+    assert [n for k, n in seen if k == "srv"] == ["corridorkey2", "cradio", "moge", "rvm"]
+    assert not {"corridorkey", "gvm", "videomama"} & {n for _, n in seen}
 
 
 def test_sync_skips_present_and_ignores_other_engine_names(monkeypatch):

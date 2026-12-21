@@ -163,8 +163,6 @@ services:
     command: sh -c "npm ci --no-audit --no-fund && npm run dev -- --host 0.0.0.0 --port 5173"
     environment:
       - OPENCV_IO_ENABLE_OPENEXR=1
-      # Cloud inference engine: v1 or v2 (v1 stays default until v2 is validated on canary nodes)
-      - CK_ENGINE_VERSION=${CK_ENGINE_VERSION:-v1}
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
       - CK_CLIPS_DIR=/app/Projects
@@ -202,9 +200,6 @@ services:
     volumes:
       - ../web/frontend:/src:cached
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
-      - ${CK_WEIGHTS_DIR:-./weights}/corridorkey:/app/CorridorKeyModule/checkpoints
-      - ${CK_WEIGHTS_DIR:-./weights}/gvm:/app/gvm_core/weights
-      - ${CK_WEIGHTS_DIR:-./weights}/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
       - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
       - ${CK_VMS_DIR:-./vfms}:/app/vfms
       - hf-cache:/app/.cache/huggingface

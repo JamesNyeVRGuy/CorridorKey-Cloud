@@ -54,7 +54,7 @@ class InferenceParamsSchema(BaseModel):
     refiner_scale: float = Field(1.0, ge=0.0)
 
 
-# Optional per-job inference engine (additive; omitted = server/node CK_ENGINE_VERSION default).
+# Legacy optional engine field; accepted during rollout but inference always uses v2.
 EngineChoice = Literal["v1", "v2"]
 
 

@@ -40,20 +40,12 @@ _hidden = (
     + collect_submodules("h11")
     + collect_submodules("sniffio")
     + collect_submodules("certifi")
-    # CRKY-190: diffusers lazy-imports submodules via _LazyModule; unless we
-    # eagerly collect them the first access (e.g.
-    # diffusers.models.autoencoders.autoencoder_kl_temporal_decoder used by
-    # GVM) raises "'NoneType' object is not iterable" because the lazy
-    # loader can't find the missing submodule.
-    + collect_submodules("diffusers")
     + collect_submodules("transformers")
-    + collect_submodules("accelerate")
-    + collect_submodules("peft")
     + collect_submodules("corridorkey")
     + collect_submodules("moge")
 )
 
-# Runtime metadata lookups: transformers/huggingface-hub/diffusers call
+# Runtime metadata lookups: transformers and huggingface-hub call
 # importlib.metadata.version(pkg) on several packages at import or first-use.
 # PyInstaller doesn't bundle .dist-info by default, so copy the metadata for
 # anything these libraries probe. `requests` is queried by transformers 5.x
@@ -62,9 +54,6 @@ _hidden = (
 _metadata = (
     copy_metadata("transformers", recursive=True)
     + copy_metadata("huggingface-hub", recursive=True)
-    + copy_metadata("diffusers", recursive=True)
-    + copy_metadata("accelerate")
-    + copy_metadata("peft")
     + copy_metadata("timm")
     + copy_metadata("tokenizers")
     + copy_metadata("safetensors")
@@ -74,7 +63,6 @@ _metadata = (
     + copy_metadata("tqdm")
     + copy_metadata("packaging")
     + copy_metadata("filelock")
-    + copy_metadata("imageio")
 )
 
 # Collect the rocm_sdk native packages (_rocm_sdk_core, _rocm_sdk_libraries_custom)
@@ -146,31 +134,16 @@ a = Analysis(
         "backend.validators",
         "backend.natural_sort",
         "backend.project",
-        # Core model
-        "CorridorKeyModule",
-        "CorridorKeyModule.core",
-        "CorridorKeyModule.core.color_utils",
-        "CorridorKeyModule.core.model_transformer",
-        "CorridorKeyModule.inference_engine",
+        # CorridorKey 2.0 runtime
+        "corridorkey",
         # Device utils
         "device_utils",
-        # Alpha hint generators (lazy-loaded per job type)
-        "gvm_core",
-        "gvm_core.wrapper",
-        "VideoMaMaInferenceModule",
-        "VideoMaMaInferenceModule.inference",
-        "VideoMaMaInferenceModule.pipeline",
-        "BiRefNetModule",
-        "BiRefNetModule.wrapper",
         # Third-party hidden imports (dynamic loading / C extensions)
         "torch._C",
         "torch._C._jit",
         "timm.models.hiera",
         "timm.layers",
-        "diffusers",
         "transformers",
-        "accelerate",
-        "peft",
         "safetensors",
         "einops",
         "kornia",

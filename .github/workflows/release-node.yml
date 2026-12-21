@@ -49,7 +49,7 @@ jobs:
         run: |
           pip install pyinstaller
           ${{ matrix.torch_cmd }}
-          pip install -e ".[v1]"
+          pip install -e .
           pip install sniffio httpcore h11 anyio certifi
 
       - name: Install AMD ROCm torch (overwrites CPU/CUDA torch from pip install -e .)

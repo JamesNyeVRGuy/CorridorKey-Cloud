@@ -8,12 +8,9 @@ import subprocess
 import sys
 import threading
 from pathlib import Path, PurePosixPath
-from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
-
-from backend.engine import engine_version
 
 from ..deps import get_service
 from ..schemas import DeviceResponse, VRAMResponse
@@ -55,60 +52,21 @@ def _v2_weight_dirs() -> dict[str, str]:
     return result
 
 
-def _selected_engine(engine: str | None) -> str:
-    return engine or engine_version()
-
-
 def _weights_info(engine: str | None = None) -> dict:
-    """Check which weights are installed for ``engine`` (default: the selected engine)."""
-    engine = _selected_engine(engine)
-    if engine == "v2":
-        info = {}
-        paths = _v2_weight_dirs()
-        for name, (_rel, required, hint) in _V2_WEIGHT_FILES.items():
-            d = paths[name]
-            ok = all(os.path.isfile(os.path.join(d, f)) for f in required)
-            info[name] = {
-                "installed": ok,
-                "path": d,
-                "detail": ", ".join(required) if ok else None,
-                "size_hint": hint,
-                "engine": "v2",
-            }
-        return info
-    ck_dir = os.path.join(_BASE_DIR, "CorridorKeyModule", "checkpoints")
-    ck_files = [f for f in os.listdir(ck_dir) if f.endswith(".pth")] if os.path.isdir(ck_dir) else []
-
-    gvm_dir = os.path.join(_BASE_DIR, "gvm_core", "weights")
-    # GVM weights have vae/, unet/, scheduler/ subdirs — check for unet/config.json
-    gvm_config = os.path.isfile(os.path.join(gvm_dir, "unet", "config.json")) if os.path.isdir(gvm_dir) else False
-
-    vm_dir = os.path.join(_BASE_DIR, "VideoMaMaInferenceModule", "checkpoints", "VideoMaMa")
-    vm_exists = os.path.isdir(vm_dir) and len(os.listdir(vm_dir)) > 0
-
-    return {
-        "corridorkey": {
-            "installed": len(ck_files) > 0,
-            "path": ck_dir,
-            "detail": ck_files[0] if ck_files else None,
-            "size_hint": "~300 MB",
-            "engine": "v1",
-        },
-        "gvm": {
-            "installed": gvm_config,
-            "path": gvm_dir,
-            "detail": "vae + unet + scheduler" if gvm_config else None,
-            "size_hint": "~10 GB",
-            "engine": "v1",
-        },
-        "videomama": {
-            "installed": vm_exists,
-            "path": vm_dir,
-            "detail": f"{len(os.listdir(vm_dir))} files" if vm_exists else None,
-            "size_hint": "~5 GB",
-            "engine": "v1",
-        },
-    }
+    """Check installed v2 weights; legacy engine query values are ignored."""
+    info = {}
+    paths = _v2_weight_dirs()
+    for name, (_rel, required, hint) in _V2_WEIGHT_FILES.items():
+        d = paths[name]
+        ok = all(os.path.isfile(os.path.join(d, f)) for f in required)
+        info[name] = {
+            "installed": ok,
+            "path": d,
+            "detail": ", ".join(required) if ok else None,
+            "size_hint": hint,
+            "engine": "v2",
+        }
+    return info
 
 
 @router.get("/gpus")
@@ -283,8 +241,8 @@ def get_storage_backend():
 
 
 @router.get("/weights")
-def get_weights(engine: Literal["v1", "v2"] | None = None):
-    """Check installed weights status for the selected engine (``engine`` query overrides CK_ENGINE_VERSION)."""
+def get_weights(engine: str | None = None):
+    """Check installed v2 weights; accepts and ignores the old engine query."""
     info = _weights_info(engine)
     # Merge in download status
     with _download_lock:
@@ -299,9 +257,6 @@ def get_weights(engine: Literal["v1", "v2"] | None = None):
 weights_router = APIRouter(prefix="/api/system", tags=["system"])
 
 _WEIGHT_DIRS: dict[str, str] = {
-    "corridorkey": os.path.join(_BASE_DIR, "CorridorKeyModule", "checkpoints"),
-    "gvm": os.path.join(_BASE_DIR, "gvm_core", "weights"),
-    "videomama": os.path.join(_BASE_DIR, "VideoMaMaInferenceModule", "checkpoints", "VideoMaMa"),
     **_v2_weight_dirs(),
 }
 
@@ -396,98 +351,35 @@ def _run_download(name: str, cmd: list[str], target_dir: str) -> None:
             _download_status[name] = {"status": "failed", "error": str(e)}
 
 
-def _hf_bin() -> str:
-    """Find the huggingface-hub CLI binary."""
-    import shutil as _shutil
-
-    # Check the venv first (covers Docker where PATH may not include .venv/bin)
-    venv_hf = os.path.join(_BASE_DIR, ".venv", "bin", "huggingface-cli")
-    if os.path.isfile(venv_hf):
-        return venv_hf
-    # Also check for 'hf' alias
-    venv_hf2 = os.path.join(_BASE_DIR, ".venv", "bin", "hf")
-    if os.path.isfile(venv_hf2):
-        return venv_hf2
-    # Try PATH
-    found = _shutil.which("huggingface-cli") or _shutil.which("hf")
-    if found:
-        return found
-    # Last resort: run via python -m
-    return "huggingface-cli"
-
-
 @router.post("/weights/download/{name}", dependencies=[Depends(require_admin)])
-def download_weights(name: str, engine: Literal["v1", "v2"] | None = None):
-    """Start downloading weights for a model of the selected engine. Runs in the background."""
-    engine = _selected_engine(engine)
-    valid = list(_V2_WEIGHT_FILES) if engine == "v2" else ["corridorkey", "gvm", "videomama"]
+def download_weights(name: str, engine: str | None = None):
+    """Start downloading v2 weights. The legacy engine query is ignored."""
+    valid = list(_V2_WEIGHT_FILES)
     if name not in valid:
-        raise HTTPException(
-            status_code=400, detail=f"Unknown weight set: {name}. Valid for {engine}: {', '.join(valid)}"
-        )
+        raise HTTPException(status_code=400, detail=f"Unknown weight set: {name}. Valid: {', '.join(valid)}")
     with _download_lock:
         if name in _download_status and _download_status[name].get("status") == "downloading":
             return {"status": "already_downloading"}
 
-    hf = _hf_bin()
-
-    # Build the download command — use python -m as fallback if hf CLI not found
     python_bin = os.path.join(_BASE_DIR, ".venv", "bin", "python")
     if not os.path.isfile(python_bin):
         python_bin = sys.executable
 
-    def _dl_cmd(repo: str, local_dir: str, extra_args: list[str] | None = None) -> list[str]:
-        """Build huggingface download command with python -m fallback."""
-        try:
-            # Test if hf CLI works
-            subprocess.run([hf, "--version"], capture_output=True, timeout=5)
-            cmd = [hf, "download", repo, "--local-dir", local_dir]
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            cmd = [python_bin, "-m", "huggingface_hub", "download", repo, "--local-dir", local_dir]
-        if extra_args:
-            cmd.extend(extra_args)
-        return cmd
-
-    if engine == "v2":
-        target = _v2_weight_dirs()[name]
-        # Reuse the pinned downloaders from scripts/download_weights.py
-        fn = {"corridorkey2": "download_corridorkey", "cradio": "download_cradio", "moge": "download_moge"}.get(
-            name, "download_rvm"
-        )
-        arg = "root, d.CORRIDORKEY_REPO, None" if name == "corridorkey2" else "root"
-        resolved_root = os.environ.get("CK_WEIGHTS_DIR", "").strip() or _BASE_DIR
-        resolved_vms = os.environ.get("CK_VMS_DIR", "").strip()
-        code = (
-            "import sys; from pathlib import Path; sys.path.insert(0, 'scripts'); "
-            f"import download_weights as d; root = Path({resolved_root!r}).resolve(); "
-            f"vfms = Path({resolved_vms!r}).resolve() if {bool(resolved_vms)!r} else None; "
-            f"d.{fn}({arg}{', vfms_root=vfms' if name != 'corridorkey2' else ''})"
-        )
-        cmd = [python_bin, "-c", code]
-        thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
-        thread.start()
-        return {"status": "started", "size_hint": _V2_WEIGHT_FILES[name][2], "engine": "v2"}
-
-    if name == "corridorkey":
-        target = os.path.join(_BASE_DIR, "CorridorKeyModule", "checkpoints")
-        cmd = _dl_cmd("nikopueringer/CorridorKey_v1.0", target, ["CorridorKey_v1.0.pth"])
-        thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
-        thread.start()
-        return {"status": "started", "size_hint": "~300 MB", "engine": "v1"}
-
-    elif name == "gvm":
-        target = os.path.join(_BASE_DIR, "gvm_core", "weights")
-        cmd = _dl_cmd("geyongtao/gvm", target)
-        thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
-        thread.start()
-        return {"status": "started", "size_hint": "~10 GB", "engine": "v1"}
-
-    elif name == "videomama":
-        target = os.path.join(_BASE_DIR, "VideoMaMaInferenceModule", "checkpoints", "VideoMaMa")
-        cmd = _dl_cmd("SammyLim/VideoMaMa", target)
-        thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
-        thread.start()
-        return {"status": "started", "size_hint": "~5 GB", "engine": "v1"}
-
-    else:
-        raise HTTPException(status_code=400, detail=f"Unknown weight set: {name}. Valid: corridorkey, gvm, videomama")
+    target = _v2_weight_dirs()[name]
+    # Reuse the pinned downloaders from scripts/download_weights.py
+    fn = {"corridorkey2": "download_corridorkey", "cradio": "download_cradio", "moge": "download_moge"}.get(
+        name, "download_rvm"
+    )
+    arg = "root, d.CORRIDORKEY_REPO, None" if name == "corridorkey2" else "root"
+    resolved_root = os.environ.get("CK_WEIGHTS_DIR", "").strip() or _BASE_DIR
+    resolved_vms = os.environ.get("CK_VMS_DIR", "").strip()
+    code = (
+        "import sys; from pathlib import Path; sys.path.insert(0, 'scripts'); "
+        f"import download_weights as d; root = Path({resolved_root!r}).resolve(); "
+        f"vfms = Path({resolved_vms!r}).resolve() if {bool(resolved_vms)!r} else None; "
+        f"d.{fn}({arg}{', vfms_root=vfms' if name != 'corridorkey2' else ''})"
+    )
+    cmd = [python_bin, "-c", code]
+    thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
+    thread.start()
+    return {"status": "started", "size_hint": _V2_WEIGHT_FILES[name][2], "engine": "v2"}

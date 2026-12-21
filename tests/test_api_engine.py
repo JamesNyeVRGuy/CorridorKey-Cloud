@@ -1,4 +1,4 @@
-"""Optional per-job ``engine`` on the REST API and engine-aware weights endpoints."""
+"""Legacy engine fields are accepted, while the API always uses v2."""
 
 from __future__ import annotations
 
@@ -37,10 +37,10 @@ class TestSchemas:
         with pytest.raises(ValidationError):
             cls(clip_names=["a"], engine="V2")
 
-    def test_params_dict_omits_engine_when_unset(self):
+    def test_params_dict_ignores_legacy_engine(self):
         p = schemas.InferenceParamsSchema()
         assert "engine" not in jobs_routes._inference_params_dict(p, None)
-        assert jobs_routes._inference_params_dict(p, "v1")["engine"] == "v1"
+        assert "engine" not in jobs_routes._inference_params_dict(p, "v1")
 
 
 class TestJobRoutes:
@@ -50,7 +50,7 @@ class TestJobRoutes:
         r = client.post("/api/jobs/pipeline", json={"clip_names": ["a"], "engine": "nope"})
         assert r.status_code == 422
 
-    def test_engine_reaches_job_params(self, client, monkeypatch):
+    def test_legacy_engine_is_accepted_but_not_routed(self, client, monkeypatch):
         submitted = []
 
         class Q:
@@ -67,9 +67,9 @@ class TestJobRoutes:
         monkeypatch.setattr(jobs_routes, "get_queue", lambda: Q())
         monkeypatch.setattr(jobs_routes, "get_service", lambda: Svc())
         monkeypatch.setattr(jobs_routes, "estimate_gpu_seconds", lambda *_: 0)
-        r = client.post("/api/jobs/inference", json={"clip_names": ["a"], "engine": "v2"})
+        r = client.post("/api/jobs/inference", json={"clip_names": ["a"], "engine": "v1"})
         assert r.status_code == 200, r.text
-        assert submitted[-1].params["inference_params"]["engine"] == "v2"
+        assert "engine" not in submitted[-1].params["inference_params"]
 
         r = client.post("/api/jobs/inference", json={"clip_names": ["b"]})
         assert r.status_code == 200, r.text
@@ -83,31 +83,25 @@ class TestJobRoutes:
         assert r.status_code == 422
         assert "does not support frame_range" in r.json()["detail"]
 
-    def test_dispatch_params_carry_engine(self):
-        from backend.service import InferenceParams
+    def test_service_resolves_all_legacy_engines_to_v2(self, monkeypatch):
+        from backend.service import CorridorKeyService, InferenceParams
 
-        params = InferenceParams.from_dict(jobs_routes._inference_params_dict(schemas.InferenceParamsSchema(), "v2"))
-        assert params.engine == "v2"
+        monkeypatch.setenv("CK_ENGINE_VERSION", "v1")
+        params = InferenceParams.from_dict(jobs_routes._inference_params_dict(schemas.InferenceParamsSchema(), "v1"))
+        assert CorridorKeyService._resolve_version(params) == "v2"
 
 
 class TestWeights:
-    def test_v1_shape_and_engine_field(self, monkeypatch):
-        monkeypatch.delenv("CK_ENGINE_VERSION", raising=False)
-        info = system_routes._weights_info()
-        assert set(info) == {"corridorkey", "gvm", "videomama"}
-        assert all(v["engine"] == "v1" and "installed" in v and "path" in v for v in info.values())
-
-    def test_v2_set_selected_by_env(self, monkeypatch):
-        monkeypatch.setenv("CK_ENGINE_VERSION", "v2")
+    def test_weights_are_v2_only_even_with_legacy_env(self, monkeypatch):
+        monkeypatch.setenv("CK_ENGINE_VERSION", "v1")
         info = system_routes._weights_info()
         assert set(info) == {"corridorkey2", "cradio", "moge", "rvm"}
         assert all(v["engine"] == "v2" for v in info.values())
 
-    def test_weights_endpoint_engine_query(self, client):
-        r = client.get("/api/system/weights", params={"engine": "v2"})
+    def test_weights_endpoint_ignores_legacy_engine_query(self, client):
+        r = client.get("/api/system/weights", params={"engine": "v1"})
         assert r.status_code == 200
         assert set(r.json()) == {"corridorkey2", "cradio", "moge", "rvm"}
-        assert client.get("/api/system/weights", params={"engine": "v9"}).status_code == 422
 
     def test_manifest_serves_v2_sets(self, client):
         assert client.get("/api/system/weights/moge/manifest").status_code == 200
@@ -143,11 +137,9 @@ class TestWeights:
         )
         assert system_routes._v2_weight_dirs()["moge"] == str((tmp_path / "vms" / "moge").resolve())
 
-    def test_download_rejects_other_engine_names(self, client, monkeypatch):
-        monkeypatch.setenv("CK_ENGINE_VERSION", "v2")
+    def test_download_rejects_v1_weight_names(self, client):
         assert client.post("/api/system/weights/download/gvm").status_code == 400
-        monkeypatch.setenv("CK_ENGINE_VERSION", "v1")
-        assert client.post("/api/system/weights/download/rvm").status_code == 400
+        assert client.post("/api/system/weights/download/corridorkey").status_code == 400
 
     def test_download_v2_starts_with_pinned_script(self, client, monkeypatch):
         calls = []

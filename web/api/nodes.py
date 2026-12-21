@@ -122,7 +122,7 @@ class NodeInfo:
     current_job_id: str | None = None
     last_heartbeat: float = field(default_factory=time.time)
     capabilities: list[str] = field(default_factory=list)  # ["cuda", "mlx", "cpu"]
-    engines: list[str] = field(default_factory=lambda: ["v1"])  # installed, verified inference engines
+    engines: list[str] = field(default_factory=lambda: ["v2"])  # compatibility field; all workers use v2
     shared_storage: str | None = None  # path if node has shared storage mounted
     org_id: str | None = None  # org this node belongs to (CRKY-53)
     visibility: str = "private"  # "private" (org-only) or "shared" (all authenticated users)
@@ -255,7 +255,7 @@ class NodeInfo:
             current_job_id=d.get("current_job_id"),
             last_heartbeat=d.get("last_heartbeat", 0.0),
             capabilities=d.get("capabilities", []),
-            engines=d.get("engines") if d.get("engines") is not None else ["v1"],
+            engines=d.get("engines") if d.get("engines") is not None else ["v2"],
             shared_storage=d.get("shared_storage"),
             org_id=d.get("org_id"),
             visibility=d.get("visibility", "private"),

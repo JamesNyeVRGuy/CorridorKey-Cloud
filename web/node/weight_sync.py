@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import importlib.util
 import logging
 import os
 import re
@@ -45,13 +44,6 @@ def _weights_root() -> str:
     return "."
 
 
-# Relative to weights root
-_WEIGHT_SUBDIRS: dict[str, str] = {
-    "corridorkey": os.path.join("CorridorKeyModule", "checkpoints"),
-    "gvm": os.path.join("gvm_core", "weights"),
-    "videomama": os.path.join("VideoMaMaInferenceModule", "checkpoints", "VideoMaMa"),
-}
-
 # v2 layout mirrors corridorkey.runtime.RuntimePaths.from_package(): weights/ and vfms/ under the repo root.
 _WEIGHT_SUBDIRS_V2: dict[str, str] = {
     "corridorkey2": "weights",
@@ -59,8 +51,6 @@ _WEIGHT_SUBDIRS_V2: dict[str, str] = {
     "moge": os.path.join("vfms", "moge"),
     "rvm": os.path.join("vfms", "rvm"),
 }
-
-WEIGHT_SETS_V1: dict[str, str] = {k: os.path.join(_weights_root(), v) for k, v in _WEIGHT_SUBDIRS.items()}
 
 
 def _v2_weight_path(key: str, rel: str) -> str:
@@ -72,25 +62,13 @@ def _v2_weight_path(key: str, rel: str) -> str:
 
 
 WEIGHT_SETS_V2: dict[str, str] = {k: _v2_weight_path(k, v) for k, v in _WEIGHT_SUBDIRS_V2.items()}
-# Backwards-compatible alias: the original (v1) mapping.
-WEIGHT_SETS: dict[str, str] = WEIGHT_SETS_V1
+WEIGHT_SETS = WEIGHT_SETS_V2
 
 _RVM_FILE = "pretrain_rvm_small16_256_204031069.npz"
 _RVM_MD5_B64 = "ZJb6kj8+tasiJbVeplXu7Q=="
 
 # HuggingFace repos for direct download fallback
 HF_REPOS: dict[str, dict] = {
-    "corridorkey": {
-        "repo": "nikopueringer/CorridorKey_v1.0",
-        "files": ["CorridorKey_v1.0.pth"],
-    },
-    "gvm": {
-        "repo": "geyongtao/gvm",
-    },
-    "videomama": {
-        "repo": "SammyLim/VideoMaMa",
-    },
-    # --- v2 (pinned like scripts/download_weights.py) ---
     "corridorkey2": {
         "repo": "nikopueringer/CorridorKey2.0",
         "revision": "cf44a8db3f024bb49fd59daa408848ccf05f7477",
@@ -115,15 +93,6 @@ HF_REPOS: dict[str, dict] = {
 # Required files per weight set — _check_weights_exist verifies ALL of these exist.
 # Prevents "already present" false positives from partial downloads.
 _REQUIRED_FILES: dict[str, list[str]] = {
-    "corridorkey": ["CorridorKey_v1.0.pth"],
-    "gvm": [
-        "vae/config.json",
-        "vae/diffusion_pytorch_model.safetensors",
-        "unet/config.json",
-        "unet/diffusion_pytorch_model.safetensors",
-        "scheduler/scheduler_config.json",
-    ],
-    "videomama": ["unet/config.json", "unet/diffusion_pytorch_model.safetensors"],
     "corridorkey2": ["corridorkey_v2.safetensors", "foundation_stats.safetensors"],
     "cradio": ["config.json", "model.safetensors"],
     "moge": ["model.pt"],
@@ -154,39 +123,9 @@ def _sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
-def available_engines(has_gpu: bool = True) -> list[str]:
-    """Return engines whose runtime packages and locally verified weights exist."""
-    if not has_gpu:
-        return []
-    available = []
-    packages = {
-        "v1": ("diffusers", "accelerate", "peft", "av"),
-        "v2": ("corridorkey", "safetensors"),
-    }
-    for engine, required_packages in packages.items():
-        if any(importlib.util.find_spec(package) is None for package in required_packages):
-            continue
-        if engine == "v2":
-            frozen_moge = os.path.join(_repo_root(), "moge")
-            source_moge = os.path.join(_repo_root(), "third_party", "MoGe", "moge")
-            if importlib.util.find_spec("moge") is None and not (
-                os.path.isdir(frozen_moge) or os.path.isdir(source_moge)
-            ):
-                continue
-        sets = {"corridorkey": weight_sets_for("v1")["corridorkey"]} if engine == "v1" else weight_sets_for(engine)
-        sets = {name: path if os.path.isabs(path) else os.path.join(_repo_root(), path) for name, path in sets.items()}
-        if all(_check_weights_exist(name, path) for name, path in sets.items()):
-            available.append(engine)
-    return available
-
-
 def weight_sets_for(engine: str | None = None) -> dict[str, str]:
-    """Weight sets (name -> directory) for ``engine`` (default: the selected engine)."""
-    if engine is None:
-        from backend.engine import engine_version
-
-        engine = engine_version()
-    return WEIGHT_SETS_V2 if engine == "v2" else WEIGHT_SETS_V1
+    """Return the only supported model weight sets."""
+    return WEIGHT_SETS_V2
 
 
 def _repo_root() -> str:
@@ -202,10 +141,10 @@ def sync_weights(main_url: str, weight_names: list[str] | None = None, engine: s
     Args:
         main_url: Base URL of the main CorridorKey server (LAN fallback).
         weight_names: Which weight sets to sync. None = all sets of the engine.
-        engine: "v1" or "v2". None = the engine selected by CK_ENGINE_VERSION.
+        engine: Accepted for compatibility and ignored; only v2 weights are synced.
     """
     root = _repo_root()
-    sets = weight_sets_for(engine)
+    sets = weight_sets_for()
 
     if weight_names is None:
         weight_names = list(sets.keys())

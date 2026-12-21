@@ -63,25 +63,6 @@ cuda = [
     "torch==2.8.0",
     "torchvision==0.23.0",
 ]
-# NOTE: the `mlx` extra was removed in the CorridorKey 2.0 migration. The
-# corridorkey-mlx engine is the v1 Apple Silicon implementation and requires
-# numpy>=2, which conflicts with CorridorKey 2.0's numpy<2 pin. v2 requires
-# CUDA unconditionally, so there is no MLX path to support.
-# v1 engine (CorridorKeyModule + GVM + VideoMaMa + BiRefNet), kept so the cloud
-# can serve CK_ENGINE_VERSION=v1 (the default until v2 is validated on canary
-# nodes). Install with `--extra v1` next to the base v2 dependencies. Floors
-# matter: pip (node binary) ignores uv.lock; transformers 5.x needs peft>=0.17.
-v1 = [
-    "diffusers>=0.27",
-    "accelerate",
-    "peft>=0.17.0",
-    "av",
-    "PIMS",
-    "easydict",
-    "imageio",
-    "matplotlib",
-    "kornia",
-]
 web = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.34",
@@ -126,13 +107,14 @@ packages = ["corridorkey"]
 target-version = "py311"
 line-length = 120
 # Vendored upstream code — never lint or reformat: CorridorKey 2.0 and MoGe-2,
-# plus the v1 engine dirs (gvm_core, VideoMaMaInferenceModule) kept side-by-side
-# and the upstream CK2.0 weights downloader.
+# plus archived v1 dependencies retained in the source tree and the upstream downloader.
 extend-exclude = [
     "corridorkey/",
     "third_party/",
     "gvm_core/",
     "VideoMaMaInferenceModule/",
+    "CorridorKeyModule/",
+    "BiRefNetModule/",
     "scripts/download_weights.py",
 ]
 
