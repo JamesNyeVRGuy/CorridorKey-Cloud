@@ -87,6 +87,21 @@ class ConnectionManager:
         self._connections = [c for c in self._connections if c.ws is not ws]
         logger.info(f"WebSocket disconnected ({len(self._connections)} total)")
 
+    async def close_user(self, user_id: str, code: int = 4003) -> None:
+        """Close every active socket owned by a user."""
+        matches = [c for c in self._connections if c.user_id == user_id]
+        for conn in matches:
+            try:
+                await conn.ws.close(code=code, reason="Account suspended")
+            except Exception:
+                logger.debug("Could not close banned user's WebSocket", exc_info=True)
+            self.disconnect(conn.ws)
+
+    def close_user_sync(self, user_id: str, code: int = 4003) -> None:
+        """Schedule close_user from synchronous admin routes."""
+        if self._loop is not None and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.close_user(user_id, code), self._loop)
+
     @property
     def connection_count(self) -> int:
         return len(self._connections)
