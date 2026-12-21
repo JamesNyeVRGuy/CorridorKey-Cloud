@@ -41,7 +41,7 @@
 .choice-tab {
 	flex: 1; padding: 6px; font-size: 11px; letter-spacing: 0.04em; text-align: center;
 	background: var(--surface-3); border: 1px solid var(--border); color: var(--text-tertiary);
-	cursor: pointer; transition: all 0.15s;
+	cursor: pointer; transition: all 0.15s; min-height: 36px;
 }
 .choice-tab:first-child { border-radius: 4px 0 0 4px; }
 .choice-tab:last-child { border-radius: 0 4px 4px 0; }
@@ -56,13 +56,13 @@
 .btn-primary {
 	padding: 8px 16px; font-size: 12px; font-weight: 600;
 	background: var(--accent); color: #000; border: none; border-radius: var(--radius-sm);
-	cursor: pointer; transition: all 0.15s;
+	cursor: pointer; transition: all 0.15s; min-height: 36px;
 }
 .btn-primary:hover { background: #fff; }
 .btn-secondary {
 	padding: 8px 16px; font-size: 12px;
 	background: transparent; color: var(--text-secondary); border: 1px solid var(--border);
-	border-radius: var(--radius-sm); cursor: pointer; transition: all 0.15s;
+	border-radius: var(--radius-sm); cursor: pointer; transition: all 0.15s; min-height: 36px;
 }
 .btn-secondary:hover { color: var(--text-primary); border-color: var(--text-tertiary); }
 .modal-hint { font-size: 12px; color: var(--text-secondary); line-height: 1.4; }

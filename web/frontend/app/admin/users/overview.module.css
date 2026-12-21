@@ -84,3 +84,5 @@
 	border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer;
 }
 .btn-cancel:hover:not(:disabled) { color: var(--text-primary); border-color: var(--accent); }
+.dialog-label { font-size: 11px; color: var(--text-secondary); }
+.dialog-actions button { min-height: 36px; }
