@@ -1,9 +1,9 @@
 [project]
 name = "corridorkey"
-version = "1.0.0"
+version = "2.0.0"
 description = "Neural network green screen keying for professional VFX pipelines"
 readme = "README.md"
-requires-python = ">=3.10, <3.14"
+requires-python = ">=3.11, <3.14"
 license = { text = "CC-BY-NC-SA-4.0" }
 authors = [{ name = "Corridor Digital" }]
 
@@ -12,39 +12,40 @@ dependencies = [
     #   Standalone CUDA:       uv sync --extra cuda
     #   ROCm / AMD:            uv sync --extra rocm
     #   NVIDIA container:      uv sync --no-install-package torch --no-install-package torchvision
+    # torch/torchvision stay pinned: the node runtime image and the ROCm extra
+    # are built around them. Upstream CorridorKey 2.0 is tested with 2.9.1, but
+    # re-pinning would churn the container and the ROCm index; 2.8.0 works.
     "torch==2.8.0",
     "torchvision==0.23.0",
-    "timm==1.0.24",
-    "numpy",
-    "opencv-python",
-    "tqdm",
-    "setuptools",
     # Triton fix for Windows
     # There might still be issues though https://github.com/triton-lang/triton-windows?tab=readme-ov-file#windows-file-path-length-limit-260-causes-compilation-failure
     "triton-windows==3.4.0.post21 ; sys_platform == 'win32'",
-    # GVM alpha hint generator
-    # Floors matter: the node binary is built with `pip install -e .` (not uv
-    # sync), so pip's resolver — not uv.lock — decides the installed versions.
-    # Transformers 5.x calls require_version("peft>=0.17.0") at runtime, so
-    # without a floor pip will happily resolve peft to 0.13.2 and the node
-    # will crash on first inference.
-    "diffusers>=0.27",
-    "transformers",
-    "accelerate",
-    "peft>=0.17.0",
-    "av",
-    "Pillow",
-    "PIMS",
-    "easydict",
-    "imageio",
-    "matplotlib",
-    # VideoMaMa alpha hint generator
-    "einops",
-    # BiRefNet alpha hint generator
-    "kornia",
-    # CLI tools (huggingface-hub is also a transitive dep, but must be direct
-    # so that uv installs the "hf" console-script entry point)
-    "huggingface-hub>=0.23",
+    # CorridorKey 2.0 runtime — mirrors the upstream requirements.txt so our
+    # environment matches what the engine was tested with. Floors matter: the
+    # node binary is built with `pip install -e .` (not uv sync), so pip's
+    # resolver — not uv.lock — decides the installed versions.
+    #
+    # transformers + timm: the C-RADIOv4 snapshot's hf_model.py (fetched at
+    # weight-sync time) subclasses PretrainedConfig and uses
+    # timm.models.VisionTransformer; transformers is also the fallback C-RADIO
+    # loader in corridorkey/foundations.py.
+    "numpy>=1.26,<2",
+    "opencv-python>=4.11",
+    "transformers>=4.57,<5",
+    "timm>=1.0",
+    "safetensors>=0.6",
+    # huggingface-hub is also a transitive dep, but must be direct so that uv
+    # installs the "hf" console-script entry point.
+    "huggingface-hub>=0.36",
+    "einops>=0.8",
+    "scipy>=1.16",
+    "Pillow>=11",
+    "tqdm>=4.67",
+    # MoGe-2 geometry utilities (vendored in third_party/MoGe/); upstream pins
+    # this exact revision. Declared inline (not via [tool.uv.sources]) so that
+    # `pip install -e .` can resolve it too — the node binary is built with pip.
+    "utils3d @ git+https://github.com/EasternJournalist/utils3d.git@83bfa5bda008803f6521ce9547f94023b8afeddd",
+    "setuptools",
     # CLI framework + terminal output
     "typer>=0.12",
     "rich>=13",
@@ -61,9 +62,6 @@ dependencies = [
 cuda = [
     "torch==2.8.0",
     "torchvision==0.23.0",
-]
-mlx = [
-    "corridorkey-mlx ; python_version >= '3.11'",
 ]
 web = [
     "fastapi>=0.115",
@@ -96,13 +94,29 @@ corridorkey = "corridorkey_cli:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.metadata]
+# utils3d is declared as an inline PEP 508 direct reference (git URL) in
+# project.dependencies so it resolves under both `uv sync` and plain pip
+# installs (the node image installs via uv; local/dev installs may use pip).
+allow-direct-references = true
+
 [tool.hatch.build.targets.wheel]
-packages = ["CorridorKeyModule", "gvm_core", "VideoMaMaInferenceModule"]
+packages = ["corridorkey"]
 
 [tool.ruff]
 target-version = "py311"
 line-length = 120
-extend-exclude = ["gvm_core/", "VideoMaMaInferenceModule/"]
+# Vendored upstream code — never lint or reformat: CorridorKey 2.0 and MoGe-2,
+# plus archived v1 dependencies retained in the source tree and the upstream downloader.
+extend-exclude = [
+    "corridorkey/",
+    "third_party/",
+    "gvm_core/",
+    "VideoMaMaInferenceModule/",
+    "CorridorKeyModule/",
+    "BiRefNetModule/",
+    "scripts/download_weights.py",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B"]
@@ -128,29 +142,27 @@ addopts = "--tb=short"
 
 [tool.coverage.run]
 branch = true
-# "." covers root-level modules (clip_manager.py, corridorkey_cli.py once PR #8 merges).
-# Third-party and non-library code is excluded via omit.
-source = ["CorridorKeyModule", "."]
+# "." covers root-level modules (clip_manager.py, corridorkey_cli.py) and backend/.
+# Vendored upstream code and non-library code is excluded via omit.
+source = ["."]
 omit = [
-    "gvm_core/*",
-    "VideoMaMaInferenceModule/*",
+    "corridorkey/*",
+    "third_party/*",
     "tests/*",
     "test_vram.py", # manual GPU smoke test, not part of the pytest suite
 ]
 
 [tool.uv]
-# Guard against transitive deps (diffusers, imageio, PIMS) silently pulling in
-# opencv-python-headless, which conflicts with opencv-python at the file level
-# (both install into the same cv2/ directory). If any future dep requests
-# opencv-python-headless, uv resolution will fail explicitly rather than
-# corrupting the environment.
+# Guard against transitive deps silently pulling in opencv-python-headless,
+# which conflicts with opencv-python at the file level (both install into the
+# same cv2/ directory). If any dep requests opencv-python-headless, uv
+# resolution will fail explicitly rather than corrupting the environment.
 constraint-dependencies = [
     "opencv-python-headless==99999",
 ]
 conflicts = [
     [
         { extra = "cuda" },
-        { extra = "mlx" },
         { extra = "rocm" },
     ],
 ]
@@ -168,8 +180,6 @@ explicit = true
 extra = "rocm"
 
 [tool.uv.sources]
-# Use Hiera fix in order to utilize the FlashAttention Kernel
-timm = { git = "https://github.com/Raiden129/pytorch-image-models-fix", branch = "fix/hiera-flash-attention-global-4d" }
 torch = [
     { index = "pytorch", extra = "cuda" },
     { index = "pytorch-rocm", extra = "rocm" },
@@ -179,4 +189,3 @@ torchvision = [
     { index = "pytorch-rocm", extra = "rocm" },
 ]
 pytorch-triton-rocm = { index = "pytorch-rocm", extra = "rocm" }
-corridorkey-mlx = { git = "https://github.com/nikopueringer/corridorkey-mlx.git", extra = "mlx" }

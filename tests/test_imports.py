@@ -21,17 +21,17 @@ def test_import_model_transformer():
     from CorridorKeyModule.core import model_transformer  # noqa: F401
 
 
-def test_import_gvm_core():
-    import gvm_core  # noqa: F401
-
-
-def test_import_gvm_wrapper():
-    from gvm_core import wrapper  # noqa: F401
-
-
 def test_import_videomama():
     import VideoMaMaInferenceModule  # noqa: F401
 
 
 def test_import_videomama_inference():
     from VideoMaMaInferenceModule import inference  # noqa: F401
+
+
+def test_import_vendored_corridorkey():
+    from corridorkey import CorridorKeyV2  # noqa: F401
+
+
+def test_import_corridorkey_runtime():
+    from corridorkey.runtime import InferenceConfig, RuntimePaths, WriterConfig, load_model  # noqa: F401
