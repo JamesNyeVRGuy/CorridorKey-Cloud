@@ -68,6 +68,28 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """Remove auth v2 schema only when no preserved approval or active ban data remains.
+
+    This downgrade is irreversible once either table contains auth v2 state.
+    Export or explicitly remove that state before downgrading.
+    """
+    op.execute("""
+        DO $$
+        DECLARE has_legacy_rows BOOLEAN := FALSE;
+        DECLARE has_active_bans BOOLEAN := FALSE;
+        BEGIN
+            IF to_regclass('ck.legacy_user_approvals') IS NOT NULL THEN
+                EXECUTE 'SELECT EXISTS (SELECT 1 FROM ck.legacy_user_approvals)' INTO has_legacy_rows;
+            END IF;
+            IF to_regclass('ck.users') IS NOT NULL THEN
+                EXECUTE 'SELECT EXISTS (SELECT 1 FROM ck.users WHERE banned_at IS NOT NULL AND banned_at > 0)'
+                    INTO has_active_bans;
+            END IF;
+            IF has_legacy_rows OR has_active_bans THEN
+                RAISE EXCEPTION 'Refusing revision 015 downgrade: legacy approval or active ban data would be lost';
+            END IF;
+        END $$
+    """)
     op.execute("DROP TABLE IF EXISTS ck.legacy_user_approvals")
     op.execute("DROP INDEX IF EXISTS ck.idx_ck_users_email_lower")
     op.execute("""

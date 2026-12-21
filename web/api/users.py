@@ -160,6 +160,11 @@ class UserStore:
                     cur.close()
                     return
 
+                # Keep the snapshot and completion marker atomic. If any
+                # backfill statement fails, the pool rolls this transaction
+                # back and a retry starts from the same pre-migration state.
+                cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+
                 # The legacy approval migration (snapshot + rejected -> banned)
                 # runs exactly once, tracked by a marker in ck.settings.
                 cur.execute("SELECT 1 FROM ck.settings WHERE key = %s", (MIGRATION_MARKER_KEY,))
@@ -198,7 +203,10 @@ class UserStore:
                 # Otherwise a stale blob / app_meta tier would undo an admin
                 # unban on every restart.
                 rejected_uids: set[str] = set()
+                new_v2_uids: set[str] = set()
                 for uuid, _email, app_meta, _user_meta, _created in auth_rows:
+                    if (app_meta or {}).get("auth_v2_signup") is True:
+                        new_v2_uids.add(uuid)
                     rec = blob.get(uuid) or blob_by_email.get(_email) or {}
                     if (rec.get("tier") or (app_meta or {}).get("tier")) == "rejected":
                         rejected_uids.add(uuid)
@@ -207,7 +215,7 @@ class UserStore:
                 # below changes a row. First snapshot wins.
                 fresh_rejected: set[str] = set()
                 if legacy_pending:
-                    fresh_rejected |= self._snapshot_legacy(cur, rejected_uids)
+                    fresh_rejected |= self._snapshot_legacy(cur, rejected_uids, new_v2_uids)
 
                 for uuid, email, app_meta, user_meta, created_at in auth_rows:
                     app_meta = app_meta or {}
@@ -327,7 +335,7 @@ class UserStore:
                 if legacy_pending:
                     # Second pass catches users that only existed in the blob /
                     # auth.users (rows created by the upsert above).
-                    fresh_rejected |= self._snapshot_legacy(cur, rejected_uids)
+                    fresh_rejected |= self._snapshot_legacy(cur, rejected_uids, new_v2_uids)
                     if fresh_rejected:
                         cur.execute(
                             """UPDATE ck.users
@@ -362,13 +370,14 @@ class UserStore:
                     )
 
                 cur.close()
+                conn.commit()
             self._migrated = True
             logger.info("ck.users migration/backfill complete")
         except Exception as e:
             logger.warning(f"ck.users migration failed: {e}", exc_info=True)
 
     @staticmethod
-    def _snapshot_legacy(cur, rejected_uids: set[str]) -> set[str]:
+    def _snapshot_legacy(cur, rejected_uids: set[str], new_v2_uids: set[str] | None = None) -> set[str]:
         """Snapshot legacy approval state into ck.legacy_user_approvals (first wins).
 
         Returns the user ids inserted by this call whose legacy tier was
@@ -382,10 +391,11 @@ class UserStore:
                       CASE WHEN tier = 'pending' AND user_id = ANY(%s) THEN 'rejected' ELSE tier END,
                       signed_up_at, approved_at, approved_by, %s
                FROM ck.users
-               WHERE approved_at > 0 OR approved_by != '' OR tier IN ('pending', 'rejected')
+               WHERE (approved_at > 0 OR approved_by != '' OR tier IN ('pending', 'rejected'))
+                 AND NOT (user_id = ANY(%s))
                ON CONFLICT (user_id) DO NOTHING
                RETURNING user_id, legacy_tier""",
-            (list(rejected_uids), time.time()),
+            (list(rejected_uids), time.time(), list(new_v2_uids or set())),
         )
         return {uid for uid, legacy_tier in cur.fetchall() if legacy_tier == "rejected"}
 
@@ -399,6 +409,8 @@ class UserStore:
         added = False
         for uid, rec in users.items():
             if uid in snap or not isinstance(rec, dict):
+                continue
+            if rec.get("auth_v2_signup"):
                 continue
             if rec.get("approved_at") or rec.get("approved_by") or rec.get("tier") in ("pending", "rejected"):
                 snap[uid] = {
@@ -517,6 +529,7 @@ class UserStore:
             signed_up_at=time.time(),
         )
         users[user_id] = record.to_dict()
+        users[user_id]["auth_v2_signup"] = True
         self._blob_save(users)
         return record
 
