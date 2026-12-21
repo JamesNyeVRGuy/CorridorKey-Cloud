@@ -72,6 +72,7 @@ export default function AdminUsersPage() {
 	const [total, setTotal] = useState(0);
 	const [listLoading, setListLoading] = useState(false);
 	const searchDebounce = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const listRequestId = useRef(0);
 
 	// Expandable user detail
 	const [expandedUser, setExpandedUser] = useState<string | null>(null);
@@ -102,6 +103,7 @@ export default function AdminUsersPage() {
 	// values rather than waiting for React state updates to commit.
 	const loadUsers = useCallback(
 		async (p: { page: number; pageSize: number; status: string; q: string }) => {
+			const requestId = ++listRequestId.current;
 			setListLoading(true);
 			setListError(null);
 			try {
@@ -111,14 +113,18 @@ export default function AdminUsersPage() {
 				params.set('page_size', String(p.pageSize));
 				if (p.q.trim()) params.set('q', p.q.trim());
 				const res = await adminFetch(`/api/admin/users?${params.toString()}`);
-				setUsers(res.users);
-				setTotal(res.total ?? res.users.length);
+				if (requestId === listRequestId.current) {
+					setUsers(res.users);
+					setTotal(res.total ?? res.users.length);
+				}
 			} catch (e) {
-				const msg = e instanceof Error ? e.message : String(e);
-				setListError(msg);
+				if (requestId === listRequestId.current) {
+					const msg = e instanceof Error ? e.message : String(e);
+					setListError(msg);
+				}
 				throw e;
 			} finally {
-				setListLoading(false);
+				if (requestId === listRequestId.current) setListLoading(false);
 			}
 		},
 		[],
