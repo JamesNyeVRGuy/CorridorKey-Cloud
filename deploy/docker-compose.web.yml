@@ -68,11 +68,11 @@ services:
       - CK_SMTP_PASS=${SMTP_PASS:-}
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
-      - CK_SITE_URL=${SITE_URL:-https://corridorkey.cloud}
+      - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
-      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-${CK_API_WEB_IP:-172.31.249.2}}
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-${CK_API_WEB_IP:-10.213.249.2}}
       - CK_PUBLIC_URL=${CK_PUBLIC_URL:-${SITE_URL:-http://localhost:3000}}
       # CKC-8 / PR-3 handles enabling CK_REQUIRE_EMAIL_CONFIRMATION after auth v2 and SMTP are live.
     volumes:
@@ -108,7 +108,7 @@ services:
     networks:
       default: {}
       api-proxy:
-        ipv4_address: ${CK_API_WEB_IP:-172.31.249.2}
+        ipv4_address: ${CK_API_WEB_IP:-10.213.249.2}
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
       interval: 30s
@@ -122,6 +122,7 @@ networks:
   default: {}
   api-proxy:
     driver: bridge
+    internal: true
     ipam:
       config:
-        - subnet: ${CK_API_PROXY_SUBNET:-172.31.249.0/29}
+        - subnet: ${CK_API_PROXY_SUBNET:-10.213.249.0/24}

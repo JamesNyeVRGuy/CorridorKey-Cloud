@@ -31,7 +31,7 @@ services:
     networks:
       default: {}
       ck-edge:
-        ipv4_address: ${CK_CADDY_IP:-172.31.250.2}
+        ipv4_address: ${CK_CADDY_IP:-10.213.250.2}
 
   # Override merged when this file is composed with docker-compose.web.yml:
   # trust forwarded headers only from the fixed Caddy address on ck-edge
@@ -39,13 +39,13 @@ services:
   # CK_BIND_ADDR). The docker-proxy gateway stays untrusted.
   corridorkey-web:
     environment:
-      - CK_TRUSTED_PROXIES=127.0.0.1,::1,${CK_CADDY_IP:-172.31.250.2}
+      - CK_TRUSTED_PROXIES=127.0.0.1,::1,${CK_CADDY_IP:-10.213.250.2}
     networks:
       default: {}
       api-proxy:
-        ipv4_address: ${CK_API_WEB_IP:-172.31.249.2}
+        ipv4_address: ${CK_API_WEB_IP:-10.213.249.2}
       ck-edge:
-        ipv4_address: ${CK_WEB_EDGE_IP:-172.31.250.3}
+        ipv4_address: ${CK_WEB_EDGE_IP:-10.213.250.3}
         aliases:
           - corridorkey-web-edge
 
@@ -60,4 +60,4 @@ networks:
     ipam:
       driver: default
       config:
-        - subnet: "${CK_EDGE_SUBNET:-172.31.250.0/29}"
+        - subnet: "${CK_EDGE_SUBNET:-10.213.250.0/24}"
