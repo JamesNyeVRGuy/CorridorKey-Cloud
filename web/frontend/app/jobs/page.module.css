@@ -39,8 +39,53 @@
 }
 .btn-ghost:hover { color: var(--text-primary); border-color: var(--text-tertiary); background: var(--surface-2); }
 .btn-ghost:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-danger { color: var(--state-error); border-color: rgba(255, 82, 82, 0.3); }
-.btn-danger:hover { color: var(--state-error) !important; background: rgba(255, 82, 82, 0.08) !important; border-color: rgba(255, 82, 82, 0.5) !important; }
+
+.btn-primary {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-height: var(--control-h);
+	padding: var(--sp-2) var(--sp-4);
+	font-size: 13px;
+	font-weight: 600;
+	color: #000;
+	background: var(--accent);
+	border: 1px solid var(--accent);
+	border-radius: 6px;
+	text-decoration: none;
+	cursor: pointer;
+	transition: background 0.15s;
+}
+.btn-primary:hover { background: #fff; border-color: #fff; }
+
+.btn-link {
+	background: none;
+	border: none;
+	color: var(--text-secondary);
+	font-family: inherit;
+	font-size: 13px;
+	padding: var(--sp-2);
+	cursor: pointer;
+	transition: color 0.15s;
+}
+.btn-link:hover { color: var(--text-primary); text-decoration: underline; }
+
+.btn-danger-text {
+	background: none;
+	border: 1px solid transparent;
+	border-radius: 6px;
+	color: var(--state-error);
+	font-family: inherit;
+	font-size: 12px;
+	font-weight: 500;
+	padding: var(--sp-2) var(--sp-3);
+	cursor: pointer;
+	transition: all 0.15s;
+}
+.btn-danger-text:hover {
+	background: rgba(255, 82, 82, 0.08);
+	border-color: rgba(255, 82, 82, 0.3);
+}
 
 /* Tabs */
 .tabs {
@@ -164,11 +209,20 @@
 }
 .clear-btn:hover { color: var(--text-secondary); }
 
-/* Empty state */
-.empty-tab {
+/* Empty state actions & bulk actions */
+.empty-actions {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	justify-content: center;
-	padding: var(--sp-8) 0;
+	gap: var(--sp-3);
+	margin-top: var(--sp-2);
 }
-.empty-text { font-size: 13px; color: var(--text-tertiary); }
+
+.bulk-actions {
+	display: flex;
+	justify-content: flex-end;
+	margin-top: var(--sp-2);
+	padding-top: var(--sp-2);
+	border-top: 1px solid var(--border-subtle);
+}
