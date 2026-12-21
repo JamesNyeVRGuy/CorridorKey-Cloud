@@ -398,6 +398,10 @@
 }
 
 .user-email {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-2);
+	min-width: 0;
 	flex: 1;
 	font-size: 10px;
 	color: var(--text-tertiary);
@@ -417,11 +421,38 @@
 	cursor: pointer;
 	transition: all 0.15s;
 	flex-shrink: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
 }
 .logout-btn:hover {
 	color: var(--state-error);
 	border-color: var(--state-error);
 }
+.user-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.avatar,
+.logout-icon {
+	display: none;
+}
+
+.avatar {
+	align-items: center;
+	justify-content: center;
+	width: 32px;
+	height: 32px;
+	flex-shrink: 0;
+	border-radius: 50%;
+	background: var(--surface-4);
+	color: var(--text-primary);
+	font-size: 13px;
+	font-weight: 600;
+}
+
 /* ---- Responsive navigation ---- */
 .mobile-topbar,
 .nav-backdrop,
@@ -514,8 +545,7 @@
 	.sidebar.collapsed .beta-badge,
 	.sidebar.collapsed .org-switcher,
 	.sidebar.collapsed .org-label,
-	.sidebar.collapsed :global(.nav-label),
-	.sidebar.collapsed .sidebar-bottom {
+	.sidebar.collapsed :global(.nav-label) {
 		display: none;
 	}
 
@@ -526,6 +556,51 @@
 	.sidebar.collapsed .nav-link {
 		justify-content: center;
 		padding: 8px 0;
+	}
+
+	.sidebar.collapsed .sidebar-bottom {
+		padding: var(--sp-2) var(--sp-1);
+		align-items: center;
+		gap: var(--sp-2);
+	}
+
+	.sidebar.collapsed .sidebar-bottom :global([class*='VramMeter']),
+	.sidebar.collapsed .device-label,
+	.sidebar.collapsed .credit-icon,
+	.sidebar.collapsed .external-links,
+	.sidebar.collapsed .logout-text,
+	.sidebar.collapsed .user-name,
+	.sidebar.collapsed .conn-badge {
+		display: none;
+	}
+
+	.sidebar.collapsed .user-row {
+		flex-direction: column;
+		padding-top: var(--sp-2);
+		width: 100%;
+	}
+
+	.sidebar.collapsed .user-email {
+		flex: none;
+	}
+
+	.sidebar.collapsed .avatar,
+	.sidebar.collapsed .logout-icon {
+		display: inline-flex;
+	}
+
+	.sidebar.collapsed .logout-btn {
+		width: 36px;
+		height: 36px;
+		padding: 0;
+	}
+
+	.sidebar.collapsed .credit-indicator {
+		padding: var(--sp-1);
+	}
+
+	.sidebar.collapsed .credit-amt {
+		font-size: 10px;
 	}
 
 	.sidebar.collapsed .nav-badge {
