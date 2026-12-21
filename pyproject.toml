@@ -111,8 +111,15 @@ packages = ["corridorkey"]
 target-version = "py311"
 line-length = 120
 # Vendored upstream code — never lint or reformat: CorridorKey 2.0 and MoGe-2,
-# plus the v1 engine dirs (gvm_core, VideoMaMaInferenceModule) kept side-by-side.
-extend-exclude = ["corridorkey/", "third_party/", "gvm_core/", "VideoMaMaInferenceModule/"]
+# plus the v1 engine dirs (gvm_core, VideoMaMaInferenceModule) kept side-by-side
+# and the upstream CK2.0 weights downloader.
+extend-exclude = [
+    "corridorkey/",
+    "third_party/",
+    "gvm_core/",
+    "VideoMaMaInferenceModule/",
+    "scripts/download_weights.py",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B"]
