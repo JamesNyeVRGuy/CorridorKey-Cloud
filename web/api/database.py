@@ -428,7 +428,8 @@ def get_pg_conn() -> Generator:
                 # A caller may have left an explicit transaction open, so end
                 # it with SQL before returning the connection to the pool.
                 try:
-                    if conn.info.transaction_status != 0:  # TRANSACTION_STATUS_IDLE
+                    status = getattr(getattr(conn, "info", None), "transaction_status", 0)
+                    if status != 0:  # TRANSACTION_STATUS_IDLE
                         with conn.cursor() as cur:
                             cur.execute("ROLLBACK")
                     conn.autocommit = True
