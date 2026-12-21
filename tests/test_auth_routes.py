@@ -228,6 +228,7 @@ def test_approve_alias_activates_without_overwriting_approval(env):
     body = r.json()
     assert body["status"] == "approved" and body["user"]["tier"] == "member"
     assert store.get_user(UID).tier == "member"
+    assert fake.names().count("confirm_email") == 1
 
 
 def test_approve_alias_unknown_user_404(env):
@@ -531,6 +532,17 @@ def test_confirmed_not_confirmed_409_and_requires_bearer(env, monkeypatch):
     assert client.post("/api/auth/confirmed").status_code == 401
 
 
+def test_confirmed_provider_error_log_is_sanitized(env, monkeypatch, caplog):
+    client, _, store = env
+    store.record_signup(UID, "a@example.com")
+    error = GoTrueError(503, "provider response leaked@example.com")
+    monkeypatch.setattr("web.api.routes.auth.gotrue_admin.email_confirmed", lambda _uid: (_ for _ in ()).throw(error))
+    caplog.set_level("ERROR", logger="web.api.routes.auth")
+    response = client.post("/api/auth/confirmed", headers=_as_user(monkeypatch))
+    assert response.status_code == 502
+    assert "leaked@example.com" not in caplog.text
+
+
 def test_me_activates_confirmed_pending_and_reports_banned(env, monkeypatch):
     client, fake, store = env
     _confirm_on(monkeypatch)
@@ -599,6 +611,21 @@ def test_resend_confirmation(env, mail):
     fake.link_exc = None
     client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
     assert len(mail) == 1
+
+
+def test_resend_provider_state_error_is_generic_and_keeps_cooldown(env, mail, monkeypatch, caplog):
+    client, _, store = env
+    store.record_signup(UID, "a@example.com")
+    failure = GoTrueError(503, "provider response leaked@example.com")
+    monkeypatch.setattr("web.api.routes.auth.gotrue_admin.email_confirmed", lambda _uid: (_ for _ in ()).throw(failure))
+    caplog.set_level("WARNING", logger="web.api.routes.auth")
+    assert auth_routes._gotrue_confirmed(UID) is None
+    response = client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
+    assert response.status_code == 200 and response.json() == {"status": "sent"}
+    assert not mail and "a@example.com" in auth_routes._resend_cooldowns
+    assert "leaked@example.com" not in caplog.text
+    repeated = client.post("/api/auth/resend-confirmation", json={"email": "a@example.com"})
+    assert repeated.status_code == 200 and not mail
 
 
 def test_resend_confirmation_503_without_smtp(env, monkeypatch):

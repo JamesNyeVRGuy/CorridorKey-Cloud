@@ -146,9 +146,6 @@ def approve_user(user_id: str, request: Request):
     target = user_store.get_user(user_id)
     if target is not None:
         _confirm_gotrue_email(user_id, target.email, warnings)
-    target = user_store.get_user(user_id)
-    if target is not None:
-        _confirm_gotrue_email(user_id, target.email, warnings)
     return {"status": "approved", "warnings": warnings, "user": updated.to_dict() if updated else None}
 
 

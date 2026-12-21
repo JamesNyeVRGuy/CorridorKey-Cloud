@@ -157,12 +157,12 @@ class InviteTokenResponse(BaseModel):
     used: bool = False
 
 
-def _gotrue_confirmed(user_id: str) -> bool:
+def _gotrue_confirmed(user_id: str) -> bool | None:
     try:
         return gotrue_admin.email_confirmed(user_id)
-    except Exception:
-        logger.warning("could not read GoTrue confirmation state for %s", user_id, exc_info=True)
-        return False
+    except Exception as e:
+        logger.warning("GoTrue confirmation lookup failed for user_id=%s error_type=%s", user_id, type(e).__name__)
+        return None
 
 
 def _bearer_claims(request: Request) -> dict:
@@ -228,8 +228,13 @@ def email_confirmed(request: Request):
         raise AuthError(403, "This account has been suspended.", "banned")
     try:
         confirmed = gotrue_admin.email_confirmed(user_id)
-    except GoTrueError as e:
-        logger.error("confirmed: GoTrue lookup failed: %s", e)
+    except Exception as e:
+        logger.error(
+            "confirmed: GoTrue lookup failed for user_id=%s error_type=%s status=%s",
+            user_id,
+            type(e).__name__,
+            getattr(e, "status", None),
+        )
         raise AuthError(502, "Could not verify email status. Try again later.", "gotrue_unavailable") from e
     if not confirmed:
         raise AuthError(409, "Email address is not confirmed yet.", "email_not_confirmed")
@@ -552,7 +557,7 @@ def resend_confirmation(req: ResendRequest, request: Request):
     if req.captcha_token:
         _verify_captcha(req.captcha_token, request.client.host if request.client else None)
     rec = get_user_store().get_user_by_email(req.email)
-    if rec is not None and not is_banned(rec) and not _gotrue_confirmed(rec.user_id):
+    if rec is not None and not is_banned(rec):
         now = time.monotonic()
         with _resend_lock:
             for address, sent_at in list(_resend_cooldowns.items()):
@@ -560,17 +565,18 @@ def resend_confirmation(req: ResendRequest, request: Request):
                     _resend_cooldowns.pop(address, None)
             if req.email in _resend_cooldowns:
                 return {"status": "sent"}
+            if len(_resend_cooldowns) >= 10_000:
+                oldest = min(_resend_cooldowns, key=_resend_cooldowns.get)
+                _resend_cooldowns.pop(oldest, None)
             _resend_cooldowns[req.email] = now
+        confirmed = _gotrue_confirmed(rec.user_id)
+        if confirmed is not False:
+            return {"status": "sent"}
         try:
             link = _mail_link("signup", req.email)
         except Exception:
-            with _resend_lock:
-                _resend_cooldowns.pop(req.email, None)
             raise
-        if not link:
-            with _resend_lock:
-                _resend_cooldowns.pop(req.email, None)
-        elif not send_confirmation_email(req.email, link):
+        if link and not send_confirmation_email(req.email, link):
             with _resend_lock:
                 _resend_cooldowns.pop(req.email, None)
             raise AuthError(502, "Could not send the confirmation email. Try again later.", "mail_failed")
@@ -632,7 +638,7 @@ def _create_gotrue_user(email: str, password: str, user_metadata: dict, *, confi
         email,
         password,
         confirmed=confirmed,
-        app_metadata={"tier": "pending"},
+        app_metadata={"tier": "pending", "auth_v2_signup": True},
         user_metadata=user_metadata,
     )
     uid = data.get("id") if isinstance(data, dict) else None
