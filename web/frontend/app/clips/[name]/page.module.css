@@ -42,6 +42,10 @@
 	border-radius: 4px;
 }
 
+.state-pill-error {
+	background: rgba(255, 82, 82, 0.12);
+}
+
 .loading-state {
 	padding: var(--sp-8);
 	text-align: center;
@@ -108,14 +112,6 @@
 	align-self: start;
 }
 
-.action-buttons {
-	display: flex;
-	flex-direction: column;
-	gap: var(--sp-2);
-	padding-top: var(--sp-3);
-	border-top: 1px solid var(--border);
-}
-
 .btn {
 	padding: 10px var(--sp-5);
 	font-size: 13px;
@@ -171,28 +167,6 @@
 	transform: translateY(-1px);
 }
 
-.divider-label {
-	text-align: center;
-	font-size: 9px;
-	letter-spacing: 0.1em;
-	color: var(--text-tertiary);
-	padding: var(--sp-2) 0;
-	position: relative;
-}
-
-.divider-label::before,
-.divider-label::after {
-	content: '';
-	position: absolute;
-	top: 50%;
-	height: 1px;
-	background: var(--border);
-	width: 25%;
-}
-
-.divider-label::before { left: 0; }
-.divider-label::after { right: 0; }
-
 .btn-outline {
 	display: inline-flex;
 	align-items: center;
@@ -220,7 +194,6 @@
 	background: transparent;
 	color: var(--text-tertiary);
 	border: 1px solid var(--border);
-	margin-top: var(--sp-2);
 }
 
 .btn-danger:hover:not(:disabled) {
@@ -229,48 +202,13 @@
 	background: rgba(255, 82, 82, 0.08);
 }
 
-.no-actions {
-	font-size: 11px;
-	color: var(--text-tertiary);
-	text-align: center;
-	padding: var(--sp-2);
-}
-
-.cost-estimate {
-	display: flex;
-	flex-direction: column;
-	gap: 3px;
-	padding: var(--sp-2) var(--sp-3);
-	background: var(--surface-3);
-	border: 1px solid var(--border);
-	border-radius: var(--radius-sm);
-	font-size: 11px;
-}
-.est-label { color: var(--text-tertiary); margin-bottom: 2px; }
-.est-row { color: var(--text-secondary); padding-left: var(--sp-2); }
-.est-total { color: var(--accent); font-weight: 600; padding-top: 2px; border-top: 1px solid var(--border); }
-
-.hero-row {
-	display: flex; gap: var(--sp-2);
-}
-.hero-row .btn-hero { flex: 1; }
-.hero-row .btn-muted { flex-shrink: 0; }
-
 .download-hero {
 	display: flex; align-items: center; gap: var(--sp-2); justify-content: center;
 	text-decoration: none;
 }
 
-.btn-muted {
-	padding: 10px 14px; font-size: 12px; font-weight: 500;
-	background: var(--surface-3); color: var(--text-secondary);
-	border: 1px solid var(--border); border-radius: var(--radius-md);
-	cursor: pointer; transition: all 0.15s;
-}
-.btn-muted:hover:not(:disabled) { color: var(--text-primary); border-color: var(--text-tertiary); }
-.btn-muted:disabled { opacity: 0.5; cursor: not-allowed; }
 .download-passes {
-	display: flex; gap: var(--sp-2); justify-content: center;
+	display: flex; flex-wrap: wrap; gap: var(--sp-2);
 }
 .pass-dl {
 	font-size: 11px; padding: 4px 12px;
@@ -279,3 +217,57 @@
 	text-decoration: none; transition: all 0.15s;
 }
 .pass-dl:hover { color: var(--accent); border-color: var(--accent); }
+
+.next-step {
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-2);
+	padding: var(--sp-4);
+	background: var(--surface-3);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
+}
+.next-step-error { border-color: var(--state-error); }
+.next-step-label { font-size: 9px; letter-spacing: 0.1em; color: var(--text-tertiary); }
+.next-step-title { margin: 0; font-size: 15px; font-weight: 600; color: var(--text-primary); }
+.next-step-error .next-step-title { color: var(--state-error); }
+.next-step-desc { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
+.estimate { font-size: 11px; color: var(--text-secondary); text-align: center; }
+.text-link { font-size: 12px; color: var(--secondary); text-decoration: underline; }
+.text-link:hover { color: var(--secondary-hover); }
+
+.advanced {
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
+	padding: 0 var(--sp-3);
+}
+.advanced-summary {
+	cursor: pointer;
+	padding: var(--sp-3) 0;
+	font-size: 11px;
+	color: var(--text-secondary);
+}
+.advanced-summary:hover { color: var(--text-primary); }
+.advanced-body {
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-4);
+	padding-bottom: var(--sp-3);
+}
+.step-row { display: flex; flex-direction: column; gap: var(--sp-2); }
+.step-desc { font-size: 11px; line-height: 1.4; color: var(--text-tertiary); }
+
+.downloads {
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-2);
+}
+.downloads-label { font-size: 9px; letter-spacing: 0.1em; color: var(--text-tertiary); }
+
+.danger-footer {
+	display: flex;
+	flex-direction: column;
+	margin-top: var(--sp-3);
+	padding-top: var(--sp-4);
+	border-top: 1px solid var(--border);
+}

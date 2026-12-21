@@ -13,6 +13,8 @@ import { refreshClips, useClips } from '@/lib/stores/clips';
 import { refreshJobs, useJobs } from '@/lib/stores/jobs';
 import { useAutoShard, useDefaultOutputConfig, useDefaultParams } from '@/lib/stores/settings';
 import { toast } from '@/lib/stores/toasts';
+import { advancedSteps, getNextStep } from './nextStep';
+import type { StepId } from './nextStep';
 import styles from './page.module.css';
 
 type CostEstimates = Record<string, { estimated_gpu_minutes: number; estimated_wall_clock_seconds: number }>;
@@ -33,6 +35,39 @@ function downloadUrl(clipName: string, pass: string): string {
 	if (orgId) params.set('org', orgId);
 	return `${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${pass}/download?${params.toString()}`;
 }
+
+const DOWNLOAD_ICON = (
+	<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2v8M4 7l4 4 4-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /><path d="M2 12h12" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
+);
+
+type AdvancedId = StepId | 'upload';
+
+const STEP_NAMES: Record<AdvancedId, string> = {
+	extract: 'Extract frames',
+	inference: 'Run inference',
+	gvm: 'GVM Alpha',
+	videomama: 'VideoMaMa',
+	pipeline: 'Re-run pipeline',
+	upload: 'Uploads',
+};
+
+const STEP_BUTTONS: Record<AdvancedId, string> = {
+	extract: 'Extract Frames',
+	inference: 'Run Inference',
+	gvm: 'Run GVM Alpha',
+	videomama: 'Run VideoMaMa',
+	pipeline: 'Re-run Pipeline',
+	upload: 'Upload',
+};
+
+const STEP_DESCRIPTIONS: Record<AdvancedId, string> = {
+	extract: 'Split the uploaded video into frames.',
+	inference: 'Key the footage using the existing alpha hints and write the output passes.',
+	gvm: 'Generate alpha hints automatically (GVM).',
+	videomama: 'Generate alpha hints from your uploaded mask (VideoMaMa).',
+	pipeline: 'Run the whole pipeline again and replace the current outputs.',
+	upload: '',
+};
 
 const UPLOAD_ICON = (
 	<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v8M3 6l4-4 4 4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" /><path d="M2 11h10" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" /></svg>
@@ -178,6 +213,34 @@ export default function ClipDetailPage() {
 	const runGVM = () => submit(() => api.jobs.submitGVM([clip!.name]));
 	const runVideoMaMa = () => submit(() => api.jobs.submitVideoMaMa([clip!.name]));
 
+	const nextStep = getNextStep(clip ?? { state: 'RAW', has_outputs: false, error_message: null }, activeJobForClip);
+	const estimateMinutes = (() => {
+		if (!clip || clip.frame_count <= 0 || nextStep.estimateTypes.length === 0) return null;
+		let total = 0;
+		for (const t of nextStep.estimateTypes) {
+			const est = costEstimates[t];
+			if (!est) return null;
+			total += est.estimated_gpu_minutes;
+		}
+		return total;
+	})();
+	const advancedList: AdvancedId[] = clip
+		? [
+				...advancedSteps(
+					{ canExtract, canRunInference, canRunGVM, canRunVideoMaMa, canRunPipeline, hasOutputs: clip.has_outputs },
+					nextStep.kind
+				),
+				...(canRunGVM || canRunVideoMaMa || canExtract ? (['upload'] as const) : []),
+			]
+		: [];
+	const stepActions: Record<StepId, () => Promise<void>> = {
+		extract: extractFrames,
+		inference: runInference,
+		gvm: runGVM,
+		videomama: runVideoMaMa,
+		pipeline: runPipeline,
+	};
+
 	async function onMaskUpload(e: ChangeEvent<HTMLInputElement>) {
 		const input = e.target;
 		if (!input.files?.length || !clip) return;
@@ -235,7 +298,7 @@ export default function ClipDetailPage() {
 				<h1 className={styles['page-title']}>{clipName}</h1>
 				{clip && (
 					<span
-						className={cx(styles['state-pill'], 'mono')}
+						className={cx(styles['state-pill'], clip.state === 'ERROR' && styles['state-pill-error'], 'mono')}
 						style={{ '--pill-color': `var(--state-${clip.state.toLowerCase()})` } as CSSProperties}
 					>
 						{clip.state}
@@ -290,6 +353,43 @@ export default function ClipDetailPage() {
 					</div>
 
 					<div className={styles['detail-sidebar']}>
+						<div className={cx(styles['next-step'], nextStep.kind === 'error' && styles['next-step-error'])}>
+							<span className={cx(styles['next-step-label'], 'mono')}>NEXT STEP</span>
+							<h2 className={styles['next-step-title']}>{nextStep.title}</h2>
+							<p className={styles['next-step-desc']} role={nextStep.kind === 'error' ? 'alert' : undefined}>
+								{nextStep.description}
+							</p>
+							{nextStep.kind === 'active' && (
+								<Link href="/jobs" className={styles['text-link']}>View in Jobs</Link>
+							)}
+							{nextStep.kind === 'download' && (
+								<a href={downloadUrl(clip.name, 'processed')} className={cx(styles.btn, styles['btn-hero'], styles['download-hero'])} data-tour="clip-pipeline">
+									{DOWNLOAD_ICON}
+									Download EXR
+								</a>
+							)}
+							{nextStep.kind === 'pipeline' && (
+								<button type="button" className={cx(styles.btn, styles['btn-hero'])} onClick={runPipeline} disabled={submitting} data-tour="clip-pipeline">
+									Run full pipeline
+								</button>
+							)}
+							{nextStep.kind === 'videomama' && (
+								<button type="button" className={cx(styles.btn, styles['btn-hero'])} onClick={runVideoMaMa} disabled={submitting} data-tour="clip-pipeline">
+									Run VideoMaMa
+								</button>
+							)}
+							{nextStep.kind === 'inference' && (
+								<button type="button" className={cx(styles.btn, styles['btn-hero'])} onClick={runInference} disabled={submitting} data-tour="clip-pipeline">
+									{autoShard ? 'Run inference (sharded)' : 'Run inference'}
+								</button>
+							)}
+							{estimateMinutes != null && (
+								<span className={cx(styles.estimate, 'mono')} data-tour="clip-cost">
+									Estimated GPU time · ~{estimateMinutes.toFixed(1)} min
+								</span>
+							)}
+						</div>
+
 						<InferenceForm
 							params={params}
 							outputConfig={outputConfig}
@@ -297,90 +397,56 @@ export default function ClipDetailPage() {
 							onOutputConfigChange={setOutputConfig}
 						/>
 
-						<div className={styles['action-buttons']}>
-							{clip.has_outputs ? (
-								<>
-									{/* Post-inference: download + reprocess side by side */}
-									<div className={styles['hero-row']} data-tour="clip-download">
-										<a href={downloadUrl(clip.name, 'processed')} className={cx(styles.btn, styles['btn-hero'], styles['download-hero'])}>
-											<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2v8M4 7l4 4 4-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /><path d="M2 12h12" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
-											Download EXR
-										</a>
-										{canRunPipeline && (
-											<button type="button" className={cx(styles.btn, styles['btn-muted'])} onClick={runPipeline} disabled={submitting}>
-												Re-run Pipeline
-											</button>
-										)}
-									</div>
-									<div className={cx(styles['download-passes'], 'mono')}>
-										<a href={downloadUrl(clip.name, 'fg')} className={styles['pass-dl']}>FG</a>
-										<a href={downloadUrl(clip.name, 'matte')} className={styles['pass-dl']}>Matte</a>
-										<a href={downloadUrl(clip.name, 'comp')} className={styles['pass-dl']}>Comp</a>
-									</div>
-								</>
-							) : canRunPipeline ? (
-								<>
-									<button type="button" className={cx(styles.btn, styles['btn-hero'])} onClick={runPipeline} disabled={submitting} data-tour="clip-pipeline">
-										Run Full Pipeline
-									</button>
-									<div className={cx(styles['divider-label'], 'mono')} data-tour="clip-individual">OR RUN INDIVIDUAL STEPS</div>
-								</>
-							) : null}
-
-							{Object.keys(costEstimates).length > 0 && clip.frame_count > 0 && (
-								<div className={cx(styles['cost-estimate'], 'mono')} data-tour="clip-cost">
-									<span className={styles['est-label']}>Estimated GPU cost ({clip.frame_count} frames):</span>
-									{costEstimates.inference && (
-										<span className={styles['est-row']}>Inference: ~{costEstimates.inference.estimated_gpu_minutes} min</span>
-									)}
-									{costEstimates.gvm_alpha && (
-										<span className={styles['est-row']}>GVM Alpha: ~{costEstimates.gvm_alpha.estimated_gpu_minutes} min</span>
-									)}
-									{costEstimates.inference && costEstimates.gvm_alpha && (
-										<span className={styles['est-total']}>
-											Full pipeline: ~{(costEstimates.inference.estimated_gpu_minutes + costEstimates.gvm_alpha.estimated_gpu_minutes).toFixed(1)} GPU-min
-										</span>
-									)}
+						{advancedList.length > 0 && (
+							<details className={styles.advanced}>
+								<summary className={cx(styles['advanced-summary'], 'mono')} data-tour="clip-individual">
+									Advanced steps · {advancedList.map((id) => STEP_NAMES[id]).join(' · ')}
+								</summary>
+								<div className={styles['advanced-body']}>
+									{advancedList.map((id) => (
+										<div key={id} className={styles['step-row']}>
+											{id === 'upload' ? (
+												<>
+													<label className={cx(styles.btn, styles['btn-outline'], uploadingAlpha && styles.disabled)}>
+														{UPLOAD_ICON}
+														{uploadingAlpha ? 'Uploading...' : 'Upload Alpha Hints (.zip)'}
+														<input type="file" accept=".zip" hidden onChange={onAlphaUpload} disabled={uploadingAlpha} />
+													</label>
+													<span className={styles['step-desc']}>Use your own alpha hint frames instead of generating them.</span>
+													<label className={cx(styles.btn, styles['btn-outline'], uploadingMask && styles.disabled)}>
+														{UPLOAD_ICON}
+														{uploadingMask ? 'Uploading...' : 'Upload VideoMaMa Mask (.zip)'}
+														<input type="file" accept=".zip" hidden onChange={onMaskUpload} disabled={uploadingMask} />
+													</label>
+													<span className={styles['step-desc']}>Provide a mask so VideoMaMa can generate alpha hints.</span>
+												</>
+											) : (
+												<>
+													<button type="button" className={cx(styles.btn, styles['btn-secondary'])} onClick={stepActions[id]} disabled={submitting}>
+														{id === 'inference' && autoShard ? 'Run Inference (Sharded)' : STEP_BUTTONS[id]}
+													</button>
+													<span className={styles['step-desc']}>{STEP_DESCRIPTIONS[id]}</span>
+												</>
+											)}
+										</div>
+									))}
 								</div>
-							)}
+							</details>
+						)}
 
-							{canExtract && (
-								<button type="button" className={cx(styles.btn, styles['btn-primary'])} onClick={extractFrames} disabled={submitting}>
-									Extract Frames
-								</button>
-							)}
-							{canRunInference && (
-								<button type="button" className={cx(styles.btn, styles['btn-primary'])} onClick={runInference} disabled={submitting}>
-									{autoShard ? 'Run Inference (Sharded)' : 'Run Inference'}
-								</button>
-							)}
-							{canRunGVM && (
-								<button type="button" className={cx(styles.btn, styles['btn-secondary'])} onClick={runGVM} disabled={submitting}>
-									Run GVM Alpha
-								</button>
-							)}
-							{canRunVideoMaMa && (
-								<button type="button" className={cx(styles.btn, styles['btn-secondary'])} onClick={runVideoMaMa} disabled={submitting}>
-									Run VideoMaMa
-								</button>
-							)}
-							{(canRunGVM || canRunVideoMaMa || canExtract) && (
-								<>
-									<label className={cx(styles.btn, styles['btn-outline'], uploadingAlpha && styles.disabled)}>
-										{UPLOAD_ICON}
-										{uploadingAlpha ? 'Uploading...' : 'Upload Alpha Hints (.zip)'}
-										<input type="file" accept=".zip" hidden onChange={onAlphaUpload} disabled={uploadingAlpha} />
-									</label>
-									<label className={cx(styles.btn, styles['btn-outline'], uploadingMask && styles.disabled)}>
-										{UPLOAD_ICON}
-										{uploadingMask ? 'Uploading...' : 'Upload VideoMaMa Mask (.zip)'}
-										<input type="file" accept=".zip" hidden onChange={onMaskUpload} disabled={uploadingMask} />
-									</label>
-								</>
-							)}
-							{!canRunInference && !canRunGVM && !canRunVideoMaMa && !canExtract && !canRunPipeline && (
-								<p className={cx(styles['no-actions'], 'mono')}>Clip is complete.</p>
-							)}
+						{clip.has_outputs && (
+							<div className={styles.downloads} data-tour="clip-download">
+								<span className={cx(styles['downloads-label'], 'mono')}>DOWNLOADS</span>
+								<div className={cx(styles['download-passes'], 'mono')}>
+									<a href={downloadUrl(clip.name, 'processed')} className={styles['pass-dl']}>Processed EXR</a>
+									<a href={downloadUrl(clip.name, 'fg')} className={styles['pass-dl']}>FG</a>
+									<a href={downloadUrl(clip.name, 'matte')} className={styles['pass-dl']}>Matte</a>
+									<a href={downloadUrl(clip.name, 'comp')} className={styles['pass-dl']}>Comp</a>
+								</div>
+							</div>
+						)}
+
+						<div className={styles['danger-footer']}>
 							<button type="button" className={cx(styles.btn, styles['btn-danger'])} onClick={deleteClip} disabled={deleting || submitting}>
 								{deleting ? 'Deleting...' : 'Delete Clip'}
 							</button>
