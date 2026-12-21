@@ -11,7 +11,9 @@ with Redis or a shared database.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import os
 import threading
 import time
 from collections import defaultdict
@@ -41,15 +43,47 @@ DEFAULT_LIMIT = (120, 10)
 # down enumeration, credential stuffing, and automated signups.
 # 10 req/min is enough for a human to make a few typos; not enough
 # for bulk probing.
-_AUTH_RATE_LIMIT = 10  # requests per minute per IP
+_AUTH_RATE_LIMIT = 10  # requests per minute per IP (override: CK_AUTH_RATE_LIMIT)
+
+
+def _auth_rate_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("CK_AUTH_RATE_LIMIT", "")))
+    except ValueError:
+        return _AUTH_RATE_LIMIT
+
+
 _AUTH_RATE_PREFIXES = (
     "/api/auth/signup",
     "/api/auth/register",
+    "/api/auth/resend-confirmation",
+    "/api/auth/verify",
     "/api/auth/login",
     "/api/auth/invite/consume",
     "/api/auth/invite/validate",
     "/api/auth/reset-password",
+    "/api/auth/forgot-password",
+    "/api/auth/confirmed",
 )
+
+
+def _client_ip(request: Request) -> str:
+    """Trust X-Forwarded-For only when the immediate peer is a configured proxy."""
+    peer = request.client.host if request.client else "unknown"
+    trusted = os.environ.get("CK_TRUSTED_PROXIES", "127.0.0.0/8,::1/128").split(",")
+    try:
+        peer_ip = ipaddress.ip_address(peer)
+        trusted_nets = [ipaddress.ip_network(value.strip(), strict=False) for value in trusted if value.strip()]
+        if any(peer_ip in network for network in trusted_nets):
+            chain = request.headers.get("x-forwarded-for", "").split(",")
+            for hop in reversed(chain):
+                candidate = ipaddress.ip_address(hop.strip())
+                if not any(candidate in network for network in trusted_nets):
+                    return str(candidate)
+    except ValueError:
+        pass
+    return peer
+
 
 # Paths that are never rate-limited (high-frequency or critical)
 EXEMPT_PREFIXES = (
@@ -129,7 +163,7 @@ def _get_rate_key(request: Request) -> tuple[str, str]:
     user = getattr(request.state, "user", None)
     if user and user.user_id:
         return f"user:{user.user_id}", user.tier
-    ip = request.client.host if request.client else "unknown"
+    ip = _client_ip(request)
     return f"ip:{ip}", ""
 
 
@@ -153,12 +187,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # regardless of tier. This fires BEFORE the general rate check
         # so enumeration bots hit the wall fast.
         if request.method == "POST" and any(path.startswith(p) for p in _AUTH_RATE_PREFIXES):
-            ip = request.client.host if request.client else "unknown"
-            auth_allowed, _ = _auth_counter.check_and_record(f"ip:{ip}:auth", _AUTH_RATE_LIMIT, 60.0)
+            ip = _client_ip(request)
+            bucket = path.rstrip("/") or "/"
+            auth_allowed, _ = _auth_counter.check_and_record(f"ip:{ip}:auth:{bucket}", _auth_rate_limit(), 60.0)
             if not auth_allowed:
                 return JSONResponse(
                     status_code=429,
-                    content={"detail": "Too many attempts. Try again shortly."},
+                    content={"detail": "Too many attempts. Try again shortly.", "code": "rate_limited"},
                     headers={"Retry-After": "60", "X-RateLimit-Remaining": "0"},
                 )
 
