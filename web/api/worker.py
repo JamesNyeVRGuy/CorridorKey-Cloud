@@ -52,6 +52,11 @@ _local_gpu_enabled: bool = True
 _local_claim_delay: float = 0.0
 
 
+def _wait_for_job_claim(stop_event: threading.Event) -> None:
+    """Back off when no compatible local job can be claimed."""
+    stop_event.wait(0.5)
+
+
 def set_local_gpu_enabled(enabled: bool) -> None:
     global _local_gpu_enabled
     _local_gpu_enabled = enabled
@@ -625,6 +630,7 @@ def worker_loop(
                 default_engine=engine_version(),
             )
             if job is None:
+                _wait_for_job_claim(stop_event)
                 continue
             if not gpu_subprocess_pool.submit(job, clips_dir):
                 # All GPUs busy (race), requeue

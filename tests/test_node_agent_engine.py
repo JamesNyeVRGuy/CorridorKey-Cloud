@@ -150,6 +150,18 @@ def test_empty_capability_does_not_filter_non_engine_jobs():
     assert claimed is not None and claimed.id == extract.id
 
 
+def test_claim_clears_only_transient_waiting_warning():
+    queue = GPUJobQueue()
+    waiting = GPUJob(JobType.INFERENCE, "waiting", error_message="Waiting for a node with v2 engine capability")
+    real_error = GPUJob(JobType.INFERENCE, "real", error_message="Previous processing error")
+    queue.submit(waiting)
+    queue.submit(real_error)
+    assert queue.claim_job("node", engines=["v1"], default_engine="v1") is waiting
+    assert waiting.error_message is None
+    assert queue.claim_job("node", engines=["v1"], default_engine="v1") is real_error
+    assert real_error.error_message == "Previous processing error"
+
+
 def test_legacy_register_without_engines_is_accepted_as_missing():
     from web.api.nodes import NodeInfo
     from web.api.routes.nodes import NodeRegisterRequest
@@ -162,30 +174,94 @@ def test_legacy_register_without_engines_is_accepted_as_missing():
     queue.submit(job)
     assert queue.claim_job("legacy", engines=legacy.engines, default_engine="v1") is job
 
-    def test_process_job_on_gpu_serialises_engines(self, monkeypatch):
-        a = _agent()
-        order = []
-        gate = threading.Event()
 
-        def fake_process(job, gpu):
-            order.append(("start", job["id"]))
-            if job["id"] == "a":
-                gate.wait(5)
-            order.append(("end", job["id"]))
+def test_node_info_null_engines_defaults_to_legacy_v1():
+    from web.api.nodes import NodeInfo
 
-        monkeypatch.setattr(a, "_process_job", fake_process)
-        ta = threading.Thread(target=a._process_job_on_gpu, args=({"id": "a", "engine": "v1"}, 0))
-        tb = threading.Thread(target=a._process_job_on_gpu, args=({"id": "b", "engine": "v2"}, 1))
-        ta.start()
-        while ("start", "a") not in order:
-            time.sleep(0.01)
-        tb.start()
-        time.sleep(0.2)
-        assert ("start", "b") not in order
-        gate.set()
-        ta.join(10)
-        tb.join(10)
-        assert order == [("start", "a"), ("end", "a"), ("start", "b"), ("end", "b")]
+    node = NodeInfo.from_dict({"node_id": "legacy", "name": "legacy", "host": "localhost", "engines": None})
+    assert node.engines == ["v1"]
+
+
+def test_process_job_on_gpu_serialises_engines(monkeypatch):
+    a = _agent()
+    order = []
+    gate = threading.Event()
+
+    def fake_process(job, gpu):
+        order.append(("start", job["id"]))
+        if job["id"] == "a":
+            gate.wait(5)
+        order.append(("end", job["id"]))
+
+    monkeypatch.setattr(a, "_process_job", fake_process)
+    ta = threading.Thread(target=a._process_job_on_gpu, args=({"id": "a", "engine": "v1"}, 0))
+    tb = threading.Thread(target=a._process_job_on_gpu, args=({"id": "b", "engine": "v2"}, 1))
+    ta.start()
+    while ("start", "a") not in order:
+        time.sleep(0.01)
+    tb.start()
+    time.sleep(0.2)
+    assert ("start", "b") not in order
+    gate.set()
+    ta.join(10)
+    tb.join(10)
+    assert order == [("start", "a"), ("end", "a"), ("start", "b"), ("end", "b")]
+
+
+def test_worker_claim_backoff_waits(monkeypatch):
+    from web.api.worker import _wait_for_job_claim
+
+    calls = []
+
+    class StopEvent:
+        def wait(self, timeout):
+            calls.append(timeout)
+            return False
+
+    _wait_for_job_claim(StopEvent())
+    assert calls == [0.5]
+
+
+def test_registration_filters_unknown_engines():
+    from web.api.routes.nodes import _registered_engines
+
+    assert _registered_engines(["v1", "bogus", "v2"]) == ["v1", "v2"]
+
+
+def test_waiting_capability_check_ignores_stale_or_other_org_nodes():
+    from types import SimpleNamespace
+
+    from web.api.routes.nodes import _node_can_serve_waiting_job
+
+    job = GPUJob(JobType.INFERENCE, "clip", org_id="org-a")
+    stale = SimpleNamespace(
+        is_alive=False,
+        can_accept_jobs=True,
+        engines=["v2"],
+        accepts_job_type=lambda _job_type: True,
+        visibility="private",
+        org_id="org-a",
+    )
+    other_org = SimpleNamespace(
+        is_alive=True,
+        can_accept_jobs=True,
+        engines=["v2"],
+        accepts_job_type=lambda _job_type: True,
+        visibility="private",
+        org_id="org-b",
+    )
+    assert not _node_can_serve_waiting_job(stale, job, "v2")
+    assert not _node_can_serve_waiting_job(other_org, job, "v2")
+
+
+def test_waiting_job_visibility_does_not_cross_orgs():
+    from types import SimpleNamespace
+
+    from web.api.routes.nodes import _job_visible_to_node
+
+    job = GPUJob(JobType.INFERENCE, "clip", org_id="org-b")
+    poller = SimpleNamespace(visibility="private", org_id="org-a")
+    assert not _job_visible_to_node(job, poller)
 
 
 @pytest.mark.parametrize("engine", ["v1", "v2"])

@@ -364,6 +364,20 @@ class TestRedisJobState:
         claimed = job_state.claim_job("local", engines=[])
         assert claimed is not None and claimed.id == extract.id
 
+    def test_claim_clears_only_transient_waiting_warning(self, job_state):
+        waiting = _make_job(
+            clip_name="waiting", priority=1, error_message="Waiting for a node with v2 engine capability"
+        )
+        real_error = _make_job(clip_name="real-error", error_message="Previous processing error")
+        job_state.submit(waiting)
+        job_state.submit(real_error)
+        claimed = job_state.claim_job("node", engines=["v1"], default_engine="v1")
+        assert claimed is not None and claimed.id == waiting.id
+        assert claimed.error_message is None
+        claimed_real_error = job_state.claim_job("node", engines=["v1"], default_engine="v1")
+        assert claimed_real_error is not None and claimed_real_error.id == real_error.id
+        assert claimed_real_error.error_message == "Previous processing error"
+
     def test_legacy_node_v1_capability_claims_inference(self, job_state):
         node = NodeInfo.from_dict({"node_id": "legacy", "name": "legacy", "host": "localhost"})
         job = _make_job(job_type=JobType.INFERENCE)

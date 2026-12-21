@@ -42,6 +42,7 @@ class JobType(Enum):
 
 
 ENGINE_JOB_TYPES = {JobType.INFERENCE, JobType.GVM_ALPHA, JobType.VIDEOMAMA_ALPHA, JobType.PREVIEW_REPROCESS}
+_WAITING_ENGINE_PREFIX = "Waiting for a node with "
 
 
 class JobStatus(Enum):
@@ -298,6 +299,8 @@ class GPUJobQueue:
                     continue
 
                 del self._queue[i]
+                if job.error_message and job.error_message.startswith(_WAITING_ENGINE_PREFIX):
+                    job.error_message = None
                 job.status = JobStatus.RUNNING
                 job.claimed_by = claimer_id
                 job.started_at = time.time()

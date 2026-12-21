@@ -117,6 +117,11 @@ for _, job_id in ipairs(job_ids) do
         if not skip then
             redis.call('ZREM', queue_key, job_id)
             redis.call('SADD', running_key, job_id)
+            local waiting_prefix = "Waiting for a node with "
+            if not is_null(job.error_message)
+                and string.sub(job.error_message, 1, string.len(waiting_prefix)) == waiting_prefix then
+                job.error_message = cjson.null
+            end
             job.status = "running"
             job.claimed_by = claimer_id
             job.started_at = now

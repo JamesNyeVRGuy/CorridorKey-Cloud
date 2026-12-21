@@ -32,6 +32,30 @@ def _effective_job_engine(job) -> str:
     return normalize_engine(params.get("engine") or inference_params.get("engine")) or engine_version()
 
 
+def _registered_engines(engines: list[str] | None) -> list[str]:
+    return [engine for engine in engines if engine in ("v1", "v2")] if engines is not None else ["v1"]
+
+
+def _job_visible_to_node(job, node) -> bool:
+    if not job.org_id:
+        return True
+    if node.visibility != "shared":
+        return job.org_id == node.org_id
+    from ..org_prefs import get_orgs_disallowing_shared_nodes
+
+    return job.org_id not in get_orgs_disallowing_shared_nodes()
+
+
+def _node_can_serve_waiting_job(candidate, job, required_engine: str) -> bool:
+    return (
+        candidate.is_alive
+        and candidate.can_accept_jobs
+        and required_engine in candidate.engines
+        and candidate.accepts_job_type(job.job_type.value)
+        and _job_visible_to_node(job, candidate)
+    )
+
+
 # Legacy shared secret — set CK_AUTH_TOKEN for backward compatibility
 _AUTH_TOKEN = os.environ.get("CK_AUTH_TOKEN", "").strip()
 
@@ -294,7 +318,7 @@ def register_node(req: NodeRegisterRequest, request: Request):
         vram_total_gb=req.vram_total_gb,
         vram_free_gb=req.vram_free_gb,
         capabilities=req.capabilities,
-        engines=req.engines if req.engines is not None else ["v1"],
+        engines=_registered_engines(req.engines),
         model_compiled=req.model_compiled,
         shared_storage=req.shared_storage,
         org_id=org_id,
@@ -572,22 +596,33 @@ async def get_next_job(node_id: str, request: Request):
         default_engine=engine_version(),
     )
     if job is None:
-        queued = queue.next_job()
         from backend.job_queue import ENGINE_JOB_TYPES
 
-        required = _effective_job_engine(queued) if queued and queued.job_type in ENGINE_JOB_TYPES else None
-        capable_online = [n for n in get_node_state().list_nodes() if n.status != "offline" and required in n.engines]
-        if required and required not in node.engines and not capable_online:
-            message = f"Waiting for a node with {required} engine capability"
-            if queued and queued.error_message != message:
-                queued.error_message = message
-                queue.update_job(queued)
-                manager.send_job_warning(queued.id, message, org_id=queued.org_id)
-            return {
-                "job": None,
-                "reason": "engine_unavailable",
-                "message": message,
-            }
+        visible_jobs = [
+            queued
+            for queued in queue.all_jobs_snapshot
+            if queued.status == JobStatus.QUEUED
+            and queued.job_type in ENGINE_JOB_TYPES
+            and _job_visible_to_node(queued, node)
+            and node.accepts_job_type(queued.job_type.value)
+        ]
+        nodes = get_node_state().list_nodes()
+        for queued in visible_jobs:
+            required = _effective_job_engine(queued)
+            capable_online = [
+                candidate for candidate in nodes if _node_can_serve_waiting_job(candidate, queued, required)
+            ]
+            if required not in node.engines and not capable_online:
+                message = f"Waiting for a node with {required} engine capability"
+                if queued.error_message != message:
+                    queued.error_message = message
+                    queue.update_job(queued)
+                    manager.send_job_warning(queued.id, message, org_id=queued.org_id)
+                return {
+                    "job": None,
+                    "reason": "engine_unavailable",
+                    "message": message,
+                }
         return {"job": None}
 
     # Assign the job to this node
