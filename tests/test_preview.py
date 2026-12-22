@@ -402,6 +402,43 @@ class TestMultiResPreviewAndCache:
         assert schema.preview_rev == compute_clip_preview_rev(str(clip_root))
         assert len(schema.preview_rev) == 12
 
+    @pytest.mark.parametrize(
+        ("names", "expected"), [(["a.exr", "b.EXR"], True), (["a.exr", "b.png"], False), (["a.png"], False)]
+    )
+    def test_clip_schema_linear_capable_only_for_exr_sequences(self, tmp_path: Path, names, expected):
+        from web.api.routes.clips import _clip_to_schema
+
+        frames = tmp_path / "Frames"
+        frames.mkdir()
+        for name in names:
+            (frames / name).write_bytes(b"not a real image")
+
+        class _State:
+            value = "RAW"
+
+        class _Asset:
+            path = str(frames)
+            asset_type = "sequence"
+            frame_count = len(names)
+
+        class _Clip:
+            name = "linear_clip"
+            root_path = str(tmp_path)
+            state = _State()
+            input_asset = _Asset()
+            alpha_asset = None
+            mask_asset = None
+            has_outputs = False
+            warnings: list[str] = []
+            error_message = None
+            folder_name = None
+            project_name = None
+
+            def completed_frame_count(self):
+                return 0
+
+        assert _clip_to_schema(_Clip()).linear_capable is expected
+
 
 class TestReviewFixes:
     def test_preview_rev_memoized_and_invalidates_on_change(self, preview_env: Path):

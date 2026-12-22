@@ -157,6 +157,7 @@ def _clip_to_schema(clip) -> ClipSchema:
 
     width = height = None
     fps = None
+    linear_capable = False
     if clip.input_asset:
         try:
             if clip.input_asset.asset_type == "video":
@@ -170,6 +171,7 @@ def _clip_to_schema(clip) -> ClipSchema:
                     for f in os.listdir(clip.input_asset.path)
                     if os.path.splitext(f)[1].lower() in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"}
                 )
+                linear_capable = bool(frame_files) and all(f.lower().endswith(".exr") for f in frame_files)
                 if frame_files:
                     image = cv2.imread(os.path.join(clip.input_asset.path, frame_files[0]), cv2.IMREAD_UNCHANGED)
                     if image is not None:
@@ -193,6 +195,7 @@ def _clip_to_schema(clip) -> ClipSchema:
         project_name=getattr(clip, "project_name", None),
         preview_rev=compute_clip_preview_rev(clip.root_path),
         alpha_hint=_alpha_info(clip.root_path),
+        linear_capable=linear_capable,
         width=width,
         height=height,
         fps=fps,
