@@ -529,7 +529,7 @@
 
 /*
  * Icon rail (clip detail, desktop pointers only): the sidebar collapses to its
- * icons and expands over the page on hover or keyboard focus, so the viewer
+ * icons and expands over the page on hover or keyboard focus (not mouse clicks, which would pin it open), so the viewer
  * keeps the width. .has-rail reserves the rail's width in the layout.
  */
 @media (min-width: 768px) and (hover: hover) {
@@ -542,7 +542,8 @@
 	.sidebar.rail {
 		position: absolute;
 		inset: 0 auto 0 0;
-		z-index: 400;
+		/* Above viewer overlays (z 1-5), below popovers (50) and dialogs (100+). */
+		z-index: 40;
 		width: var(--rail-w);
 		min-width: var(--rail-w);
 		white-space: nowrap;
@@ -554,7 +555,7 @@
 	}
 
 	.sidebar.rail:hover,
-	.sidebar.rail:focus-within {
+	.sidebar.rail:has(:focus-visible) {
 		width: var(--sidebar-w);
 		min-width: var(--sidebar-w);
 		box-shadow: 8px 0 32px rgba(0, 0, 0, 0.55);
@@ -563,8 +564,24 @@
 
 	/* Collapsed: keep the logo mark and nav icons, fade everything else. */
 	.sidebar.rail .logo {
-		padding-left: 6px;
+		padding-left: 4px;
 		transition: padding 0.18s ease 0.2s, background 0.2s;
+	}
+
+	/* At 125px the emblem is ~50px wide, so it fits the collapsed rail. */
+	.sidebar.rail .logo-img {
+		width: 125px;
+		transition: width 0.18s ease 0.2s;
+	}
+
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .logo-img {
+		width: 150px;
+		transition-delay: 0.08s;
+	}
+
+	/* Thin scrollbar so a short viewport doesn't eat the rail's icon room. */
+	.sidebar.rail .sidebar-top {
+		scrollbar-width: thin;
 	}
 
 	.sidebar.rail :is(.logo-product, .beta-badge, .org-switcher, .org-label, .sidebar-bottom),
@@ -584,19 +601,19 @@
 		font-size: 0;
 	}
 
-	.sidebar.rail:is(:hover, :focus-within) .logo {
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .logo {
 		padding-left: var(--sp-4);
 		transition-delay: 0.08s;
 	}
 
-	.sidebar.rail:is(:hover, :focus-within) :is(.logo-product, .beta-badge, .org-switcher, .org-label, .sidebar-bottom),
-	.sidebar.rail:is(:hover, :focus-within) .nav-link :global(.nav-label) {
+	.sidebar.rail:is(:hover, :has(:focus-visible)) :is(.logo-product, .beta-badge, .org-switcher, .org-label, .sidebar-bottom),
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .nav-link :global(.nav-label) {
 		opacity: 1;
 		visibility: visible;
 		transition: opacity 0.12s ease 0.12s, visibility 0s;
 	}
 
-	.sidebar.rail:is(:hover, :focus-within) .nav-badge {
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .nav-badge {
 		position: static;
 		min-width: 20px;
 		height: 18px;
