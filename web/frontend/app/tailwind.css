@@ -73,6 +73,14 @@
   background-color: transparent;
 }
 
+/*
+ * UI primitives draw their own focus ring (focus-visible:ring-*), so drop the
+ * global outline from globals.css on them to avoid a double ring.
+ */
+html [data-slot]:focus-visible {
+  outline: none;
+}
+
 :where(button[data-slot]:not(:disabled)) {
   cursor: pointer;
 }
