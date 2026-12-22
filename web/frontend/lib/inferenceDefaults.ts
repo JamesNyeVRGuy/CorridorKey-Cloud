@@ -31,6 +31,44 @@ export function withV2Defaults(
 
 type ClipFacts = Pick<Clip, "frame_count" | "alpha_hint" | "linear_capable">;
 
+function rangeOf(params: InferenceParams, clip: ClipFacts) {
+  const ranged = params.frame_start != null || params.frame_end != null;
+  const start = params.frame_start ?? 0;
+  const end = params.frame_end ?? clip.frame_count - 1;
+  return { ranged, start, end };
+}
+
+/** Why the frame range can't be submitted for this clip, or null. */
+export function frameRangeProblem(
+  params: InferenceParams,
+  clip: ClipFacts,
+): string | null {
+  const { ranged, start, end } = rangeOf(params, clip);
+  if (!ranged) return null;
+  if (clip.frame_count <= 0)
+    return "Frame range needs the clip's frames: extract them first or use all frames.";
+  if (start < 0) return "Frame range can't start before frame 0.";
+  if (start > end) return "Frame range start must not be after the end.";
+  if (end >= clip.frame_count)
+    return `Frame range must end by frame ${clip.frame_count - 1}.`;
+  return null;
+}
+
+/** Why the alpha hint can't be used with these settings, or null. */
+export function alphaHintProblem(
+  params: InferenceParams,
+  clip: ClipFacts,
+): string | null {
+  const { ranged, start, end } = rangeOf(params, clip);
+  const hint = clip.alpha_hint;
+  if (params.alpha_hint?.enabled && hint?.present && hint.kind === "sequence") {
+    const selected = ranged ? end - start + 1 : clip.frame_count;
+    if (hint.frames !== clip.frame_count && hint.frames !== selected)
+      return `The alpha hint has ${hint.frames} frames; it must match the clip (${clip.frame_count}) or the selected range (${selected}).`;
+  }
+  return null;
+}
+
 /**
  * Why these settings can't be submitted for this clip, or null when they can.
  * Mirrors the server-side checks so the user sees the problem before a 422.
@@ -39,23 +77,7 @@ export function paramsProblem(
   params: InferenceParams,
   clip: ClipFacts,
 ): string | null {
-  const ranged = params.frame_start != null || params.frame_end != null;
-  const start = params.frame_start ?? 0;
-  const end = params.frame_end ?? clip.frame_count - 1;
-  if (ranged) {
-    if (clip.frame_count <= 0)
-      return "Frame range needs the clip's frames: extract them first or use all frames.";
-    if (start > end) return "Frame range start must not be after the end.";
-    if (end >= clip.frame_count)
-      return `Frame range must end by frame ${clip.frame_count - 1}.`;
-  }
-  const hint = clip.alpha_hint;
-  if (params.alpha_hint?.enabled && hint?.present && hint.kind === "sequence") {
-    const selected = ranged ? end - start + 1 : clip.frame_count;
-    if (hint.frames !== clip.frame_count && hint.frames !== selected)
-      return `The alpha hint has ${hint.frames} frames; it must match the clip (${clip.frame_count}) or the selected range (${selected}).`;
-  }
-  return null;
+  return frameRangeProblem(params, clip) ?? alphaHintProblem(params, clip);
 }
 
 /**

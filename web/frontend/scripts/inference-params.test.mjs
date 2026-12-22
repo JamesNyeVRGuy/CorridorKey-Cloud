@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { paramsForClip, paramsProblem, withV2Defaults } from '../lib/inferenceDefaults.ts';
+import { alphaHintProblem, paramsForClip, paramsProblem, withV2Defaults } from '../lib/inferenceDefaults.ts';
 
 const noHint = { present: false, kind: null, frames: 0, width: 0, height: 0, filename: null, uploaded_at: null };
 const clip = (extra = {}) => ({ frame_count: 100, alpha_hint: noHint, linear_capable: false, ...extra });
@@ -47,4 +47,13 @@ test('hint is dropped when none is attached', () => {
 test('linear is only sent for linear-capable clips', () => {
 	assert.equal(paramsForClip(params({ input_is_linear: true }), clip()).input_is_linear, false);
 	assert.equal(paramsForClip(params({ input_is_linear: true }), clip({ linear_capable: true })).input_is_linear, true);
+});
+
+test('negative frame range start is rejected', () => {
+	assert.match(paramsProblem(params({ frame_start: -1, frame_end: 10 }), clip()), /frame 0/);
+});
+
+test('alpha hint check ignores frame range problems', () => {
+	const seq = clip({ alpha_hint: { ...noHint, present: true, kind: 'sequence', frames: 100 } });
+	assert.equal(alphaHintProblem(params({ ...hintOn(), frame_start: 50, frame_end: 10 }), seq), null);
 });

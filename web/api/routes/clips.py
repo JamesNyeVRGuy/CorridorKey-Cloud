@@ -171,7 +171,13 @@ def _clip_to_schema(clip) -> ClipSchema:
                     for f in os.listdir(clip.input_asset.path)
                     if os.path.splitext(f)[1].lower() in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"}
                 )
-                linear_capable = bool(frame_files) and all(f.lower().endswith(".exr") for f in frame_files)
+                # Same frame set the inference endpoint validates (_IMAGE_EXTS).
+                from backend.project import _IMAGE_EXTS
+
+                sequence = [
+                    f for f in os.listdir(clip.input_asset.path) if os.path.splitext(f)[1].lower() in _IMAGE_EXTS
+                ]
+                linear_capable = bool(sequence) and all(f.lower().endswith(".exr") for f in sequence)
                 if frame_files:
                     image = cv2.imread(os.path.join(clip.input_asset.path, frame_files[0]), cv2.IMREAD_UNCHANGED)
                     if image is not None:

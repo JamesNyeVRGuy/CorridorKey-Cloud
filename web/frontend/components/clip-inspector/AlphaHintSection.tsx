@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
 import type { AlphaHintParams, Clip } from "@/lib/api";
-import { DEFAULT_ALPHA_HINT, paramsProblem } from "@/lib/inferenceDefaults";
+import { alphaHintProblem, DEFAULT_ALPHA_HINT } from "@/lib/inferenceDefaults";
 import { FieldHint, SliderField, SwitchField } from "./fields";
 import InspectorSection from "./InspectorSection";
 import type { ParamsSectionProps } from "./types";
@@ -41,10 +41,7 @@ export default function AlphaHintSection({
     onChange({ alpha_hint: { ...settings, ...patch } });
   // A single image always keys the first processed frame (set on submit).
   const referenceFrame = params.frame_start ?? 0;
-  const mismatch =
-    present && settings.enabled && hint.kind === "sequence"
-      ? paramsProblem(params, clip)
-      : null;
+  const mismatch = alphaHintProblem(params, clip);
 
   async function upload(e: ChangeEvent<HTMLInputElement>) {
     const input = e.currentTarget;

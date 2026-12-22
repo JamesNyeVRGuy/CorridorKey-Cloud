@@ -403,7 +403,15 @@ class TestMultiResPreviewAndCache:
         assert len(schema.preview_rev) == 12
 
     @pytest.mark.parametrize(
-        ("names", "expected"), [(["a.exr", "b.EXR"], True), (["a.exr", "b.png"], False), (["a.png"], False)]
+        ("names", "expected"),
+        [
+            (["a.exr", "b.EXR"], True),
+            (["a.exr", "b.png"], False),
+            (["a.png"], False),
+            (["a.exr", "b.dpx"], False),
+            (["a.exr", "b.bmp"], False),
+            ([], False),
+        ],
     )
     def test_clip_schema_linear_capable_only_for_exr_sequences(self, tmp_path: Path, names, expected):
         from web.api.routes.clips import _clip_to_schema

@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import type { ComponentProps, ReactNode } from "react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -38,6 +38,8 @@ export function NumberInput({
   onValueChange: (value: number) => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
+  // Value when editing started, so Escape can undo edits already applied.
+  const initial = useRef(value);
   const normalize = (n: number) => Number(n.toFixed(decimals));
   const parse = (text: string) =>
     text.trim() === "" ? Number.NaN : Number(text);
@@ -59,6 +61,10 @@ export function NumberInput({
       min={min}
       max={max}
       value={draft ?? String(normalize(value))}
+      onFocus={(e) => {
+        initial.current = value;
+        props.onFocus?.(e);
+      }}
       onChange={(e) => {
         const text = e.currentTarget.value;
         setDraft(text);
@@ -72,7 +78,10 @@ export function NumberInput({
       }}
       onKeyDown={(e) => {
         if (e.key === "Enter") commit();
-        if (e.key === "Escape") setDraft(null);
+        if (e.key === "Escape") {
+          setDraft(null);
+          if (initial.current !== value) onValueChange(initial.current);
+        }
         props.onKeyDown?.(e);
       }}
     />

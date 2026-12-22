@@ -405,7 +405,8 @@ export default function ClipDetailPage() {
               )}
               {problem &&
                 (nextStep.kind === "pipeline" ||
-                  nextStep.kind === "inference") && (
+                  nextStep.kind === "inference" ||
+                  advancedList.some((id) => id !== "extract")) && (
                   <p role="alert" className="text-xs text-destructive">
                     {problem}
                   </p>
