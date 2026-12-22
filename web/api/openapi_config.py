@@ -66,13 +66,13 @@ curl -X POST /api/auth/refresh \\
   -H "X-Refresh-Token: <refresh_token>"
 ```
 
-### Query Parameter Token
+### Browser Media Authentication
 
-For HTML elements that can't set headers (`<img>`, `<video>`), append `?token=<jwt>`:
-
-```
-/api/preview/clip_name/input/0?token=eyJhbG...
-```
+After an authenticated login, call `POST /api/auth/media-cookie` with the session's
+Bearer token. The API sets a short-lived HttpOnly cookie scoped to `/api/preview`;
+browser image/video requests then use that cookie automatically. API clients may
+continue using `Authorization: Bearer <access_token>`. Query-string token auth is
+not supported.
 
 ### Node Authentication
 
