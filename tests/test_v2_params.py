@@ -87,13 +87,19 @@ def test_linear_adjustment_formula():
     assert np.allclose(result, 1.0)
 
 
-def test_linear_adjustment_changes_staged_frame_pixels(tmp_path):
+@pytest.mark.parametrize(("exr_depth", "expected_pixel_type"), [("half", 1), ("float", 2)])
+def test_linear_adjustment_changes_staged_frame_pixels(tmp_path, exr_depth, expected_pixel_type):
     frame_dir = tmp_path / "frames"
     frame_dir.mkdir()
     source = np.full((2, 2, 3), 0.5, dtype=np.float32)
     source_path = frame_dir / "000000.exr"
     assert v2_engine.cv2.imwrite(str(source_path), source)
-    params = SimpleNamespace(linear_brightness=2.0, linear_contrast=1.0, linear_contrast_pivot=0.18)
+    params = SimpleNamespace(
+        linear_brightness=2.0,
+        linear_contrast=1.0,
+        linear_contrast_pivot=0.18,
+        exr_depth=exr_depth,
+    )
     v2_engine._adjust_linear_frames(frame_dir, params)
     adjusted = v2_engine.cv2.imread(str(frame_dir / "000000.exr"), v2_engine.cv2.IMREAD_UNCHANGED)
     assert np.allclose(adjusted, 1.0)
@@ -104,6 +110,65 @@ def test_linear_adjustment_changes_staged_frame_pixels(tmp_path):
     v2_engine._invert_linear_outputs(tmp_path, params)
     restored = v2_engine.cv2.imread(str(output_path), v2_engine.cv2.IMREAD_UNCHANGED)
     assert np.allclose(restored, source, atol=1e-5)
+    header = _read_exr_header(output_path)
+    assert {pixel_type for _name, pixel_type in header["channels"]} == {expected_pixel_type}
+    assert header["compression"] == 3
+
+
+def _read_exr_header(path):
+    data = Path(path).read_bytes()
+    assert int.from_bytes(data[:4], "little") == 20000630
+    cursor = 8
+    attributes = {}
+    while data[cursor] != 0:
+        name_end = data.index(b"\0", cursor)
+        name = data[cursor:name_end].decode()
+        type_start = name_end + 1
+        type_end = data.index(b"\0", type_start)
+        attr_type = data[type_start:type_end].decode()
+        size = int.from_bytes(data[type_end + 1 : type_end + 5], "little")
+        value_start = type_end + 5
+        attributes[name] = (attr_type, data[value_start : value_start + size])
+        cursor = value_start + size
+    chlist = attributes["channels"][1]
+    channels = []
+    pos = 0
+    while chlist[pos] != 0:
+        name_end = chlist.index(b"\0", pos)
+        channel = chlist[pos:name_end].decode()
+        pixel_type = int.from_bytes(chlist[name_end + 1 : name_end + 5], "little")
+        channels.append((channel, pixel_type))
+        pos = name_end + 1 + 16
+    return {"channels": channels, "compression": attributes["compression"][1][0]}
+
+
+def test_linear_checker_rebuild_preserves_checker_background(tmp_path):
+    fg_dir = tmp_path / "clip_fg_exr"
+    alpha_dir = tmp_path / "clip_alpha_exr"
+    comp_dir = tmp_path / "clip_checker_comp_despill100_exr"
+    for directory in (fg_dir, alpha_dir, comp_dir):
+        directory.mkdir()
+    params = SimpleNamespace(
+        linear_brightness=2.0,
+        linear_contrast=1.0,
+        linear_contrast_pivot=0.18,
+        exr_depth="float",
+        despill_strength=0.0,
+    )
+    adjusted_fg = np.full((2, 2, 3), 1.0, dtype=np.float32)
+    alpha = np.array([[0.0, 1.0], [0.0, 1.0]], dtype=np.float32)
+    checker = v2_engine.srgb_to_linear(v2_engine.make_checker(2, 2))
+    comp = np.ascontiguousarray(checker[::-1].transpose(1, 2, 0))
+    assert v2_engine.cv2.imwrite(str(fg_dir / "fg_000000.exr"), adjusted_fg)
+    assert v2_engine.cv2.imwrite(str(alpha_dir / "alpha_000000.exr"), alpha)
+    comp_path = comp_dir / "checker_comp_despill100_000000.exr"
+    assert v2_engine.cv2.imwrite(str(comp_path), comp)
+
+    v2_engine._invert_linear_outputs(tmp_path, params)
+
+    output = v2_engine.cv2.imread(str(comp_path), v2_engine.cv2.IMREAD_UNCHANGED)
+    expected_background = comp[0, 0]
+    assert np.allclose(output[0, 0], expected_background, atol=1e-6)
 
 
 def test_exr_depth_mapping(tmp_path: Path):
