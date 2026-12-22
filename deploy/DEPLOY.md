@@ -54,7 +54,6 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_STORAGE_BACKEND` | `local` | `s3` for S3-compatible storage             |
 | `CK_WEIGHTS_DIR`     | `./weights` | Host directory for CorridorKey 2.0 model weights |
 | `CK_VMS_DIR`         | `./vfms`    | Path to the CorridorKey 2.0 foundation models (C-RADIO, MoGe, RVM) |
-| `HF_TOKEN`           | unset   | HuggingFace token — only needed for gated repos on the HF fallback path |
 
 ## Model Weights (CorridorKey 2.0)
 
@@ -100,8 +99,7 @@ weights, the old v1 checkpoint and GVM/VideoMaMa volumes can be deleted.
   or LAN reachability to the main server.
 - **Loading is offline-first.** The bundled snapshot loader is the primary
   path, with an offline HuggingFace fallback that reads the HF cache
-  (`HF_HOME=/app/.cache/huggingface` in the container). `HF_TOKEN` is only
-  needed for gated repos on that fallback path.
+  (`HF_HOME=/app/.cache/huggingface` in the container).
 - **Read-only nodes.** The hardened node image runs with `read_only: true`,
   so the HF cache must be a volume — the compose files already mount one.
 - **First run.** The first clip after startup pays for loading the model and

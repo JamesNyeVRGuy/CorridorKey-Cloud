@@ -109,8 +109,6 @@ services:
       - CK_SITE_URL=${SITE_URL:-http://localhost:5173}
       # HuggingFace cache — only used by the offline HF fallback loader
       - HF_HOME=/app/.cache/huggingface
-      # Optional: HF token for gated repos (HF fallback path only)
-      - HF_TOKEN=${HF_TOKEN:-}
     volumes:
       # Source hot-reload: all project code is bind-mounted (see Dockerfile.api).
       # Dependency changes still require an image rebuild (make up-build).
