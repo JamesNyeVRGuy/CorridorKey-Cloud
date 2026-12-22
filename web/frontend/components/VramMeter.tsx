@@ -1,10 +1,28 @@
 'use client';
 
-import { useSystem } from '@/lib/stores/system';
+import type { NodeInfo } from '@/lib/stores/nodes';
 import styles from './VramMeter.module.css';
 
-export default function VramMeter() {
-	const info = useSystem((s) => s.vram);
+export default function VramMeter({ nodes }: { nodes: NodeInfo[] }) {
+	const gpus = nodes.flatMap((node) =>
+		node.gpus?.length
+			? node.gpus
+			: [{ vram_total_gb: node.vram_total_gb, vram_free_gb: node.vram_free_gb, name: node.gpu_name }],
+	);
+	const total = gpus.reduce(
+		(sum, gpu) => sum + (Number.isFinite(gpu.vram_total_gb) ? gpu.vram_total_gb : 0),
+		0,
+	);
+	const free = gpus.reduce(
+		(sum, gpu) => sum + (Number.isFinite(gpu.vram_free_gb) ? gpu.vram_free_gb : 0),
+		0,
+	);
+	const info = {
+		total,
+		allocated: Math.max(0, total - free),
+		available: total > 0,
+		name: nodes.length === 1 ? nodes[0].gpu_name : '',
+	};
 
 	const pct = info && info.total > 0 ? (info.allocated / info.total) * 100 : 0;
 	const allocGb = info ? info.allocated.toFixed(1) : '0.0';

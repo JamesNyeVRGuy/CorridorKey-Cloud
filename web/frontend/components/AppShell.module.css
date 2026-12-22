@@ -453,8 +453,7 @@
 
 /* ---- Responsive navigation ---- */
 .mobile-topbar,
-.nav-backdrop,
-.collapse-btn {
+.nav-backdrop {
 	display: none;
 }
 
@@ -489,121 +488,6 @@
 
 .menu-btn:hover {
 	background: var(--surface-3);
-}
-
-/* 768px-1439px: narrower rail to give content room */
-@media (min-width: 768px) and (max-width: 1439px) {
-	.sidebar {
-		--nav-w: 240px;
-	}
-}
-
-/* Desktop: collapsible icon rail */
-@media (min-width: 768px) {
-	.collapse-btn {
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		flex-shrink: 0;
-		height: 36px;
-		background: none;
-		border: 0;
-		border-top: 1px solid var(--border);
-		color: var(--text-tertiary);
-		cursor: pointer;
-	}
-
-	.collapse-btn:hover {
-		color: var(--text-primary);
-		background: var(--surface-3);
-	}
-
-	.sidebar.collapsed {
-		--nav-w: 64px;
-	}
-
-	.sidebar.collapsed .logo {
-		align-items: center;
-		padding: var(--sp-3) 0;
-	}
-
-	.sidebar.collapsed .logo-img {
-		width: 40px;
-		object-fit: cover;
-		object-position: left;
-	}
-
-	.sidebar.collapsed .logo-product,
-	.sidebar.collapsed .beta-badge,
-	.sidebar.collapsed .org-switcher,
-	.sidebar.collapsed .org-label,
-	.sidebar.collapsed :global(.nav-label) {
-		display: none;
-	}
-
-	.sidebar.collapsed .nav-links {
-		padding: var(--sp-3) var(--sp-1);
-	}
-
-	.sidebar.collapsed .nav-link {
-		justify-content: center;
-		padding: 8px 0;
-	}
-
-	.sidebar.collapsed .sidebar-bottom {
-		padding: var(--sp-2) var(--sp-1);
-		align-items: center;
-		gap: var(--sp-2);
-	}
-
-	.sidebar.collapsed .sidebar-bottom :global([class*='VramMeter']),
-	.sidebar.collapsed .device-label,
-	.sidebar.collapsed .credit-icon,
-	.sidebar.collapsed .external-links,
-	.sidebar.collapsed .logout-text,
-	.sidebar.collapsed .user-name,
-	.sidebar.collapsed .conn-badge {
-		display: none;
-	}
-
-	.sidebar.collapsed .user-row {
-		flex-direction: column;
-		padding-top: var(--sp-2);
-		width: 100%;
-	}
-
-	.sidebar.collapsed .user-email {
-		flex: none;
-	}
-
-	.sidebar.collapsed .avatar,
-	.sidebar.collapsed .logout-icon {
-		display: inline-flex;
-	}
-
-	.sidebar.collapsed .logout-btn {
-		width: 36px;
-		height: 36px;
-		padding: 0;
-	}
-
-	.sidebar.collapsed .credit-indicator {
-		padding: var(--sp-1);
-	}
-
-	.sidebar.collapsed .credit-amt {
-		font-size: 11px;
-	}
-
-	.sidebar.collapsed .nav-badge {
-		position: absolute;
-		top: 2px;
-		right: 4px;
-		margin: 0;
-		min-width: 18px;
-		height: 18px;
-		font-size: 11px;
-	}
 }
 
 /* Mobile: off-canvas drawer */
