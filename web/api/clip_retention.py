@@ -157,7 +157,7 @@ def _find_project_dir(clip_root: str) -> str | None:
     return None
 
 
-def _delete_clip_outputs(clip_root: str) -> int:
+def _delete_clip_outputs(clip_root: str, *, base_clips_dir: str | None = None) -> int:
     """Delete Output/ and output-pass preview caches. Returns bytes freed."""
     from .preview_cache import remove_output_preview_caches
 
@@ -166,7 +166,7 @@ def _delete_clip_outputs(clip_root: str) -> int:
         return 0
     freed = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fns in os.walk(output_dir) for f in fns)
     shutil.rmtree(output_dir)
-    freed += remove_output_preview_caches(clip_root)
+    freed += remove_output_preview_caches(clip_root, base_clips_dir=base_clips_dir)
     return freed
 
 
@@ -324,7 +324,7 @@ def cleanup_once(base_clips_dir: str) -> dict[str, list[str]]:
                 if policy.delete_mode == "full":
                     freed = _delete_clip_full(clip.root_path)
                 else:
-                    freed = _delete_clip_outputs(clip.root_path)
+                    freed = _delete_clip_outputs(clip.root_path, base_clips_dir=base_clips_dir)
 
                 if freed > 0:
                     total_freed += freed

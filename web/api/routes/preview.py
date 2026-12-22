@@ -309,6 +309,7 @@ def _encode_preview_bytes(img: np.ndarray, fmt: str, *, max_edge: int | None = N
 
 def _compute_video_etag(fpath: str, size: int, key: str) -> str:
     """Compute a video ETag independent of mtime so LRU touch never busts 304."""
+    # The cache key already changes when source inputs change.
     raw = f"{os.path.realpath(fpath)}:{size}:video:{key}"
     digest = hashlib.sha256(raw.encode()).hexdigest()[:24]
     return f'"{digest}"'

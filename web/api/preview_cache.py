@@ -31,6 +31,7 @@ _CAP_TARGET_RATIO = 0.9
 _GIB = 1024**3
 _MAX_SCAN_DEPTH = 6
 _TMP_MIN_AGE_SECONDS = 3600.0
+_ORPHAN_GRACE_SECONDS = 86400.0
 
 _ASSET_DIR_NAMES = frozenset({"Frames", "Input", "Source", "Output", "AlphaHint", "VideoMamaMaskHint"})
 _PASS_NAMES_RE = "input|frames|alpha|fg|matte|comp|processed"
@@ -120,25 +121,71 @@ def _dir_size_no_follow(path: str) -> int:
     return total
 
 
-def remove_output_preview_caches(clip_root: str) -> int:
+def _has_symlink_between(base: str, path: str) -> bool:
+    """Return True if *path* or any component below *base* is a symlink."""
+    abs_base = os.path.abspath(base)
+    abs_path = os.path.abspath(path)
+    try:
+        rel = os.path.relpath(abs_path, abs_base)
+    except ValueError:
+        return True
+    if rel == ".":
+        return False
+    cur = abs_base
+    for part in rel.split(os.sep):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return True
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+
+def remove_output_preview_caches(clip_root: str, *, base_clips_dir: str | None = None) -> int:
     """Remove cached previews and thumbnails for output passes only.
 
     Leaves ``input`` (and non-output passes like ``frames`` / ``alpha``) intact.
-    Returns bytes freed.
+    Refuses symlinked roots, symlinked ``.preview_cache``, or clip roots outside
+    *base_clips_dir* when supplied. Returns bytes freed.
     """
-    cache_root = os.path.join(clip_root, PREVIEW_CACHE_DIRNAME)
-    if not os.path.isdir(cache_root) or os.path.islink(cache_root):
+    if not clip_root or os.path.islink(clip_root):
         return 0
+    real_clip_root = os.path.realpath(clip_root)
+    if base_clips_dir is not None:
+        if os.path.islink(base_clips_dir) or _has_symlink_between(base_clips_dir, clip_root):
+            return 0
+        real_base = os.path.realpath(base_clips_dir)
+        try:
+            if os.path.commonpath([real_base, real_clip_root]) != real_base or real_clip_root == real_base:
+                return 0
+        except ValueError:
+            return 0
+
+    cache_root = os.path.join(clip_root, PREVIEW_CACHE_DIRNAME)
+    if os.path.islink(cache_root) or not os.path.isdir(cache_root):
+        return 0
+    real_cache_root = os.path.realpath(cache_root)
+    if os.path.dirname(real_cache_root) != real_clip_root or os.path.basename(real_cache_root) != PREVIEW_CACHE_DIRNAME:
+        return 0
+
     freed = 0
-    targets = [os.path.join(cache_root, p) for p in OUTPUT_PASSES]
-    thumbs_root = os.path.join(cache_root, THUMBS_DIRNAME)
-    if os.path.isdir(thumbs_root) and not os.path.islink(thumbs_root):
-        targets.extend(os.path.join(thumbs_root, p) for p in OUTPUT_PASSES)
-    for target in targets:
+    targets: list[tuple[str, str]] = [(os.path.join(real_cache_root, p), real_cache_root) for p in OUTPUT_PASSES]
+    thumbs_root = os.path.join(real_cache_root, THUMBS_DIRNAME)
+    if not os.path.islink(thumbs_root) and os.path.isdir(thumbs_root):
+        real_thumbs_root = os.path.realpath(thumbs_root)
+        if os.path.dirname(real_thumbs_root) == real_cache_root:
+            targets.extend((os.path.join(real_thumbs_root, p), real_thumbs_root) for p in OUTPUT_PASSES)
+
+    for target, expected_parent in targets:
         if os.path.islink(target) or not os.path.isdir(target):
+            continue
+        if os.path.dirname(os.path.realpath(target)) != expected_parent:
             continue
         freed += _dir_size_no_follow(target)
         try:
+            # shutil.rmtree removes symlink entries without following them.
             shutil.rmtree(target)
         except OSError:
             logger.debug("Failed to remove output preview cache %s", target, exc_info=True)
@@ -299,8 +346,9 @@ def sweep_preview_cache(
                         if not entry.name.endswith(".mp4") or not entry.is_file(follow_symlinks=False):
                             continue
                         st = entry.stat(follow_symlinks=False)
+                        # Preview MP4s are regenerable caches, so a false orphan only costs a re-encode.
                         match = _VIDEO_CACHE_RE.match(entry.name)
-                        if match and match.group(1) not in known_clips:
+                        if match and match.group(1) not in known_clips and ts - st.st_mtime > _ORPHAN_GRACE_SECONDS:
                             if _remove_file(entry.path):
                                 orphan_videos_removed += 1
                                 bytes_freed += st.st_size

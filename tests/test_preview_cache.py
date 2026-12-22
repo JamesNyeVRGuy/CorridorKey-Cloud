@@ -209,14 +209,77 @@ def test_orphan_mp4_removed_and_live_kept(tmp_path: Path):
     now = 1_700_000_000.0
     vdir = tmp_path / ".cache" / "preview_videos"
     live_mp4 = _write_file(vdir / "live_clip_input_aaaaaaaaaaaa.mp4", 50, now - 60)
-    orphan_mp4 = _write_file(vdir / "gone_clip_comp_bbbbbbbbbbbb.mp4", 50, now - 60)
+    young_unknown = _write_file(vdir / "new_gone_comp_cccccccccccc.mp4", 50, now - 3600)
+    orphan_mp4 = _write_file(vdir / "gone_clip_comp_bbbbbbbbbbbb.mp4", 50, now - 86400 - 10)
     dl_zip = _write_file(vdir / "downloads" / "orgkey" / "dl_123.zip", 50, now - 99999)
 
     res = preview_cache.sweep_preview_cache(str(tmp_path), now=now, ttl_seconds=7 * 86400, max_bytes=None)
     assert res.orphan_videos_removed == 1
     assert not orphan_mp4.exists()
+    assert young_unknown.is_file()
     assert live_mp4.is_file()
     assert dl_zip.is_file()
+
+
+def test_mp4_underscore_pass_tokens_and_shared_clip_names(tmp_path: Path):
+    import shutil
+
+    _make_clip(tmp_path, "org_a", "foo_comp_x")
+    clip_p1 = tmp_path / "org_a" / "proj1" / "clips" / "shared"
+    clip_p2 = tmp_path / "org_a" / "proj2" / "clips" / "shared"
+    _write_png(clip_p1 / "Frames" / "frame_000000.png")
+    _write_png(clip_p2 / "Frames" / "frame_000000.png")
+
+    now = 1_700_000_000.0
+    old = now - 86400 * 2
+    vdir = tmp_path / ".cache" / "preview_videos"
+    tricky = _write_file(vdir / "foo_comp_x_comp_0123456789ab.mp4", 50, old)
+    shared = _write_file(vdir / "shared_input_fedcba987654.mp4", 50, old)
+
+    res1 = preview_cache.sweep_preview_cache(str(tmp_path), now=now, ttl_seconds=None, max_bytes=None)
+    assert res1.orphan_videos_removed == 0
+    assert tricky.is_file()
+    assert shared.is_file()
+
+    # Removing one project keeps the shared MP4 while the other exists.
+    shutil.rmtree(clip_p1)
+    res2 = preview_cache.sweep_preview_cache(str(tmp_path), now=now, ttl_seconds=None, max_bytes=None)
+    assert res2.orphan_videos_removed == 0
+    assert shared.is_file()
+
+    # Once both are gone and past grace, it is removed as an orphan.
+    shutil.rmtree(clip_p2)
+    res3 = preview_cache.sweep_preview_cache(str(tmp_path), now=now, ttl_seconds=None, max_bytes=None)
+    assert res3.orphan_videos_removed == 1
+    assert not shared.exists()
+    assert tricky.is_file()
+
+
+def test_remove_output_preview_caches_rejects_symlinks_and_outside_base(tmp_path: Path):
+    base = tmp_path / "clips_base"
+    outside = tmp_path / "outside"
+    victim = _write_file(outside / "comp" / "r1" / "720" / "000001.webp", 25, time.time())
+
+    # Symlinked clip root pointing outside base.
+    sym_clip = base / "org_a" / "proj" / "clips" / "sym_clip"
+    sym_clip.parent.mkdir(parents=True, exist_ok=True)
+    outside_clip = outside / "real_clip"
+    outside_victim = _write_file(
+        outside_clip / ".preview_cache" / "comp" / "r1" / "720" / "000001.webp", 25, time.time()
+    )
+    sym_clip.symlink_to(outside_clip)
+    assert preview_cache.remove_output_preview_caches(str(sym_clip), base_clips_dir=str(base)) == 0
+    assert outside_victim.is_file()
+
+    # Real clip root with symlinked .preview_cache pointing outside.
+    real_clip = _make_clip(base, "org_a", "real_with_sym_cache", with_output=True)
+    (real_clip / ".preview_cache").symlink_to(outside)
+    assert preview_cache.remove_output_preview_caches(str(real_clip), base_clips_dir=str(base)) == 0
+    assert victim.is_file()
+
+    # Real clip root outside base_clips_dir is refused.
+    assert preview_cache.remove_output_preview_caches(str(outside_clip), base_clips_dir=str(base)) == 0
+    assert outside_victim.is_file()
 
 
 def test_outputs_retention_removes_output_caches_keeps_input_thumb(tmp_path: Path):
