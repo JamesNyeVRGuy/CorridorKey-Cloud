@@ -23,9 +23,9 @@ BGR(A) order, which matches cv2.imwrite's expectation — no channel swap.
 from __future__ import annotations
 
 import dataclasses
-import glob
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -148,9 +148,9 @@ def build_inference_config(params, output_config, scratch_dir: Path) -> Inferenc
         auto_vram=getattr(params, "time_awareness", "auto") == "auto",
         hann_chunk={"short": 8, "medium": 24, "long": 48}.get(getattr(params, "time_awareness", "auto"), 80),
         hann_stride={"short": 4, "medium": 12, "long": 24}.get(getattr(params, "time_awareness", "auto"), 40),
-        linear_brightness=float(getattr(params, "linear_brightness", 1.0)),
-        linear_contrast=float(getattr(params, "linear_contrast", 1.0)),
-        linear_contrast_pivot=float(getattr(params, "linear_contrast_pivot", 0.18)),
+        linear_brightness=float(getattr(params, "linear_brightness", 1.0)) if params.input_is_linear else 1.0,
+        linear_contrast=float(getattr(params, "linear_contrast", 1.0)) if params.input_is_linear else 1.0,
+        linear_contrast_pivot=float(getattr(params, "linear_contrast_pivot", 0.18)) if params.input_is_linear else 0.18,
         output_format="exr",
         exr_dtype=getattr(params, "exr_depth", "half"),
         frame_dir_fps=24.0,
@@ -159,57 +159,77 @@ def build_inference_config(params, output_config, scratch_dir: Path) -> Inferenc
     )
 
 
-def _source_frames(input_path: str | os.PathLike, start: int, end: int, destination: Path) -> int:
-    """Stage only selected frames, retaining source order and avoiding upstream changes."""
+def _source_frames(input_path: str | os.PathLike, frame_range, destination: Path) -> list[int]:
+    """Stage a selected positional range and return original output frame numbers."""
+    from backend.natural_sort import natsorted
+
     source = Path(input_path)
     destination.mkdir(parents=True, exist_ok=True)
     if source.is_dir():
-        paths = []
-        for ext in ("*.exr", "*.png", "*.jpg", "*.jpeg"):
-            paths.extend(sorted(glob.glob(str(source / ext))))
-        source_ids = []
-        for path in paths:
-            try:
-                source_ids.append(int(Path(path).stem))
-            except ValueError:
-                source_ids = []
-                break
-        if source_ids:
-            selected = [path for path, index in zip(paths, source_ids, strict=True) if start <= index <= end]
-        else:
-            selected = paths[start : end + 1]
+        paths = [
+            source / name
+            for name in natsorted(
+                path.name for path in source.iterdir() if path.suffix.lower() in {".exr", ".png", ".jpg", ".jpeg"}
+            )
+        ]
+        selected = paths if frame_range is None else paths[frame_range[0] : frame_range[1] + 1]
+        source_numbers = []
+        mixed_extensions = len({path.suffix.lower() for path in selected}) > 1
         for index, path in enumerate(selected):
-            target = destination / f"{index:06d}{Path(path).suffix.lower()}"
-            try:
-                target.symlink_to(Path(path).resolve())
-            except OSError:
-                shutil.copy2(path, target)
-        return len(selected)
+            match = re.search(r"(\d+)$", path.stem)
+            source_numbers.append(int(match.group(1)) if match else (frame_range[0] if frame_range else 0) + index)
+            if mixed_extensions:
+                target = destination / f"{index:06d}.exr"
+                image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+                if image is None:
+                    raise RuntimeError(f"Could not stage input frame: {path}")
+                values = image.astype(np.float32)
+                if np.issubdtype(image.dtype, np.integer):
+                    values /= float(np.iinfo(image.dtype).max)
+                if not cv2.imwrite(str(target), values):
+                    raise RuntimeError(f"Could not stage input frame: {path}")
+            else:
+                target = destination / f"{index:06d}{path.suffix.lower()}"
+                try:
+                    target.symlink_to(path.resolve())
+                except OSError:
+                    shutil.copy2(path, target)
+        return source_numbers
 
     cap = cv2.VideoCapture(str(source))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open input video: {source}")
     try:
+        start, end = frame_range or (0, max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) - 1))
         cap.set(cv2.CAP_PROP_POS_FRAMES, start)
-        count = 0
+        source_numbers = []
         for index in range(start, end + 1):
             ok, frame = cap.read()
             if not ok:
                 break
-            if not cv2.imwrite(str(destination / f"{count:06d}.png"), frame):
+            if not cv2.imwrite(str(destination / f"{len(source_numbers):06d}.png"), frame):
                 raise RuntimeError(f"Could not stage source frame {index}")
-            count += 1
-        return count
+            source_numbers.append(index)
+        return source_numbers
     finally:
         cap.release()
 
 
-def _adjust_linear_frames(frame_dir: Path, params) -> None:
-    """Apply scene-linear controls into EXR copies before upstream reads frames."""
+def _adjust_linear_values(linear: np.ndarray, params, *, inverse: bool = False) -> np.ndarray:
     gain = float(getattr(params, "linear_brightness", 1.0))
     contrast = float(getattr(params, "linear_contrast", 1.0))
     pivot = float(getattr(params, "linear_contrast_pivot", 0.18))
-    if gain == 1.0 and contrast == 1.0 and pivot == 0.18:
+    if inverse:
+        return (linear / gain - pivot) / contrast + pivot
+    return gain * (pivot + contrast * (linear - pivot))
+
+
+def _adjust_linear_frames(frame_dir: Path, params) -> None:
+    """Apply scene-linear controls into EXR copies before upstream reads frames."""
+    if (
+        float(getattr(params, "linear_brightness", 1.0)) == 1.0
+        and float(getattr(params, "linear_contrast", 1.0)) == 1.0
+    ):
         return
     for path in list(frame_dir.iterdir()):
         image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
@@ -218,7 +238,11 @@ def _adjust_linear_frames(frame_dir: Path, params) -> None:
         linear = image.astype(np.float32)
         if np.issubdtype(image.dtype, np.integer):
             linear /= float(np.iinfo(image.dtype).max)
-        adjusted = gain * (pivot + contrast * (linear - pivot))
+        if linear.ndim == 3 and linear.shape[2] >= 3:
+            adjusted = linear.copy()
+            adjusted[..., :3] = _adjust_linear_values(linear[..., :3], params)
+        else:
+            adjusted = _adjust_linear_values(linear, params)
         target = path.with_suffix(".adjusted.exr")
         if not cv2.imwrite(str(target), adjusted):
             raise RuntimeError(f"Could not write adjusted linear frame: {target}")
@@ -226,23 +250,64 @@ def _adjust_linear_frames(frame_dir: Path, params) -> None:
         target.rename(path.with_suffix(".exr"))
 
 
-def _configure_vram(cfg: InferenceConfig, frame_dir: Path, frame_count: int, mode: str, on_warning) -> None:
+def _invert_linear_outputs(scratch_dir: Path, params) -> None:
+    """Undo scene-linear input controls on color EXRs before publishing outputs."""
+    if (
+        float(getattr(params, "linear_brightness", 1.0)) == 1.0
+        and float(getattr(params, "linear_contrast", 1.0)) == 1.0
+    ):
+        return
+    for directory in scratch_dir.iterdir():
+        output_name = directory.name.lower()
+        if (
+            not directory.is_dir()
+            or "alpha" in output_name
+            or not any(marker in output_name for marker in ("_fg_exr", "_checker_comp", "_cutout_exr"))
+        ):
+            continue
+        for path in directory.glob("*.exr"):
+            image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+            if image is None:
+                continue
+            output = image.astype(np.float32, copy=True)
+            channels = output[..., :3] if output.ndim == 3 else output
+            channels[...] = _adjust_linear_values(channels, params, inverse=True)
+            if not cv2.imwrite(str(path), output):
+                raise RuntimeError(f"Could not invert linear adjustment in output: {path}")
+
+
+def _configure_vram(
+    cfg: InferenceConfig,
+    input_path: Path,
+    frame_count: int,
+    mode: str,
+    on_warning,
+    device: str | None = None,
+) -> None:
     """Choose a fixed temporal profile when it fits; otherwise delegate to auto VRAM."""
     import torch
 
-    if mode == "auto" and torch.cuda.is_available():
+    is_cuda_device = torch.cuda.is_available() and (device is None or str(device).startswith("cuda"))
+    if mode == "auto" and is_cuda_device:
         cfg.auto_vram = True
         return
-    if not torch.cuda.is_available():
+    if not is_cuda_device:
         cfg.auto_vram = False
         if cfg.hann_chunk == 80:
             cfg.hann_chunk, cfg.hann_stride = 8, 4
         return
 
-    first = next(iter(frame_dir.iterdir()), None)
-    if first is None:
-        return
-    image = cv2.imread(str(first), cv2.IMREAD_UNCHANGED)
+    if input_path.is_dir():
+        files = list(input_path.iterdir())
+        if not files:
+            return
+        image = cv2.imread(str(files[0]), cv2.IMREAD_UNCHANGED)
+    else:
+        cap = cv2.VideoCapture(str(input_path))
+        ok, image = cap.read()
+        cap.release()
+        if ok:
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     if image is None:
         return
     h, w = image.shape[:2]
@@ -260,7 +325,8 @@ def _configure_vram(cfg: InferenceConfig, frame_dir: Path, frame_count: int, mod
         cfg.low_vram = True
         cfg.auto_vram = False
     else:
-        select_vram_profile((h, w), frame_count, budget)
+        chunk, stride, low_vram, _estimate = select_vram_profile((h, w), frame_count, budget)
+        cfg.hann_chunk, cfg.hann_stride, cfg.low_vram = chunk, stride, low_vram
         warning = f"Time awareness '{mode}' does not fit in {budget:.1f} GB; using auto"
         if on_warning is not None:
             on_warning(warning)
@@ -280,7 +346,9 @@ def run_clip_inference(
     should_cancel: Callable[[], bool] | None = None,
     frame_range=None,
     on_warning: Callable[[str], None] | None = None,
-) -> None:
+    source_frame_offset: int = 0,
+    device: str | None = None,
+) -> list[int]:
     """Run CorridorKey v2 on one clip into ``scratch_dir``.
 
     ``on_progress`` receives the absolute frame index v2 has finished
@@ -298,31 +366,63 @@ def run_clip_inference(
 
     cfg = build_inference_config(params, output_config, scratch_dir)
     source = Path(input_path)
+    if not source.exists():
+        raise FileNotFoundError(f"Inference input does not exist: {source}")
+    input_for_runtime = source
+    mixed_frame_extensions = False
+    if source.is_dir():
+        from backend.natural_sort import natsorted
+
+        extensions = {
+            Path(name).suffix.lower()
+            for name in natsorted(path.name for path in source.iterdir())
+            if Path(name).suffix.lower() in {".exr", ".png", ".jpg", ".jpeg"}
+        }
+        mixed_frame_extensions = len(extensions) > 1
     adjust_linear = bool(getattr(params, "input_is_linear", False)) and (
         float(getattr(params, "linear_brightness", 1.0)) != 1.0
         or float(getattr(params, "linear_contrast", 1.0)) != 1.0
         or float(getattr(params, "linear_contrast_pivot", 0.18)) != 0.18
     )
-    if frame_range is not None or source.is_file() or source.is_dir() or adjust_linear:
+    if frame_range is not None or (source.is_dir() and (adjust_linear or mixed_frame_extensions)):
         frame_dir = scratch_dir / "selected_input_frames"
-        if frame_range is None:
-            start = 0
-            if source.is_file():
-                cap = cv2.VideoCapture(str(source))
-                end = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) - 1)
-                cap.release()
-            else:
-                end = sum(len(glob.glob(str(source / ext))) for ext in ("*.exr", "*.png", "*.jpg", "*.jpeg")) - 1
-        else:
-            start, end = frame_range or (0, -1)
-        count = _source_frames(input_path, start, end, frame_dir)
-        if count <= 0:
+        frame_numbers = _source_frames(input_path, frame_range, frame_dir)
+        if not frame_numbers:
             raise RuntimeError("The selected frame range contains no readable input frames")
-        if bool(getattr(params, "input_is_linear", False)):
+        if adjust_linear:
             _adjust_linear_frames(frame_dir, params)
-        _configure_vram(cfg, frame_dir, count, getattr(params, "time_awareness", "auto"), on_warning)
         input_for_runtime = frame_dir
+    if source.is_file() and frame_range is not None:
+        cap = cv2.VideoCapture(str(source))
+        cfg.frame_dir_fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        cap.release()
     logger.info("running CorridorKey v2 inference: %s -> %s", input_for_runtime, scratch_dir)
+    if source.is_dir() and frame_range is None and input_for_runtime == source:
+        from backend.natural_sort import natsorted
+
+        filenames = [
+            source / name
+            for name in natsorted(
+                path.name for path in source.iterdir() if path.suffix.lower() in {".exr", ".png", ".jpg", ".jpeg"}
+            )
+        ]
+        frame_numbers = []
+        for index, path in enumerate(filenames):
+            match = re.search(r"(\d+)$", path.stem)
+            frame_numbers.append(int(match.group(1)) if match else source_frame_offset + index)
+    elif input_for_runtime == source:
+        cap = cv2.VideoCapture(str(source))
+        count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if cap.isOpened() else 0
+        cap.release()
+        frame_numbers = list(range(count))
+    _configure_vram(
+        cfg,
+        input_for_runtime,
+        len(frame_numbers),
+        getattr(params, "time_awareness", "auto"),
+        on_warning,
+        device,
+    )
     _v2_run_inference(
         model,
         str(input_for_runtime),
@@ -333,6 +433,9 @@ def run_clip_inference(
         hint_video_path=None,
         on_progress=_progress,
     )
+    if adjust_linear:
+        _invert_linear_outputs(scratch_dir, params)
+    return frame_numbers
 
 
 def _parse_frame_index(filename: str) -> int | None:
@@ -378,7 +481,15 @@ def _convert_exr_to_png(src: Path, dst: str, clip_name: str, frame_index: int, s
     validate_write(cv2.imwrite(dst, arr), clip_name, frame_index, dst)
 
 
-def _publish_sequence(src_dir: Path, dst_dir: str, fmt: str, clip_name: str, srgb: bool, frame_offset: int = 0) -> int:
+def _publish_sequence(
+    src_dir: Path,
+    dst_dir: str,
+    fmt: str,
+    clip_name: str,
+    srgb: bool,
+    frame_offset: int = 0,
+    frame_numbers: list[int] | None = None,
+) -> int:
     """Publish one v2 EXR sequence into the cloud Output/ layout.
 
     Frame files are renamed to ``{idx:05d}.{fmt}`` — index-based stems are
@@ -395,8 +506,10 @@ def _publish_sequence(src_dir: Path, dst_dir: str, fmt: str, clip_name: str, srg
     entries.sort(key=lambda item: item[0])
     published = 0
     for idx, path in entries:
-        idx += frame_offset
-        dst = os.path.join(dst_dir, f"{idx:05d}.{fmt}")
+        source_index = (
+            frame_numbers[idx] if frame_numbers is not None and idx < len(frame_numbers) else idx + frame_offset
+        )
+        dst = os.path.join(dst_dir, f"{source_index:05d}.{fmt}")
         if fmt == "exr":
             shutil.copyfile(path, dst)
         elif fmt == "png":
@@ -408,7 +521,12 @@ def _publish_sequence(src_dir: Path, dst_dir: str, fmt: str, clip_name: str, srg
 
 
 def publish_outputs(
-    scratch_dir: Path, clip_root: str, output_config, clip_name: str, frame_offset: int = 0
+    scratch_dir: Path,
+    clip_root: str,
+    output_config,
+    clip_name: str,
+    frame_offset: int = 0,
+    frame_numbers: list[int] | None = None,
 ) -> dict[str, int]:
     """Move v2 EXR sequences from scratch into the cloud Output/ layout.
 
@@ -428,7 +546,9 @@ def publish_outputs(
             logger.warning("no v2 output dir matching %r under %s", scratch_glob, scratch_dir)
             published[dir_key] = 0
             continue
-        published[dir_key] = _publish_sequence(src_dir, dirs[dir_key], fmt, clip_name, srgb, frame_offset)
+        published[dir_key] = _publish_sequence(
+            src_dir, dirs[dir_key], fmt, clip_name, srgb, frame_offset, frame_numbers
+        )
     return published
 
 
@@ -494,19 +614,30 @@ class V2InferenceEngine:
                 "(resume is handled by the output manifest)",
                 clip.name,
             )
-        start, end = frame_range or (0, total - 1)
+        requested_range = frame_range
+        if requested_range is None and (
+            getattr(params, "frame_start", None) is not None or getattr(params, "frame_end", None) is not None
+        ):
+            requested_range = (
+                getattr(params, "frame_start", None) or 0,
+                getattr(params, "frame_end", None) if getattr(params, "frame_end", None) is not None else total - 1,
+            )
+        is_downloaded_subset = bool(job and job.params.get("_frame_range_subset"))
+        start = requested_range[0] if requested_range else 0
+        end = start + total - 1 if is_downloaded_subset else (requested_range[1] if requested_range else total - 1)
         # Each shard/job builds its own Hann windows. Overlaps therefore provide
         # context only inside that range; no Hann window crosses a shard edge.
 
         def _progress(frames_done: int) -> None:
             if on_progress is not None:
-                on_progress(clip.name, min(start + frames_done, end + 1), end - start + 1)
+                selected_count = end - start + 1
+                on_progress(clip.name, min(frames_done, selected_count), selected_count)
 
         t_start = time.monotonic()
-        scratch = make_scratch_dir(getattr(job, "id", None) or f"{clip.name}_{time.time_ns()}", frame_range)
+        scratch = make_scratch_dir(getattr(job, "id", None) or f"{clip.name}_{time.time_ns()}", requested_range)
         try:
             with gpu_lock:
-                run_clip_inference(
+                frame_numbers = run_clip_inference(
                     model,
                     clip.input_asset.path,
                     scratch,
@@ -515,14 +646,16 @@ class V2InferenceEngine:
                     clip_name=clip.name,
                     on_progress=_progress,
                     should_cancel=lambda: bool(job and job.is_cancelled),
-                    frame_range=(start, end),
+                    frame_range=None if is_downloaded_subset else requested_range,
                     on_warning=on_warning,
+                    source_frame_offset=start if is_downloaded_subset else 0,
+                    device=self._device,
                 )
         except BaseException:
             shutil.rmtree(scratch, ignore_errors=True)
             raise
         return ClipRun(
-            results=[FrameResult(frame_index=i, input_stem=f"{i:05d}", success=True) for i in range(start, end + 1)],
+            results=[FrameResult(frame_index=i, input_stem=f"{i:05d}", success=True) for i in frame_numbers],
             complete=True,
             handle=(scratch, t_start),
         )
@@ -530,8 +663,8 @@ class V2InferenceEngine:
     def publish_outputs(self, run: ClipRun, clip, output_config) -> dict[str, int]:
         scratch, t_start = run.handle
         try:
-            frame_offset = run.results[0].frame_index if run.results else 0
-            published = publish_outputs(scratch, clip.root_path, output_config, clip.name, frame_offset=frame_offset)
+            frame_numbers = [result.frame_index for result in run.results]
+            published = publish_outputs(scratch, clip.root_path, output_config, clip.name, frame_numbers=frame_numbers)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         logger.info(

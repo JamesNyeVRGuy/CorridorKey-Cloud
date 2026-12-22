@@ -318,7 +318,7 @@ class CorridorKeyService:
             on_warning: Called with warning messages for non-fatal issues.
             skip_stems: Frame stems to skip (currently ignored by v2).
             output_config: Which outputs to write and their formats.
-            frame_range: Accepted for compatibility and ignored by v2.
+            frame_range: Optional inclusive, zero-based frame range to process.
 
         Returns:
             List of FrameResult for each frame.
