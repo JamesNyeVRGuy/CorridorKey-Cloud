@@ -108,7 +108,7 @@ def test_hf_download_urls_revision_and_exclude(monkeypatch, tmp_path):
         def __exit__(self, *a):
             return False
 
-        def get(self, url):
+        def get(self, url, headers=None):
             class R:
                 def raise_for_status(self): ...
                 def json(self):
@@ -123,6 +123,46 @@ def test_hf_download_urls_revision_and_exclude(monkeypatch, tmp_path):
     fetched.clear()
     weight_sync._download_from_hf("rvm", str(tmp_path / "r"))
     assert list(fetched.values()) == [weight_sync.HF_REPOS["rvm"]["urls"][weight_sync._RVM_FILE]]
+
+
+def test_hf_token_is_used_for_huggingface_only(monkeypatch, tmp_path):
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+    seen = {"api": None, "stream": None}
+
+    def fake_stream(url, local_path, label, **kwargs):
+        seen["stream"] = kwargs.get("headers")
+        with open(local_path, "wb") as f:
+            f.write(b"x")
+
+    monkeypatch.setattr(weight_sync, "_stream_download", fake_stream)
+    monkeypatch.setattr(weight_sync, "_hf_collect_files", lambda *args, **kwargs: ["model.safetensors"])
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs): ...
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, headers=None):
+            seen["api"] = headers
+
+            class Response:
+                def raise_for_status(self): ...
+                def json(self):
+                    return []
+
+            return Response()
+
+    monkeypatch.setattr(weight_sync.httpx, "Client", FakeClient)
+    weight_sync._download_from_hf("cradio", str(tmp_path / "cradio"))
+    assert seen["api"] == {"Authorization": "Bearer test-token"}
+    assert seen["stream"] == {"Authorization": "Bearer test-token"}
+
+    seen["stream"] = "unset"
+    weight_sync._download_from_hf("rvm", str(tmp_path / "rvm"))
+    assert seen["stream"] is None
 
 
 def test_hf_download_retries_transient_stream_failure_and_keeps_partial(monkeypatch, tmp_path):
@@ -184,8 +224,8 @@ def test_stream_download_resumes_part(monkeypatch, tmp_path):
             return Resp()
 
     monkeypatch.setattr(weight_sync.httpx, "Client", Client)
-    weight_sync._stream_download("http://u", dest, "f.bin")
-    assert seen["headers"] == {"Range": "bytes=3-"}
+    weight_sync._stream_download("http://u", dest, "f.bin", headers={"Authorization": "Bearer test-token"})
+    assert seen["headers"] == {"Range": "bytes=3-", "Authorization": "Bearer test-token"}
     assert open(dest, "rb").read() == b"abcdef"
     assert not os.path.exists(dest + ".part")
 
