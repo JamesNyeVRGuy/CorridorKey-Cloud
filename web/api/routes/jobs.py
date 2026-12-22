@@ -238,6 +238,21 @@ def submit_inference(req: InferenceJobRequest, request: Request):
         clip = clip_map.get(clip_name)
         frame_count = clip.input_asset.frame_count if clip and clip.input_asset else 0
         frame_range = _validated_frame_range(params, frame_count)
+        ah = params.alpha_hint
+        if ah and ah.enabled:
+            from .clips import _alpha_info
+
+            info = _alpha_info(clip.root_path)
+            if not info.present:
+                raise HTTPException(422, f"Clip '{clip_name}' has alpha hint enabled but no uploaded hint")
+            start = frame_range[0] if frame_range else 0
+            if info.kind == "image" and ah.reference_frame != start:
+                raise HTTPException(422, f"Single-image alpha hints must reference the first processed frame ({start})")
+            if info.kind == "sequence" and info.frames not in {
+                frame_count,
+                (frame_range[1] - start + 1) if frame_range else frame_count,
+            }:
+                raise HTTPException(422, "Alpha hint sequence frame count must match the clip or selected frame range")
         est = estimate_gpu_seconds("inference", frame_count)
 
         job = GPUJob(

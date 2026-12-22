@@ -323,14 +323,42 @@ def run_clip_inference(
         _configure_vram(cfg, frame_dir, count, getattr(params, "time_awareness", "auto"), on_warning)
         input_for_runtime = frame_dir
     logger.info("running CorridorKey v2 inference: %s -> %s", input_for_runtime, scratch_dir)
+    hint_params = getattr(params, "alpha_hint", None) or {}
+    if hasattr(hint_params, "__dict__"):
+        hint_params = vars(hint_params)
+    hint_dir = Path(getattr(params, "alpha_hint_path", "") or "")
+    hint_files = sorted(hint_dir.glob("*.png")) if hint_dir.is_dir() else []
+    initial_hint = str(hint_files[0]) if hint_params.get("enabled") and len(hint_files) == 1 else None
+    hint_video = None
+    if hint_params.get("enabled") and len(hint_files) > 1:
+        video_path = scratch_dir / "alpha_hint.mp4"
+        first = cv2.imread(str(hint_files[0]), cv2.IMREAD_GRAYSCALE)
+        h, w = first.shape[:2]
+        writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 24.0, (w, h), isColor=False)
+        try:
+            for path in hint_files:
+                frame = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+                if frame is None:
+                    raise ValueError(f"Could not read alpha hint frame: {path}")
+                if frame.shape != (h, w):
+                    frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR)
+                writer.write(frame)
+        finally:
+            writer.release()
+        hint_video = str(video_path)
+    if hint_params.get("enabled") and initial_hint is None:
+        raise ValueError("Alpha hint is enabled but no normalized hint image was found")
+    cfg.hint_quality = float(hint_params.get("strength", 0.95))
+    cfg.carry_hint_quality = float(hint_params.get("internal_strength", 0.95))
+    cfg.carry_hint = bool(hint_params.get("carry", True))
     _v2_run_inference(
         model,
         str(input_for_runtime),
         str(scratch_dir),
         cfg,
         WriterConfig(),
-        initial_hint_path=None,
-        hint_video_path=None,
+        initial_hint_path=initial_hint,
+        hint_video_path=hint_video,
         on_progress=_progress,
     )
 
@@ -503,6 +531,8 @@ class V2InferenceEngine:
                 on_progress(clip.name, min(start + frames_done, end + 1), end - start + 1)
 
         t_start = time.monotonic()
+        if getattr(params, "alpha_hint", None):
+            params.alpha_hint_path = os.path.join(clip.root_path, "AlphaHint")
         scratch = make_scratch_dir(getattr(job, "id", None) or f"{clip.name}_{time.time_ns()}", frame_range)
         try:
             with gpu_lock:

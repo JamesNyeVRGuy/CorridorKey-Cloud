@@ -5,14 +5,18 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import tempfile
+import zipfile
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+import cv2
+import numpy as np
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, UploadFile
 
 from backend.project import compute_clip_preview_rev
 
 from ..deps import get_service
 from ..org_isolation import resolve_clips_dir
-from ..schemas import ClipAssetSchema, ClipListResponse, ClipSchema
+from ..schemas import AlphaHintInfo, ClipAssetSchema, ClipListResponse, ClipSchema
 from ..tier_guard import require_member
 
 logger = logging.getLogger(__name__)
@@ -52,7 +56,146 @@ def _clip_to_schema(clip) -> ClipSchema:
         folder_name=getattr(clip, "folder_name", None),
         project_name=getattr(clip, "project_name", None),
         preview_rev=compute_clip_preview_rev(clip.root_path),
+        alpha_hint=_alpha_info(clip.root_path),
     )
+
+
+def _alpha_info(root: str) -> AlphaHintInfo:
+    path = os.path.join(root, "AlphaHint")
+    files = (
+        sorted((f for f in os.listdir(path) if f.lower().endswith(".png")), key=str.casefold)
+        if os.path.isdir(path)
+        else []
+    )
+    if not files:
+        return AlphaHintInfo()
+    image = cv2.imread(os.path.join(path, files[0]), cv2.IMREAD_UNCHANGED)
+    h, w = image.shape[:2] if image is not None else (0, 0)
+    try:
+        stamp = os.path.getmtime(os.path.join(path, files[0]))
+    except OSError:
+        stamp = None
+    return AlphaHintInfo(
+        present=True,
+        kind="image" if len(files) == 1 else "sequence",
+        frames=len(files),
+        width=w,
+        height=h,
+        filename=files[0],
+        uploaded_at=stamp,
+    )
+
+
+def _find_clip(request: Request, name: str):
+    clip = next((c for c in get_service().scan_clips(resolve_clips_dir(request)) if c.name == name), None)
+    if clip is None:
+        raise HTTPException(status_code=404, detail=f"Clip '{name}' not found")
+    return clip
+
+
+@router.post("/{name}/alpha-hint", response_model=AlphaHintInfo)
+async def upload_alpha_hint(name: str, request: Request, file: UploadFile):
+    clip = _find_clip(request, name)
+    filename = os.path.basename(file.filename or "upload")
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr", ".mp4", ".mov", ".zip"}:
+        raise HTTPException(400, "Unsupported alpha hint type")
+    from .upload import _MAX_UPLOAD_BYTES
+
+    chunks = []
+    total = 0
+    while chunk := await file.read(1024 * 1024):
+        total += len(chunk)
+        if total > _MAX_UPLOAD_BYTES:
+            raise HTTPException(413, "Alpha hint exceeds maximum upload size")
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if len(data) < 4:
+        raise HTTPException(400, "Invalid or empty alpha hint")
+    with tempfile.TemporaryDirectory(dir=clip.root_path) as tmp:
+        source = os.path.join(tmp, "source" + ext)
+        with open(source, "wb") as out:
+            out.write(data)
+        paths = []
+        if ext == ".zip":
+            try:
+                with zipfile.ZipFile(source) as archive:
+                    for info in archive.infolist():
+                        dest = os.path.realpath(os.path.join(tmp, "zip", info.filename))
+                        if not dest.startswith(os.path.realpath(os.path.join(tmp, "zip")) + os.sep):
+                            raise HTTPException(400, "Unsafe path in alpha hint archive")
+                    archive.extractall(os.path.join(tmp, "zip"))
+                for base, _, names in os.walk(os.path.join(tmp, "zip")):
+                    paths.extend(
+                        os.path.join(base, f)
+                        for f in names
+                        if os.path.splitext(f)[1].lower() in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"}
+                    )
+            except zipfile.BadZipFile as exc:
+                raise HTTPException(400, "Invalid ZIP alpha hint") from exc
+        elif ext in {".mp4", ".mov"}:
+            from backend.ffmpeg_tools import extract_frames
+
+            try:
+                extract_frames(source, os.path.join(tmp, "frames"))
+            except Exception as exc:
+                raise HTTPException(400, "Invalid alpha hint video") from exc
+            paths = [os.path.join(tmp, "frames", f) for f in os.listdir(os.path.join(tmp, "frames"))]
+        else:
+            paths = [source]
+        if not paths:
+            raise HTTPException(400, "No image frames found")
+        paths.sort()
+        outdir = os.path.join(tmp, "AlphaHint")
+        os.makedirs(outdir)
+        for i, path in enumerate(paths):
+            raw = np.fromfile(path, dtype=np.uint8)
+            image = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
+            if image is None:
+                raise HTTPException(400, "Alpha hint content is not a supported image")
+            if image.ndim == 3:
+                image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            if image.ndim != 2:
+                raise HTTPException(400, "Alpha hint must contain grayscale or color images")
+            if image.dtype != np.uint8:
+                image = np.clip(image / (65535 if image.dtype == np.uint16 else 1), 0, 1) * 255
+                image = image.astype(np.uint8)
+            if not cv2.imwrite(os.path.join(outdir, f"{i:06d}.png"), image):
+                raise HTTPException(400, "Could not normalize alpha hint")
+        target = os.path.join(clip.root_path, "AlphaHint")
+        old = target + ".old"
+        if os.path.exists(old):
+            shutil.rmtree(old)
+        if os.path.exists(target):
+            os.replace(target, old)
+        os.replace(outdir, target)
+        if os.path.exists(old):
+            shutil.rmtree(old)
+    return _alpha_info(clip.root_path)
+
+
+@router.get("/{name}/alpha-hint", response_model=AlphaHintInfo)
+def get_alpha_hint(name: str, request: Request):
+    return _alpha_info(_find_clip(request, name).root_path)
+
+
+@router.delete("/{name}/alpha-hint", status_code=204)
+def delete_alpha_hint(name: str, request: Request):
+    path = os.path.join(_find_clip(request, name).root_path, "AlphaHint")
+    shutil.rmtree(path, ignore_errors=True)
+    return Response(status_code=204)
+
+
+@router.get("/{name}/alpha-hint/preview")
+def preview_alpha_hint(name: str, request: Request, frame: int = Query(0, ge=0)):
+    root = _find_clip(request, name).root_path
+    info = _alpha_info(root)
+    if not info.present or frame >= info.frames:
+        raise HTTPException(404, "Alpha hint frame not found")
+    path = os.path.join(
+        root, "AlphaHint", sorted(f for f in os.listdir(os.path.join(root, "AlphaHint")) if f.endswith(".png"))[frame]
+    )
+    return Response(open(path, "rb").read(), media_type="image/png", headers={"Cache-Control": "private, max-age=60"})
 
 
 @router.get("", response_model=ClipListResponse, summary="List all clips")

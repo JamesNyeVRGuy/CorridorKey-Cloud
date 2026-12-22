@@ -61,6 +61,7 @@ class InferenceParams:
     linear_contrast: float = 1.0
     linear_contrast_pivot: float = 0.18
     exr_depth: str = "half"
+    alpha_hint: dict | None = None
     auto_despeckle: bool = True
     despeckle_size: int = 400
     refiner_scale: float = 1.0
