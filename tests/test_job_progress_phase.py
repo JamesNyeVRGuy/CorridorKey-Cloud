@@ -210,6 +210,9 @@ def test_report_job_progress_legacy_and_cancel_check(monkeypatch):
         {"phase": "first_pass", "phase_current": -1, "phase_total": 10},
         {"phase": "first_pass", "phase_current": 1, "phase_total": -5},
         {"phase": "first_pass", "phase_current": 5, "phase_total": 4},
+        {"phase": "uploading", "phase_current": -1, "phase_total": 100},
+        {"phase": "uploading", "phase_current": 1, "phase_total": -5},
+        {"phase": "uploading", "phase_current": 101, "phase_total": 100},
     ],
 )
 def test_report_job_progress_rejects_invalid_phase_params(monkeypatch, params):
@@ -365,3 +368,201 @@ def test_v2_engine_run_clip_inference_passes_on_window(monkeypatch, tmp_path):
 
     assert windows == [(1, 2)]
     assert progress == [1]
+
+
+def test_report_job_progress_uploading_persists_and_preserves_frames(monkeypatch):
+    job = GPUJob(JobType.INFERENCE, "shot01", claimed_by="node-a", org_id="org-1")
+    job.status = JobStatus.RUNNING
+    job.current_frame = 140
+    job.total_frames = 140
+    job.phase = "keying"
+    job.phase_current = 140
+    job.phase_total = 140
+    queue = _CopyingQueue(job)
+    ws_calls: list[dict] = []
+    client = _make_nodes_client(monkeypatch, queue, ws_calls)
+
+    r = client.post(
+        "/api/nodes/node-a/job-progress",
+        params={
+            "job_id": job.id,
+            "current": 0,
+            "total": 0,
+            "phase": "uploading",
+            "phase_current": 500,
+            "phase_total": 1000,
+        },
+    )
+    assert r.status_code == 200
+    assert r.json() == {"status": "ok"}
+
+    saved = queue.find_job_by_id(job.id)
+    assert saved is not None
+    assert saved.current_frame == 140
+    assert saved.total_frames == 140
+    assert saved.phase == "uploading"
+    assert saved.phase_current == 500
+    assert saved.phase_total == 1000
+    assert ws_calls[-1]["current"] == 140
+    assert ws_calls[-1]["total"] == 140
+    assert ws_calls[-1]["phase"] == "uploading"
+    assert ws_calls[-1]["phase_current"] == 500
+    assert ws_calls[-1]["phase_total"] == 1000
+
+
+def test_file_transfer_upload_bundle_reports_raw_bytes_and_stops_on_cancel(monkeypatch, tmp_path):
+    from web.node import file_transfer as ft_mod
+
+    src = tmp_path / "out"
+    src.mkdir()
+    (src / "00001.exr").write_bytes(b"a" * 100)
+    (src / "00002.exr").write_bytes(b"b" * 250)
+
+    ft = ft_mod.FileTransfer("http://localhost:8000", "node-a", auth_token="t")
+    monkeypatch.setattr(
+        ft,
+        "_build_tar_chunks_with_sizes",
+        lambda _dir, _files: [(b"gz1", 100), (b"gz2", 250)],
+    )
+
+    posts: list[bytes] = []
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"count": 1}
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, _url, content=b"", headers=None):
+            posts.append(content)
+            return FakeResp()
+
+    monkeypatch.setattr(ft_mod.httpx, "Client", FakeClient)
+
+    deltas: list[int] = []
+    count, _stats = ft._upload_bundle(
+        "shot01",
+        "processed",
+        str(src),
+        ["00001.exr", "00002.exr"],
+        on_progress=deltas.append,
+    )
+    assert count == 2
+    assert len(posts) == 2
+    assert deltas == [100, 250]
+
+    # Cancel after first chunk stops before second POST and second callback
+    posts.clear()
+    deltas.clear()
+    checks = iter([False, True])
+    with pytest.raises(ft_mod.TransferCancelled):
+        ft._upload_bundle(
+            "shot01",
+            "processed",
+            str(src),
+            ["00001.exr", "00002.exr"],
+            is_cancelled=lambda: next(checks),
+            on_progress=deltas.append,
+        )
+    assert len(posts) == 1
+    assert deltas == [100]
+
+
+def test_file_transfer_upload_directory_fallback_reports_raw_bytes(monkeypatch, tmp_path):
+    from web.node import file_transfer as ft_mod
+
+    src = tmp_path / "out"
+    src.mkdir()
+    (src / "00001.png").write_bytes(b"x" * 120)
+    (src / "00002.png").write_bytes(b"y" * 180)
+
+    ft = ft_mod.FileTransfer("http://localhost:8000", "node-a", auth_token="t")
+    monkeypatch.setattr(ft, "_upload_bundle", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("no bundle")))
+    monkeypatch.setattr(ft, "upload_file", lambda *_a, **_kw: None)
+
+    deltas: list[int] = []
+    count, stats = ft.upload_directory("shot01", "matte", str(src), on_progress=deltas.append)
+    assert count == 2
+    assert stats.bytes_transferred == 300
+    assert sum(deltas) == 300
+
+
+def test_node_agent_upload_results_reports_cross_pass_raw_bytes(tmp_path):
+    from web.node.file_transfer import TransferStats
+
+    clip_dir = tmp_path / "shot01"
+    fg_dir = clip_dir / "Output" / "FG"
+    proc_dir = clip_dir / "Output" / "Processed"
+    comp_dir = clip_dir / "Output" / "Comp"
+    fg_dir.mkdir(parents=True)
+    proc_dir.mkdir(parents=True)
+    comp_dir.mkdir(parents=True)
+    (fg_dir / "00001.exr").write_bytes(b"f" * 100)
+    (fg_dir / "00002.exr").write_bytes(b"f" * 200)
+    (proc_dir / "00001.exr").write_bytes(b"p" * 400)
+    # Comp is disabled and must be excluded from total_raw_bytes and uploads
+    (comp_dir / "00001.exr").write_bytes(b"c" * 999)
+
+    uploaded_passes: list[str] = []
+
+    class FakeTransfer:
+        def upload_directory(self, _clip, pass_name, dir_path, is_cancelled=None, on_progress=None):
+            uploaded_passes.append(pass_name)
+            import os
+
+            raw_sum = 0
+            for fname in sorted(os.listdir(dir_path)):
+                fsize = os.path.getsize(os.path.join(dir_path, fname))
+                raw_sum += fsize
+                if on_progress:
+                    on_progress(fsize)
+            return 1, TransferStats(bytes_transferred=raw_sum, elapsed_seconds=0.1)
+
+    sent: list[dict] = []
+    node = NodeAgent.__new__(NodeAgent)
+    node.node_id = "node-a"
+    node.tray = None
+    node.file_transfer = FakeTransfer()
+    node._report_progress = lambda job_id, cur, tot, phase=None, phase_current=None, phase_total=None: (
+        sent.append(
+            {
+                "job_id": job_id,
+                "current": cur,
+                "total": tot,
+                "phase": phase,
+                "phase_current": phase_current,
+                "phase_total": phase_total,
+            }
+        )
+        or True
+    )
+    node._is_cancelled = lambda _job_id: False
+
+    node._upload_results("shot01", str(tmp_path), job_id="job-1", enabled_outputs=["fg", "processed"])
+
+    assert uploaded_passes == ["fg", "processed"]
+    assert sent[0] == {
+        "job_id": "job-1",
+        "current": 0,
+        "total": 0,
+        "phase": "uploading",
+        "phase_current": 0,
+        "phase_total": 700,
+    }
+    assert [(s["current"], s["total"], s["phase"], s["phase_current"], s["phase_total"]) for s in sent] == [
+        (0, 0, "uploading", 0, 700),
+        (0, 0, "uploading", 100, 700),
+        (0, 0, "uploading", 300, 700),
+        (0, 0, "uploading", 700, 700),
+    ]

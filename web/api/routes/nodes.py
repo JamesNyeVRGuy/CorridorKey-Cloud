@@ -594,7 +594,7 @@ async def get_next_job(node_id: str, request: Request):
     }
 
 
-_VALID_JOB_PHASES = {"", "first_pass", "keying"}
+_VALID_JOB_PHASES = {"", "first_pass", "keying", "uploading"}
 
 
 @router.post("/{node_id}/job-progress")

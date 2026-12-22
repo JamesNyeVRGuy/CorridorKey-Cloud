@@ -290,6 +290,7 @@ class FileTransfer:
         pass_name: str,
         src_dir: str,
         is_cancelled: Callable[[], bool] | None = None,
+        on_progress: Callable[[int], None] | None = None,
     ) -> tuple[int, TransferStats]:
         """Upload all files in a directory as results.
 
@@ -307,7 +308,9 @@ class FileTransfer:
 
         # Try bundle upload first
         try:
-            count, stats = self._upload_bundle(clip_name, pass_name, src_dir, files, is_cancelled)
+            count, stats = self._upload_bundle(
+                clip_name, pass_name, src_dir, files, is_cancelled, on_progress=on_progress
+            )
             if count > 0:
                 return count, stats
         except TransferCancelled:
@@ -318,14 +321,24 @@ class FileTransfer:
         # Per-file fallback
         count = 0
         total_bytes = 0
+        pending_bytes = 0
+        last_report = _time.monotonic()
         t0 = _time.monotonic()
-        for fname in files:
+        for i, fname in enumerate(files):
             if is_cancelled and is_cancelled():
                 raise TransferCancelled(f"Upload cancelled: {clip_name}/{pass_name}")
             fpath = os.path.join(src_dir, fname)
-            total_bytes += os.path.getsize(fpath)
+            fsize = os.path.getsize(fpath)
+            total_bytes += fsize
             self.upload_file(clip_name, pass_name, fpath)
             count += 1
+            if on_progress:
+                pending_bytes += fsize
+                now = _time.monotonic()
+                if now - last_report >= 0.5 or i == len(files) - 1:
+                    on_progress(pending_bytes)
+                    pending_bytes = 0
+                    last_report = now
 
         stats = TransferStats(bytes_transferred=total_bytes, elapsed_seconds=_time.monotonic() - t0)
         logger.info(f"Uploaded {count} files (per-file, {stats.mbps:.1f} MB/s) for {clip_name}/{pass_name}")
@@ -341,6 +354,7 @@ class FileTransfer:
         src_dir: str,
         files: list[str],
         is_cancelled: Callable[[], bool] | None = None,
+        on_progress: Callable[[int], None] | None = None,
     ) -> tuple[int, TransferStats]:
         """Upload files as gzip-compressed tar chunks.
 
@@ -350,14 +364,14 @@ class FileTransfer:
         """
 
         # Build tar in memory and check size -- split into chunks if needed
-        chunks = self._build_tar_chunks(src_dir, files)
+        chunks = self._build_tar_chunks_with_sizes(src_dir, files)
 
         total_count = 0
         total_bytes = 0
         net_elapsed = 0.0
         url = self._url(f"{clip_name}/{pass_name}/bundle")
 
-        for i, compressed in enumerate(chunks):
+        for i, (compressed, raw_bytes) in enumerate(chunks):
             if is_cancelled and is_cancelled():
                 raise TransferCancelled(f"Upload cancelled: {clip_name}/{pass_name}")
             total_bytes += len(compressed)
@@ -382,6 +396,8 @@ class FileTransfer:
             net_elapsed += _time.monotonic() - t0
             chunk_count = data.get("count", 0)
             total_count += chunk_count
+            if on_progress:
+                on_progress(raw_bytes)
             if len(chunks) > 1:
                 logger.info(
                     f"  Chunk {i + 1}/{len(chunks)}: {len(compressed) / (1024 * 1024):.0f}MB -> {chunk_count} files"
@@ -397,7 +413,11 @@ class FileTransfer:
         return total_count, stats
 
     def _build_tar_chunks(self, src_dir: str, files: list[str]) -> list[bytes]:
-        """Build gzip-compressed tar chunks, each under _MAX_BUNDLE_BYTES.
+        """Build gzip-compressed tar chunks, each under _MAX_BUNDLE_BYTES."""
+        return [compressed for compressed, _raw in self._build_tar_chunks_with_sizes(src_dir, files)]
+
+    def _build_tar_chunks_with_sizes(self, src_dir: str, files: list[str]) -> list[tuple[bytes, int]]:
+        """Build gzip-compressed tar chunks paired with each chunk's raw source bytes.
 
         Streams one chunk at a time instead of buffering the entire tar.
         Only one chunk is in memory at a time — peak RAM = one chunk (~90MB).
@@ -416,34 +436,34 @@ class FileTransfer:
         raw_limit = int(self._MAX_BUNDLE_BYTES * ratio * 0.85)  # 85% safety margin
 
         # Split files into chunk groups by estimated size
-        chunk_groups: list[list[str]] = []
+        chunk_groups: list[tuple[list[str], int]] = []
         current_group: list[str] = []
         current_size = 0
 
         for fname in files:
             fsize = os.path.getsize(os.path.join(src_dir, fname))
             if current_size + fsize > raw_limit and current_group:
-                chunk_groups.append(current_group)
+                chunk_groups.append((current_group, current_size))
                 current_group = []
                 current_size = 0
             current_group.append(fname)
             current_size += fsize
 
         if current_group:
-            chunk_groups.append(current_group)
+            chunk_groups.append((current_group, current_size))
 
         # Compress one chunk at a time (only one in memory)
         t0 = _time.time()
-        chunks: list[bytes] = []
+        chunks: list[tuple[bytes, int]] = []
         total_compressed = 0
 
-        for _i, group in enumerate(chunk_groups):
+        for _i, (group, group_raw_bytes) in enumerate(chunk_groups):
             buf = io.BytesIO()
             with tarfile.open(fileobj=buf, mode="w") as tar:
                 for fname in group:
                     tar.add(os.path.join(src_dir, fname), arcname=fname)
             compressed = gzip.compress(buf.getvalue(), compresslevel=1)
-            chunks.append(compressed)
+            chunks.append((compressed, group_raw_bytes))
             total_compressed += len(compressed)
             del buf  # free raw buffer immediately
 
