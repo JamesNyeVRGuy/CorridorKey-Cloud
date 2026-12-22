@@ -196,7 +196,7 @@ export default function ClipDetailPage() {
 	}
 
 	const runPipeline = () =>
-		submit(() => api.jobs.submitPipeline([clip!.name], 'gvm', params, outputConfig), 'Pipeline started');
+		submit(() => api.jobs.submitPipeline([clip!.name], undefined, params, outputConfig), 'Pipeline started');
 	const extractFrames = () => submit(() => api.jobs.submitExtract([clip!.name]));
 	const runInference = () =>
 		submit(() =>
@@ -204,7 +204,6 @@ export default function ClipDetailPage() {
 				? api.jobs.submitShardedInference([clip!.name], params, outputConfig)
 				: api.jobs.submitInference([clip!.name], params, outputConfig)
 		);
-	const runVideoMaMa = () => submit(() => api.jobs.submitVideoMaMa([clip!.name]));
 
 	const nextStep = getNextStep(clip ?? { state: 'RAW', has_outputs: false, error_message: null }, activeJobForClip);
 	const estimateMinutes = (() => {
@@ -229,8 +228,8 @@ export default function ClipDetailPage() {
 	const stepActions: Record<StepId, () => Promise<void>> = {
 		extract: extractFrames,
 		inference: runInference,
-		gvm: runGVM,
-		videomama: runVideoMaMa,
+		gvm: runInference,
+		videomama: runInference,
 		pipeline: runPipeline,
 	};
 
