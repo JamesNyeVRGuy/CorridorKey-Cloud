@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -237,10 +238,13 @@ def submit_inference(req: InferenceJobRequest, request: Request):
     for clip_name in req.clip_names:
         clip = clip_map.get(clip_name)
         frame_count = clip.input_asset.frame_count if clip and clip.input_asset else 0
+        if clip:
+            _validate_linear_source(params, clip)
         frame_range = _validated_frame_range(params, frame_count)
         if clip is not None:
             _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
-        est = estimate_gpu_seconds("inference", frame_count)
+        selected_frames = _selected_count(frame_count, frame_range)
+        est = estimate_gpu_seconds("inference", selected_frames)
 
         job = GPUJob(
             job_type=JobType.INFERENCE,
@@ -251,7 +255,7 @@ def submit_inference(req: InferenceJobRequest, request: Request):
                 "frame_range": list(frame_range) if frame_range else None,
             },
         )
-        _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
+        _stamp_job(job, request, estimated_seconds=est, frame_count=selected_frames)
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
     if not submitted:
@@ -301,6 +305,27 @@ def _validate_alpha_hint_for_clip(
         raise HTTPException(422, "Alpha hint sequence frame count must match the clip or selected frame range")
 
 
+def _validate_linear_source(params: InferenceParamsSchema, clip) -> None:
+    if not params.input_is_linear or not clip.input_asset:
+        return
+    asset = clip.input_asset
+    if asset.asset_type == "video":
+        raise HTTPException(
+            status_code=422,
+            detail="Linear controls require a linear EXR frame sequence; video input is display-coded",
+        )
+    frame_files = asset.get_frame_files() if hasattr(asset, "get_frame_files") else []
+    if frame_files and any(Path(filename).suffix.lower() != ".exr" for filename in frame_files):
+        raise HTTPException(
+            status_code=422,
+            detail="Linear controls require a linear EXR frame sequence; PNG and JPEG frames are display-coded",
+        )
+
+
+def _selected_count(frame_count: int, frame_range: tuple[int, int] | None) -> int:
+    return frame_count if frame_range is None else frame_range[1] - frame_range[0] + 1
+
+
 class ShardedInferenceRequest(BaseModel):
     clip_names: list[str] = Field(max_length=100)
     params: InferenceParamsSchema = InferenceParamsSchema()
@@ -329,9 +354,10 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
             continue
 
         frame_count = clip.input_asset.frame_count if clip.input_asset else 0
-        frame_range = _validated_frame_range(req.params, frame_count)
         if frame_count == 0:
             continue
+        _validate_linear_source(req.params, clip)
+        frame_range = _validated_frame_range(req.params, frame_count)
 
         job = GPUJob(
             job_type=JobType.INFERENCE,
@@ -342,7 +368,7 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
                 "frame_range": list(frame_range) if frame_range else None,
             },
         )
-        _stamp_job(job, request)
+        _stamp_job(job, request, frame_count=_selected_count(frame_count, frame_range))
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
 
@@ -519,23 +545,24 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
 
         state = clip.state.value
         frame_count = clip.input_asset.frame_count if clip.input_asset else 0
-        frame_range = _validated_frame_range(params, frame_count)
-        pipeline_params["frame_range"] = list(frame_range) if frame_range else None
+        _validate_linear_source(params, clip)
+        frame_range = None if state == "EXTRACTING" else _validated_frame_range(params, frame_count)
+        clip_pipeline_params = {**pipeline_params, "frame_range": list(frame_range) if frame_range else None}
 
         if state == "EXTRACTING":
-            jobs = [GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, params=pipeline_params)]
+            jobs = [GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, params=clip_pipeline_params)]
         elif state in ("RAW", "MASKED", "READY", "COMPLETE"):
-            jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=clip_name, params=pipeline_params)]
+            jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=clip_name, params=clip_pipeline_params)]
         else:
             continue
 
         # Estimate the FULL remaining pipeline cost, not just this step.
         # The pipeline auto-chains, so we need to project the total.
         est = 0.0
-        est += estimate_gpu_seconds("inference", frame_count)
+        est += estimate_gpu_seconds("inference", _selected_count(frame_count, frame_range))
 
         for job in jobs:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
+            _stamp_job(job, request, estimated_seconds=est, frame_count=_selected_count(frame_count, frame_range))
             est = 0  # only charge once for the whole pipeline
             if queue.submit(job):
                 submitted.append(_job_to_schema(job))

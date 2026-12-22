@@ -96,6 +96,35 @@ def test_process_jobs_no_longer_serialize_by_engine(monkeypatch):
     b.join(5)
 
 
+def test_http_transfer_keeps_range_for_source_numbered_outputs(monkeypatch):
+    from web.node.file_transfer import TransferStats
+
+    agent = _agent()
+    agent.file_transfer = type("Transfer", (), {"set_job_id": lambda *_args: None})()
+    agent._gpu_indices = [0]
+    captured = {}
+    monkeypatch.setattr(agent, "_download_job_files", lambda _job: ("/tmp/clip", TransferStats()))
+    monkeypatch.setattr(agent, "_run_single_gpu", lambda job, _root: captured.update(job))
+    monkeypatch.setattr(agent, "_verify_output_produced", lambda *_args: None)
+    monkeypatch.setattr(agent, "_is_cancelled", lambda _job_id: False)
+    monkeypatch.setattr(agent, "_upload_results", lambda *_args, **_kwargs: TransferStats())
+    monkeypatch.setattr(agent, "_cleanup_temp", lambda *_args: None)
+    monkeypatch.setattr(agent, "_report_result", lambda *_args, **_kwargs: None)
+
+    agent._process_job(
+        {
+            "id": "job",
+            "clip_name": "clip",
+            "job_type": "inference",
+            "use_shared_storage": False,
+            "params": {"frame_range": [57, 58]},
+        }
+    )
+
+    assert captured["params"]["frame_range"] == [57, 58]
+    assert captured["params"]["_frame_range_subset"] is True
+
+
 def test_worker_claim_backoff_waits():
     from web.api.worker import _wait_for_job_claim
 

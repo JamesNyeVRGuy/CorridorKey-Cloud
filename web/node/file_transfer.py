@@ -18,6 +18,8 @@ from pathlib import Path
 
 import httpx
 
+from backend.frame_ranges import inclusive_frame_slice
+
 logger = logging.getLogger(__name__)
 
 
@@ -200,9 +202,7 @@ class FileTransfer:
         if not files or not directory:
             return 0, TransferStats()
 
-        if frame_range is not None:
-            start, end = frame_range
-            files = files[start:end]
+        files = inclusive_frame_slice(files, frame_range)
 
         dest_dir = os.path.join(clip_dir, directory)
         os.makedirs(dest_dir, exist_ok=True)
