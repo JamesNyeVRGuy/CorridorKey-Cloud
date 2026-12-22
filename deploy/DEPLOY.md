@@ -199,6 +199,64 @@ This creates the first `platform_admin` user via GoTrue's admin API, bypassing t
 3. Share the link with your team
 4. Approve users in the Admin → Users → Pending section
 
+## Cloudflare Cache Rules
+
+The frontend sets its own `Cache-Control` headers in
+`web/frontend/next.config.ts`: build output under `/_next/static/*` gets
+`public, max-age=31536000, immutable`, brand assets
+(`/Corridor_Digital_Logo.svg`, `/favicon.svg`, `/og-image.png`) get one day
+plus `stale-while-revalidate`, and public HTML pages (`/`, `/login`,
+`/signup`, `/pending`, `/status`, `/auth/confirm`, `/terms`, `/privacy`) are
+forced to revalidate. Cloudflare's default caching respects origin headers,
+but configure the following Cache Rules on the primary (proxied) zone to
+make that explicit and to protect the API.
+
+### Rules
+
+1. **Bypass `/api/*`** (highest priority) — action **Bypass**, condition:
+   URI Path starts with `/api/`. Every `/api` response must reach the origin.
+   See "Why the API must bypass" below.
+2. **`/_next/static/*`** — leave to Cloudflare's default caching. The origin
+   sends `public, max-age=31536000, immutable` for these content-addressed
+   files. Do not add an "Override origin" TTL that shortens it, and do not
+   add a custom cache key that ignores the query string.
+3. **Brand assets** — `/Corridor_Digital_Logo.svg`, `/favicon.svg`, and
+   `/og-image.png` get `public, max-age=86400, stale-while-revalidate=604800`
+   from `next.config.ts`. Default caching respects this; if you extend the
+   edge TTL with a page rule, keep it modest — the origin header bounds
+   staleness to one week.
+
+### Why the API must bypass
+
+- Preview and download URLs embed the user's auth token as a `?token=` query
+  parameter (the frontend builds them with `preview.url()` in
+  `web/frontend/lib/api.ts` because `<img>`/`<video>` cannot send an
+  `Authorization` header). WebSocket handshakes (`/ws`) carry the token in
+  the query string as well. Access logs and shared caches therefore see
+  credentials.
+- A shared cache that ignores or drops the query string would collapse every
+  preview request onto a single cache key — one user's clip served to
+  another, a cross-org leak. Never enable **Cache Everything** on
+  `/api/preview/*`, and never set "Ignore query string" on any `/api` rule.
+- Authenticated API responses are `Cache-Control: private` and must not be
+  stored on a shared cache. Bypassing `/api/*` at the edge guarantees this
+  even if origin headers change later. When preview URLs move to HttpOnly
+  cookies or signed URLs (planned), keep the bypass rule in place.
+
+### Redact `token` from logs
+
+Preview/download URLs and `/ws` handshakes carry the auth token in the
+`token` query parameter, so Cloudflare edge logs, Caddy access logs, and
+backend logs all contain credentials. When reviewing, sharing, or archiving
+logs:
+
+- Scrub `token=` values (replace with `***`) before pasting logs anywhere
+  outside the ops team.
+- Cloudflare edge log exports include the full query string by default;
+  filter or redact `token` parameters before storing exports.
+- Treat backend logs as secret-bearing. If a token value appears in a log
+  that leaves your control, treat it as compromised.
+
 ## Split-Host File Transfers (Cloudflare Bypass)
 
 Cloudflare's free plan caps request bodies at 100 MB, which is lower than
