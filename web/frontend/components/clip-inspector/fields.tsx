@@ -57,6 +57,7 @@ export function NumberInput({
     setDraft(null);
     if (Number.isNaN(n)) return;
     const next = normalize(clamp(n, min, max));
+    initial.current = next;
     if (next !== value) onValueChange(next);
   }
 
@@ -101,14 +102,21 @@ export function NumberInput({
 }
 
 /** An ⓘ icon that shows an explanation on hover or focus. */
-export function InfoTip({ children }: { children: ReactNode }) {
+export function InfoTip({
+  children,
+  label,
+}: {
+  children: ReactNode;
+  /** Field the tip explains, for the screen-reader name. */
+  label?: string;
+}) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <button
           type="button"
           className="inline-grid size-4 shrink-0 place-items-center rounded-full text-muted-foreground/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
-          aria-label="More info"
+          aria-label={label ? `About ${label}` : "More info"}
         >
           <Info className="size-3.5" aria-hidden="true" />
         </button>
@@ -181,7 +189,11 @@ export function FieldRow({
         >
           {label}
         </Label>
-        {info && <InfoTip>{info}</InfoTip>}
+        {info && (
+          <InfoTip label={typeof label === "string" ? label : undefined}>
+            {info}
+          </InfoTip>
+        )}
       </div>
       <div className="flex min-w-0 items-center gap-2">{children}</div>
     </div>
@@ -273,7 +285,7 @@ export function SwitchField({
           <Label htmlFor={id} className="truncate text-xs text-foreground">
             {label}
           </Label>
-          {info && <InfoTip>{info}</InfoTip>}
+          {info && <InfoTip label={label}>{info}</InfoTip>}
         </div>
         <Switch
           id={id}

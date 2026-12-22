@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
@@ -109,6 +109,8 @@ export default function ClipDetailPage() {
   const [submitting, setSubmitting] = useState(false);
   const [currentFrame, setCurrentFrame] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // Set while a menu item opens a dialog, so the menu doesn't steal focus back.
+  const openingDialog = useRef(false);
   const [costEstimates, setCostEstimates] = useState<CostEstimates>({});
   // Snapshot of the persisted defaults, taken once when the page mounts.
   const [params, setParams] = useState<InferenceParams>(() =>
@@ -311,13 +313,18 @@ export default function ClipDetailPage() {
   const selectedFrames = ranged
     ? (params.frame_end ?? frameTotal - 1) - (params.frame_start ?? 0) + 1
     : frameTotal;
-  const statusText =
+  const showProblem = Boolean(
     problem &&
-    (nextStep.kind === "pipeline" ||
-      nextStep.kind === "inference" ||
-      advancedList.some((id) => id !== "extract"))
-      ? problem
-      : nextStep.kind === "active" || nextStep.kind === "error"
+      (nextStep.kind === "pipeline" ||
+        nextStep.kind === "inference" ||
+        advancedList.some((id) => id !== "extract")),
+  );
+  const statusIsError = showProblem || nextStep.kind === "error";
+  const statusText = showProblem
+    ? problem
+    : nextStep.kind === "active"
+      ? `${nextStep.title} · ${nextStep.description}`
+      : nextStep.kind === "error"
         ? nextStep.description
         : nextStep.kind === "download"
           ? "Outputs ready"
@@ -418,18 +425,15 @@ export default function ClipDetailPage() {
             </div>
 
             <footer className={styles.deliver}>
-              <div className="flex min-h-4 items-center justify-between gap-2 text-[11px]">
+              <div className="flex min-h-4 items-start justify-between gap-2 text-[11px] leading-snug">
                 <span
                   className={cn(
-                    "min-w-0 truncate",
-                    nextStep.kind === "error" || problem
-                      ? "text-destructive"
-                      : "text-muted-foreground",
+                    // Wraps (up to a few lines) so long errors stay readable on touch.
+                    "line-clamp-4 min-w-0 [overflow-wrap:anywhere]",
+                    statusIsError ? "text-destructive" : "text-muted-foreground",
                   )}
-                  role={
-                    nextStep.kind === "error" || problem ? "alert" : undefined
-                  }
-                  title={statusText}
+                  role={statusIsError ? "alert" : undefined}
+                  title={statusText ?? undefined}
                 >
                   {statusText}
                 </span>
@@ -492,12 +496,33 @@ export default function ClipDetailPage() {
                       size="icon"
                       aria-label="More actions"
                       title="More actions"
-                      data-tour="clip-individual clip-download"
+                      data-tour={
+                        [
+                          advancedList.length > 0 && "clip-individual",
+                          clip.has_outputs && "clip-download",
+                        ]
+                          .filter(Boolean)
+                          .join(" ") || undefined
+                      }
                     >
                       <MoreHorizontal aria-hidden="true" />
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" side="top" className="w-64">
+                  <DropdownMenuContent
+                    align="end"
+                    side="top"
+                    className="w-64"
+                    onCloseAutoFocus={(e) => {
+                      // Open the delete dialog only once the menu (and its focus
+                      // trap) is gone, and don't send focus back to the trigger
+                      // behind the dialog's backdrop.
+                      if (openingDialog.current) {
+                        e.preventDefault();
+                        openingDialog.current = false;
+                        setConfirmDelete(true);
+                      }
+                    }}
+                  >
                     {advancedList.length > 0 && (
                       <>
                         <DropdownMenuLabel>STEPS</DropdownMenuLabel>
@@ -509,12 +534,19 @@ export default function ClipDetailPage() {
                               (id !== "extract" && problem != null)
                             }
                             onSelect={() => void stepActions[id]()}
-                            title={STEP_DESCRIPTIONS[id]}
+                            className="items-start"
                           >
-                            <Play aria-hidden="true" />
-                            {id === "inference" && autoShard
-                              ? "Run inference (sharded)"
-                              : STEP_BUTTONS[id]}
+                            <Play aria-hidden="true" className="mt-0.5" />
+                            <span className="grid gap-0.5">
+                              <span>
+                                {id === "inference" && autoShard
+                                  ? "Run inference (sharded)"
+                                  : STEP_BUTTONS[id]}
+                              </span>
+                              <span className="text-[11px] leading-snug text-muted-foreground">
+                                {STEP_DESCRIPTIONS[id]}
+                              </span>
+                            </span>
                           </DropdownMenuItem>
                         ))}
                         <DropdownMenuSeparator />
@@ -537,7 +569,9 @@ export default function ClipDetailPage() {
                     <DropdownMenuItem
                       variant="destructive"
                       disabled={submitting}
-                      onSelect={() => setConfirmDelete(true)}
+                      onSelect={() => {
+                        openingDialog.current = true;
+                      }}
                     >
                       <Trash2 aria-hidden="true" />
                       Delete clip
