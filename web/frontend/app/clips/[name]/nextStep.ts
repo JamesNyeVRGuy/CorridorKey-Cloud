@@ -66,22 +66,22 @@ export function getNextStep(
 		case 'EXTRACTING':
 			return {
 				kind: 'pipeline',
-				title: 'Run full pipeline',
-				description: 'Extract frames, generate alpha hints (GVM) and key the footage.',
+				title: 'Run inference',
+				description: 'Extract frames and key the footage with CorridorKey 2.0.',
 				estimateTypes: ['gvm_alpha', 'inference'],
 			};
 		case 'RAW':
 			return {
 				kind: 'pipeline',
-				title: 'Run full pipeline',
-				description: 'Generate alpha hints (GVM), then key the footage.',
+				title: 'Run inference',
+				description: 'Key the footage with CorridorKey 2.0.',
 				estimateTypes: ['gvm_alpha', 'inference'],
 			};
 		case 'READY':
 			return {
 				kind: 'pipeline',
-				title: 'Run full pipeline',
-				description: 'Alpha hints are ready. Key the footage.',
+				title: 'Run inference',
+				description: 'Key the footage with CorridorKey 2.0.',
 				estimateTypes: ['inference'],
 			};
 		case 'MASKED':

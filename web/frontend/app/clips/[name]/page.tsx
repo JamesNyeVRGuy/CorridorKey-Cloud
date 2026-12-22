@@ -169,8 +169,8 @@ export default function ClipDetailPage() {
 
 	const canExtract = clip?.state === 'EXTRACTING';
 	const canRunInference = clip?.state === 'READY' || clip?.state === 'COMPLETE';
-	const canRunGVM = clip?.state === 'RAW' || clip?.state === 'READY' || clip?.state === 'COMPLETE';
-	const canRunVideoMaMa = clip?.state === 'MASKED';
+	const canRunGVM = false;
+	const canRunVideoMaMa = false;
 	const canRunPipeline = clip?.state === 'EXTRACTING' || clip?.state === 'RAW' || clip?.state === 'READY';
 
 	// Track render progress for this clip's active job
@@ -365,12 +365,7 @@ export default function ClipDetailPage() {
 							)}
 							{nextStep.kind === 'pipeline' && (
 								<button type="button" className={cx(styles.btn, styles['btn-hero'])} onClick={runPipeline} disabled={submitting} data-tour="clip-pipeline">
-									Run full pipeline
-								</button>
-							)}
-							{nextStep.kind === 'videomama' && (
-								<button type="button" className={cx(styles.btn, styles['btn-hero'])} onClick={runVideoMaMa} disabled={submitting} data-tour="clip-pipeline">
-									Run VideoMaMa
+									Run pipeline
 								</button>
 							)}
 							{nextStep.kind === 'inference' && (

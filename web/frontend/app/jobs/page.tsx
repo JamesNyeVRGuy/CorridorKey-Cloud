@@ -29,8 +29,6 @@ type Tab = 'running' | 'queue' | 'history';
 const jobTypes = [
 	{ value: 'all', label: 'All types' },
 	{ value: 'inference', label: 'Inference' },
-	{ value: 'gvm_alpha', label: 'GVM Alpha' },
-	{ value: 'videomama_alpha', label: 'VideoMaMa' },
 	{ value: 'video_extract', label: 'Extract' },
 	{ value: 'video_stitch', label: 'Stitch' },
 	{ value: 'preview_reprocess', label: 'Preview' },

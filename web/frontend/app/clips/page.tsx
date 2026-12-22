@@ -171,14 +171,6 @@ export default function ClipsPage() {
 						: api.jobs.submitInference(names, params, outputConfig);
 				}),
 			},
-			{
-				label: `Run GVM Alpha (${names.length} clips)`,
-				action: run('GVM', () => api.jobs.submitGVM(names)),
-			},
-			{
-				label: `Run VideoMaMa (${names.length} clips)`,
-				action: run('VideoMaMa', () => api.jobs.submitVideoMaMa(names)),
-			},
 			SEPARATOR,
 			{
 				label: `Delete Selected (${names.length})`,
