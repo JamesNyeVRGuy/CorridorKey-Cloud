@@ -116,6 +116,7 @@
 		max-height: 60svh;
 		overflow-y: auto;
 		transform: none;
+		animation: none;
 	}
 
 	.tour-tooltip::before {
