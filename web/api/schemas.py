@@ -50,6 +50,13 @@ class ClipListResponse(BaseModel):
 class InferenceParamsSchema(BaseModel):
     input_is_linear: bool = False
     despill_strength: float = Field(1.0, ge=0.0, le=1.0)
+    time_awareness: Literal["auto", "short", "medium", "long"] = "auto"
+    frame_start: int | None = Field(None, ge=0)
+    frame_end: int | None = Field(None, ge=0)
+    linear_brightness: float = Field(1.0, ge=0.1, le=10.0)
+    linear_contrast: float = Field(1.0, ge=0.1, le=10.0)
+    linear_contrast_pivot: float = Field(0.18, ge=0.01, le=1.0)
+    exr_depth: Literal["half", "float"] = "half"
     auto_despeckle: bool = True
     despeckle_size: int = Field(400, ge=1)
     refiner_scale: float = Field(1.0, ge=0.0)
@@ -93,7 +100,7 @@ class InferenceJobRequest(BaseModel):
     clip_names: list[str] = Field(max_length=_MAX_CLIPS)
     params: InferenceParamsSchema = InferenceParamsSchema()
     output_config: OutputConfigSchema = OutputConfigSchema()
-    frame_range: tuple[int, int] | None = None
+    frame_range: tuple[int, int] | None = None  # deprecated v1 shape; rejected with a migration hint
     preset_id: str | None = None
     engine: EngineChoice | None = None
 

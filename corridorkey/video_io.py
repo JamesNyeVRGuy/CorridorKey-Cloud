@@ -185,7 +185,7 @@ def probe_video_meta(video_path: str, *, num_frames: int, shape_quantum: int,
                      native_resolution: bool, start_mode: str, seed: int,
                      model_scale: float, linear_brightness: float,
                      linear_contrast: float,
-                     linear_contrast_pivot: float) -> dict:
+                     linear_contrast_pivot: float, frame_start: int | None = None) -> dict:
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video: {video_path}")
@@ -210,9 +210,9 @@ def probe_video_meta(video_path: str, *, num_frames: int, shape_quantum: int,
         raise ValueError("non-native inference is intentionally not exposed")
 
     n_to_load = n_total if num_frames <= 0 else min(num_frames, n_total)
-    start_frame = 0
+    start_frame = 0 if frame_start is None else int(frame_start)
     max_start = max(n_total - n_to_load, 0)
-    if max_start > 0 and num_frames > 0:
+    if frame_start is None and max_start > 0 and num_frames > 0:
         if start_mode == "middle":
             start_frame = max_start // 2
         elif start_mode == "random_middle":
@@ -325,6 +325,9 @@ def preprocess_frame_dir_path(path: str, meta: dict, *, need_model: bool):
     h_model, w_model = meta["model_native_hw"]
     display, linear = _read_frame_dir_views(
         path, exr_linear=bool(meta.get("exr_linear", False)))
+    if bool(meta.get("exr_linear", False)):
+        linear = cu.apply_linear_adjust(linear, meta)
+        display = np.clip(cu.linear_to_srgb(np.maximum(linear, 0.0)), 0.0, 1.0)
     display = resize_hwc_lanczos(display, (h_model, w_model))
     linear = resize_hwc_lanczos(linear, (h_model, w_model))
     display, _ = center_pad_to_shape(np.clip(display, 0.0, 1.0), h_out, w_out)
