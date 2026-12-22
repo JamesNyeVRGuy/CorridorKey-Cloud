@@ -170,6 +170,7 @@ export default function FrameViewer({
 	const histCanvasRef = useRef<HTMLCanvasElement>(null);
 	const mainImgRef = useRef<HTMLImageElement>(null);
 	const viewportRef = useRef<HTMLDivElement>(null);
+	const scrubInputRef = useRef<HTMLInputElement>(null);
 	const previousFrame = useRef(currentFrame);
 	const navigationDirection = useRef<-1 | 0 | 1>(0);
 
@@ -336,7 +337,28 @@ export default function FrameViewer({
 	useEffect(() => {
 		if (mode === 'video') return;
 		const handler = (e: KeyboardEvent) => {
-			if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+			if (e.defaultPrevented) return;
+			const target = e.target;
+			const onOwnScrubber = scrubInputRef.current !== null && target === scrubInputRef.current;
+			const isEditable =
+				target instanceof HTMLInputElement ||
+				target instanceof HTMLTextAreaElement ||
+				target instanceof HTMLSelectElement ||
+				(target instanceof HTMLElement && target.isContentEditable);
+			if (isEditable && !onOwnScrubber) return;
+			if (document.querySelector('[aria-modal="true"], [role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"])')) return;
+			if (document.querySelector('[role="menu"]:not([data-state="closed"]), [role="listbox"]:not([data-state="closed"]), [data-slot="popover-content"]:not([data-state="closed"]), [data-radix-popover-content]:not([data-state="closed"])')) return;
+			const isNavKey =
+				e.key === 'ArrowLeft' ||
+				e.key === 'ArrowRight' ||
+				e.key === 'ArrowUp' ||
+				e.key === 'ArrowDown' ||
+				e.key === 'Home' ||
+				e.key === 'End';
+			if (isNavKey) {
+				if (onOwnScrubber) return;
+				if (target instanceof Element && target.closest('[data-slot="toggle-group"], [role="menu"], [role="listbox"], [role="radiogroup"]')) return;
+			}
 			const last = frameCount - 1;
 			switch (e.key) {
 				case 'ArrowLeft': e.preventDefault(); setCurrentFrame((f) => Math.max(0, f - 1)); break;
@@ -592,7 +614,7 @@ export default function FrameViewer({
 			) : frameNotReady ? (
 				<div className={styles['not-ready-overlay']}>
 					<span className="mono">Not yet rendered</span>
-					<span className={cx(styles['not-ready-hint'], 'mono')}>Frame {currentFrame + 1} — processing up to {completedFrames}</span>
+					<span className={cx(styles['not-ready-hint'], 'mono')}>Frame {currentFrame} — processing up to {completedFrames}</span>
 				</div>
 			) : imgUrl && !error ? (
 				<>
@@ -658,6 +680,7 @@ export default function FrameViewer({
 						<div className={styles['scrub-wrap']}>
 							{progressPct >= 0 && <div className={styles['scrub-progress']} style={{ width: `${progressPct}%` }} />}
 							<input
+								ref={scrubInputRef}
 								type="range"
 								min={0}
 								max={frameCount - 1}
@@ -691,7 +714,7 @@ export default function FrameViewer({
 
 				<div className={styles.tools}>
 					<Select value={selectedPass} onValueChange={switchPass}>
-						<SelectTrigger size="sm" className="h-7 w-[118px] px-2 text-xs max-md:w-auto max-md:min-w-0 max-md:flex-1" aria-label="Pass to view" title="Pass to view">
+						<SelectTrigger size="sm" className="h-7 w-[118px] px-2 text-xs max-md:w-auto max-md:min-w-[96px] max-md:flex-1" aria-label="Pass to view" title="Pass to view">
 							<SelectValue />
 						</SelectTrigger>
 						<SelectContent>

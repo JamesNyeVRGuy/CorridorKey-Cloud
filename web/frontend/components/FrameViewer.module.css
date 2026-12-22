@@ -497,17 +497,26 @@
 @media (max-width: 767px) {
 	.transport {
 		flex-basis: 100%;
+		flex-wrap: wrap;
+		row-gap: 4px;
 	}
 
-	/* One row on phones: the pass picker takes the spare width. */
+	.transport .scrub-wrap {
+		order: 10;
+		flex: 1 1 calc(100% - 88px);
+		min-width: 120px;
+		margin: 0 8px 0 0;
+	}
+
 	.tools {
-		flex-wrap: nowrap;
+		flex-wrap: wrap;
 		justify-content: flex-start;
 		width: 100%;
 		margin-left: 0;
 	}
 
 	.counter {
+		order: 11;
 		min-width: 0;
 	}
 }
