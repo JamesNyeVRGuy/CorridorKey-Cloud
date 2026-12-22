@@ -14,7 +14,7 @@ const SHORTCUTS = [
 	{ keys: '1 2 4', desc: 'Zoom fit / 200% / 400%' },
 	{ keys: 'F', desc: 'Toggle full-resolution frame' },
 	{ keys: 'B / H / N', desc: 'Background / histogram / onion skin' },
-	{ keys: 'W', desc: 'Wipe or side by side (A/B mode)' },
+	{ keys: 'W', desc: 'Wipe compare (again: side by side)' },
 	{ keys: 'Esc', desc: 'Close dialogs' },
 ];
 
