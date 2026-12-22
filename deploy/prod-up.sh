@@ -33,6 +33,65 @@ fi
 
 COMPOSE="docker compose $COMPOSE_FILES --env-file .env"
 
+# List host bind-mount sources of the web container exactly as compose resolves them
+# (handles quotes, ~, ${HOME}, inline comments, shell overrides). Runs in a subshell
+# via command substitution, so a failure here is reported through its exit status.
+bind_sources() {
+  local cfg
+  cfg="$($COMPOSE config --format json)" || { echo "ERROR: 'docker compose config' failed; check .env" >&2; exit 1; }
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s\n' "$cfg" | jq -r '.services["corridorkey-web"].volumes[]? | select(.type=="bind") | .source'
+  elif command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "$cfg" | python3 -I -c 'import json,sys
+for v in json.load(sys.stdin)["services"]["corridorkey-web"].get("volumes") or []:
+    if v.get("type") == "bind":
+        print(v["source"])'
+  else
+    echo "WARNING: neither jq nor python3 found; not pre-creating bind-mount dirs (Docker may create them root-owned)" >&2
+  fi
+}
+
+# Create bind-mount dirs before compose does so Docker doesn't create them root-owned (issue #10).
+# The web container runs as uid 1000 (web/Dockerfile.web), so that must own them.
+BIND_SOURCES="$(bind_sources)"
+DEPLOY_DIR="$(pwd -P)"
+dir_owner() {  # numeric owner uid: GNU stat, falling back to ls parsing (macOS)
+  stat -c %u -- "$1" 2>/dev/null || ls -nd -- "$1" | awk '{print $3}'
+}
+while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  case "$d" in
+    /*) ;;
+    *) echo "WARNING: skipping non-absolute bind source: $d" >&2; continue ;;
+  esac
+  case "$d" in
+    *[[:cntrl:]]*) echo "WARNING: skipping bind source containing control characters" >&2; continue ;;
+  esac
+  # As root, only create/chown inside the deploy dir: .env is user-writable and must not
+  # be able to make root create or chown arbitrary paths.
+  inside=0
+  real="$(realpath -m -- "$d" 2>/dev/null)" || real=""
+  case "$real" in "$DEPLOY_DIR"/*) inside=1 ;; esac
+  if [ "$(id -u)" = 0 ] && [ "$inside" = 0 ]; then
+    echo "WARNING: $d is outside $DEPLOY_DIR; not creating or chowning it as root. Create it manually: mkdir -p \"$d\" && chown 1000:1000 \"$d\"" >&2
+    continue
+  fi
+  existed=0; [ -e "$d" ] && existed=1
+  mkdir -p -- "$d" || { echo "ERROR: could not create $d. Create it yourself (mkdir -p \"$d\") or fix permissions on its parent." >&2; exit 1; }
+  if [ "$existed" = 0 ] && [ "$(id -u)" = 0 ]; then
+    if [ -d "$d" ] && [ ! -L "$d" ]; then
+      chown -h 1000:1000 -- "$d" || { echo "ERROR: could not chown $d to 1000:1000 (the web container runs as uid 1000)" >&2; exit 1; }
+    else
+      echo "WARNING: $d is not a plain directory; not chowning it" >&2
+    fi
+    continue
+  fi
+  owner="$(dir_owner "$d")"
+  if [ "$owner" != 1000 ]; then
+    echo "WARNING: $d is owned by uid $owner but the web container runs as uid 1000; run: sudo chown -R 1000:1000 \"$d\"" >&2
+  fi
+done < <(printf '%s\n' "$BIND_SOURCES")
+
 # Pull latest images
 echo "Pulling images..."
 $COMPOSE pull
