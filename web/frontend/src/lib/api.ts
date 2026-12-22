@@ -399,13 +399,21 @@ export const api = {
 			const fileBase = getFileTransferBase();
 			const base = `${fileBase}/api/preview/${encodeURIComponent(clipName)}/${passName}/${frame}`;
 			const params = new URLSearchParams();
-			const token = localStorage.getItem('ck:auth_token');
-			if (token) params.set('token', token);
 			const orgId = getActiveOrgId();
 			if (orgId) params.set('org', orgId);
 			if (width) params.set('width', String(width));
 			const qs = params.toString();
 			return qs ? `${base}?${qs}` : base;
+		},
+		downloadUrl: (clipName: string, passName: string) => {
+			const orgId = getActiveOrgId();
+			const params = orgId ? `?org=${encodeURIComponent(orgId)}` : '';
+			return `${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${passName}/download${params}`;
+		},
+		videoUrl: (clipName: string, passName: string, fps: number) => {
+			const orgId = getActiveOrgId();
+			const params = new URLSearchParams({ fps: String(fps), ...(orgId ? { org: orgId } : {}) });
+			return `${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${passName}/video?${params}`;
 		}
 	},
 	nodes: {
