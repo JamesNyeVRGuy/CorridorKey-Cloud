@@ -186,7 +186,7 @@ export interface ClipListResponse {
 	clips_dir: string;
 }
 
-export type JobPhase = '' | 'first_pass' | 'keying';
+export type JobPhase = '' | 'first_pass' | 'keying' | 'uploading';
 
 export interface Job {
 	id: string;

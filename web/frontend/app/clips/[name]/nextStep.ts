@@ -30,6 +30,17 @@ function jobLabel(jobType: string): string {
 	return JOB_LABELS[jobType] ?? jobType;
 }
 
+function formatUploadBytes(bytes: number): string {
+	if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+	if (bytes < 1024) return `${Math.round(bytes)} B`;
+	const kb = bytes / 1024;
+	if (kb < 1024) return `${Math.round(kb)} KB`;
+	const mb = kb / 1024;
+	if (mb < 1024) return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
+	const gb = mb / 1024;
+	return `${gb.toFixed(gb >= 10 ? 1 : 2)} GB`;
+}
+
 export const ERROR_FALLBACK_MESSAGE = 'Processing failed. No error details were recorded.';
 
 export function getNextStep(
@@ -47,6 +58,23 @@ export function getNextStep(
 				const pCur = activeJob.phase_current ?? 0;
 				const description = pTot > 0 ? `First pass · window ${pCur} of ${pTot}` : 'First pass';
 				return { kind: 'active', title: 'Processing', description, estimateTypes: [] };
+			}
+			if (activeJob.phase === 'uploading') {
+				const pTot = activeJob.phase_total ?? 0;
+				const pCur = activeJob.phase_current ?? 0;
+				if (pTot > 0) {
+					if (pCur === 0) {
+						return { kind: 'active', title: 'Processing', description: 'Uploading · preparing…', estimateTypes: [] };
+					}
+					const pct = Math.min(100, Math.round((pCur / pTot) * 100));
+					return {
+						kind: 'active',
+						title: 'Processing',
+						description: `Uploading · ${pct}% (${formatUploadBytes(pCur)} of ${formatUploadBytes(pTot)})`,
+						estimateTypes: [],
+					};
+				}
+				return { kind: 'active', title: 'Processing', description: 'Uploading', estimateTypes: [] };
 			}
 			if (activeJob.phase === 'keying') {
 				if (activeJob.total_frames > 0) {

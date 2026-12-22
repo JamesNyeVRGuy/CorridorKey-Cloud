@@ -40,6 +40,15 @@
 	color: var(--progress-prepass);
 }
 
+.progress-fill.uploading-fill {
+	background: linear-gradient(90deg, var(--progress-uploading-dim), var(--progress-uploading));
+	box-shadow: 0 0 8px rgba(43, 184, 245, 0.28);
+}
+
+.uploading-label {
+	color: var(--progress-uploading);
+}
+
 .indeterminate {
 	width: 30% !important;
 	animation: indeterminate 1.5s ease-in-out infinite;

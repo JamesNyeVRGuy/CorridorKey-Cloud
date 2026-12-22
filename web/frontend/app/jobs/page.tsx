@@ -64,9 +64,17 @@ function groupShards(jobs: Job[]): (Job | ShardGroup)[] {
 		const activeShards = shards.filter((j) => j.status === 'running');
 		const allFirstPass =
 			activeShards.length > 0 && activeShards.every((j) => j.phase === 'first_pass');
+		const allUploading =
+			activeShards.length > 0 && activeShards.every((j) => j.phase === 'uploading');
 		const allKeying =
 			activeShards.length > 0 && activeShards.every((j) => j.phase === 'keying');
-		const phase: Job['phase'] = allFirstPass ? 'first_pass' : allKeying ? 'keying' : '';
+		const phase: Job['phase'] = allFirstPass
+			? 'first_pass'
+			: allUploading
+				? 'uploading'
+				: allKeying
+					? 'keying'
+					: '';
 		result.push({
 			group_id,
 			clip_name: shards[0].clip_name,
@@ -74,12 +82,14 @@ function groupShards(jobs: Job[]): (Job | ShardGroup)[] {
 			current_frame: shards.reduce((s, j) => s + j.current_frame, 0),
 			total_frames: shards.reduce((s, j) => s + j.total_frames, 0),
 			phase,
-			phase_current: allFirstPass
-				? activeShards.reduce((s, j) => s + (j.phase_current ?? 0), 0)
-				: undefined,
-			phase_total: allFirstPass
-				? activeShards.reduce((s, j) => s + (j.phase_total ?? 0), 0)
-				: undefined,
+			phase_current:
+				allFirstPass || allUploading
+					? activeShards.reduce((s, j) => s + (j.phase_current ?? 0), 0)
+					: undefined,
+			phase_total:
+				allFirstPass || allUploading
+					? activeShards.reduce((s, j) => s + (j.phase_total ?? 0), 0)
+					: undefined,
 			completed: shards.filter((j) => j.status === 'completed').length,
 			running: shards.filter((j) => j.status === 'running').length,
 			failed: shards.filter((j) => j.status === 'failed').length,
@@ -456,7 +466,21 @@ export default function JobsPage() {
 									isShardGroup(item) ? (
 										renderGroup(
 											item,
-											{ background: 'var(--state-running)', boxShadow: '0 0 6px var(--state-running)' },
+											{
+												background:
+													item.phase === 'uploading'
+														? 'var(--progress-uploading)'
+														: item.phase === 'first_pass'
+															? 'var(--progress-prepass)'
+															: 'var(--state-running)',
+												boxShadow: `0 0 6px ${
+													item.phase === 'uploading'
+														? 'var(--progress-uploading)'
+														: item.phase === 'first_pass'
+															? 'var(--progress-prepass)'
+															: 'var(--state-running)'
+												}`,
+											},
 											`${item.completed}/${item.shards.length} GPUs done`,
 											true,
 											(job) => <JobRow key={job.id} job={job} showCancel />,

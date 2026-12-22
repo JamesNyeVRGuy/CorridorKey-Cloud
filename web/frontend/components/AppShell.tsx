@@ -7,6 +7,7 @@ import type { ReactNode } from 'react';
 import { connect, disconnect, onMessage, isConnected, type WSMessage } from '@/lib/ws';
 import { refreshClips } from '@/lib/stores/clips';
 import { refreshJobs, updateJobFromWS, useJobs } from '@/lib/stores/jobs';
+import { formatUploadPassLabel } from '@/lib/uploadProgress';
 import { refreshDevice, useSystem } from '@/lib/stores/system';
 import { refreshNodes, useNodes } from '@/lib/stores/nodes';
 import { useOrgs, switchOrg, loadUserOrgs } from '@/lib/stores/orgs';
@@ -216,7 +217,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 					clip_name: string;
 					current: number;
 					total: number;
-					phase?: '' | 'first_pass' | 'keying';
+					phase?: '' | 'first_pass' | 'keying' | 'uploading';
 					phase_current?: number;
 					phase_total?: number;
 				};
@@ -616,15 +617,23 @@ export default function AppShell({ children }: { children: ReactNode }) {
 							{runningJobs.map((rJob) => {
 								const isFirstPass = rJob.phase === 'first_pass';
 								const isKeying = rJob.phase === 'keying';
+								const isUploading = rJob.phase === 'uploading';
 								const pCur = rJob.phase_current ?? 0;
 								const pTot = rJob.phase_total ?? 0;
+								const isIndeterminate =
+									(isFirstPass && pTot === 0) ||
+									(isUploading && (pTot === 0 || pCur === 0));
 								const barWidth = isFirstPass
 									? pTot > 0
 										? Math.min(100, (pCur / pTot) * 100)
 										: 30
-									: rJob.total_frames > 0
-										? Math.min(100, (rJob.current_frame / rJob.total_frames) * 100)
-										: 0;
+									: isUploading
+										? pTot > 0 && pCur > 0
+											? Math.min(100, (pCur / pTot) * 100)
+											: 30
+										: rJob.total_frames > 0
+											? Math.min(100, (rJob.current_frame / rJob.total_frames) * 100)
+											: 0;
 								return (
 									<div key={rJob.id} className={styles['activity-bar']}>
 										<div className={`${styles['activity-info']} mono`}>
@@ -632,6 +641,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 												className={cx(
 													styles['activity-type'],
 													isFirstPass && styles['activity-prepass'],
+													isUploading && styles['activity-uploading'],
 												)}
 											>
 												{rJob.job_type.replace('_', ' ')}
@@ -641,9 +651,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
 												<span className={cx(styles['activity-pct'], styles['activity-prepass'])}>
 													{pTot > 0 ? `First pass · window ${pCur} of ${pTot}` : 'First pass…'}
 												</span>
-											) : rJob.total_frames > 0 && rJob.current_frame >= rJob.total_frames ? (
-												<span className={cx(styles['activity-pct'], styles.uploading)}>
-													Uploading{rJob.upload_pass ? ` ${rJob.upload_pass.toUpperCase()}` : ''}...
+											) : isUploading ? (
+												<span className={cx(styles['activity-pct'], styles['activity-uploading'])}>
+													{pTot > 0
+														? pCur === 0
+															? `${formatUploadPassLabel(rJob.upload_pass)} · preparing…`
+															: `${formatUploadPassLabel(rJob.upload_pass)} · ${Math.min(100, Math.round((pCur / pTot) * 100))}%`
+														: `${formatUploadPassLabel(rJob.upload_pass)}…`}
 												</span>
 											) : rJob.total_frames > 0 ? (
 												<span className={styles['activity-pct']}>
@@ -658,7 +672,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
 												className={cx(
 													styles['activity-fill'],
 													isFirstPass && styles['activity-fill-prepass'],
-													isFirstPass && pTot === 0 && styles['activity-fill-indeterminate'],
+													isUploading && styles['activity-fill-uploading'],
+													isIndeterminate && styles['activity-fill-indeterminate'],
 												)}
 												style={{ width: `${barWidth}%` }}
 											/>

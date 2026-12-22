@@ -32,6 +32,16 @@
 	color: var(--progress-prepass);
 }
 
+.job-row.running.uploading {
+	background: linear-gradient(90deg, rgba(43, 184, 245, 0.08), transparent);
+	border-left: 3px solid var(--progress-uploading);
+	box-shadow: inset 0 0 20px rgba(43, 184, 245, 0.03);
+}
+
+.uploading-text {
+	color: var(--progress-uploading);
+}
+
 .job-type {
 	display: flex;
 	align-items: center;

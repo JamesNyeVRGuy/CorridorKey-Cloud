@@ -474,9 +474,14 @@ export default function ClipDetailPage() {
                       "h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none",
                       activeJobForClip.phase === "first_pass"
                         ? "bg-[var(--progress-prepass)]"
-                        : "bg-[var(--accent)]",
-                      activeJobForClip.phase === "first_pass" &&
-                        (activeJobForClip.phase_total ?? 0) === 0 &&
+                        : activeJobForClip.phase === "uploading"
+                          ? "bg-[var(--progress-uploading)]"
+                          : "bg-[var(--accent)]",
+                      ((activeJobForClip.phase === "first_pass" &&
+                        (activeJobForClip.phase_total ?? 0) === 0) ||
+                        (activeJobForClip.phase === "uploading" &&
+                          ((activeJobForClip.phase_total ?? 0) === 0 ||
+                            (activeJobForClip.phase_current ?? 0) === 0))) &&
                         "animate-pulse motion-reduce:animate-none",
                     )}
                     style={{
@@ -490,14 +495,24 @@ export default function ClipDetailPage() {
                                   100,
                               )
                             : 30
-                          : activeJobForClip.total_frames > 0
-                            ? Math.min(
-                                100,
-                                (activeJobForClip.current_frame /
-                                  activeJobForClip.total_frames) *
+                          : activeJobForClip.phase === "uploading"
+                            ? (activeJobForClip.phase_total ?? 0) > 0 &&
+                              (activeJobForClip.phase_current ?? 0) > 0
+                              ? Math.min(
                                   100,
-                              )
-                            : 0
+                                  ((activeJobForClip.phase_current ?? 0) /
+                                    (activeJobForClip.phase_total ?? 1)) *
+                                    100,
+                                )
+                              : 30
+                            : activeJobForClip.total_frames > 0
+                              ? Math.min(
+                                  100,
+                                  (activeJobForClip.current_frame /
+                                    activeJobForClip.total_frames) *
+                                    100,
+                                )
+                              : 0
                       }%`,
                     }}
                   />
@@ -513,7 +528,10 @@ export default function ClipDetailPage() {
                       : activeJobForClip?.status === "running" &&
                           activeJobForClip.phase === "first_pass"
                         ? "text-[var(--progress-prepass)]"
-                        : "text-muted-foreground",
+                        : activeJobForClip?.status === "running" &&
+                            activeJobForClip.phase === "uploading"
+                          ? "text-[var(--progress-uploading)]"
+                          : "text-muted-foreground",
                   )}
                   role={statusIsError ? "alert" : undefined}
                   title={statusText ?? undefined}

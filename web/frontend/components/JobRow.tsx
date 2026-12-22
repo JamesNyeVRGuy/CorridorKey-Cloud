@@ -4,6 +4,7 @@ import { useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { api } from '@/lib/api';
 import type { Job } from '@/lib/api';
+import { formatBytes, formatUploadPassLabel } from '@/lib/uploadProgress';
 import { dismissJob, refreshJobs } from '@/lib/stores/jobs';
 import { toast } from '@/lib/stores/toasts';
 import ProgressBar from './ProgressBar';
@@ -61,10 +62,13 @@ export default function JobRow({
 	const isFailed = job.status === 'failed';
 	const isFirstPass = isRunning && job.phase === 'first_pass';
 	const isKeying = isRunning && job.phase === 'keying';
+	const isUploading = isRunning && job.phase === 'uploading';
 	const label = typeLabels[job.job_type] ?? job.job_type;
 	const statusColor = isFirstPass
 		? 'var(--progress-prepass)'
-		: (statusColors[job.status] ?? 'var(--text-tertiary)');
+		: isUploading
+			? 'var(--progress-uploading)'
+			: (statusColors[job.status] ?? 'var(--text-tertiary)');
 
 	async function handleCancel() {
 		try {
@@ -139,6 +143,7 @@ export default function JobRow({
 	const rowClasses = [styles['job-row']];
 	if (isRunning) rowClasses.push(styles.running);
 	if (isFirstPass) rowClasses.push(styles.prepass);
+	if (isUploading) rowClasses.push(styles.uploading);
 	if (isFailed) rowClasses.push(styles.failed);
 
 	return (
@@ -189,6 +194,18 @@ export default function JobRow({
 											<span>{job.total_frames} frames</span>
 										</>
 									)}
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{formatDuration(job.duration_seconds)}</span>
+								</>
+							) : isUploading ? (
+								<>
+									<span className={styles['uploading-text']}>
+										{(job.phase_total ?? 0) > 0
+											? (job.phase_current ?? 0) === 0
+												? `${formatUploadPassLabel(job.upload_pass)} · preparing…`
+												: `${formatUploadPassLabel(job.upload_pass)} · ${Math.min(100, Math.round(((job.phase_current ?? 0) / (job.phase_total ?? 1)) * 100))}% (${formatBytes(job.phase_current ?? 0)} / ${formatBytes(job.phase_total ?? 0)})`
+											: formatUploadPassLabel(job.upload_pass)}
+									</span>
 									<span className={styles['stat-sep']}>&bull;</span>
 									<span>{formatDuration(job.duration_seconds)}</span>
 								</>
