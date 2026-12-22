@@ -185,6 +185,10 @@ def _clip_to_schema(clip) -> ClipSchema:
         except Exception:
             logger.debug("Could not probe clip dimensions for %s", clip.name, exc_info=True)
 
+    output_passes_fn = getattr(clip, "available_output_passes", None)
+    available_outputs = output_passes_fn() if callable(output_passes_fn) else []
+    has_outputs = bool(available_outputs) if callable(output_passes_fn) else clip.has_outputs
+
     return ClipSchema(
         name=clip.name,
         root_path=clip.root_path,
@@ -194,7 +198,8 @@ def _clip_to_schema(clip) -> ClipSchema:
         mask_asset=_asset(clip.mask_asset),
         frame_count=frame_count,
         completed_frames=clip.completed_frame_count(),
-        has_outputs=clip.has_outputs,
+        has_outputs=has_outputs,
+        available_outputs=available_outputs,
         warnings=clip.warnings,
         error_message=clip.error_message,
         folder_name=getattr(clip, "folder_name", None),
