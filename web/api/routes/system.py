@@ -30,10 +30,10 @@ _download_lock = threading.Lock()
 # v2 weights/VFMs live where corridorkey.runtime.RuntimePaths expects them.
 _V2_WEIGHT_FILES: dict[str, tuple[str, list[str], str]] = {
     # name: (relative dir, required files, size hint)
-    "corridorkey2": ("weights", ["corridorkey_v2.safetensors", "foundation_stats.safetensors"], "~2 GB"),
-    "cradio": (os.path.join("vfms", "cradio", "C-RADIOv4-SO400M"), ["model.safetensors"], "~3 GB"),
+    "corridorkey2": ("weights", ["corridorkey_v2.safetensors", "foundation_stats.safetensors"], "~2.5 GB"),
+    "cradio": (os.path.join("vfms", "cradio", "C-RADIOv4-SO400M"), ["model.safetensors"], "~1.7 GB"),
     "moge": (os.path.join("vfms", "moge"), ["model.pt"], "~400 MB"),
-    "rvm": (os.path.join("vfms", "rvm"), ["pretrain_rvm_small16_256_204031069.npz"], "~50 MB"),
+    "rvm": (os.path.join("vfms", "rvm"), ["pretrain_rvm_small16_256_204031069.npz"], "~270 MB"),
 }
 
 

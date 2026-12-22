@@ -97,6 +97,7 @@ class TestWeights:
         info = system_routes._weights_info()
         assert set(info) == {"corridorkey2", "cradio", "moge", "rvm"}
         assert all(v["engine"] == "v2" for v in info.values())
+        assert info["rvm"]["size_hint"] == "~270 MB"
 
     def test_weights_endpoint_ignores_legacy_engine_query(self, client):
         r = client.get("/api/system/weights", params={"engine": "v1"})
