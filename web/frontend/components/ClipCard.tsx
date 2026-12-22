@@ -5,6 +5,7 @@ import type { CSSProperties } from 'react';
 import Link from 'next/link';
 import { api } from '@/lib/api';
 import type { Clip } from '@/lib/api';
+import { pickThumbnailPass } from '@/lib/passes';
 import styles from './ClipCard.module.css';
 
 const stateColors: Record<string, string> = {
@@ -27,15 +28,14 @@ export default function ClipCard({ clip }: ClipCardProps) {
 	// during render/SSR — resolve the thumbnail URL after mount instead.
 	const [thumbUrl, setThumbUrl] = useState<string | null>(null);
 
+	const thumbPass = pickThumbnailPass(clip);
 	useEffect(() => {
 		setThumbUrl(
-			clip.has_outputs
-				? api.preview.url(clip.name, 'comp', 0, { max: 512, fmt: 'webp', rev: clip.preview_rev })
-				: clip.frame_count > 0
-					? api.preview.url(clip.name, 'input', 0, { max: 512, fmt: 'webp', rev: clip.preview_rev })
-					: null
+			thumbPass
+				? api.preview.url(clip.name, thumbPass, 0, { max: 512, fmt: 'webp', rev: clip.preview_rev })
+				: null
 		);
-	}, [clip.has_outputs, clip.name, clip.frame_count, clip.preview_rev]);
+	}, [thumbPass, clip.name, clip.preview_rev]);
 
 	return (
 		<Link href={`/clips/${encodeURIComponent(clip.name)}`} className={styles.card}>

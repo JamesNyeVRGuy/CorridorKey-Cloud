@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ChangeEvent, CSSProperties, PointerEvent, SyntheticEvent } from 'react';
 import { api, getFileTransferBase } from '@/lib/api';
+import { clampViewerPasses, PASS_LABELS } from '@/lib/passes';
+import type { ViewerMode as Mode } from '@/lib/passes';
 import {
 	ArrowLeftRight,
 	ChevronDown,
@@ -39,20 +41,10 @@ function Kbd({ children }: { children: string }) {
 	return <kbd className="ml-auto font-mono text-[10px] text-muted-foreground">{children}</kbd>;
 }
 
-type Mode = 'frame' | 'video' | 'compare';
 type CompareMode = 'split' | 'wipe';
 type BgMode = 'checker' | 'black' | 'white' | 'green';
 
 const OUTPUT_PASSES = new Set(['fg', 'matte', 'comp', 'processed']);
-
-const PASS_LABELS: Record<string, string> = {
-	input: 'Input',
-	alpha: 'Alpha Hint',
-	fg: 'FG',
-	matte: 'Matte',
-	comp: 'Comp',
-	processed: 'Processed',
-};
 
 const BG_MODES: BgMode[] = ['checker', 'black', 'white', 'green'];
 const BG_LABELS: Record<BgMode, string> = { checker: 'Checkerboard', black: 'Black', white: 'White', green: 'Green' };
@@ -176,12 +168,32 @@ export default function FrameViewer({
 	const [zoomFullRes, setZoomFullRes] = useState(false);
 	const [fullResToggled, setFullResToggled] = useState(false);
 	const [loadedFullResUrls, setLoadedFullResUrls] = useState<Set<string>>(() => new Set());
-	const [selectedPass, setSelectedPass] = useState('input');
+	const [selectedPassState, setSelectedPass] = useState('input');
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState(false);
-	const [mode, setMode] = useState<Mode>('frame');
+	const [modeState, setMode] = useState<Mode>('frame');
 	const [compareMode, setCompareMode] = useState<CompareMode>('split');
-	const [comparePass, setComparePass] = useState('input');
+	const [comparePassState, setComparePass] = useState('input');
+	const { selectedPass, comparePass, mode } = clampViewerPasses(
+		availablePasses,
+		selectedPassState,
+		comparePassState,
+		modeState,
+	);
+	useEffect(() => {
+		if (selectedPass !== selectedPassState) {
+			setSelectedPass(selectedPass);
+			setLoading(false);
+			setError(false);
+		}
+		if (comparePass !== comparePassState) {
+			setComparePass(comparePass);
+		}
+		if (mode !== modeState) {
+			setMode(mode);
+			setEncodeStatus('idle');
+		}
+	}, [selectedPass, selectedPassState, comparePass, comparePassState, mode, modeState]);
 	const [bgMode, setBgMode] = useState<BgMode>('checker');
 	const [onionSkin, setOnionSkin] = useState(false);
 	const [showHistogram, setShowHistogram] = useState(false);
@@ -229,6 +241,7 @@ export default function FrameViewer({
 			selectMode('frame');
 			return;
 		}
+		if (!canCompare) return;
 		setCompareMode(next);
 		if (mode !== 'compare') {
 			// Comparing a pass with itself shows nothing: default B to another pass.

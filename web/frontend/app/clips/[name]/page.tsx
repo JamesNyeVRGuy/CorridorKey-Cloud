@@ -34,6 +34,13 @@ import {
 import { api } from "@/lib/api";
 import type { Clip, InferenceParams, OutputConfig } from "@/lib/api";
 import {
+  DOWNLOAD_LABELS,
+  pickPrimaryDownloadPass,
+  primaryDownloadLabel,
+  resolveAvailablePasses,
+  resolveOutputPasses,
+} from "@/lib/passes";
+import {
   paramsForClip,
   paramsProblem,
   withV2Defaults,
@@ -67,13 +74,6 @@ const STEP_DESCRIPTIONS: Record<StepId, string> = {
   inference: "Key the footage and write the output passes.",
   pipeline: "Run the whole pipeline again and replace the current outputs.",
 };
-
-const DOWNLOADS = [
-  { pass: "processed", label: "Processed" },
-  { pass: "fg", label: "Foreground" },
-  { pass: "matte", label: "Matte" },
-  { pass: "comp", label: "Comp" },
-];
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -225,19 +225,26 @@ export default function ClipDetailPage() {
     };
   }, [fetchClip, applyClip]);
 
-  // Refresh when the clips store reports a state change (e.g. a job finished).
+  // Refresh when the clips store reports a state or preview revision change.
   useEffect(() => {
     if (allClips.length === 0 || loading || !clip) return;
     const updated = allClips.find((c) => c.name === clipName);
-    if (updated && updated.state !== clip.state) void loadClip();
+    if (
+      updated &&
+      (updated.state !== clip.state ||
+        (updated.preview_rev ?? "") !== (clip.preview_rev ?? ""))
+    ) {
+      void loadClip();
+    }
   }, [allClips, loading, clip, clipName, loadClip]);
 
-  const availablePasses = useMemo(() => {
-    const passes = ["input"];
-    if (clip?.alpha_asset) passes.push("alpha");
-    if (clip?.has_outputs) passes.push("fg", "matte", "comp", "processed");
-    return passes;
-  }, [clip]);
+  const outputPasses = useMemo(() => resolveOutputPasses(clip), [clip]);
+  const availablePasses = useMemo(() => resolveAvailablePasses(clip), [clip]);
+  const primaryDownloadPass = useMemo(
+    () => pickPrimaryDownloadPass(outputPasses),
+    [outputPasses],
+  );
+  const hasDownloadableOutputs = outputPasses.length > 0;
 
   const activeJobForClip =
     runningJobs.find(
@@ -315,7 +322,9 @@ export default function ClipDetailPage() {
   }
 
   const nextStep = getNextStep(
-    clip ?? { state: "RAW", has_outputs: false, error_message: null },
+    clip
+      ? { ...clip, has_outputs: clip.has_outputs && hasDownloadableOutputs }
+      : { state: "RAW", has_outputs: false, error_message: null },
     activeJobForClip,
   );
   const estimateMinutes = (() => {
@@ -554,11 +563,16 @@ export default function ClipDetailPage() {
                     <Link href="/jobs">View in Jobs</Link>
                   </Button>
                 )}
-                {nextStep.kind === "download" && (
+                {nextStep.kind === "download" && primaryDownloadPass && (
                   <Button asChild className="flex-1">
-                    <a href={api.preview.downloadUrl(clip.name, "processed")}>
+                    <a
+                      href={api.preview.downloadUrl(
+                        clip.name,
+                        primaryDownloadPass,
+                      )}
+                    >
                       <Download aria-hidden="true" />
-                      Download EXR
+                      {primaryDownloadLabel(primaryDownloadPass)}
                     </a>
                   </Button>
                 )}
@@ -600,7 +614,7 @@ export default function ClipDetailPage() {
                       data-tour={
                         [
                           advancedList.length > 0 && "clip-individual",
-                          clip.has_outputs && "clip-download",
+                          hasDownloadableOutputs && "clip-download",
                         ]
                           .filter(Boolean)
                           .join(" ") || undefined
@@ -653,14 +667,14 @@ export default function ClipDetailPage() {
                         <DropdownMenuSeparator />
                       </>
                     )}
-                    {clip.has_outputs && (
+                    {hasDownloadableOutputs && (
                       <>
                         <DropdownMenuLabel>DOWNLOAD</DropdownMenuLabel>
-                        {DOWNLOADS.map((d) => (
-                          <DropdownMenuItem key={d.pass} asChild>
-                            <a href={api.preview.downloadUrl(clip.name, d.pass)}>
+                        {outputPasses.map((pass) => (
+                          <DropdownMenuItem key={pass} asChild>
+                            <a href={api.preview.downloadUrl(clip.name, pass)}>
                               <Download aria-hidden="true" />
-                              {d.label}
+                              {DOWNLOAD_LABELS[pass]}
                             </a>
                           </DropdownMenuItem>
                         ))}
