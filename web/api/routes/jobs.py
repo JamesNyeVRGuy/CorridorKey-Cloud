@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -282,10 +283,19 @@ def _validated_frame_range(params: InferenceParamsSchema, frame_count: int) -> t
 
 
 def _validate_linear_source(params: InferenceParamsSchema, clip) -> None:
-    if params.input_is_linear and clip.input_asset and clip.input_asset.asset_type == "video":
+    if not params.input_is_linear or not clip.input_asset:
+        return
+    asset = clip.input_asset
+    if asset.asset_type == "video":
         raise HTTPException(
             status_code=422,
-            detail="Linear controls require a linear frame sequence (EXR); video input is display-coded",
+            detail="Linear controls require a linear EXR frame sequence; video input is display-coded",
+        )
+    frame_files = asset.get_frame_files() if hasattr(asset, "get_frame_files") else []
+    if frame_files and any(Path(filename).suffix.lower() != ".exr" for filename in frame_files):
+        raise HTTPException(
+            status_code=422,
+            detail="Linear controls require a linear EXR frame sequence; PNG and JPEG frames are display-coded",
         )
 
 
