@@ -313,12 +313,27 @@ class NodeAgent:
             logger.debug(f"Poll failed: {e}")
             return None
 
-    def _report_progress(self, job_id: str, current: int, total: int) -> bool:
+    def _report_progress(
+        self,
+        job_id: str,
+        current: int,
+        total: int,
+        *,
+        phase: str | None = None,
+        phase_current: int | None = None,
+        phase_total: int | None = None,
+    ) -> bool:
         """Report progress. Returns False if the job was cancelled server-side."""
         if self.tray and current > 0:
             self.tray.set_progress(job_id, current, total)
         try:
-            params = {"job_id": job_id, "current": current, "total": total}
+            params: dict[str, str | int] = {"job_id": job_id, "current": current, "total": total}
+            if phase is not None:
+                params["phase"] = phase
+            if phase_current is not None:
+                params["phase_current"] = phase_current
+            if phase_total is not None:
+                params["phase_total"] = phase_total
             r = self._api("post", f"/api/nodes/{self.node_id}/job-progress", params=params)
             if r.status_code == 200:
                 data = r.json()
@@ -637,10 +652,43 @@ class NodeAgent:
         job = GPUJob(job_type=job_type, clip_name=clip_name, params=params)
         job.id = job_id
 
+        phase_state: dict[str, str | int | None] = {
+            "phase": None,
+            "phase_current": None,
+            "phase_total": None,
+        }
+        frame_state = {"current": 0, "total": 0}
+
         def on_progress(cn: str, current: int, total: int) -> None:
-            if not self._report_progress(job_id, current, total):
+            frame_state["current"] = current
+            frame_state["total"] = total
+            if not self._report_progress(
+                job_id,
+                current,
+                total,
+                phase=phase_state["phase"] if isinstance(phase_state["phase"], str) else None,
+                phase_current=(phase_state["phase_current"] if isinstance(phase_state["phase_current"], int) else None),
+                phase_total=phase_state["phase_total"] if isinstance(phase_state["phase_total"], int) else None,
+            ):
                 # Server cancelled this job — request_cancel sets
                 # _cancel_requested which service.py checks per-frame
+                job.request_cancel()
+
+        def on_phase_progress(cn: str, phase: str, current: int, total: int) -> None:
+            phase_state["phase"] = phase
+            phase_state["phase_current"] = current
+            phase_state["phase_total"] = total
+            if phase == "keying":
+                # on_progress fires immediately after with the frame count.
+                return
+            if not self._report_progress(
+                job_id,
+                frame_state["current"],
+                frame_state["total"],
+                phase=phase,
+                phase_current=current,
+                phase_total=total,
+            ):
                 job.request_cancel()
 
         def on_warning(message: str) -> None:
@@ -657,6 +705,7 @@ class NodeAgent:
                     inf_params,
                     job=job,
                     on_progress=on_progress,
+                    on_phase_progress=on_phase_progress,
                     on_warning=on_warning,
                     output_config=output_config,
                     frame_range=tuple(frame_range) if frame_range else None,

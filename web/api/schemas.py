@@ -147,6 +147,9 @@ class JobSchema(BaseModel):
     status: str
     current_frame: int = 0
     total_frames: int = 0
+    phase: str = ""
+    phase_current: int = 0
+    phase_total: int = 0
     error_message: str | None = None
     claimed_by: str | None = None
     started_at: float = 0

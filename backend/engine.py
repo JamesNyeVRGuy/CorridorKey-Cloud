@@ -92,6 +92,7 @@ class InferenceEngine(Protocol):
         gpu_lock: threading.Lock,
         job: GPUJob | None = None,
         on_progress: Callable[[str, int, int], None] | None = None,
+        on_phase_progress: Callable[[str, str, int, int], None] | None = None,
         on_warning: Callable[[str], None] | None = None,
         skip_stems: set[str] | None = None,
         frame_range: tuple[int, int] | None = None,

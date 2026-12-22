@@ -594,22 +594,50 @@ async def get_next_job(node_id: str, request: Request):
     }
 
 
+_VALID_JOB_PHASES = {"", "first_pass", "keying"}
+
+
 @router.post("/{node_id}/job-progress")
-def report_job_progress(node_id: str, job_id: str, current: int, total: int, request: Request):
+def report_job_progress(
+    node_id: str,
+    job_id: str,
+    current: int,
+    total: int,
+    request: Request,
+    phase: str | None = None,
+    phase_current: int | None = None,
+    phase_total: int | None = None,
+):
     """Node reports job progress."""
     _check_node_identity(request, node_id)
+    if phase is not None and phase not in _VALID_JOB_PHASES:
+        raise HTTPException(status_code=422, detail=f"Invalid phase: {phase!r}")
+    if phase_current is not None and phase_current < 0:
+        raise HTTPException(status_code=422, detail="phase_current must be non-negative")
+    if phase_total is not None and phase_total < 0:
+        raise HTTPException(status_code=422, detail="phase_total must be non-negative")
+    if phase_current is not None and phase_total is not None and phase_current > phase_total:
+        raise HTTPException(status_code=422, detail="phase_current cannot exceed phase_total")
     queue = get_queue()
     job = queue.find_job_by_id(job_id)
+    has_phase = phase is not None or phase_current is not None or phase_total is not None
     if job:
         # Verify this node is assigned to the job
         if job.claimed_by and job.claimed_by != node_id:
             raise HTTPException(status_code=403, detail="Job is assigned to a different node")
         # Don't overwrite real frame counts with zeros (cancel check sends 0,0)
-        if current > 0 or total > 0:
+        if current > 0 or total > 0 or has_phase:
             import time as _time
 
-            job.current_frame = current
-            job.total_frames = total
+            if current > 0 or total > 0:
+                job.current_frame = current
+                job.total_frames = total
+            if phase is not None:
+                job.phase = phase
+            if phase_current is not None:
+                job.phase_current = phase_current
+            if phase_total is not None:
+                job.phase_total = phase_total
             job.last_progress_at = _time.time()
             # Persist the mutation — on Redis-backed state, find_job_by_id
             # returns a deserialized copy, so mutating the local variable
@@ -617,8 +645,22 @@ def report_job_progress(node_id: str, job_id: str, current: int, total: int, req
             queue.update_job(job)
     oid = job.org_id if job else None
     cancelled = job.status.value == "cancelled" if job else False
-    if current > 0 or total > 0:
-        manager.send_job_progress(job_id, "", current, total, org_id=oid)
+    if current > 0 or total > 0 or has_phase:
+        ws_current = job.current_frame if job else current
+        ws_total = job.total_frames if job else total
+        ws_phase = job.phase if (job and has_phase) else phase
+        ws_phase_current = job.phase_current if (job and has_phase) else phase_current
+        ws_phase_total = job.phase_total if (job and has_phase) else phase_total
+        manager.send_job_progress(
+            job_id,
+            "",
+            ws_current,
+            ws_total,
+            org_id=oid,
+            phase=ws_phase,
+            phase_current=ws_phase_current,
+            phase_total=ws_phase_total,
+        )
     return {"status": "cancelled" if cancelled else "ok"}
 
 

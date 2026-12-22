@@ -37,3 +37,9 @@ the Apache License 2.0, also reproduced in `third_party/MoGe/LICENSE`.
 - Use: frozen recurrent video feature extractor. `corridorkey/rvm.py` is a
   PyTorch port of the reference architecture; weights are downloaded to
   `vfms/rvm/`.
+
+## Local Modifications
+
+- `corridorkey/runtime.py`: added optional `on_window(done, total)` callback
+  parameter to `hann_stage1_stream` and `run_inference` to report stage-1
+  temporal window progress.

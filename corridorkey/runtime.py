@@ -431,7 +431,8 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
                        foundation_paths,
                        carry_hint_from_aux: bool,
                        carry_hint_quality: float,
-                       on_baton_frames):
+                       on_baton_frames,
+                       on_window: Callable[[int, int], None] | None = None):
     device = next(model.stage1.parameters()).device
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
@@ -566,6 +567,8 @@ def hann_stage1_stream(model, source, meta, *, reader_cls, reader_kind: str,
             del model_chunk, display_chunk, review_chunk
             flush_before(next_start)
             print(f"      window {i + 1}/{len(starts)} [{t0}:{t1}]", flush=True)
+            if on_window is not None:
+                on_window(i + 1, len(starts))
         torch.cuda.synchronize()
         flush_before(T_all + 1)
     finally:
@@ -734,7 +737,8 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
 def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                   writer_cfg: WriterConfig, *, initial_hint_path: str | None,
                   hint_video_path: str | None,
-                  on_progress: Callable[[int], None] | None = None):
+                  on_progress: Callable[[int], None] | None = None,
+                  on_window: Callable[[int, int], None] | None = None):
     input_path = str(input_path)
     output_dir = str(output_dir)
     cfg.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -908,7 +912,8 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             rvm_path=rvm_feat_path, foundation_paths=foundation_paths,
             carry_hint_from_aux=cfg.carry_hint,
             carry_hint_quality=cfg.carry_hint_quality,
-            on_baton_frames=None if cfg.low_vram else write_prediction_batches)
+            on_baton_frames=None if cfg.low_vram else write_prediction_batches,
+            on_window=on_window)
 
         if cfg.low_vram:
             _phase2_setup(model)

@@ -239,7 +239,16 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
     def on_progress(clip_name: str, current: int, total: int) -> None:
         job.current_frame = current
         job.total_frames = total
-        manager.send_job_progress(job.id, clip_name, current, total, org_id=job.org_id)
+        manager.send_job_progress(
+            job.id,
+            clip_name,
+            current,
+            total,
+            org_id=job.org_id,
+            phase=job.phase or None,
+            phase_current=job.phase_current if job.phase else None,
+            phase_total=job.phase_total if job.phase else None,
+        )
         # Check cancel every frame — service.py also checks, but this
         # ensures the UI-driven cancel propagates immediately
         job.check_cancelled()
@@ -247,6 +256,24 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
             vram = service.get_vram_info()
             if vram:
                 manager.send_vram_update(vram)
+
+    def on_phase_progress(clip_name: str, phase: str, current: int, total: int) -> None:
+        job.phase = phase
+        job.phase_current = current
+        job.phase_total = total
+        if phase == "keying":
+            return
+        manager.send_job_progress(
+            job.id,
+            clip_name,
+            job.current_frame,
+            job.total_frames,
+            org_id=job.org_id,
+            phase=phase,
+            phase_current=current,
+            phase_total=total,
+        )
+        job.check_cancelled()
 
     def on_warning(message: str) -> None:
         manager.send_job_warning(job.id, message, org_id=job.org_id)
@@ -260,6 +287,7 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
             params,
             job=job,
             on_progress=on_progress,
+            on_phase_progress=on_phase_progress,
             on_warning=on_warning,
             output_config=output_config,
             frame_range=tuple(frame_range) if frame_range else None,
@@ -488,13 +516,38 @@ def worker_loop(
 
         gpu_subprocess_pool = GPUWorkerPool()
 
-        def _on_sp_progress(job_id, clip_name, current, total):
+        def _on_sp_progress(
+            job_id,
+            clip_name,
+            current,
+            total,
+            phase=None,
+            phase_current=None,
+            phase_total=None,
+        ):
             job = queue.find_job_by_id(job_id)
             oid = job.org_id if job else None
             if job:
-                job.current_frame = current
-                job.total_frames = total
-            manager.send_job_progress(job_id, clip_name, current, total, org_id=oid)
+                if current > 0 or total > 0:
+                    job.current_frame = current
+                    job.total_frames = total
+                if phase is not None:
+                    job.phase = phase
+                if phase_current is not None:
+                    job.phase_current = phase_current
+                if phase_total is not None:
+                    job.phase_total = phase_total
+                queue.update_job(job)
+            manager.send_job_progress(
+                job_id,
+                clip_name,
+                job.current_frame if job else current,
+                job.total_frames if job else total,
+                org_id=oid,
+                phase=phase,
+                phase_current=phase_current,
+                phase_total=phase_total,
+            )
 
         def _on_sp_warning(job_id, message):
             job = queue.find_job_by_id(job_id)
