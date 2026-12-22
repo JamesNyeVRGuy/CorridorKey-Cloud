@@ -146,30 +146,17 @@ services:
       timeout: 5s
       retries: 5
 
-  # ─── CorridorKey Web Server ──────────────────────────────────────
-  corridorkey-web:
+  # ─── CorridorKey API and Web Services ──────────────────────────────
+  corridorkey-api:
     build:
       context: ..
-      dockerfile: web/Dockerfile.web
-    user: "${UID:-1000}:${GID:-1000}"
+      dockerfile: web/Dockerfile.api
     restart: unless-stopped
     depends_on:
       supabase-db:
         condition: service_healthy
-    ports:
-      - "${CK_PORT:-3000}:3000"
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://localhost:3000/api/health', timeout=5)",
-        ]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
+      redis:
+        condition: service_healthy
     deploy:
       resources:
         reservations:
@@ -177,6 +164,12 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:3000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     environment:
       - OPENCV_IO_ENABLE_OPENEXR=1
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
@@ -212,11 +205,41 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-noreply@corridorkey.cloud}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
+      - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
+      - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1,::1,172.16.0.0/12}
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
       - ${CK_WEIGHTS_DIR:-./weights}/corridorkey:/app/CorridorKeyModule/checkpoints
       - ${CK_WEIGHTS_DIR:-./weights}/gvm:/app/gvm_core/weights
       - ${CK_WEIGHTS_DIR:-./weights}/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
+
+  corridorkey-web:
+    build:
+      context: ..
+      dockerfile: web/Dockerfile.web
+      args:
+        NEXT_PUBLIC_CKWEB_FILE_BASE: ${CKWEB_FILE_BASE-}
+    restart: unless-stopped
+    depends_on:
+      corridorkey-api:
+        condition: service_healthy
+    ports:
+      - "${CK_PORT:-3000}:5173"
+    environment:
+      - NODE_ENV=production
+      - PORT=5173
+      - HOST=0.0.0.0
+      - CK_API_PROXY=http://corridorkey-api:3000
+      - CK_TRUSTED_PROXIES=${CK_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}
+      - CK_API_PROXY_TIMEOUT_MS=${CK_API_PROXY_TIMEOUT_MS:-300000}
+      - CK_PROXY_TIMEOUT_MS=${CK_PROXY_TIMEOUT_MS:-300000}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
 volumes:
   supabase-db-data:
