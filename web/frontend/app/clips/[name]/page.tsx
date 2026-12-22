@@ -122,6 +122,7 @@ export default function ClipDetailPage() {
   const [openSections, setOpenSections] = useOpenSections(
     "ck-clip-inspector-open",
     ["time", "frames", "hint", "despill", "output"],
+    "cookie",
   );
 
   const patchParams = useCallback(
@@ -450,6 +451,7 @@ export default function ClipDetailPage() {
                   {...shared}
                   outputConfig={outputConfig}
                   onOutputConfigChange={setOutputConfig}
+                  rememberSelection
                 />
                 <TimeAwarenessSection {...shared} />
                 <FrameRangeSection
