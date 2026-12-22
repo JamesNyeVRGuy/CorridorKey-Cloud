@@ -421,8 +421,8 @@ def test_file_transfer_upload_bundle_reports_raw_bytes_and_stops_on_cancel(monke
     ft = ft_mod.FileTransfer("http://localhost:8000", "node-a", auth_token="t")
     monkeypatch.setattr(
         ft,
-        "_build_tar_chunks_with_sizes",
-        lambda _dir, _files: [(b"gz1", 100), (b"gz2", 250)],
+        "_build_tar_chunks_with_files",
+        lambda _dir, _files: [(b"gz1", [("00001.exr", 100)]), (b"gz2", [("00002.exr", 250)])],
     )
 
     posts: list[bytes] = []
@@ -565,4 +565,201 @@ def test_node_agent_upload_results_reports_cross_pass_raw_bytes(tmp_path):
         (0, 0, "uploading", 100, 700),
         (0, 0, "uploading", 300, 700),
         (0, 0, "uploading", 700, 700),
+    ]
+
+
+def test_file_transfer_fallback_after_failed_later_chunk_does_not_double_count(monkeypatch, tmp_path):
+    from web.node import file_transfer as ft_mod
+
+    src = tmp_path / "out"
+    src.mkdir()
+    (src / "00001.exr").write_bytes(b"a" * 100)
+    (src / "00002.exr").write_bytes(b"b" * 250)
+    (src / "00003.exr").write_bytes(b"c" * 150)
+
+    ft = ft_mod.FileTransfer("http://localhost:8000", "node-a", auth_token="t")
+    monkeypatch.setattr(
+        ft,
+        "_build_tar_chunks_with_files",
+        lambda _dir, _files: [
+            (b"gz1", [("00001.exr", 100)]),
+            (b"gz2", [("00002.exr", 250), ("00003.exr", 150)]),
+        ],
+    )
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"count": 1}
+
+    calls = 0
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, _url, content=b"", headers=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return FakeResp()
+            raise RuntimeError("chunk 2 network failure")
+
+    monkeypatch.setattr(ft_mod.httpx, "Client", FakeClient)
+    uploaded_files: list[str] = []
+    monkeypatch.setattr(ft, "upload_file", lambda _clip, _pass, fpath: uploaded_files.append(fpath))
+
+    deltas: list[int] = []
+    count, stats = ft.upload_directory("shot01", "processed", str(src), on_progress=deltas.append)
+
+    assert count == 3
+    assert stats.bytes_transferred == 500
+    assert len(uploaded_files) == 3
+    # Chunk 1 reported 100; fallback must only report the remaining 400 (250 + 150).
+    assert deltas == [100, 400]
+    assert sum(deltas) == 500
+
+
+def test_file_transfer_retried_chunk_counts_bytes_once(monkeypatch, tmp_path):
+    import httpx
+
+    from web.node import file_transfer as ft_mod
+
+    src = tmp_path / "out"
+    src.mkdir()
+    (src / "00001.exr").write_bytes(b"a" * 100)
+    (src / "00002.exr").write_bytes(b"b" * 250)
+
+    ft = ft_mod.FileTransfer("http://localhost:8000", "node-a", auth_token="t")
+    monkeypatch.setattr(
+        ft,
+        "_build_tar_chunks_with_files",
+        lambda _dir, _files: [
+            (b"gz1", [("00001.exr", 100)]),
+            (b"gz2", [("00002.exr", 250)]),
+        ],
+    )
+    monkeypatch.setattr(ft_mod._time, "sleep", lambda _s: None)
+
+    attempts = 0
+
+    class FakeResp:
+        def __init__(self, status_code=200):
+            self.status_code = status_code
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                req = httpx.Request("POST", "http://localhost:8000/bundle")
+                resp = httpx.Response(self.status_code, request=req)
+                raise httpx.HTTPStatusError("transient error", request=req, response=resp)
+
+        def json(self):
+            return {"count": 1}
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, _url, content=b"", headers=None):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return FakeResp(status_code=503)
+            return FakeResp(status_code=200)
+
+    monkeypatch.setattr(ft_mod.httpx, "Client", FakeClient)
+
+    deltas: list[int] = []
+    acked: set[str] = set()
+    count, _stats = ft._upload_bundle(
+        "shot01",
+        "processed",
+        str(src),
+        ["00001.exr", "00002.exr"],
+        on_progress=deltas.append,
+        acked_files=acked,
+    )
+    assert attempts == 3  # chunk 1 retried once + chunk 2
+    assert count == 2
+    assert deltas == [100, 250]
+
+    # Re-running the same bundle with shared acked_files reports nothing again.
+    ft._upload_bundle(
+        "shot01",
+        "processed",
+        str(src),
+        ["00001.exr", "00002.exr"],
+        on_progress=deltas.append,
+        acked_files=acked,
+    )
+    assert deltas == [100, 250]
+
+
+def test_upload_skips_nested_directories_consistently(tmp_path):
+    import gzip
+    import io
+    import tarfile
+
+    from web.node import file_transfer as ft_mod
+    from web.node.file_transfer import TransferStats
+
+    clip_dir = tmp_path / "shot01"
+    proc_dir = clip_dir / "Output" / "Processed"
+    nested_dir = proc_dir / "nested"
+    nested_dir.mkdir(parents=True)
+    (proc_dir / "00001.exr").write_bytes(b"p" * 120)
+    (nested_dir / "ignored.exr").write_bytes(b"z" * 999)
+
+    assert ft_mod.list_upload_files(str(proc_dir)) == ["00001.exr"]
+
+    ft = ft_mod.FileTransfer("http://localhost:8000", "node-a", auth_token="t")
+    # Even if a directory name is passed directly, _build_tar_chunks_with_files skips it.
+    chunks = ft._build_tar_chunks_with_files(str(proc_dir), ["00001.exr", "nested"])
+    assert len(chunks) == 1
+    compressed, file_entries = chunks[0]
+    assert file_entries == [("00001.exr", 120)]
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(compressed)), mode="r:") as tar:
+        assert tar.getnames() == ["00001.exr"]
+
+    sent: list[dict] = []
+
+    class FakeTransfer:
+        def upload_directory(self, _clip, _pass_name, dir_path, is_cancelled=None, on_progress=None):
+            files = ft_mod.list_upload_files(dir_path)
+            raw_sum = 0
+            for fname in files:
+                fsize = (proc_dir / fname).stat().st_size
+                raw_sum += fsize
+                if on_progress:
+                    on_progress(fsize)
+            return len(files), TransferStats(bytes_transferred=raw_sum, elapsed_seconds=0.1)
+
+    node = NodeAgent.__new__(NodeAgent)
+    node.node_id = "node-a"
+    node.tray = None
+    node.file_transfer = FakeTransfer()
+    node._report_progress = lambda job_id, cur, tot, phase=None, phase_current=None, phase_total=None: (
+        sent.append({"phase": phase, "phase_current": phase_current, "phase_total": phase_total}) or True
+    )
+    node._is_cancelled = lambda _job_id: False
+
+    node._upload_results("shot01", str(tmp_path), job_id="job-nested", enabled_outputs=["processed"])
+
+    assert sent == [
+        {"phase": "uploading", "phase_current": 0, "phase_total": 120},
+        {"phase": "uploading", "phase_current": 120, "phase_total": 120},
     ]

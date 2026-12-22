@@ -57,6 +57,13 @@ _MAX_RETRIES = 3
 _RETRY_DELAY = 3  # seconds
 
 
+def list_upload_files(src_dir: str) -> list[str]:
+    """Return sorted top-level regular filenames in src_dir."""
+    if not os.path.isdir(src_dir):
+        return []
+    return sorted(f for f in os.listdir(src_dir) if os.path.isfile(os.path.join(src_dir, f)))
+
+
 def _with_retry(fn, description: str = "request"):
     """Retry a function on transient HTTP errors."""
     last_err = None
@@ -299,17 +306,24 @@ class FileTransfer:
 
         Returns (file_count, TransferStats).
         """
-        if not os.path.isdir(src_dir):
-            return 0, TransferStats()
-
-        files = sorted(f for f in os.listdir(src_dir) if os.path.isfile(os.path.join(src_dir, f)))
+        files = list_upload_files(src_dir)
         if not files:
             return 0, TransferStats()
+
+        # Track acknowledged filenames across bundle retries and per-file fallback
+        # so progress counts each file's raw bytes at most once.
+        acked_files: set[str] = set()
 
         # Try bundle upload first
         try:
             count, stats = self._upload_bundle(
-                clip_name, pass_name, src_dir, files, is_cancelled, on_progress=on_progress
+                clip_name,
+                pass_name,
+                src_dir,
+                files,
+                is_cancelled,
+                on_progress=on_progress,
+                acked_files=acked_files,
             )
             if count > 0:
                 return count, stats
@@ -332,8 +346,10 @@ class FileTransfer:
             total_bytes += fsize
             self.upload_file(clip_name, pass_name, fpath)
             count += 1
-            if on_progress:
+            if fname not in acked_files:
+                acked_files.add(fname)
                 pending_bytes += fsize
+            if on_progress and pending_bytes > 0:
                 now = _time.monotonic()
                 if now - last_report >= 0.5 or i == len(files) - 1:
                     on_progress(pending_bytes)
@@ -355,6 +371,7 @@ class FileTransfer:
         files: list[str],
         is_cancelled: Callable[[], bool] | None = None,
         on_progress: Callable[[int], None] | None = None,
+        acked_files: set[str] | None = None,
     ) -> tuple[int, TransferStats]:
         """Upload files as gzip-compressed tar chunks.
 
@@ -364,14 +381,15 @@ class FileTransfer:
         """
 
         # Build tar in memory and check size -- split into chunks if needed
-        chunks = self._build_tar_chunks_with_sizes(src_dir, files)
+        chunks = self._build_tar_chunks_with_files(src_dir, files)
+        seen_files = acked_files if acked_files is not None else set()
 
         total_count = 0
         total_bytes = 0
         net_elapsed = 0.0
         url = self._url(f"{clip_name}/{pass_name}/bundle")
 
-        for i, (compressed, raw_bytes) in enumerate(chunks):
+        for i, (compressed, chunk_files) in enumerate(chunks):
             if is_cancelled and is_cancelled():
                 raise TransferCancelled(f"Upload cancelled: {clip_name}/{pass_name}")
             total_bytes += len(compressed)
@@ -396,8 +414,13 @@ class FileTransfer:
             net_elapsed += _time.monotonic() - t0
             chunk_count = data.get("count", 0)
             total_count += chunk_count
-            if on_progress:
-                on_progress(raw_bytes)
+            newly_acked_bytes = 0
+            for fname, fsize in chunk_files:
+                if fname not in seen_files:
+                    seen_files.add(fname)
+                    newly_acked_bytes += fsize
+            if on_progress and newly_acked_bytes > 0:
+                on_progress(newly_acked_bytes)
             if len(chunks) > 1:
                 logger.info(
                     f"  Chunk {i + 1}/{len(chunks)}: {len(compressed) / (1024 * 1024):.0f}MB -> {chunk_count} files"
@@ -417,53 +440,69 @@ class FileTransfer:
         return [compressed for compressed, _raw in self._build_tar_chunks_with_sizes(src_dir, files)]
 
     def _build_tar_chunks_with_sizes(self, src_dir: str, files: list[str]) -> list[tuple[bytes, int]]:
-        """Build gzip-compressed tar chunks paired with each chunk's raw source bytes.
+        """Build gzip-compressed tar chunks paired with each chunk's raw source bytes."""
+        return [
+            (compressed, sum(fsize for _fname, fsize in chunk_files))
+            for compressed, chunk_files in self._build_tar_chunks_with_files(src_dir, files)
+        ]
 
+    def _build_tar_chunks_with_files(self, src_dir: str, files: list[str]) -> list[tuple[bytes, list[tuple[str, int]]]]:
+        """Build gzip-compressed tar chunks paired with each chunk's (filename, raw_bytes) list.
+
+        Only top-level regular files are included (nested directories are skipped)
+        to match upload_directory, agent byte totals, and flat server extraction.
         Streams one chunk at a time instead of buffering the entire tar.
         Only one chunk is in memory at a time — peak RAM = one chunk (~90MB).
         """
         import gzip
 
-        total_raw = sum(os.path.getsize(os.path.join(src_dir, f)) for f in files)
+        file_entries = [
+            (fname, os.path.getsize(os.path.join(src_dir, fname)))
+            for fname in files
+            if os.path.isfile(os.path.join(src_dir, fname))
+        ]
+        if not file_entries:
+            return []
+
+        total_raw = sum(fsize for _fname, fsize in file_entries)
         total_mb = total_raw / (1024 * 1024)
-        logger.info(f"Preparing {len(files)} files ({total_mb:.0f}MB) for upload...")
+        logger.info(f"Preparing {len(file_entries)} files ({total_mb:.0f}MB) for upload...")
 
         # Estimate compression ratio from first file to plan chunking
-        first_path = os.path.join(src_dir, files[0])
+        first_path = os.path.join(src_dir, file_entries[0][0])
         sample_raw = open(first_path, "rb").read()
         sample_gz = gzip.compress(sample_raw, compresslevel=1)
         ratio = len(sample_raw) / max(1, len(sample_gz))
         raw_limit = int(self._MAX_BUNDLE_BYTES * ratio * 0.85)  # 85% safety margin
 
         # Split files into chunk groups by estimated size
-        chunk_groups: list[tuple[list[str], int]] = []
-        current_group: list[str] = []
+        chunk_groups: list[list[tuple[str, int]]] = []
+        current_group: list[tuple[str, int]] = []
         current_size = 0
 
-        for fname in files:
-            fsize = os.path.getsize(os.path.join(src_dir, fname))
+        for fname, fsize in file_entries:
             if current_size + fsize > raw_limit and current_group:
-                chunk_groups.append((current_group, current_size))
+                chunk_groups.append(current_group)
                 current_group = []
                 current_size = 0
-            current_group.append(fname)
+            current_group.append((fname, fsize))
             current_size += fsize
 
         if current_group:
-            chunk_groups.append((current_group, current_size))
+            chunk_groups.append(current_group)
 
         # Compress one chunk at a time (only one in memory)
         t0 = _time.time()
-        chunks: list[tuple[bytes, int]] = []
+        chunks: list[tuple[bytes, list[tuple[str, int]]]] = []
         total_compressed = 0
 
-        for _i, (group, group_raw_bytes) in enumerate(chunk_groups):
+        for group in chunk_groups:
             buf = io.BytesIO()
             with tarfile.open(fileobj=buf, mode="w") as tar:
-                for fname in group:
-                    tar.add(os.path.join(src_dir, fname), arcname=fname)
+                for fname, _fsize in group:
+                    tar.add(os.path.join(src_dir, fname), arcname=fname, recursive=False)
             compressed = gzip.compress(buf.getvalue(), compresslevel=1)
-            chunks.append((compressed, group_raw_bytes))
+            chunks.append((compressed, group))
             total_compressed += len(compressed)
             del buf  # free raw buffer immediately
 

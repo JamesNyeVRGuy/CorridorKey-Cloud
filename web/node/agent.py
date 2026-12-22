@@ -571,7 +571,7 @@ class NodeAgent:
         enabled_outputs: list[str] | None = None,
     ):
         """Upload output files back to the main machine. Checks cancellation between passes."""
-        from .file_transfer import TransferStats
+        from .file_transfer import TransferStats, list_upload_files
 
         clip_dir = os.path.join(clips_dir, clip_name)
 
@@ -598,11 +598,8 @@ class NodeAgent:
 
         total_raw_bytes = 0
         for dir_path in output_map.values():
-            if os.path.isdir(dir_path):
-                for fname in os.listdir(dir_path):
-                    fpath = os.path.join(dir_path, fname)
-                    if os.path.isfile(fpath):
-                        total_raw_bytes += os.path.getsize(fpath)
+            for fname in list_upload_files(dir_path):
+                total_raw_bytes += os.path.getsize(os.path.join(dir_path, fname))
 
         uploaded_bytes = 0
         on_upload_progress = None
