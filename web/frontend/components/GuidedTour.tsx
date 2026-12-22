@@ -29,8 +29,8 @@ const ALL_STEPS: TourStep[] = [
 
 	// Clip detail page — comprehensive walkthrough
 	{ id: 'clip-viewer', selector: '[data-tour~="clip-viewer"]', title: 'FRAME VIEWER', text: 'Preview your footage frame by frame. Use the scrubber to navigate. Switch between Input, Alpha, and Output passes.', position: 'bottom', page: '/clips/' },
-	{ id: 'clip-state', selector: '[data-tour~="clip-state"]', title: 'CLIP STATE', text: 'RAW = needs alpha hints. READY = has hints, ready for keying. COMPLETE = fully processed with output passes available.', position: 'left', page: '/clips/' },
-	{ id: 'clip-inference-form', selector: '[data-tour~="clip-inference-form"]', title: 'INFERENCE SETTINGS', text: 'Fine-tune the keying parameters. The defaults work well for most green screen footage. Advanced users can adjust refiner scale and backbone settings.', position: 'left', page: '/clips/' },
+	{ id: 'clip-state', selector: '[data-tour~="clip-state"]', title: 'CLIP STATE', text: 'RAW = frames not extracted yet. READY = ready to key. COMPLETE = keyed, with output passes available. ERROR = the last job failed; the details show what went wrong.', position: 'left', page: '/clips/' },
+	{ id: 'clip-inference-form', selector: '[data-tour~="clip-inference-form"]', title: 'INFERENCE SETTINGS', text: 'Fine-tune keying: time awareness, frame range, alpha hint, despill and output passes. The defaults work well for most green screen footage.', position: 'left', page: '/clips/' },
 	{ id: 'clip-output-config', selector: '[data-tour~="clip-output-config"]', title: 'OUTPUT PASSES', text: 'Processed = premultiplied RGBA EXR (drop into Nuke/AE). Comp = PNG preview. FG/Matte are separate passes for advanced compositing.', position: 'left', page: '/clips/' },
 	{ id: 'clip-pipeline', selector: '[data-tour~="clip-pipeline"]', title: 'RUN PIPELINE', text: 'One click to extract frames when needed, then key the footage with CorridorKey 2.0.', position: 'left', page: '/clips/' },
 	{ id: 'clip-individual', selector: '[data-tour~="clip-individual"]', title: 'INDIVIDUAL STEPS', text: 'Run inference separately to key footage with CorridorKey 2.0.', position: 'left', page: '/clips/' },

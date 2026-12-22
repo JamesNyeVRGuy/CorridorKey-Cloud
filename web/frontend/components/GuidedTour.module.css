@@ -96,3 +96,29 @@
 	transition: background 0.15s;
 }
 .tour-next:hover { background: #fff; }
+
+/*
+ * Phones: anchoring next to the target pushes the popover (and its Skip
+ * button) off-screen, so dock it to the bottom of the viewport instead.
+ * !important overrides the inline top/left computed for wider screens.
+ */
+@media (max-width: 767px) {
+	.tour-tooltip,
+	.tour-tooltip.right,
+	.tour-tooltip.left,
+	.tour-tooltip.bottom,
+	.tour-tooltip.top {
+		top: auto !important;
+		right: 12px;
+		bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+		left: 12px !important;
+		max-width: none;
+		max-height: 60svh;
+		overflow-y: auto;
+		transform: none;
+	}
+
+	.tour-tooltip::before {
+		display: none;
+	}
+}
