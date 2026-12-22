@@ -100,7 +100,7 @@ export default function ClipDetailPage() {
 		const c = await api.clips.get(clipName);
 		const estimates: CostEstimates = {};
 		if (c.frame_count > 0) {
-			const types = ['inference', 'gvm_alpha', 'videomama_alpha'];
+			const types = ['inference'];
 			const shards = autoShard ? 0 : 1;
 			await Promise.all(
 				types.map(async (t) => {
@@ -204,7 +204,6 @@ export default function ClipDetailPage() {
 				? api.jobs.submitShardedInference([clip!.name], params, outputConfig)
 				: api.jobs.submitInference([clip!.name], params, outputConfig)
 		);
-	const runGVM = () => submit(() => api.jobs.submitGVM([clip!.name]));
 	const runVideoMaMa = () => submit(() => api.jobs.submitVideoMaMa([clip!.name]));
 
 	const nextStep = getNextStep(clip ?? { state: 'RAW', has_outputs: false, error_message: null }, activeJobForClip);
