@@ -1,5 +1,6 @@
 "use client";
 
+import { useId } from "react";
 import { Label } from "@/components/ui/label";
 import {
   Select,
@@ -29,6 +30,7 @@ export default function OutputSection({
   outputConfig,
   onOutputConfigChange,
 }: OutputSectionProps) {
+  const depthId = useId();
   const enabled = (key: PassKey) => outputConfig[`${key}_enabled`];
   const format = (key: PassKey) => outputConfig[`${key}_format`];
   const set = (patch: Partial<OutputConfig>) =>
@@ -83,10 +85,10 @@ export default function OutputSection({
       </div>
       {usesExr && (
         <div className="grid gap-2">
-          <Label>EXR depth</Label>
+          <Label id={depthId}>EXR depth</Label>
           <ToggleGroup
             type="single"
-            aria-label="EXR depth"
+            aria-labelledby={depthId}
             value={params.exr_depth}
             onValueChange={(value) => {
               if (value) onChange({ exr_depth: value as "half" | "float" });

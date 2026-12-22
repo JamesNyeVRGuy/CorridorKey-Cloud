@@ -5,6 +5,7 @@ import { api } from "@/lib/api";
 import { toast } from "@/lib/stores/toasts";
 import type { InferenceParams, OutputConfig, Preset } from "@/lib/api";
 import { Pencil, Plus, Star, Trash2 } from "lucide-react";
+import ConfirmDialog from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -30,6 +31,7 @@ export default function PresetSelector({
 }: PresetSelectorProps) {
   const [presets, setPresets] = useState<Preset[]>([]);
   const [selectedId, setSelectedId] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState<Preset | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -182,7 +184,7 @@ export default function PresetSelector({
             aria-label="Loading presets"
           />
         ) : (
-          <Select value={selectedId || undefined} onValueChange={setSelectedId}>
+          <Select value={selectedId} onValueChange={setSelectedId}>
             <SelectTrigger className="min-w-0 flex-1" aria-label="Preset">
               <SelectValue
                 placeholder={
@@ -264,7 +266,7 @@ export default function PresetSelector({
                 variant="ghost"
                 size="sm"
                 className="ml-auto text-destructive hover:bg-destructive/15 hover:text-destructive"
-                onClick={() => void deletePreset(selected.id)}
+                onClick={() => setConfirmDelete(selected)}
               >
                 <Trash2 aria-hidden="true" />
                 Delete
@@ -300,6 +302,20 @@ export default function PresetSelector({
         <p role="alert" className="text-xs text-destructive">
           {error}
         </p>
+      )}
+      {confirmDelete && (
+        <ConfirmDialog
+          title={`Delete preset "${confirmDelete.name}"?`}
+          body="This can't be undone."
+          confirmLabel="Delete"
+          danger
+          onCancel={() => setConfirmDelete(null)}
+          onConfirm={async () => {
+            const id = confirmDelete.id;
+            setConfirmDelete(null);
+            await deletePreset(id);
+          }}
+        />
       )}
     </div>
   );

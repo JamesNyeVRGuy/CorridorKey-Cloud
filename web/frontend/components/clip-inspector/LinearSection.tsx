@@ -7,20 +7,30 @@ import type { ParamsSectionProps } from "./types";
 export default function LinearSection({
   params,
   onChange,
-}: ParamsSectionProps) {
+  linearCapable = true,
+}: ParamsSectionProps & {
+  /** False when the clip's input isn't an EXR sequence; linear can't apply. */
+  linearCapable?: boolean;
+}) {
+  const on = linearCapable && params.input_is_linear;
   return (
     <InspectorSection
       value="linear"
       title="Linear"
-      summary={params.input_is_linear ? "On" : "Off"}
+      summary={!linearCapable ? "N/A" : on ? "On" : "Off"}
     >
       <SwitchField
         label="Input is linear"
-        description="Scene-linear EXR plates. Leave off for video and display-referred images."
-        checked={params.input_is_linear}
+        description={
+          linearCapable
+            ? "Scene-linear EXR plates. Leave off for video and display-referred images."
+            : "Only available for EXR frame sequences; this clip's input is display-referred."
+        }
+        checked={on}
+        disabled={!linearCapable}
         onChange={(input_is_linear) => onChange({ input_is_linear })}
       />
-      {params.input_is_linear && (
+      {on && (
         <>
           <SliderField
             label="Brightness"

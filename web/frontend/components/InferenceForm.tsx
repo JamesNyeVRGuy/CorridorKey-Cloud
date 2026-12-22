@@ -33,12 +33,24 @@ export default function InferenceForm({
     "output",
   ]);
   const current = withV2Defaults(params);
+  // Frame range and alpha hint are per clip, so they never become defaults.
   const onChange = (patch: Partial<InferenceParams>) =>
-    onParamsChange({ ...current, ...patch });
+    onParamsChange({
+      ...current,
+      ...patch,
+      frame_start: null,
+      frame_end: null,
+      alpha_hint: undefined,
+    });
   const shared = { params: current, onChange };
 
   return (
-    <Accordion type="multiple" value={open} onValueChange={setOpen}>
+    <Accordion
+      type="multiple"
+      value={open}
+      onValueChange={setOpen}
+      data-tour="settings-outputs"
+    >
       <PresetsSection
         {...shared}
         outputConfig={outputConfig}

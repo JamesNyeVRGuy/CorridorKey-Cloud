@@ -1,16 +1,14 @@
 "use client";
 
-import { useId, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { ImageUp, Trash2 } from "lucide-react";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
 import type { AlphaHintParams, Clip } from "@/lib/api";
-import { DEFAULT_ALPHA_HINT } from "@/lib/inferenceDefaults";
+import { DEFAULT_ALPHA_HINT, paramsProblem } from "@/lib/inferenceDefaults";
 import { FieldHint, SliderField, SwitchField } from "./fields";
 import InspectorSection from "./InspectorSection";
 import type { ParamsSectionProps } from "./types";
@@ -26,15 +24,12 @@ export default function AlphaHintSection({
   params,
   onChange,
   clip,
-  currentFrame,
   onHintChanged,
 }: ParamsSectionProps & {
   clip: Clip;
-  currentFrame: number;
   onHintChanged: () => Promise<void>;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
-  const referenceId = useId();
   const [progress, setProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -44,7 +39,12 @@ export default function AlphaHintSection({
   const settings: AlphaHintParams = params.alpha_hint ?? DEFAULT_ALPHA_HINT;
   const setHint = (patch: Partial<AlphaHintParams>) =>
     onChange({ alpha_hint: { ...settings, ...patch } });
-  const last = Math.max(0, clip.frame_count - 1);
+  // A single image always keys the first processed frame (set on submit).
+  const referenceFrame = params.frame_start ?? 0;
+  const mismatch =
+    present && settings.enabled && hint.kind === "sequence"
+      ? paramsProblem(params, clip)
+      : null;
 
   async function upload(e: ChangeEvent<HTMLInputElement>) {
     const input = e.currentTarget;
@@ -68,7 +68,8 @@ export default function AlphaHintSection({
   async function remove() {
     try {
       await api.alphaHints.remove(clip.name);
-      setHint({ enabled: false });
+      // No settings write here: with no hint attached the switch reads off and
+      // submit drops the hint, so there is nothing stale to overwrite.
       setConfirmRemove(false);
       await onHintChanged();
     } catch (err) {
@@ -90,7 +91,7 @@ export default function AlphaHintSection({
         <div className="grid size-14 shrink-0 place-items-center overflow-hidden rounded-sm bg-black/60">
           {present ? (
             <img
-              src={api.alphaHints.previewUrl(clip.name)}
+              src={api.alphaHints.previewUrl(clip.name, 0, hint.uploaded_at)}
               crossOrigin="use-credentials"
               alt="Alpha hint preview"
               className="size-full object-contain"
@@ -188,40 +189,15 @@ export default function AlphaHintSection({
             onChange={(carry) => setHint({ carry })}
           />
           {hint.kind === "image" && (
-            <div className="grid gap-2">
-              <Label htmlFor={referenceId}>Reference frame</Label>
-              <div className="flex gap-2">
-                <Input
-                  id={referenceId}
-                  type="number"
-                  inputMode="numeric"
-                  className="h-8 font-mono text-xs tabular-nums"
-                  min={0}
-                  max={last}
-                  value={settings.reference_frame}
-                  onChange={(e) => {
-                    const next = e.currentTarget.valueAsNumber;
-                    if (!Number.isNaN(next))
-                      setHint({
-                        reference_frame: Math.min(
-                          last,
-                          Math.max(0, Math.round(next)),
-                        ),
-                      });
-                  }}
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setHint({ reference_frame: currentFrame })}
-                  title={`Use the viewer's current frame (${currentFrame})`}
-                >
-                  Current
-                </Button>
-              </div>
-              <FieldHint>The frame this hint image was drawn for.</FieldHint>
-            </div>
+            <FieldHint>
+              The image is used as the hint for frame {referenceFrame}, the
+              first frame processed.
+            </FieldHint>
+          )}
+          {mismatch && (
+            <p role="alert" className="text-xs text-destructive">
+              {mismatch}
+            </p>
           )}
         </>
       )}

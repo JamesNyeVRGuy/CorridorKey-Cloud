@@ -171,6 +171,8 @@ export interface Clip {
 	folder_name: string | null;
 	project_name: string | null;
 	alpha_hint: AlphaHintInfo;
+	/** Input is an all-EXR frame sequence (the only source the linear controls accept). */
+	linear_capable?: boolean;
 	width: number | null;
 	height: number | null;
 	fps: number | null;
@@ -426,7 +428,14 @@ export const api = {
 	alphaHints: {
 		get: (name: string) => request<AlphaHintInfo>('GET', `/api/clips/${encodeURIComponent(name)}/alpha-hint`),
 		remove: (name: string) => request<void>('DELETE', `/api/clips/${encodeURIComponent(name)}/alpha-hint`, undefined, true),
-		previewUrl: (name: string, frame = 0) => `${getFileTransferBase()}/api/preview/${encodeURIComponent(name)}/alpha-hint?frame=${frame}`
+		/** `rev` (e.g. uploaded_at) changes the URL after a replace so the browser cache can't serve the old hint. */
+		previewUrl: (name: string, frame = 0, rev?: string | number | null) => {
+			const query = new URLSearchParams({ frame: String(frame) });
+			const orgId = getActiveOrgId();
+			if (orgId) query.set('org', orgId);
+			if (rev != null) query.set('rev', String(rev));
+			return `${getFileTransferBase()}/api/preview/${encodeURIComponent(name)}/alpha-hint?${query}`;
+		}
 	},
 	preview: {
 		url: (clipName: string, passName: string, frame: number, widthOrOptions?: number | { max?: 512 | 720 | 1280; fmt?: 'webp' | 'jpg' | 'png'; rev?: string }) => {

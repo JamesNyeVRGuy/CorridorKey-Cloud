@@ -113,12 +113,6 @@
   border-radius: var(--radius-lg);
 }
 
-/* The AppShell content area must not scroll while this page is shown. */
-:global(.content:has(.detail-layout)) {
-  min-height: 0;
-  overflow: hidden;
-}
-
 @media (max-width: 767px) {
   .page {
     padding: var(--sp-4);
@@ -138,9 +132,5 @@
 
   .inspector {
     overflow: visible;
-  }
-
-  :global(.content:has(.detail-layout)) {
-    overflow-y: auto;
   }
 }

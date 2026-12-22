@@ -2,9 +2,8 @@
 
 import { useId } from "react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { FieldHint, SwitchField } from "./fields";
+import { FieldHint, NumberInput, SwitchField } from "./fields";
 import InspectorSection from "./InspectorSection";
 import type { ParamsSectionProps } from "./types";
 
@@ -26,19 +25,13 @@ function FrameInput({
     <div className="grid gap-2">
       <Label htmlFor={id}>{label}</Label>
       <div className="flex gap-2">
-        <Input
+        <NumberInput
           id={id}
-          type="number"
-          inputMode="numeric"
           className="h-8 font-mono text-xs tabular-nums"
           min={0}
           max={max}
           value={value}
-          onChange={(e) => {
-            const next = e.currentTarget.valueAsNumber;
-            if (!Number.isNaN(next))
-              onChange(Math.min(max, Math.max(0, Math.round(next))));
-          }}
+          onValueChange={onChange}
         />
         <Button
           type="button"
@@ -75,7 +68,13 @@ export default function FrameRangeSection({
     >
       <SwitchField
         label="All frames"
+        description={
+          frameCount <= 0
+            ? "A range can be picked once the clip's frames are available."
+            : undefined
+        }
         checked={allFrames}
+        disabled={frameCount <= 0 && allFrames}
         onChange={(all) =>
           onChange(
             all

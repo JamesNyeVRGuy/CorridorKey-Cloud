@@ -18,7 +18,9 @@ export default function PresetsSection({
   allowSetDefault = false,
 }: OutputSectionProps & { allowSetDefault?: boolean }) {
   function apply(preset: InferenceParams, config: OutputConfig) {
-    const merged = withV2Defaults({ ...params, ...preset });
+    // Fields a preset doesn't carry (older presets) reset to defaults rather
+    // than keeping whatever was set before.
+    const merged = withV2Defaults(preset);
     onChange({
       ...merged,
       frame_start: params.frame_start,

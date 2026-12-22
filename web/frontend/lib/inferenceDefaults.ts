@@ -1,4 +1,4 @@
-import type { AlphaHintParams, InferenceParams } from "@/lib/api";
+import type { AlphaHintParams, Clip, InferenceParams } from "@/lib/api";
 
 export const DEFAULT_ALPHA_HINT: AlphaHintParams = {
   enabled: false,
@@ -26,5 +26,55 @@ export function withV2Defaults(
     linear_contrast_pivot: params.linear_contrast_pivot ?? 0.18,
     exr_depth: params.exr_depth ?? "half",
     alpha_hint: params.alpha_hint ?? { ...DEFAULT_ALPHA_HINT },
+  };
+}
+
+type ClipFacts = Pick<Clip, "frame_count" | "alpha_hint" | "linear_capable">;
+
+/**
+ * Why these settings can't be submitted for this clip, or null when they can.
+ * Mirrors the server-side checks so the user sees the problem before a 422.
+ */
+export function paramsProblem(
+  params: InferenceParams,
+  clip: ClipFacts,
+): string | null {
+  const ranged = params.frame_start != null || params.frame_end != null;
+  const start = params.frame_start ?? 0;
+  const end = params.frame_end ?? clip.frame_count - 1;
+  if (ranged) {
+    if (clip.frame_count <= 0)
+      return "Frame range needs the clip's frames: extract them first or use all frames.";
+    if (start > end) return "Frame range start must not be after the end.";
+    if (end >= clip.frame_count)
+      return `Frame range must end by frame ${clip.frame_count - 1}.`;
+  }
+  const hint = clip.alpha_hint;
+  if (params.alpha_hint?.enabled && hint?.present && hint.kind === "sequence") {
+    const selected = ranged ? end - start + 1 : clip.frame_count;
+    if (hint.frames !== clip.frame_count && hint.frames !== selected)
+      return `The alpha hint has ${hint.frames} frames; it must match the clip (${clip.frame_count}) or the selected range (${selected}).`;
+  }
+  return null;
+}
+
+/**
+ * The params to submit for this clip: a hint is only used when one is
+ * attached, a single-image hint always applies to the first processed frame,
+ * and linear controls only apply to EXR sequences.
+ */
+export function paramsForClip(
+  params: InferenceParams,
+  clip: ClipFacts,
+): InferenceParams {
+  const hint = params.alpha_hint ?? DEFAULT_ALPHA_HINT;
+  return {
+    ...params,
+    input_is_linear: params.input_is_linear && clip.linear_capable === true,
+    alpha_hint: {
+      ...hint,
+      enabled: hint.enabled && Boolean(clip.alpha_hint?.present),
+      reference_frame: params.frame_start ?? 0,
+    },
   };
 }

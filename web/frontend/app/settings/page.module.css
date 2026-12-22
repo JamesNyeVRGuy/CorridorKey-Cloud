@@ -91,5 +91,6 @@
 	font-size: 12px; color: var(--text-primary);
 }
 
-.page :global(button), .page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea), .page :global([role="tab"]) { min-height: var(--control-h); }
-.page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea) { border-color: var(--border-control); }
+/* UI primitives ([data-slot]) size and colour themselves; leave them alone. */
+.page :global(button:not([data-slot])), .page :global(input:not([type="checkbox"]):not([type="radio"]):not([data-slot])), .page :global(select:not([data-slot])), .page :global(textarea:not([data-slot])), .page :global([role="tab"]:not([data-slot])) { min-height: var(--control-h); }
+.page :global(input:not([type="checkbox"]):not([type="radio"]):not([data-slot])), .page :global(select:not([data-slot])), .page :global(textarea:not([data-slot])) { border-color: var(--border-control); }

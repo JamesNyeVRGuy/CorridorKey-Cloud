@@ -19,7 +19,11 @@ import { Accordion } from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import type { Clip, InferenceParams, OutputConfig } from "@/lib/api";
-import { withV2Defaults } from "@/lib/inferenceDefaults";
+import {
+  paramsForClip,
+  paramsProblem,
+  withV2Defaults,
+} from "@/lib/inferenceDefaults";
 import { refreshClips, useClips } from "@/lib/stores/clips";
 import { refreshJobs, useJobs } from "@/lib/stores/jobs";
 import {
@@ -211,10 +215,18 @@ export default function ClipDetailPage() {
     }
   }
 
+  const problem = clip ? paramsProblem(params, clip) : null;
+  const submitParams = clip ? paramsForClip(params, clip) : params;
+
   const runPipeline = () =>
     submit(
       () =>
-        api.jobs.submitPipeline([clip!.name], undefined, params, outputConfig),
+        api.jobs.submitPipeline(
+          [clip!.name],
+          undefined,
+          submitParams,
+          outputConfig,
+        ),
       "Pipeline started",
     );
   const extractFrames = () =>
@@ -223,8 +235,12 @@ export default function ClipDetailPage() {
     submit(
       () =>
         autoShard
-          ? api.jobs.submitShardedInference([clip!.name], params, outputConfig)
-          : api.jobs.submitInference([clip!.name], params, outputConfig),
+          ? api.jobs.submitShardedInference(
+              [clip!.name],
+              submitParams,
+              outputConfig,
+            )
+          : api.jobs.submitInference([clip!.name], submitParams, outputConfig),
       "Inference started",
     );
   const stepActions: Record<StepId, () => Promise<void>> = {
@@ -371,7 +387,7 @@ export default function ClipDetailPage() {
                 <Button
                   size="lg"
                   onClick={runPipeline}
-                  disabled={submitting}
+                  disabled={submitting || problem != null}
                   data-tour="clip-pipeline"
                 >
                   Run pipeline
@@ -381,12 +397,19 @@ export default function ClipDetailPage() {
                 <Button
                   size="lg"
                   onClick={runInference}
-                  disabled={submitting}
+                  disabled={submitting || problem != null}
                   data-tour="clip-pipeline"
                 >
                   {autoShard ? "Run inference (sharded)" : "Run inference"}
                 </Button>
               )}
+              {problem &&
+                (nextStep.kind === "pipeline" ||
+                  nextStep.kind === "inference") && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {problem}
+                  </p>
+                )}
               {estimateMinutes != null && (
                 <p
                   className="text-center font-mono text-xs text-muted-foreground"
@@ -418,11 +441,13 @@ export default function ClipDetailPage() {
               <AlphaHintSection
                 {...shared}
                 clip={clip}
-                currentFrame={currentFrame}
                 onHintChanged={loadClip}
               />
               <DespillSection {...shared} />
-              <LinearSection {...shared} />
+              <LinearSection
+                {...shared}
+                linearCapable={clip.linear_capable === true}
+              />
               <OutputSection
                 {...shared}
                 outputConfig={outputConfig}
@@ -444,7 +469,9 @@ export default function ClipDetailPage() {
                       variant="secondary"
                       size="sm"
                       onClick={stepActions[id]}
-                      disabled={submitting}
+                      disabled={
+                        submitting || (id !== "extract" && problem != null)
+                      }
                     >
                       {id === "inference" && autoShard
                         ? "Run inference (sharded)"
