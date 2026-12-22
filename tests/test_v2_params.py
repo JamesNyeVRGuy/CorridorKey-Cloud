@@ -272,6 +272,20 @@ def test_video_cannot_use_linear_frame_controls():
     assert error.value.status_code == 422
 
 
+def test_display_coded_sequence_cannot_use_linear_frame_controls():
+    from fastapi import HTTPException
+
+    from web.api.routes.jobs import _validate_linear_source
+
+    asset = SimpleNamespace(
+        asset_type="sequence",
+        get_frame_files=lambda: ["frame_00001.png", "frame_00002.png"],
+    )
+    with pytest.raises(HTTPException) as error:
+        _validate_linear_source(InferenceParamsSchema(input_is_linear=True), SimpleNamespace(input_asset=asset))
+    assert error.value.status_code == 422
+
+
 def test_node_warning_is_forwarded_to_job(monkeypatch):
     from backend.job_queue import GPUJob, JobType
     from web.api.routes import nodes as node_routes
