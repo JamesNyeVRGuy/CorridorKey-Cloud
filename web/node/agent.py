@@ -501,7 +501,9 @@ class NodeAgent:
         # Build list of passes to download
         passes: list[tuple[str, tuple[int, int] | None]] = []
         if job_type == "inference":
-            passes = [("input", fr), ("alpha", fr)]
+            # AlphaHint is clip-scoped: transfer all hint files so a single image
+            # remains available for non-zero frame ranges and sequences are complete.
+            passes = [("input", fr), ("alpha", None)]
         elif job_type == "gvm_alpha":
             passes = [("input", fr)]
         elif job_type == "videomama_alpha":
@@ -541,6 +543,10 @@ class NodeAgent:
 
         # Combine: sum bytes across threads, use wall-clock for elapsed
         total_bytes = sum(s.bytes_transferred for s in thread_stats)
+        max_input_bytes = int(os.environ.get("CK_MAX_NODE_INPUT_BYTES", str(10 * 1024**3)))
+        if total_bytes > max_input_bytes:
+            shutil.rmtree(base_dir, ignore_errors=True)
+            raise RuntimeError(f"Job input transfer including alpha hints exceeds limit ({max_input_bytes} bytes)")
         combined = TransferStats(bytes_transferred=total_bytes, elapsed_seconds=wall_elapsed)
 
         return base_dir, combined

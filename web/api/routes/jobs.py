@@ -238,21 +238,8 @@ def submit_inference(req: InferenceJobRequest, request: Request):
         clip = clip_map.get(clip_name)
         frame_count = clip.input_asset.frame_count if clip and clip.input_asset else 0
         frame_range = _validated_frame_range(params, frame_count)
-        ah = params.alpha_hint
-        if ah and ah.enabled:
-            from .clips import _alpha_info
-
-            info = _alpha_info(clip.root_path)
-            if not info.present:
-                raise HTTPException(422, f"Clip '{clip_name}' has alpha hint enabled but no uploaded hint")
-            start = frame_range[0] if frame_range else 0
-            if info.kind == "image" and ah.reference_frame != start:
-                raise HTTPException(422, f"Single-image alpha hints must reference the first processed frame ({start})")
-            if info.kind == "sequence" and info.frames not in {
-                frame_count,
-                (frame_range[1] - start + 1) if frame_range else frame_count,
-            }:
-                raise HTTPException(422, "Alpha hint sequence frame count must match the clip or selected frame range")
+        if clip is not None:
+            _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
         est = estimate_gpu_seconds("inference", frame_count)
 
         job = GPUJob(
@@ -291,6 +278,27 @@ def _validated_frame_range(params: InferenceParamsSchema, frame_count: int) -> t
             detail=f"Invalid frame range {start}..{end} for clip with {frame_count} frames",
         )
     return start, end
+
+
+def _validate_alpha_hint_for_clip(
+    clip_name: str, clip_root: str, params: InferenceParamsSchema, frame_count: int, frame_range
+):
+    alpha = params.alpha_hint
+    if not alpha or not alpha.enabled:
+        return
+    from .clips import _alpha_info
+
+    info = _alpha_info(clip_root)
+    if not info.present:
+        raise HTTPException(422, f"Clip '{clip_name}' has alpha hint enabled but no uploaded hint")
+    start = frame_range[0] if frame_range else 0
+    if info.kind == "image" and alpha.reference_frame != start:
+        raise HTTPException(422, f"Single-image alpha hints must reference the first processed frame ({start})")
+    if info.kind == "sequence" and info.frames not in {
+        frame_count,
+        (frame_range[1] - start + 1) if frame_range else frame_count,
+    }:
+        raise HTTPException(422, "Alpha hint sequence frame count must match the clip or selected frame range")
 
 
 class ShardedInferenceRequest(BaseModel):
