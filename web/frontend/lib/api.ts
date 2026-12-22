@@ -170,7 +170,14 @@ export interface Clip {
 	error_message: string | null;
 	folder_name: string | null;
 	project_name: string | null;
+	alpha_hint: AlphaHintInfo;
+	width: number | null;
+	height: number | null;
+	fps: number | null;
 }
+
+export interface AlphaHintInfo { present: boolean; kind: 'image' | 'sequence' | null; frames: number; width: number; height: number; filename: string | null; uploaded_at: number | null }
+export interface AlphaHintParams { enabled: boolean; strength: number; internal_strength: number; carry: boolean; reference_frame: number }
 
 export interface ClipListResponse {
 	clips: Clip[];
@@ -210,9 +217,14 @@ export interface JobListResponse {
 export interface InferenceParams {
 	input_is_linear: boolean;
 	despill_strength: number;
-	auto_despeckle: boolean;
-	despeckle_size: number;
-	refiner_scale: number;
+	time_awareness: 'auto' | 'short' | 'medium' | 'long';
+	frame_start: number | null;
+	frame_end: number | null;
+	linear_brightness: number;
+	linear_contrast: number;
+	linear_contrast_pivot: number;
+	exr_depth: 'half' | 'float';
+	alpha_hint?: AlphaHintParams | null;
 }
 
 export interface OutputConfig {
@@ -405,7 +417,16 @@ export const api = {
 			const form = new FormData();
 			form.append('file', file);
 			return uploadRequest(`/api/upload/alpha/${encodeURIComponent(clipName)}`, form);
+		},
+		alphaHint: async (clipName: string, file: File, onProgress?: UploadProgressFn): Promise<AlphaHintInfo> => {
+			const form = new FormData(); form.append('file', file);
+			return uploadRequest(`/api/clips/${encodeURIComponent(clipName)}/alpha-hint`, form, onProgress);
 		}
+	},
+	alphaHints: {
+		get: (name: string) => request<AlphaHintInfo>('GET', `/api/clips/${encodeURIComponent(name)}/alpha-hint`),
+		remove: (name: string) => request<void>('DELETE', `/api/clips/${encodeURIComponent(name)}/alpha-hint`, undefined, true),
+		previewUrl: (name: string, frame = 0) => `${getFileTransferBase()}/api/preview/${encodeURIComponent(name)}/alpha-hint?frame=${frame}`
 	},
 	preview: {
 		url: (clipName: string, passName: string, frame: number, widthOrOptions?: number | { max?: 512 | 720 | 1280; fmt?: 'webp' | 'jpg' | 'png'; rev?: string }) => {

@@ -93,6 +93,9 @@ interface FrameViewerProps {
 	frameCount?: number;
 	availablePasses?: string[];
 	completedFrames?: number;
+	onCurrentFrameChange?: (frame: number) => void;
+	/** Grow to fill the parent's height (the parent must be a flex column). */
+	fill?: boolean;
 }
 
 export default function FrameViewer({
@@ -101,8 +104,11 @@ export default function FrameViewer({
 	frameCount = 0,
 	availablePasses = ['input'],
 	completedFrames = -1,
+	onCurrentFrameChange,
+	fill = false,
 }: FrameViewerProps) {
 	const [currentFrame, setCurrentFrame] = useState(0);
+	useEffect(() => { onCurrentFrameChange?.(currentFrame); }, [currentFrame, onCurrentFrameChange]);
 	const [frameAspectRatio, setFrameAspectRatio] = useState(16 / 9);
 	const [viewportHeight, setViewportHeight] = useState(0);
 	const [viewerWidth, setViewerWidth] = useState(0);
@@ -604,8 +610,8 @@ export default function FrameViewer({
 	);
 
 	return (
-		<div className={styles.viewer} data-tour="clip-viewer">
-			{viewport}
+		<div className={cx(styles.viewer, fill && styles.fill)} data-tour="clip-viewer">
+			{fill ? <div className={styles.stage}>{viewport}</div> : viewport}
 
 			<div className={styles['viewer-controls']}>
 				<div className={styles['controls-row']}>
