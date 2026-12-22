@@ -7,7 +7,7 @@
 	align-items: center; gap: var(--sp-3);
 }
 .denied-label {
-	font-size: 11px; letter-spacing: 0.15em; color: var(--state-error);
+	font-size: 12px; letter-spacing: 0.15em; color: var(--state-error);
 	padding: var(--sp-2) var(--sp-4); border: 1px solid rgba(255, 82, 82, 0.3);
 	border-radius: var(--radius-sm);
 }
@@ -16,8 +16,7 @@
 
 .admin-shell {
 	padding: var(--sp-5) var(--sp-6);
-	display: flex; flex-direction: column; gap: var(--sp-4);
-	max-width: 1200px; min-width: 0;
+	display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0;
 }
 
 .admin-header {

@@ -7,7 +7,7 @@ import type { ReactNode } from 'react';
 import { connect, disconnect, onMessage, isConnected, type WSMessage } from '@/lib/ws';
 import { refreshClips } from '@/lib/stores/clips';
 import { refreshJobs, updateJobFromWS, useJobs } from '@/lib/stores/jobs';
-import { refreshDevice, refreshVRAM, useSystem } from '@/lib/stores/system';
+import { refreshDevice, useSystem } from '@/lib/stores/system';
 import { refreshNodes, useNodes } from '@/lib/stores/nodes';
 import { useOrgs, switchOrg, loadUserOrgs } from '@/lib/stores/orgs';
 import { toast } from '@/lib/stores/toasts';
@@ -126,8 +126,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		open: navOpen,
 		close: closeNav,
 		toggle: toggleNav,
-		collapsed: navCollapsed,
-		toggleCollapsed: toggleNavCollapsed,
 		menuButtonRef,
 		navRef,
 	} = useNavDrawer(pathname);
@@ -135,11 +133,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const storesInitialized = useRef(false);
 
 	const userOrgs = useOrgs((s) => s.userOrgs);
+	const userOrgIds = new Set(userOrgs.map((org) => org.org_id));
 	const activeOrgId = useOrgs((s) => s.activeOrgId);
 	const runningJobs = useJobs((s) => s.runningJobs);
 	const activeJobCount = useJobs((s) => s.runningJobs.length + s.queuedJobs.length);
 	const nodes = useNodes((s) => s.nodes);
 	const device = useSystem((s) => s.device);
+	const vramNodes = authEnabled ? nodes.filter((node) => !!node.org_id && userOrgIds.has(node.org_id)) : nodes;
 
 	// The original app was client-rendered only (adapter-static fallback). In Next.js
 	// "/" is prerendered, so gate every render-path read of localStorage behind
@@ -255,7 +255,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		if (storesInitialized.current) return;
 		storesInitialized.current = true;
 		refreshDevice();
-		refreshVRAM();
 		refreshClips();
 		refreshJobs();
 		refreshNodes();
@@ -276,7 +275,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		let cancelled = false;
 		let unsubWs: (() => void) | null = null;
 		let connectionCheck: ReturnType<typeof setInterval> | null = null;
-		let vramInterval: ReturnType<typeof setInterval> | null = null;
 
 		const currentPath = window.location.pathname;
 		const token = !!window.localStorage.getItem('ck:auth_token');
@@ -340,7 +338,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 				useSystem.setState({ wsConnected: c });
 			}, 1000);
 
-			vramInterval = setInterval(refreshVRAM, 10000);
 		})();
 
 		return () => {
@@ -348,7 +345,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			bannerController.abort();
 			unsubWs?.();
 			if (connectionCheck) clearInterval(connectionCheck);
-			if (vramInterval) clearInterval(vramInterval);
 			disconnect();
 		};
 	}, [router, initAppStores, fetchBanner, handleMessage]);
@@ -417,7 +413,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 							id="app-nav"
 							ref={navRef}
 							aria-label="Primary"
-							className={cx(styles.sidebar, navOpen && styles.open, navCollapsed && styles.collapsed)}
+							className={cx(styles.sidebar, navOpen && styles.open)}
 						>
 							<div className={styles['sidebar-top']}>
 								<Link href="/clips" className={styles.logo} onClick={closeNav}>
@@ -459,8 +455,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											href={item.href}
 											className={cx(styles['nav-link'], isActive(item.href) && styles.active)}
 										aria-current={isActive(item.href) ? 'page' : undefined}
-										title={navCollapsed ? item.label : undefined}
-										onClick={closeNav}
+															onClick={closeNav}
 									>
 											<span className={styles['nav-icon']}>
 												<NavIcon icon={item.icon} />
@@ -477,28 +472,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
 								</div>
 							</div>
 
-							<button
-								type="button"
-								className={styles['collapse-btn']}
-								onClick={toggleNavCollapsed}
-								aria-pressed={navCollapsed}
-								aria-label={navCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-								title={navCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-							>
-								<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-									<path
-										d={navCollapsed ? 'M6 3l5 5-5 5' : 'M10 3L5 8l5 5'}
-										stroke="currentColor"
-										strokeWidth="1.5"
-										strokeLinecap="round"
-										strokeLinejoin="round"
-									/>
-								</svg>
-							</button>
 							<div className={styles['sidebar-bottom']}>
+								{vramNodes.length > 0 && <VramMeter nodes={vramNodes} />}
 								{!authEnabled || user?.tier === 'platform_admin' ? (
 									<>
-										<VramMeter />
 										<div className={styles['device-row']}>
 											<span
 												className={cx(styles['device-dot'], connected && styles.online)}
@@ -576,8 +553,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 										<Link
 											href="/profile"
 											className={`${styles['user-email']} mono`}
-											aria-label={navCollapsed ? 'Profile' : undefined}
-											title="Profile"
+													title="Profile"
 										>
 											<span className={styles.avatar} aria-hidden="true">
 												{(user?.name || user?.email || '?').charAt(0).toUpperCase()}

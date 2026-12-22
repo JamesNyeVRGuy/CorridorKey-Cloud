@@ -151,7 +151,7 @@ export default function SettingsPage() {
 						</section>
 
 						{/* Default parameters */}
-						<section className={styles.card}>
+						<section className={cx(styles.card, styles['card-tall'])}>
 							<h2 className={cx(styles['card-title'], 'mono')}>DEFAULT PARAMETERS</h2>
 							<p className={styles['card-desc']}>Pre-fill values for the inference form.</p>
 							<InferenceForm

@@ -10,7 +10,12 @@
 
 .viewer-viewport {
 	position: relative;
-	aspect-ratio: 16 / 9;
+	width: 100%;
+	height: auto;
+	aspect-ratio: var(--frame-aspect-ratio, 16 / 9);
+	max-width: var(--frame-max-width, 100%);
+	max-height: 70vh;
+	margin-inline: auto;
 	background: var(--bg, repeating-conic-gradient(var(--surface-3) 0% 25%, var(--surface-2) 0% 50%) 0 0 / 16px 16px);
 	overflow: hidden;
 }
@@ -89,7 +94,7 @@
 	top: 8px;
 	left: 8px;
 	padding: 2px 8px;
-	font-size: 10px;
+	font-size: 12px;
 	font-weight: 600;
 	color: var(--text-primary);
 	background: rgba(0, 0, 0, 0.75);
@@ -175,7 +180,7 @@
 	top: 8px;
 	z-index: 4;
 	padding: 2px 8px;
-	font-size: 10px;
+	font-size: 12px;
 	font-weight: 600;
 	color: var(--text-primary);
 	background: rgba(0, 0, 0, 0.75);
@@ -190,7 +195,7 @@
 }
 
 .compare-ctrl-label {
-	font-size: 9px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 	letter-spacing: 0.08em;
 	flex-shrink: 0;
@@ -232,7 +237,7 @@
 	top: var(--sp-2);
 	right: var(--sp-2);
 	padding: 3px 8px;
-	font-size: 10px;
+	font-size: 12px;
 	font-weight: 600;
 	color: var(--accent);
 	background: rgba(0, 0, 0, 0.75);
@@ -253,7 +258,7 @@
 	bottom: var(--sp-2);
 	right: var(--sp-2);
 	padding: 2px 6px;
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--text-primary);
 	background: rgba(0, 0, 0, 0.7);
 	border-radius: var(--radius-sm);
@@ -287,7 +292,7 @@
 .pass-tab {
 	padding: 6px 10px;
 	min-height: 28px;
-	font-size: 10px;
+	font-size: 12px;
 	font-weight: 500;
 	border: 1px solid var(--border);
 	border-radius: var(--radius-sm);
@@ -317,7 +322,7 @@
 .mode-btn {
 	padding: 6px 10px;
 	min-height: 28px;
-	font-size: 10px;
+	font-size: 12px;
 	font-weight: 500;
 	border: none;
 	background: var(--surface-3);
@@ -336,7 +341,7 @@
 	gap: 4px;
 	padding: 3px 8px;
 	height: 24px;
-	font-size: 10px;
+	font-size: 12px;
 	border: 1px solid var(--border);
 	border-radius: var(--radius-sm);
 	color: var(--text-secondary);
@@ -382,7 +387,7 @@
 }
 
 .encode-pct {
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--accent);
 	font-weight: 600;
 }
@@ -401,7 +406,7 @@
 }
 
 .not-ready-hint {
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 }
 
@@ -456,7 +461,6 @@
 	height: 4px;
 	background: var(--surface-4);
 	border-radius: 2px;
-	outline: none;
 	cursor: pointer;
 }
 
@@ -486,13 +490,13 @@
 }
 
 .fps-label {
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 }
 
 .fps-select {
 	padding: 2px 6px;
-	font-size: 10px;
+	font-size: 12px;
 	background: var(--surface-3);
 	border: 1px solid var(--border);
 	border-radius: var(--radius-sm);
@@ -501,7 +505,111 @@
 }
 
 .fps-hint {
-	font-size: 9px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 	margin-left: auto;
+}
+
+.viewer {
+	width: 100%;
+	max-width: 100%;
+	min-width: 0;
+	box-sizing: border-box;
+}
+
+.viewer-viewport {
+	width: 100%;
+	max-width: var(--frame-max-width, 100%);
+	box-sizing: border-box;
+}
+
+.viewer-viewport img,
+.viewer-viewport video,
+.compare-side img,
+.wipe-layer img {
+	max-width: 100%;
+	height: auto;
+	max-height: 100%;
+}
+
+.viewer-viewport canvas {
+	max-width: 100%;
+}
+
+.controls-row {
+	min-width: 0;
+}
+
+.mode-actions {
+	min-width: 0;
+}
+
+.mode-toggle {
+	flex-shrink: 0;
+}
+
+.histogram-overlay {
+	max-width: calc(100% - 16px);
+	box-sizing: border-box;
+}
+
+.compare-controls {
+	min-width: 0;
+}
+
+@media (max-width: 899px) {
+	.viewer-controls {
+		min-width: 0;
+		box-sizing: border-box;
+	}
+
+	.viewer-viewport {
+		max-height: 70vh;
+	}
+
+	.controls-row {
+		flex-direction: column;
+		align-items: stretch;
+	}
+
+	.pass-tabs,
+	.mode-actions {
+		width: 100%;
+		max-width: 100%;
+		box-sizing: border-box;
+	}
+
+	.mode-actions,
+	.compare-controls {
+		flex-wrap: wrap;
+		flex-shrink: 1;
+		justify-content: flex-start;
+	}
+
+	.pass-tab,
+	.mode-btn,
+	.tbtn,
+	.dl-btn {
+		min-height: 36px;
+		box-sizing: border-box;
+	}
+
+	.tbtn {
+		width: 36px;
+		height: 36px;
+	}
+}
+
+.encode-bar {
+	max-width: calc(100% - 32px);
+}
+
+@supports (height: 70svh) {
+	.viewer-viewport { max-height: 70svh; }
+}
+
+.dl-btn {
+	min-height: 36px;
+	height: auto;
+	box-sizing: border-box;
 }

@@ -4,6 +4,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { useSearchParams } from 'next/navigation';
 import { adminFetch } from '../adminFetch';
 import styles from './page.module.css';
+import { LoadError, LoadingState } from '../../../components/AsyncState';
 
 interface AuditEntry {
 	id: number;
@@ -304,17 +305,10 @@ function AdminAuditContent() {
 				<span className={`${styles['audit-total']} mono`}>{total} entries</span>
 			</div>
 
-			{error && (
-				<div className={styles['audit-error']} role="alert">
-					<span>{error}</span>
-					<button type="button" className={`${styles['btn-reset']} mono`} onClick={() => setRetryTick((t) => t + 1)}>
-						Retry
-					</button>
-				</div>
-			)}
+			{error && <LoadError title="Unable to load audit log" message={error} onRetry={() => setRetryTick((t) => t + 1)} />}
 
 			{loading && entries.length === 0 && !error ? (
-				<div className={`${styles.loading} mono`}>Loading audit log...</div>
+				<LoadingState label="Loading audit log" />
 			) : (
 				<div className={styles['audit-list']}>
 					<div className={styles['audit-header']}>
@@ -385,7 +379,7 @@ function AdminAuditContent() {
 
 export default function AdminAuditPage() {
 	return (
-		<Suspense fallback={<div className={`${styles.loading} mono`}>Loading audit log...</div>}>
+		<Suspense fallback={<LoadingState label="Loading audit log" />}>
 			<AdminAuditContent />
 		</Suspense>
 	);
