@@ -142,9 +142,15 @@ def build_inference_config(params, output_config, scratch_dir: Path) -> Inferenc
     return InferenceConfig(
         despill_strength=float(params.despill_strength),
         frame_dir_linear=bool(params.input_is_linear),
-        auto_vram=True,
+        auto_vram=getattr(params, "time_awareness", "auto") == "auto",
+        time_awareness=getattr(params, "time_awareness", "auto"),
+        hann_chunk={"short": 8, "medium": 24, "long": 48}.get(getattr(params, "time_awareness", "auto"), 80),
+        hann_stride={"short": 4, "medium": 12, "long": 24}.get(getattr(params, "time_awareness", "auto"), 40),
+        linear_brightness=float(getattr(params, "linear_brightness", 1.0)),
+        linear_contrast=float(getattr(params, "linear_contrast", 1.0)),
+        linear_contrast_pivot=float(getattr(params, "linear_contrast_pivot", 0.18)),
         output_format="exr",
-        exr_dtype="half",
+        exr_dtype=getattr(params, "exr_depth", "half"),
         frame_dir_fps=24.0,
         temp_dir=scratch_dir,
         outputs=v2_names,
@@ -161,6 +167,8 @@ def run_clip_inference(
     clip_name: str,
     on_progress: Callable[[int], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    frame_range=None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> None:
     """Run CorridorKey v2 on one clip into ``scratch_dir``.
 
@@ -188,6 +196,8 @@ def run_clip_inference(
         initial_hint_path=None,
         hint_video_path=None,
         on_progress=_progress,
+        frame_range=frame_range,
+        on_warning=on_warning,
     )
 
 
@@ -234,7 +244,7 @@ def _convert_exr_to_png(src: Path, dst: str, clip_name: str, frame_index: int, s
     validate_write(cv2.imwrite(dst, arr), clip_name, frame_index, dst)
 
 
-def _publish_sequence(src_dir: Path, dst_dir: str, fmt: str, clip_name: str, srgb: bool) -> int:
+def _publish_sequence(src_dir: Path, dst_dir: str, fmt: str, clip_name: str, srgb: bool, frame_offset: int = 0) -> int:
     """Publish one v2 EXR sequence into the cloud Output/ layout.
 
     Frame files are renamed to ``{idx:05d}.{fmt}`` — index-based stems are
@@ -251,6 +261,7 @@ def _publish_sequence(src_dir: Path, dst_dir: str, fmt: str, clip_name: str, srg
     entries.sort(key=lambda item: item[0])
     published = 0
     for idx, path in entries:
+        idx += frame_offset
         dst = os.path.join(dst_dir, f"{idx:05d}.{fmt}")
         if fmt == "exr":
             shutil.copyfile(path, dst)
@@ -262,7 +273,9 @@ def _publish_sequence(src_dir: Path, dst_dir: str, fmt: str, clip_name: str, srg
     return published
 
 
-def publish_outputs(scratch_dir: Path, clip_root: str, output_config, clip_name: str) -> dict[str, int]:
+def publish_outputs(
+    scratch_dir: Path, clip_root: str, output_config, clip_name: str, frame_offset: int = 0
+) -> dict[str, int]:
     """Move v2 EXR sequences from scratch into the cloud Output/ layout.
 
     Returns a mapping of cloud output dir key ('fg', 'matte', 'comp',
@@ -281,7 +294,7 @@ def publish_outputs(scratch_dir: Path, clip_root: str, output_config, clip_name:
             logger.warning("no v2 output dir matching %r under %s", scratch_glob, scratch_dir)
             published[dir_key] = 0
             continue
-        published[dir_key] = _publish_sequence(src_dir, dirs[dir_key], fmt, clip_name, srgb)
+        published[dir_key] = _publish_sequence(src_dir, dirs[dir_key], fmt, clip_name, srgb, frame_offset)
     return published
 
 
@@ -347,16 +360,13 @@ class V2InferenceEngine:
                 "(resume is handled by the output manifest)",
                 clip.name,
             )
-        if frame_range:
-            logger.warning(
-                "Clip '%s': frame_range %s ignored — CorridorKey v2 processes whole clips",
-                clip.name,
-                frame_range,
-            )
+        start, end = frame_range or (0, total - 1)
+        # Each shard/job builds its own Hann windows. Overlaps therefore provide
+        # context only inside that range; no Hann window crosses a shard edge.
 
         def _progress(frames_done: int) -> None:
             if on_progress is not None:
-                on_progress(clip.name, min(frames_done, total), total)
+                on_progress(clip.name, min(start + frames_done, end + 1), end - start + 1)
 
         t_start = time.monotonic()
         scratch = make_scratch_dir(getattr(job, "id", None) or f"{clip.name}_{time.time_ns()}", frame_range)
@@ -371,12 +381,14 @@ class V2InferenceEngine:
                     clip_name=clip.name,
                     on_progress=_progress,
                     should_cancel=lambda: bool(job and job.is_cancelled),
+                    frame_range=(start, end),
+                    on_warning=on_warning,
                 )
         except BaseException:
             shutil.rmtree(scratch, ignore_errors=True)
             raise
         return ClipRun(
-            results=[FrameResult(frame_index=i, input_stem=f"{i:05d}", success=True) for i in range(total)],
+            results=[FrameResult(frame_index=i, input_stem=f"{i:05d}", success=True) for i in range(start, end + 1)],
             complete=True,
             handle=(scratch, t_start),
         )
@@ -384,7 +396,8 @@ class V2InferenceEngine:
     def publish_outputs(self, run: ClipRun, clip, output_config) -> dict[str, int]:
         scratch, t_start = run.handle
         try:
-            published = publish_outputs(scratch, clip.root_path, output_config, clip.name)
+            frame_offset = run.results[0].frame_index if run.results else 0
+            published = publish_outputs(scratch, clip.root_path, output_config, clip.name, frame_offset=frame_offset)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         logger.info(

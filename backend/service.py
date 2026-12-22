@@ -54,6 +54,13 @@ class InferenceParams:
 
     input_is_linear: bool = False
     despill_strength: float = 1.0  # 0.0 to 1.0
+    time_awareness: str = "auto"
+    frame_start: int | None = None
+    frame_end: int | None = None
+    linear_brightness: float = 1.0
+    linear_contrast: float = 1.0
+    linear_contrast_pivot: float = 0.18
+    exr_depth: str = "half"
     auto_despeckle: bool = True
     despeckle_size: int = 400
     refiner_scale: float = 1.0
