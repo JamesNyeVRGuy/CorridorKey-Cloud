@@ -384,7 +384,8 @@ def _stream_download_locked(
             raise ValueError("Downloaded SHA-256 digest does not match pinned digest")
         os.replace(part, local_path)
 
-    with httpx.Client(timeout=600, follow_redirects=follow_redirects) as client:
+    timeout = httpx.Timeout(connect=30.0, read=60.0, write=60.0, pool=30.0)
+    with httpx.Client(timeout=timeout, follow_redirects=follow_redirects) as client:
         with client.stream("GET", url, headers=headers) as resp:
             if resume_from and resp.status_code == 416:
                 content_range = resp.headers.get("content-range", "")

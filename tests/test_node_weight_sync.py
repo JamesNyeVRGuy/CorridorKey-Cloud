@@ -190,6 +190,56 @@ def test_stream_download_resumes_part(monkeypatch, tmp_path):
     assert not os.path.exists(dest + ".part")
 
 
+def test_stream_download_timeout_retries_with_range_and_bounded_timeouts(monkeypatch, tmp_path):
+    dest = tmp_path / "moge" / "model.pt"
+    attempts = []
+
+    class Response:
+        def __init__(self, attempt):
+            self.status_code = 200 if attempt == 1 else 206
+            self.headers = {"content-length": "4" if attempt == 2 else "100"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self): ...
+
+        def iter_bytes(self, chunk_size=0):
+            if len(attempts) == 1:
+                yield b"partial"
+                raise weight_sync.httpx.ReadTimeout("connection stalled")
+            yield b"tail"
+
+    class Client:
+        def __init__(self, *, timeout, **kwargs):
+            assert timeout.connect == 30.0
+            assert timeout.read == 60.0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers=None):
+            attempts.append(headers)
+            return Response(len(attempts))
+
+    monkeypatch.setattr(weight_sync.httpx, "Client", Client)
+    monkeypatch.setattr("time.sleep", lambda _delay: None)
+    monkeypatch.setitem(weight_sync._PINNED_SHA256, ("moge", "model.pt"), "verified")
+    monkeypatch.setattr(weight_sync, "_sha256_file", lambda _path: "verified")
+
+    weight_sync._download_from_hf("moge", str(dest.parent))
+
+    assert attempts == [{}, {"Range": "bytes=7-"}]
+    assert dest.read_bytes() == b"partialtail"
+    assert not (dest.parent / "model.pt.part").exists()
+
+
 @pytest.mark.parametrize("path", ["../../evil", "/etc/passwd", "a\\\\b", "C:/foo", "./x", ""])
 def test_manifest_path_rejects_unsafe_paths(tmp_path, path):
     with pytest.raises(ValueError):
