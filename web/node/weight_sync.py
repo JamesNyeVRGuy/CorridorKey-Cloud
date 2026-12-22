@@ -332,7 +332,6 @@ def _stream_download(
     expected_size: int | None = None,
     expected_md5_b64: str | None = None,
     expected_sha256: str | None = None,
-    headers: dict[str, str] | None = None,
 ) -> None:
     with _download_lock_guard:
         lock = _download_locks.setdefault(os.path.abspath(local_path), threading.Lock())
@@ -345,7 +344,6 @@ def _stream_download(
             expected_size=expected_size,
             expected_md5_b64=expected_md5_b64,
             expected_sha256=expected_sha256,
-            headers=headers,
         )
 
 
@@ -358,7 +356,6 @@ def _stream_download_locked(
     expected_size: int | None = None,
     expected_md5_b64: str | None = None,
     expected_sha256: str | None = None,
-    headers: dict[str, str] | None = None,
 ) -> None:
     """Download ``url`` to ``local_path`` via a ``.part`` file, resuming a partial one."""
     import time as _time
@@ -366,9 +363,7 @@ def _stream_download_locked(
     part = local_path + ".part"
     os.makedirs(os.path.dirname(local_path), exist_ok=True)
     resume_from = os.path.getsize(part) if os.path.isfile(part) else 0
-    request_headers = dict(headers or {})
-    if resume_from:
-        request_headers["Range"] = f"bytes={resume_from}-"
+    headers = {"Range": f"bytes={resume_from}-"} if resume_from else {}
 
     def verify_and_replace() -> None:
         size = os.path.getsize(part)
@@ -390,7 +385,7 @@ def _stream_download_locked(
         os.replace(part, local_path)
 
     with httpx.Client(timeout=600, follow_redirects=follow_redirects) as client:
-        with client.stream("GET", url, headers=request_headers) as resp:
+        with client.stream("GET", url, headers=headers) as resp:
             if resume_from and resp.status_code == 416:
                 content_range = resp.headers.get("content-range", "")
                 match = re.fullmatch(r"bytes \*/(\d+)", content_range.strip())
@@ -449,8 +444,6 @@ def _download_from_hf(name: str, local_dir: str) -> None:
     os.makedirs(local_dir, exist_ok=True)
 
     repo = hf_info.get("repo")
-    token = os.environ.get("HF_TOKEN", "").strip() if repo else ""
-    hf_headers = {"Authorization": f"Bearer {token}"} if token else None
     # (relative path -> url)
     targets: dict[str, str] = dict(hf_info.get("urls", {}))
     if repo:
@@ -463,7 +456,7 @@ def _download_from_hf(name: str, local_dir: str) -> None:
         else:
             api_url = f"https://huggingface.co/api/models/{repo}/tree/{revision}"
             with httpx.Client(timeout=30) as client:
-                r = client.get(api_url, headers=hf_headers)
+                r = client.get(api_url)
                 r.raise_for_status()
                 tree = r.json()
             file_list = _hf_collect_files(repo, tree, revision=revision)
@@ -493,7 +486,6 @@ def _download_from_hf(name: str, local_dir: str) -> None:
                         rel_path,
                         expected_md5_b64=_RVM_MD5_B64 if name == "rvm" and rel_path == _RVM_FILE else None,
                         expected_sha256=_PINNED_SHA256.get((name, rel_path)),
-                        headers=hf_headers,
                     )
                     break
                 except Exception:

@@ -54,7 +54,7 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_STORAGE_BACKEND` | `local` | `s3` for S3-compatible storage             |
 | `CK_WEIGHTS_DIR`     | `./weights` | Host directory for CorridorKey 2.0 model weights |
 | `CK_VMS_DIR`         | `./vfms`    | Path to the CorridorKey 2.0 foundation models (C-RADIO, MoGe, RVM) |
-| `HF_TOKEN`           | unset   | Optional Hugging Face token used by server downloads and node weight sync; needed for gated repos and may improve authenticated download throughput |
+| `HF_TOKEN`           | unset   | HuggingFace token — only needed for gated repos on the HF fallback path |
 
 ## Model Weights (CorridorKey 2.0)
 
@@ -104,10 +104,6 @@ weights, the old v1 checkpoint and GVM/VideoMaMa volumes can be deleted.
   needed for gated repos on that fallback path.
 - **Read-only nodes.** The hardened node image runs with `read_only: true`,
   so the HF cache must be a volume — the compose files already mount one.
-- **Hugging Face token.** `HF_TOKEN` is optional. When set, the node sends it
-  only to Hugging Face API and resolve requests; redirected CDN requests use
-  Hugging Face's signed URL. Keep the token in deployment environment config,
-  not in the repository.
 - **First run.** The first clip after startup pays for loading the model and
   foundation checkpoints; the model then stays resident, so later clips skip
   the load.
