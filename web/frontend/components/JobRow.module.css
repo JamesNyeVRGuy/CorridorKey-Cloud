@@ -235,3 +235,33 @@
 	word-break: break-all;
 	margin: var(--sp-2) 0 0 calc(110px + var(--sp-3));
 }
+
+@media (max-width: 640px) {
+	.job-row {
+		grid-template-columns: 1fr auto;
+		gap: var(--sp-2);
+		padding: var(--sp-3);
+	}
+
+	.job-info {
+		grid-column: 1 / -1;
+		order: 2;
+	}
+
+	.job-type {
+		order: 0;
+	}
+
+	.job-actions {
+		order: 1;
+		gap: var(--sp-1);
+		flex-wrap: wrap;
+		justify-content: flex-end;
+	}
+
+	.job-error,
+	.job-log {
+		padding-left: 0;
+		margin-left: 0;
+	}
+}

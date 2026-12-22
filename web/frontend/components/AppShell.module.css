@@ -337,6 +337,26 @@
 	}
 }
 
+@media (max-width: 640px) {
+	.activity-bar {
+		flex-direction: column;
+		align-items: stretch;
+		gap: 4px;
+		padding: 6px var(--sp-3);
+	}
+
+	.activity-info {
+		white-space: normal;
+		flex-wrap: wrap;
+		gap: 4px var(--sp-2);
+	}
+
+	.activity-track {
+		flex: none;
+		width: 100%;
+	}
+}
+
 .credit-indicator {
 	display: flex;
 	align-items: center;
