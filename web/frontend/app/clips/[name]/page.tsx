@@ -129,6 +129,34 @@ export default function ClipDetailPage() {
     [],
   );
 
+  // In/out marks from the viewer edit the frame range. Marking in after the
+  // out point (or out before the in point) resets the other end.
+  const lastFrame = Math.max(0, (clip?.frame_count ?? 1) - 1);
+  const markIn = useCallback(
+    (frame: number) =>
+      setParams((p) => ({
+        ...p,
+        frame_start: frame,
+        frame_end:
+          p.frame_end == null || p.frame_end < frame ? lastFrame : p.frame_end,
+      })),
+    [lastFrame],
+  );
+  const markOut = useCallback(
+    (frame: number) =>
+      setParams((p) => ({
+        ...p,
+        frame_start:
+          p.frame_start == null || p.frame_start > frame ? 0 : p.frame_start,
+        frame_end: frame,
+      })),
+    [],
+  );
+  const clearMarks = useCallback(
+    () => setParams((p) => ({ ...p, frame_start: null, frame_end: null })),
+    [],
+  );
+
   // Fetch the clip plus the cost estimate (no state writes).
   const fetchClip = useCallback(async () => {
     const c = await api.clips.get(clipName);
@@ -383,6 +411,11 @@ export default function ClipDetailPage() {
               availablePasses={availablePasses}
               completedFrames={completedFrames}
               onCurrentFrameChange={setCurrentFrame}
+              inPoint={params.frame_start}
+              outPoint={params.frame_end}
+              onMarkIn={clip.frame_count > 1 ? markIn : undefined}
+              onMarkOut={clip.frame_count > 1 ? markOut : undefined}
+              onClearMarks={clearMarks}
             />
           </div>
 

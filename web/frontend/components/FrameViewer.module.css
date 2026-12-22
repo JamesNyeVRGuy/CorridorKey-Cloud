@@ -520,3 +520,20 @@
 		min-width: 0;
 	}
 }
+
+/*
+ * In/out range on the scrubber. Positions follow the thumb centre: a 12px
+ * thumb travels across (100% - 12px), offset by half its width.
+ */
+.scrub-range {
+	position: absolute;
+	top: 50%;
+	left: calc(6px + var(--range-start) * (100% - 12px));
+	width: calc((var(--range-end) - var(--range-start)) * (100% - 12px));
+	height: 10px;
+	background: color-mix(in srgb, var(--accent) 22%, transparent);
+	border-inline: 2px solid var(--accent);
+	border-radius: 2px;
+	transform: translateY(-50%);
+	pointer-events: none;
+}

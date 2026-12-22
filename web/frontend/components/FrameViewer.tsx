@@ -13,6 +13,7 @@ import {
 	Download,
 	SlidersHorizontal,
 	SquareSplitHorizontal,
+	X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
@@ -126,6 +127,13 @@ interface FrameViewerProps {
 	onCurrentFrameChange?: (frame: number) => void;
 	/** Grow to fill the parent's height (the parent must be a flex column). */
 	fill?: boolean;
+	/** In/out marks (frame indices, inclusive); null when not set. */
+	inPoint?: number | null;
+	outPoint?: number | null;
+	/** Marking is enabled when these are given (I / O keys, bar buttons). */
+	onMarkIn?: (frame: number) => void;
+	onMarkOut?: (frame: number) => void;
+	onClearMarks?: () => void;
 }
 
 export default function FrameViewer({
@@ -136,8 +144,20 @@ export default function FrameViewer({
 	completedFrames = -1,
 	onCurrentFrameChange,
 	fill = false,
+	inPoint = null,
+	outPoint = null,
+	onMarkIn,
+	onMarkOut,
+	onClearMarks,
 }: FrameViewerProps) {
 	const [currentFrame, setCurrentFrame] = useState(0);
+	// Latest frame and mark handlers for the window key listener.
+	const marksRef = useRef({ currentFrame, inPoint, outPoint, onMarkIn, onMarkOut, onClearMarks });
+	useEffect(() => {
+		marksRef.current = { currentFrame, inPoint, outPoint, onMarkIn, onMarkOut, onClearMarks };
+	});
+	const canMark = Boolean(onMarkIn && onMarkOut);
+	const hasMarks = inPoint != null || outPoint != null;
 	useEffect(() => { onCurrentFrameChange?.(currentFrame); }, [currentFrame, onCurrentFrameChange]);
 	const [frameAspectRatio, setFrameAspectRatio] = useState(16 / 9);
 	const [viewportHeight, setViewportHeight] = useState(0);
@@ -360,6 +380,12 @@ export default function FrameViewer({
 				if (target instanceof Element && target.closest('[data-slot="toggle-group"], [role="menu"], [role="listbox"], [role="radiogroup"]')) return;
 			}
 			const last = frameCount - 1;
+			if (e.code === 'KeyX' && e.altKey) {
+				const m = marksRef.current;
+				if (m.onClearMarks) { e.preventDefault(); m.onClearMarks(); }
+				return;
+			}
+			if (e.ctrlKey || e.metaKey) return;
 			switch (e.key) {
 				case 'ArrowLeft': e.preventDefault(); setCurrentFrame((f) => Math.max(0, f - 1)); break;
 				case 'ArrowRight': e.preventDefault(); setCurrentFrame((f) => Math.min(last, f + 1)); break;
@@ -376,7 +402,21 @@ export default function FrameViewer({
 				case 'w': e.preventDefault(); if (mode === 'compare') setCompareMode((m) => (m === 'wipe' ? 'split' : 'wipe')); break;
 				case 'b': e.preventDefault(); setBgMode((m) => BG_MODES[(BG_MODES.indexOf(m) + 1) % BG_MODES.length]); break;
 				case 'h': e.preventDefault(); setShowHistogram((h) => !h); break;
-				case 'o': e.preventDefault(); setOnionSkin((o) => !o); break;
+				case 'n': e.preventDefault(); setOnionSkin((o) => !o); break;
+				case 'i': case 'I': case 'o': case 'O': {
+					const m = marksRef.current;
+					if (!m.onMarkIn || !m.onMarkOut) break;
+					e.preventDefault();
+					const isIn = e.key.toLowerCase() === 'i';
+					if (e.shiftKey) {
+						// Shift+I / Shift+O jump to the mark.
+						const target = isIn ? m.inPoint : m.outPoint;
+						if (target != null) setCurrentFrame(Math.min(last, Math.max(0, target)));
+					} else if (isIn) m.onMarkIn(m.currentFrame);
+					else m.onMarkOut(m.currentFrame);
+					break;
+				}
+
 				case 'f': e.preventDefault(); setFullResToggled((enabled) => !enabled); break;
 			}
 		};
@@ -677,8 +717,33 @@ export default function FrameViewer({
 						<Button variant="ghost" size="icon-sm" className="size-7" onClick={() => setCurrentFrame(frameCount - 1)} title="Last frame (End)" aria-label="Last frame">
 							<ChevronLast aria-hidden="true" />
 						</Button>
+						{canMark && (
+							<>
+								<Button variant="ghost" size="sm" className={cx('h-7 px-1.5 font-mono text-[11px]', inPoint != null && 'text-primary')} onClick={() => onMarkIn?.(currentFrame)} title={inPoint != null ? `Mark in at this frame (I) · in is ${inPoint}, Shift+I jumps there` : 'Mark in at this frame (I)'} aria-label="Mark in">
+									[I
+								</Button>
+								<Button variant="ghost" size="sm" className={cx('h-7 px-1.5 font-mono text-[11px]', outPoint != null && 'text-primary')} onClick={() => onMarkOut?.(currentFrame)} title={outPoint != null ? `Mark out at this frame (O) · out is ${outPoint}, Shift+O jumps there` : 'Mark out at this frame (O)'} aria-label="Mark out">
+									O]
+								</Button>
+								{hasMarks && (
+									<Button variant="ghost" size="icon-sm" className="size-7 text-muted-foreground" onClick={() => onClearMarks?.()} title="Clear in/out (Alt+X)" aria-label="Clear in and out">
+										<X aria-hidden="true" />
+									</Button>
+								)}
+							</>
+						)}
 						<div className={styles['scrub-wrap']}>
 							{progressPct >= 0 && <div className={styles['scrub-progress']} style={{ width: `${progressPct}%` }} />}
+							{hasMarks && frameCount > 1 && (
+								<div
+									className={styles['scrub-range']}
+									style={{
+										'--range-start': (inPoint ?? 0) / (frameCount - 1),
+										'--range-end': (outPoint ?? frameCount - 1) / (frameCount - 1),
+									} as CSSProperties}
+									aria-hidden="true"
+								/>
+							)}
 							<input
 								ref={scrubInputRef}
 								type="range"
@@ -807,7 +872,7 @@ export default function FrameViewer({
 							</DropdownMenuCheckboxItem>
 							{frameCount > 1 && (
 								<DropdownMenuCheckboxItem checked={onionSkin} onCheckedChange={(c) => setOnionSkin(Boolean(c))}>
-									Onion skin <Kbd>O</Kbd>
+									Onion skin <Kbd>N</Kbd>
 								</DropdownMenuCheckboxItem>
 							)}
 							{downloadUrl && (
