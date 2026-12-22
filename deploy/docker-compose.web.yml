@@ -70,7 +70,6 @@ services:
       # HuggingFace cache — only used by the offline HF fallback loader
       - HF_HOME=/app/.cache/huggingface
       # Optional: HF token for gated repos (HF fallback path only)
-      - HF_TOKEN=${HF_TOKEN:-}
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
       # v2 model weights — run scripts/download_weights.py on the host once

@@ -54,7 +54,6 @@ services:
       # Only used by the offline HF fallback loader (bundled weights are primary).
       - HF_HOME=/app/.cache/huggingface
       # Optional: HF token for gated repos (HF fallback path only)
-      - HF_TOKEN=${HF_TOKEN:-}
 
     volumes:
       # tmpfs for frame processing — RAM-only, nothing hits disk
