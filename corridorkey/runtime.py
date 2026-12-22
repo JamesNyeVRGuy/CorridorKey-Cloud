@@ -111,7 +111,6 @@ class InferenceConfig:
     low_vram: bool = False
     # Pick hann_chunk/hann_stride/low_vram per clip from free GPU memory.
     auto_vram: bool = False
-    time_awareness: str = "auto"
     low_vram_foundation_chunk: int = 4
     low_vram_mlp_chunk_tokens: int = 65536
     low_vram_enc_frame_chunk: int = 1
@@ -735,9 +734,7 @@ def _render_predictions_torch(meta: dict, outputs: set[str],
 def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                   writer_cfg: WriterConfig, *, initial_hint_path: str | None,
                   hint_video_path: str | None,
-                  on_progress: Callable[[int], None] | None = None,
-                  frame_range: tuple[int, int] | None = None,
-                  on_warning: Callable[[str], None] | None = None):
+                  on_progress: Callable[[int], None] | None = None):
     input_path = str(input_path)
     output_dir = str(output_dir)
     cfg.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -750,16 +747,6 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             input_path, num_frames=cfg.num_frames,
             shape_quantum=cfg.shape_quantum, fps=cfg.frame_dir_fps,
             exr_linear=cfg.frame_dir_linear, model_scale=cfg.model_scale)
-        if frame_range is not None:
-            start, end = frame_range
-            # Remote nodes transfer only the requested source range; local
-            # frame directories still contain the full sequence.
-            if len(meta["frame_paths"]) != end - start + 1:
-                meta["frame_paths"] = meta["frame_paths"][start:end + 1]
-            meta["num_frames"] = len(meta["frame_paths"])
-        meta["linear_brightness"] = cfg.linear_brightness
-        meta["linear_contrast"] = cfg.linear_contrast
-        meta["linear_contrast_pivot"] = cfg.linear_contrast_pivot
         if (not cfg.frame_dir_linear
                 and meta["frame_paths"]
                 and meta["frame_paths"][0].lower().endswith(".exr")):
@@ -767,8 +754,6 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                   "display-coded and clipped to [0, 1]. For scene-linear HDR "
                   "EXR plates, pass --frame_dir_linear.")
     else:
-        if frame_range is not None:
-            cfg.num_frames = frame_range[1] - frame_range[0] + 1
         meta = probe_video_meta(
             input_path, num_frames=cfg.num_frames,
             shape_quantum=cfg.shape_quantum, native_resolution=True,
@@ -776,27 +761,9 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
             model_scale=cfg.model_scale,
             linear_brightness=cfg.linear_brightness,
             linear_contrast=cfg.linear_contrast,
-            linear_contrast_pivot=cfg.linear_contrast_pivot,
-            frame_start=frame_range[0] if frame_range is not None else None)
+            linear_contrast_pivot=cfg.linear_contrast_pivot)
     T_all = int(meta["num_frames"])
     H, W = meta["shape_hw"]
-    if not cfg.auto_vram:
-        budget_gb = (torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved()) / 2**30
-        requested = cfg.hann_chunk
-        pixels = H * W / 1e6
-        normal = estimate_peak_vram_gb(pixels, min(requested, T_all), False)
-        low = estimate_peak_vram_gb(pixels, min(requested, T_all), True)
-        margin = _VRAM_MARGIN_SCALE
-        if normal * margin + _VRAM_MARGIN_GB > budget_gb:
-            if low * margin + _VRAM_MARGIN_GB <= budget_gb:
-                cfg.low_vram = True
-            else:
-                warning = f"Time awareness '{cfg.time_awareness}' does not fit in {budget_gb:.1f} GB; using auto"
-                if on_warning:
-                    on_warning(warning)
-                else:
-                    print(f"  [WARNING] {warning}")
-                cfg.auto_vram = True
     if cfg.auto_vram:
         apply_auto_vram(cfg, (H, W), T_all)
     H_out, W_out = meta["output_hw"]

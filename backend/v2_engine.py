@@ -23,6 +23,7 @@ BGR(A) order, which matches cv2.imwrite's expectation — no channel swap.
 from __future__ import annotations
 
 import dataclasses
+import glob
 import logging
 import os
 import shutil
@@ -43,7 +44,9 @@ from corridorkey.runtime import (
     InferenceConfig,
     RuntimePaths,
     WriterConfig,
+    estimate_peak_vram_gb,
     load_model,
+    select_vram_profile,
 )
 from corridorkey.runtime import (
     run_inference as _v2_run_inference,
@@ -143,7 +146,6 @@ def build_inference_config(params, output_config, scratch_dir: Path) -> Inferenc
         despill_strength=float(params.despill_strength),
         frame_dir_linear=bool(params.input_is_linear),
         auto_vram=getattr(params, "time_awareness", "auto") == "auto",
-        time_awareness=getattr(params, "time_awareness", "auto"),
         hann_chunk={"short": 8, "medium": 24, "long": 48}.get(getattr(params, "time_awareness", "auto"), 80),
         hann_stride={"short": 4, "medium": 12, "long": 24}.get(getattr(params, "time_awareness", "auto"), 40),
         linear_brightness=float(getattr(params, "linear_brightness", 1.0)),
@@ -155,6 +157,115 @@ def build_inference_config(params, output_config, scratch_dir: Path) -> Inferenc
         temp_dir=scratch_dir,
         outputs=v2_names,
     )
+
+
+def _source_frames(input_path: str | os.PathLike, start: int, end: int, destination: Path) -> int:
+    """Stage only selected frames, retaining source order and avoiding upstream changes."""
+    source = Path(input_path)
+    destination.mkdir(parents=True, exist_ok=True)
+    if source.is_dir():
+        paths = []
+        for ext in ("*.exr", "*.png", "*.jpg", "*.jpeg"):
+            paths.extend(sorted(glob.glob(str(source / ext))))
+        source_ids = []
+        for path in paths:
+            try:
+                source_ids.append(int(Path(path).stem))
+            except ValueError:
+                source_ids = []
+                break
+        if source_ids:
+            selected = [path for path, index in zip(paths, source_ids, strict=True) if start <= index <= end]
+        else:
+            selected = paths[start : end + 1]
+        for index, path in enumerate(selected):
+            target = destination / f"{index:06d}{Path(path).suffix.lower()}"
+            try:
+                target.symlink_to(Path(path).resolve())
+            except OSError:
+                shutil.copy2(path, target)
+        return len(selected)
+
+    cap = cv2.VideoCapture(str(source))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open input video: {source}")
+    try:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+        count = 0
+        for index in range(start, end + 1):
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if not cv2.imwrite(str(destination / f"{count:06d}.png"), frame):
+                raise RuntimeError(f"Could not stage source frame {index}")
+            count += 1
+        return count
+    finally:
+        cap.release()
+
+
+def _adjust_linear_frames(frame_dir: Path, params) -> None:
+    """Apply scene-linear controls into EXR copies before upstream reads frames."""
+    gain = float(getattr(params, "linear_brightness", 1.0))
+    contrast = float(getattr(params, "linear_contrast", 1.0))
+    pivot = float(getattr(params, "linear_contrast_pivot", 0.18))
+    if gain == 1.0 and contrast == 1.0 and pivot == 0.18:
+        return
+    for path in list(frame_dir.iterdir()):
+        image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        if image is None:
+            raise RuntimeError(f"Could not read linear input frame: {path}")
+        linear = image.astype(np.float32)
+        if np.issubdtype(image.dtype, np.integer):
+            linear /= float(np.iinfo(image.dtype).max)
+        adjusted = gain * (pivot + contrast * (linear - pivot))
+        target = path.with_suffix(".adjusted.exr")
+        if not cv2.imwrite(str(target), adjusted):
+            raise RuntimeError(f"Could not write adjusted linear frame: {target}")
+        path.unlink()
+        target.rename(path.with_suffix(".exr"))
+
+
+def _configure_vram(cfg: InferenceConfig, frame_dir: Path, frame_count: int, mode: str, on_warning) -> None:
+    """Choose a fixed temporal profile when it fits; otherwise delegate to auto VRAM."""
+    import torch
+
+    if mode == "auto" and torch.cuda.is_available():
+        cfg.auto_vram = True
+        return
+    if not torch.cuda.is_available():
+        cfg.auto_vram = False
+        if cfg.hann_chunk == 80:
+            cfg.hann_chunk, cfg.hann_stride = 8, 4
+        return
+
+    first = next(iter(frame_dir.iterdir()), None)
+    if first is None:
+        return
+    image = cv2.imread(str(first), cv2.IMREAD_UNCHANGED)
+    if image is None:
+        return
+    h, w = image.shape[:2]
+    h = ((h + cfg.shape_quantum - 1) // cfg.shape_quantum) * cfg.shape_quantum
+    w = ((w + cfg.shape_quantum - 1) // cfg.shape_quantum) * cfg.shape_quantum
+    budget = (torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved()) / 2**30
+    requested = cfg.hann_chunk
+    megapixels = h * w / 1e6
+    normal = estimate_peak_vram_gb(megapixels, min(requested, frame_count), False)
+    low = estimate_peak_vram_gb(megapixels, min(requested, frame_count), True)
+    if normal * 1.1 + 0.3 <= budget:
+        cfg.low_vram = False
+        cfg.auto_vram = False
+    elif low * 1.1 + 0.3 <= budget:
+        cfg.low_vram = True
+        cfg.auto_vram = False
+    else:
+        select_vram_profile((h, w), frame_count, budget)
+        warning = f"Time awareness '{mode}' does not fit in {budget:.1f} GB; using auto"
+        if on_warning is not None:
+            on_warning(warning)
+        logger.warning("%s", warning)
+        cfg.auto_vram = True
 
 
 def run_clip_inference(
@@ -186,18 +297,41 @@ def run_clip_inference(
             on_progress(frames_done)
 
     cfg = build_inference_config(params, output_config, scratch_dir)
-    logger.info("running CorridorKey v2 inference: %s -> %s", input_path, scratch_dir)
+    source = Path(input_path)
+    adjust_linear = bool(getattr(params, "input_is_linear", False)) and (
+        float(getattr(params, "linear_brightness", 1.0)) != 1.0
+        or float(getattr(params, "linear_contrast", 1.0)) != 1.0
+        or float(getattr(params, "linear_contrast_pivot", 0.18)) != 0.18
+    )
+    if frame_range is not None or source.is_file() or source.is_dir() or adjust_linear:
+        frame_dir = scratch_dir / "selected_input_frames"
+        if frame_range is None:
+            start = 0
+            if source.is_file():
+                cap = cv2.VideoCapture(str(source))
+                end = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) - 1)
+                cap.release()
+            else:
+                end = sum(len(glob.glob(str(source / ext))) for ext in ("*.exr", "*.png", "*.jpg", "*.jpeg")) - 1
+        else:
+            start, end = frame_range or (0, -1)
+        count = _source_frames(input_path, start, end, frame_dir)
+        if count <= 0:
+            raise RuntimeError("The selected frame range contains no readable input frames")
+        if bool(getattr(params, "input_is_linear", False)):
+            _adjust_linear_frames(frame_dir, params)
+        _configure_vram(cfg, frame_dir, count, getattr(params, "time_awareness", "auto"), on_warning)
+        input_for_runtime = frame_dir
+    logger.info("running CorridorKey v2 inference: %s -> %s", input_for_runtime, scratch_dir)
     _v2_run_inference(
         model,
-        str(input_path),
+        str(input_for_runtime),
         str(scratch_dir),
         cfg,
         WriterConfig(),
         initial_hint_path=None,
         hint_video_path=None,
         on_progress=_progress,
-        frame_range=frame_range,
-        on_warning=on_warning,
     )
 
 
