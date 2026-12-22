@@ -13,11 +13,13 @@ sh scripts/generate-keys.sh --update-env
 
 # 3. Set CK_AUTH_ENABLED=true in .env
 
-# 4. Start the stack
-docker compose -f docker-compose.dev.yml --env-file .env up -d --build
+# 4. Start the stack (creates Projects/ and weights/ as you, then builds and starts)
+./dev-up.sh
+#    or manually: mkdir -p Projects weights/corridorkey weights/gvm weights/videomama && \
+#    docker compose -f docker-compose.dev.yml --env-file .env up -d --build
 
 # 5. Create the first admin user
-./create-admin.sh
+./create-admin.sh admin@example.com
 ```
 
 ## Environment Configuration
