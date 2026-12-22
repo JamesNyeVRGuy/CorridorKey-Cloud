@@ -28,6 +28,7 @@ def test_weights_dir_env_is_honoured(tmp_path, monkeypatch):
     monkeypatch.setenv("CK_WEIGHTS_DIR", str(tmp_path))
     paths = v2_engine.build_runtime_paths()
     root = tmp_path.resolve()
+    assert paths.package_root == Path(v2_engine.BASE_DIR).resolve()
     assert paths.weights.parent == root / "weights"
     assert paths.foundation_stats.parent == root / "weights"
     assert paths.rvm_ckpt.parent == root / "vfms" / "rvm"

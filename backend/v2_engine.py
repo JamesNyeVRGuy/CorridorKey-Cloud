@@ -87,6 +87,10 @@ def build_runtime_paths() -> RuntimePaths:
     """
     custom_root = os.environ.get("CK_WEIGHTS_DIR", "").strip()
     paths = RuntimePaths.from_package(custom_root or BASE_DIR)
+    if custom_root:
+        # Weight storage may be mounted outside the application tree, but
+        # vendored runtime code (notably MoGe) remains in the package tree.
+        paths = dataclasses.replace(paths, package_root=Path(BASE_DIR).resolve())
     custom_vfms = os.environ.get("CK_VMS_DIR", "").strip()
     if custom_vfms:
         vfms = Path(custom_vfms).resolve()
