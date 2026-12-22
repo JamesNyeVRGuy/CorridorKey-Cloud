@@ -231,6 +231,10 @@
 	letter-spacing: 0.04em;
 }
 
+.wipe-label-b {
+	left: auto;
+}
+
 .overlay {
 	position: absolute;
 	inset: 0;
