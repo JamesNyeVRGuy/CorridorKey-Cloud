@@ -134,23 +134,31 @@ export default function ClipDetailPage() {
   const lastFrame = Math.max(0, (clip?.frame_count ?? 1) - 1);
   const markIn = useCallback(
     (frame: number) =>
-      setParams((p) => ({
-        ...p,
-        frame_start: frame,
-        frame_end:
-          p.frame_end == null || p.frame_end < frame ? lastFrame : p.frame_end,
-      })),
+      setParams((p) => {
+        const clamped = Math.max(0, Math.min(lastFrame, frame));
+        return {
+          ...p,
+          frame_start: clamped,
+          frame_end:
+            p.frame_end == null || p.frame_end < clamped
+              ? lastFrame
+              : Math.min(lastFrame, p.frame_end),
+        };
+      }),
     [lastFrame],
   );
   const markOut = useCallback(
     (frame: number) =>
-      setParams((p) => ({
-        ...p,
-        frame_start:
-          p.frame_start == null || p.frame_start > frame ? 0 : p.frame_start,
-        frame_end: frame,
-      })),
-    [],
+      setParams((p) => {
+        const clamped = Math.max(0, Math.min(lastFrame, frame));
+        return {
+          ...p,
+          frame_start:
+            p.frame_start == null || p.frame_start > clamped ? 0 : p.frame_start,
+          frame_end: clamped,
+        };
+      }),
+    [lastFrame],
   );
   const clearMarks = useCallback(
     () => setParams((p) => ({ ...p, frame_start: null, frame_end: null })),

@@ -347,6 +347,20 @@
 	height: 16px;
 	display: flex;
 	align-items: center;
+	overflow: hidden;
+}
+
+.scrub-wrap::before {
+	content: '';
+	position: absolute;
+	left: 0;
+	right: 0;
+	top: 50%;
+	height: 4px;
+	transform: translateY(-50%);
+	background: var(--surface-4);
+	border-radius: 2px;
+	pointer-events: none;
 }
 
 .scrub-progress {
@@ -360,16 +374,19 @@
 	opacity: 0.4;
 	pointer-events: none;
 	transition: width 0.3s ease-out;
+	z-index: 0;
 }
 
 .scrub-slider {
+	position: relative;
+	z-index: 2;
 	flex: 1;
 	min-width: 0;
 	width: 100%;
 	-webkit-appearance: none;
 	appearance: none;
 	height: 4px;
-	background: var(--surface-4);
+	background: transparent;
 	border-radius: 2px;
 	cursor: pointer;
 }
@@ -534,6 +551,7 @@
 	background: color-mix(in srgb, var(--accent) 22%, transparent);
 	border-inline: 2px solid var(--accent);
 	border-radius: 2px;
-	transform: translateY(-50%);
+	transform: translate(-2px, -50%);
 	pointer-events: none;
+	z-index: 1;
 }

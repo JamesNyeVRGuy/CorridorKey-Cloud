@@ -380,12 +380,13 @@ export default function FrameViewer({
 				if (target instanceof Element && target.closest('[data-slot="toggle-group"], [role="menu"], [role="listbox"], [role="radiogroup"]')) return;
 			}
 			const last = frameCount - 1;
+			if (e.ctrlKey || e.metaKey) return;
 			if (e.code === 'KeyX' && e.altKey) {
 				const m = marksRef.current;
 				if (m.onClearMarks) { e.preventDefault(); m.onClearMarks(); }
 				return;
 			}
-			if (e.ctrlKey || e.metaKey) return;
+			if (e.altKey) return;
 			switch (e.key) {
 				case 'ArrowLeft': e.preventDefault(); setCurrentFrame((f) => Math.max(0, f - 1)); break;
 				case 'ArrowRight': e.preventDefault(); setCurrentFrame((f) => Math.min(last, f + 1)); break;
@@ -405,15 +406,16 @@ export default function FrameViewer({
 				case 'n': e.preventDefault(); setOnionSkin((o) => !o); break;
 				case 'i': case 'I': case 'o': case 'O': {
 					const m = marksRef.current;
-					if (!m.onMarkIn || !m.onMarkOut) break;
+					if (!m.onMarkIn || !m.onMarkOut || frameCount <= 0) break;
 					e.preventDefault();
 					const isIn = e.key.toLowerCase() === 'i';
+					const clampedFrame = Math.min(last, Math.max(0, m.currentFrame));
 					if (e.shiftKey) {
 						// Shift+I / Shift+O jump to the mark.
 						const target = isIn ? m.inPoint : m.outPoint;
 						if (target != null) setCurrentFrame(Math.min(last, Math.max(0, target)));
-					} else if (isIn) m.onMarkIn(m.currentFrame);
-					else m.onMarkOut(m.currentFrame);
+					} else if (isIn) m.onMarkIn(clampedFrame);
+					else m.onMarkOut(clampedFrame);
 					break;
 				}
 
@@ -517,7 +519,19 @@ export default function FrameViewer({
 	const compareNotReady =
 		completedFrames >= 0 && OUTPUT_PASSES.has(comparePass) && currentFrame >= completedFrames;
 	const progressPct =
-		completedFrames >= 0 && frameCount > 0 ? (completedFrames / frameCount) * 100 : -1;
+		completedFrames >= 0 && frameCount > 0 ? Math.max(0, Math.min(100, (completedFrames / frameCount) * 100)) : -1;
+	const lastFrame = Math.max(0, frameCount - 1);
+	const clampedFrame = Math.min(lastFrame, Math.max(0, currentFrame));
+	const rawRangeStart = inPoint ?? 0;
+	const rawRangeEnd = outPoint ?? lastFrame;
+	const showRange =
+		hasMarks &&
+		frameCount > 1 &&
+		rawRangeStart <= rawRangeEnd &&
+		rawRangeEnd >= 0 &&
+		rawRangeStart <= lastFrame;
+	const rangeStart = showRange ? Math.max(0, Math.min(1, rawRangeStart / lastFrame)) : 0;
+	const rangeEnd = showRange ? Math.max(0, Math.min(1, rawRangeEnd / lastFrame)) : 0;
 
 	const viewportStyle = {
 		'--zoom-transform': `scale(${view.zoom}) translate(${view.panX / view.zoom}px, ${view.panY / view.zoom}px)`,
@@ -719,10 +733,10 @@ export default function FrameViewer({
 						</Button>
 						{canMark && (
 							<>
-								<Button variant="ghost" size="sm" className={cx('h-7 px-1.5 font-mono text-[11px]', inPoint != null && 'text-primary')} onClick={() => onMarkIn?.(currentFrame)} title={inPoint != null ? `Mark in at this frame (I) · in is ${inPoint}, Shift+I jumps there` : 'Mark in at this frame (I)'} aria-label="Mark in">
+								<Button variant="ghost" size="sm" className={cx('h-7 px-1.5 font-mono text-[11px]', inPoint != null && 'text-primary')} onClick={() => onMarkIn?.(clampedFrame)} title={inPoint != null ? `Mark in at this frame (I) · in is ${inPoint}, Shift+I jumps there` : 'Mark in at this frame (I)'} aria-label="Mark in">
 									[I
 								</Button>
-								<Button variant="ghost" size="sm" className={cx('h-7 px-1.5 font-mono text-[11px]', outPoint != null && 'text-primary')} onClick={() => onMarkOut?.(currentFrame)} title={outPoint != null ? `Mark out at this frame (O) · out is ${outPoint}, Shift+O jumps there` : 'Mark out at this frame (O)'} aria-label="Mark out">
+								<Button variant="ghost" size="sm" className={cx('h-7 px-1.5 font-mono text-[11px]', outPoint != null && 'text-primary')} onClick={() => onMarkOut?.(clampedFrame)} title={outPoint != null ? `Mark out at this frame (O) · out is ${outPoint}, Shift+O jumps there` : 'Mark out at this frame (O)'} aria-label="Mark out">
 									O]
 								</Button>
 								{hasMarks && (
@@ -734,12 +748,12 @@ export default function FrameViewer({
 						)}
 						<div className={styles['scrub-wrap']}>
 							{progressPct >= 0 && <div className={styles['scrub-progress']} style={{ width: `${progressPct}%` }} />}
-							{hasMarks && frameCount > 1 && (
+							{showRange && (
 								<div
 									className={styles['scrub-range']}
 									style={{
-										'--range-start': (inPoint ?? 0) / (frameCount - 1),
-										'--range-end': (outPoint ?? frameCount - 1) / (frameCount - 1),
+										'--range-start': rangeStart,
+										'--range-end': rangeEnd,
 									} as CSSProperties}
 									aria-hidden="true"
 								/>
