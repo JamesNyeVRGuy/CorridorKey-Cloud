@@ -133,11 +133,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const storesInitialized = useRef(false);
 
 	const userOrgs = useOrgs((s) => s.userOrgs);
+	const userOrgIds = new Set(userOrgs.map((org) => org.org_id));
 	const activeOrgId = useOrgs((s) => s.activeOrgId);
 	const runningJobs = useJobs((s) => s.runningJobs);
 	const activeJobCount = useJobs((s) => s.runningJobs.length + s.queuedJobs.length);
 	const nodes = useNodes((s) => s.nodes);
 	const device = useSystem((s) => s.device);
+	const vramNodes = authEnabled ? nodes.filter((node) => !!node.org_id && userOrgIds.has(node.org_id)) : nodes;
 
 	// The original app was client-rendered only (adapter-static fallback). In Next.js
 	// "/" is prerendered, so gate every render-path read of localStorage behind
@@ -471,9 +473,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 							</div>
 
 							<div className={styles['sidebar-bottom']}>
+								{vramNodes.length > 0 && <VramMeter nodes={vramNodes} />}
 								{!authEnabled || user?.tier === 'platform_admin' ? (
 									<>
-										{nodes.length > 0 && <VramMeter nodes={nodes} />}
 										<div className={styles['device-row']}>
 											<span
 												className={cx(styles['device-dot'], connected && styles.online)}
