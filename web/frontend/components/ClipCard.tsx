@@ -41,7 +41,7 @@ export default function ClipCard({ clip }: ClipCardProps) {
 		<Link href={`/clips/${encodeURIComponent(clip.name)}`} className={styles.card}>
 			<div className={styles['card-thumb']}>
 				{thumbUrl ? (
-					<img src={thumbUrl} alt={`${clip.name} preview`} loading="lazy" />
+					<img src={thumbUrl} crossOrigin="use-credentials" alt={`${clip.name} preview`} loading="lazy" />
 				) : (
 					<div className={styles['thumb-empty']}>
 						<svg width="32" height="32" viewBox="0 0 32 32" fill="none" opacity="0.3">

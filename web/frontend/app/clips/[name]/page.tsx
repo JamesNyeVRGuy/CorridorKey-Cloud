@@ -6,9 +6,8 @@ import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import FrameViewer from '@/components/FrameViewer';
 import InferenceForm from '@/components/InferenceForm';
-import { api, getFileTransferBase } from '@/lib/api';
+import { api } from '@/lib/api';
 import type { Clip, InferenceParams, OutputConfig } from '@/lib/api';
-import { getActiveOrgId } from '@/lib/auth';
 import { refreshClips, useClips } from '@/lib/stores/clips';
 import { refreshJobs, useJobs } from '@/lib/stores/jobs';
 import { useAutoShard, useDefaultOutputConfig, useDefaultParams } from '@/lib/stores/settings';
@@ -28,12 +27,7 @@ function errMsg(e: unknown): string {
 }
 
 function downloadUrl(clipName: string, pass: string): string {
-	const params = new URLSearchParams();
-	const token = localStorage.getItem('ck:auth_token');
-	if (token) params.set('token', token);
-	const orgId = getActiveOrgId();
-	if (orgId) params.set('org', orgId);
-	return `${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${pass}/download?${params.toString()}`;
+	return api.preview.downloadUrl(clipName, pass);
 }
 
 const DOWNLOAD_ICON = (

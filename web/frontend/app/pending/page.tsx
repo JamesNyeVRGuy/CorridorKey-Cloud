@@ -58,7 +58,7 @@ function PendingView() {
 					setStatus('banned');
 					// Terminal state: stop polling and drop the session.
 					clearInterval(timers.poll);
-					logout();
+					await logout();
 					return;
 				}
 				if (!res.ok) return;
