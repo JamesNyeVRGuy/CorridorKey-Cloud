@@ -534,3 +534,45 @@ def test_stream_download_416_rejects_digest_mismatch(tmp_path, monkeypatch):
         weight_sync._stream_download("http://u", dest, "f.bin", expected_md5_b64="invalid")
     assert not os.path.exists(dest + ".part")
     assert not os.path.exists(dest)
+
+
+def test_stream_download_416_rejects_incomplete_resume_and_removes_partial(tmp_path, monkeypatch):
+    """A 416 is only success when the server confirms the complete part size."""
+    import httpx
+
+    dest = str(tmp_path / "incomplete.bin")
+    part = dest + ".part"
+    with open(part, "wb") as f:
+        f.write(b"partial")
+
+    class Resp:
+        status_code = 416
+        headers = {"content-range": "bytes */100"}
+        request = httpx.Request("GET", "http://u")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream(self, method, url, headers):
+            assert headers == {"Range": f"bytes={len(b'partial')}-"}
+            return Resp()
+
+    monkeypatch.setattr(weight_sync.httpx, "Client", Client)
+    with pytest.raises(httpx.HTTPStatusError, match="partial file size could not be verified"):
+        weight_sync._stream_download("http://u", dest, "f.bin", expected_size=100)
+
+    assert not os.path.exists(part)
+    assert not os.path.exists(dest)

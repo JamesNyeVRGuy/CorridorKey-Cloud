@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import threading
+from functools import lru_cache
 from typing import Callable
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,23 @@ def find_ffprobe() -> str | None:
         if os.path.isfile(candidate):
             return candidate
     return None
+
+
+@lru_cache(maxsize=8)
+def _supports_fps_mode(ffmpeg: str) -> bool:
+    """Check once whether this FFmpeg accepts the modern frame sync option."""
+    try:
+        result = subprocess.run([ffmpeg, "-h", "full"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "-fps_mode" in (result.stdout + result.stderr)
+
+
+def _passthrough_args(ffmpeg: str) -> list[str]:
+    """Return frame passthrough arguments for this FFmpeg generation."""
+    if _supports_fps_mode(ffmpeg):
+        return ["-fps_mode", "passthrough"]
+    return ["-vsync", "passthrough"]
 
 
 def probe_video(path: str) -> dict:
@@ -229,8 +247,7 @@ def extract_frames(
             video_path,
             "-start_number",
             str(start_frame),
-            "-fps_mode",
-            "passthrough",
+            *_passthrough_args(ffmpeg),
             os.path.join(out_dir, pattern),
             "-y",
         ]
@@ -241,8 +258,7 @@ def extract_frames(
             video_path,
             "-start_number",
             "0",
-            "-fps_mode",
-            "passthrough",
+            *_passthrough_args(ffmpeg),
             os.path.join(out_dir, pattern),
             "-y",
         ]
