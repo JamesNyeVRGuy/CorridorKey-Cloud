@@ -176,3 +176,84 @@ def test_runtime_alpha_hint_parameter_mapping(tmp_path, monkeypatch):
     monkeypatch.setattr("backend.ffmpeg_tools.stitch_video", fake_stitch)
     initial, video, *_ = _alpha_hint_runtime(params, hint_dir, tmp_path)
     assert initial is None and video and os.path.isfile(video)
+
+
+def test_sequence_hint_uses_inclusive_source_range_locally(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.v2_engine import _alpha_hint_runtime
+
+    hint_dir = tmp_path / "AlphaHint"
+    hint_dir.mkdir()
+    for i in range(4):
+        ok, encoded = cv2.imencode(".png", np.full((4, 5), i * 40, dtype=np.uint8))
+        assert ok
+        (hint_dir / f"{i:06d}.png").write_bytes(encoded.tobytes())
+    (hint_dir / ".alpha_hint.json").write_text('{"kind":"sequence"}', encoding="utf-8")
+    observed = {}
+
+    def fake_stitch(frame_dir, video_path, **_kwargs):
+        frame_paths = sorted(__import__("pathlib").Path(frame_dir).glob("*.png"))
+        observed["values"] = [int(cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)[0, 0]) for path in frame_paths]
+        with open(video_path, "wb") as stream:
+            stream.write(b"video")
+
+    monkeypatch.setattr("backend.ffmpeg_tools.stitch_video", fake_stitch)
+    params = SimpleNamespace(alpha_hint={"enabled": True, "strength": 0.8})
+    initial, video, quality, *_ = _alpha_hint_runtime(params, hint_dir, tmp_path, (1, 2), 2)
+    assert initial is None and video and quality == 0.8
+    assert observed["values"] == [40, 80]
+
+
+def test_local_sequence_hint_range_preserves_nonzero_input_numbering(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from backend import v2_engine
+
+    source = tmp_path / "source"
+    hint_dir = tmp_path / "AlphaHint"
+    scratch = tmp_path / "scratch"
+    source.mkdir()
+    hint_dir.mkdir()
+    scratch.mkdir()
+    for i in range(4):
+        image = np.full((4, 5, 3), i, dtype=np.uint8)
+        assert cv2.imwrite(str(source / f"plate_{1001 + i}.png"), image)
+        assert cv2.imwrite(str(hint_dir / f"{i:06d}.png"), np.full((4, 5), i * 40, dtype=np.uint8))
+    (hint_dir / ".alpha_hint.json").write_text('{"kind":"sequence"}', encoding="utf-8")
+    params = SimpleNamespace(
+        input_is_linear=False,
+        despill_strength=1.0,
+        time_awareness="auto",
+        linear_brightness=1.0,
+        linear_contrast=1.0,
+        linear_contrast_pivot=0.18,
+        exr_depth="half",
+        alpha_hint={"enabled": True, "strength": 0.95, "internal_strength": 0.9, "carry": True},
+        alpha_hint_path=str(hint_dir),
+        alpha_hint_frame_range=(1, 2),
+    )
+    seen = {}
+
+    def fake_stitch(frame_dir, video_path, **_kwargs):
+        seen["hints"] = [
+            int(cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)[0, 0])
+            for path in sorted(__import__("pathlib").Path(frame_dir).glob("*.png"))
+        ]
+        with open(video_path, "wb") as stream:
+            stream.write(b"video")
+
+    monkeypatch.setattr("backend.ffmpeg_tools.stitch_video", fake_stitch)
+    monkeypatch.setattr(v2_engine, "_configure_vram", lambda *_args: None)
+    monkeypatch.setattr(v2_engine, "_v2_run_inference", lambda *_args, **_kwargs: None)
+    result = v2_engine.run_clip_inference(
+        object(),
+        source,
+        scratch,
+        params=params,
+        output_config=SimpleNamespace(enabled_outputs={"fg"}, fg_format="exr"),
+        clip_name="plate",
+        frame_range=(1, 2),
+    )
+    assert result == [1002, 1003]
+    assert seen["hints"] == [40, 80]
