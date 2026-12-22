@@ -1,8 +1,9 @@
 "use client";
 
+import { useId } from "react";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { InferenceParams } from "@/lib/api";
-import { FieldHint } from "./fields";
+import { FieldRow } from "./fields";
 import InspectorSection from "./InspectorSection";
 import type { ParamsSectionProps } from "./types";
 
@@ -17,6 +18,7 @@ export default function TimeAwarenessSection({
   params,
   onChange,
 }: ParamsSectionProps) {
+  const labelId = useId();
   const current =
     OPTIONS.find((o) => o.value === params.time_awareness) ?? OPTIONS[0];
   return (
@@ -25,9 +27,15 @@ export default function TimeAwarenessSection({
       title="Time Awareness"
       summary={current.label}
     >
+      <FieldRow
+        label="Window"
+        labelId={labelId}
+        info="How many neighbouring frames the model looks at. Longer gives steadier mattes but needs more GPU memory. Auto picks the best fit for the node."
+      >
       <ToggleGroup
         type="single"
-        aria-label="Time awareness"
+        className="flex-1"
+        aria-labelledby={labelId}
         value={current.value}
         onValueChange={(value) => {
           if (value)
@@ -42,10 +50,7 @@ export default function TimeAwarenessSection({
           </ToggleGroupItem>
         ))}
       </ToggleGroup>
-      <FieldHint>
-        How many neighbouring frames the model looks at. Longer gives steadier
-        mattes but needs more GPU memory. Auto picks the best fit for the node.
-      </FieldHint>
+      </FieldRow>
     </InspectorSection>
   );
 }

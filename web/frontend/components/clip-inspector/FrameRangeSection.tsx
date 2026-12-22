@@ -1,9 +1,9 @@
 "use client";
 
 import { useId } from "react";
+import { LocateFixed } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
-import { FieldHint, NumberInput, SwitchField } from "./fields";
+import { FieldHint, FieldRow, NumberInput, SwitchField } from "./fields";
 import InspectorSection from "./InspectorSection";
 import type { ParamsSectionProps } from "./types";
 
@@ -22,28 +22,27 @@ function FrameInput({
 }) {
   const id = useId();
   return (
-    <div className="grid gap-2">
-      <Label htmlFor={id}>{label}</Label>
-      <div className="flex gap-2">
-        <NumberInput
-          id={id}
-          className="h-8 font-mono text-xs tabular-nums"
-          min={0}
-          max={max}
-          value={value}
-          onValueChange={onChange}
-        />
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={() => onChange(currentFrame)}
-          title={`Use the viewer's current frame (${currentFrame})`}
-        >
-          Current
-        </Button>
-      </div>
-    </div>
+    <FieldRow label={label} htmlFor={id}>
+      <NumberInput
+        id={id}
+        className="h-7 w-20 px-2 font-mono text-xs tabular-nums"
+        min={0}
+        max={max}
+        value={value}
+        onValueChange={onChange}
+      />
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-7 px-2 text-[11px]"
+        onClick={() => onChange(currentFrame)}
+        title={`Set ${label.toLowerCase()} to the viewer's current frame`}
+      >
+        <LocateFixed aria-hidden="true" />
+        Frame {currentFrame}
+      </Button>
+    </FieldRow>
   );
 }
 
@@ -68,7 +67,7 @@ export default function FrameRangeSection({
     >
       <SwitchField
         label="All frames"
-        description={
+        note={
           frameCount <= 0
             ? "A range can be picked once the clip's frames are available."
             : undefined
@@ -85,9 +84,8 @@ export default function FrameRangeSection({
       />
       {!allFrames && (
         <>
-          <div className="grid grid-cols-2 gap-3">
-            <FrameInput
-              label="Start"
+          <FrameInput
+              label="In"
               value={start}
               max={last}
               currentFrame={currentFrame}
@@ -96,7 +94,7 @@ export default function FrameRangeSection({
               }
             />
             <FrameInput
-              label="End"
+              label="Out"
               value={end}
               max={last}
               currentFrame={currentFrame}
@@ -104,15 +102,14 @@ export default function FrameRangeSection({
                 onChange({ frame_start: start, frame_end })
               }
             />
-          </div>
           {invalid ? (
             <p role="alert" className="text-xs text-destructive">
-              Start must not be after end.
+              In must not be after out.
             </p>
           ) : (
             <FieldHint>
-              {selected} of {frameCount} frames. Output keeps the source frame
-              numbers.
+              {selected} of {frameCount} frames · output keeps source frame
+              numbers
             </FieldHint>
           )}
         </>

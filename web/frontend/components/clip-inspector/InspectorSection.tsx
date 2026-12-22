@@ -35,7 +35,7 @@ export default function InspectorSection({
           )}
         </span>
       </AccordionTrigger>
-      <AccordionContent className="grid gap-4">{children}</AccordionContent>
+      <AccordionContent className="grid gap-1.5">{children}</AccordionContent>
     </AccordionItem>
   );
 }

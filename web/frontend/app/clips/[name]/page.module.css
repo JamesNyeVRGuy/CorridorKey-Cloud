@@ -7,29 +7,29 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   min-height: 0;
-  padding: var(--sp-5) var(--sp-6);
+  padding: 10px 16px 14px;
   overflow: hidden;
 }
 
+/* One line: back, title, meta, state. */
 .header {
-  display: grid;
-  gap: 2px;
-}
-
-.title-row {
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
+  gap: 10px;
   min-width: 0;
+  min-height: 28px;
 }
 
 .back-link {
   display: flex;
   align-items: center;
-  gap: 2px;
-  font-size: 12px;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-left: -4px;
+  border-radius: var(--radius-sm);
   color: var(--text-tertiary);
   transition: color 0.1s;
 }
@@ -39,11 +39,10 @@
 }
 
 .page-title {
-  flex: 1;
   min-width: 0;
   overflow: hidden;
   font-family: var(--font-sans);
-  font-size: 20px;
+  font-size: 16px;
   font-weight: 700;
   letter-spacing: -0.01em;
   text-overflow: ellipsis;
@@ -51,8 +50,9 @@
 }
 
 .state-pill {
-  padding: 3px 10px;
-  font-size: 12px;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.06em;
   color: var(--pill-color, var(--text-tertiary));
@@ -65,8 +65,13 @@
 }
 
 .clip-meta {
-  font-size: 12px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11px;
   color: var(--text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .loading-state {
@@ -89,7 +94,7 @@
   display: grid;
   flex: 1;
   grid-template-columns: minmax(0, 1fr) minmax(320px, 380px);
-  gap: 16px;
+  gap: 12px;
   min-height: 0;
 }
 
@@ -103,14 +108,30 @@
 .inspector {
   display: flex;
   flex-direction: column;
-  gap: 12px;
   min-height: 0;
-  padding: 12px;
-  overflow-x: hidden;
-  overflow-y: auto;
+  overflow: hidden;
   background: var(--surface-1);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
+}
+
+.inspector-body {
+  flex: 1;
+  min-height: 0;
+  padding: 2px 12px 8px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+/* Pinned at the bottom like a render panel, so Run is always in reach. */
+.deliver {
+  display: grid;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
 }
 
 @media (max-width: 767px) {
@@ -130,7 +151,30 @@
     flex: none;
   }
 
-  .inspector {
+  .inspector,
+  .inspector-body {
     overflow: visible;
+  }
+
+  .header {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+
+  .page-title {
+    flex: 1;
+  }
+
+  .clip-meta {
+    flex-basis: 100%;
+    order: 1;
+  }
+
+  /* Keep Run reachable while scrolling the stacked page. */
+  .deliver {
+    position: sticky;
+    bottom: 0;
+    z-index: 6;
+    border-radius: 0 0 var(--radius-lg) var(--radius-lg);
   }
 }

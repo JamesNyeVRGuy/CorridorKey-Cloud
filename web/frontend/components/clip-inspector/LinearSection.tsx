@@ -1,6 +1,6 @@
 "use client";
 
-import { FieldHint, SliderField, SwitchField } from "./fields";
+import { SliderField, SwitchField } from "./fields";
 import InspectorSection from "./InspectorSection";
 import type { ParamsSectionProps } from "./types";
 
@@ -21,10 +21,11 @@ export default function LinearSection({
     >
       <SwitchField
         label="Input is linear"
-        description={
+        info="Scene-linear EXR plates. Leave off for video and display-referred images."
+        note={
           linearCapable
-            ? "Scene-linear EXR plates. Leave off for video and display-referred images."
-            : "Only available for EXR frame sequences; this clip's input is display-referred."
+            ? undefined
+            : "Only for EXR frame sequences."
         }
         checked={on}
         disabled={!linearCapable}
@@ -34,6 +35,7 @@ export default function LinearSection({
         <>
           <SliderField
             label="Brightness"
+            defaultValue={1}
             value={params.linear_brightness}
             min={0.1}
             max={10}
@@ -42,6 +44,7 @@ export default function LinearSection({
           />
           <SliderField
             label="Contrast"
+            defaultValue={1}
             value={params.linear_contrast}
             min={0.1}
             max={10}
@@ -49,7 +52,9 @@ export default function LinearSection({
             onChange={(linear_contrast) => onChange({ linear_contrast })}
           />
           <SliderField
-            label="Contrast pivot"
+            label="Pivot"
+            defaultValue={0.18}
+            info="The linear value contrast scales around (0.18 = mid grey)."
             value={params.linear_contrast_pivot}
             min={0.01}
             max={1}
@@ -58,9 +63,6 @@ export default function LinearSection({
               onChange({ linear_contrast_pivot })
             }
           />
-          <FieldHint>
-            Brightness and contrast apply to linear EXR input only.
-          </FieldHint>
         </>
       )}
     </InspectorSection>

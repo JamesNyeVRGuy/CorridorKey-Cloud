@@ -4,7 +4,13 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CSSProperties } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { ChevronLeft, Download, Trash2 } from "lucide-react";
+import {
+  ChevronLeft,
+  Download,
+  MoreHorizontal,
+  Play,
+  Trash2,
+} from "lucide-react";
 import AlphaHintSection from "@/components/clip-inspector/AlphaHintSection";
 import DespillSection from "@/components/clip-inspector/DespillSection";
 import FrameRangeSection from "@/components/clip-inspector/FrameRangeSection";
@@ -17,6 +23,14 @@ import ConfirmDialog from "@/components/ConfirmDialog";
 import FrameViewer from "@/components/FrameViewer";
 import { Accordion } from "@/components/ui/accordion";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { api } from "@/lib/api";
 import type { Clip, InferenceParams, OutputConfig } from "@/lib/api";
 import {
@@ -291,36 +305,57 @@ export default function ClipDetailPage() {
       )
     : [];
   const shared = { params, onChange: patchParams };
+  // One line above the run button: what blocks the run, else the next step.
+  const frameTotal = clip?.frame_count ?? 0;
+  const ranged = params.frame_start != null || params.frame_end != null;
+  const selectedFrames = ranged
+    ? (params.frame_end ?? frameTotal - 1) - (params.frame_start ?? 0) + 1
+    : frameTotal;
+  const statusText =
+    problem &&
+    (nextStep.kind === "pipeline" ||
+      nextStep.kind === "inference" ||
+      advancedList.some((id) => id !== "extract"))
+      ? problem
+      : nextStep.kind === "active" || nextStep.kind === "error"
+        ? nextStep.description
+        : nextStep.kind === "download"
+          ? "Outputs ready"
+          : ranged
+            ? `${selectedFrames} of ${frameTotal} frames`
+            : `${frameTotal} frames`;
 
   return (
     <div className={styles.page}>
       <header className={styles.header}>
-        <div className={styles["title-row"]}>
-          <Link href="/clips" className={styles["back-link"]}>
-            <ChevronLeft className="size-4" aria-hidden="true" />
-            Clips
-          </Link>
-          <h1 className={styles["page-title"]}>{clipName}</h1>
-          {clip && (
-            <span
-              className={cn(
-                styles["state-pill"],
-                clip.state === "ERROR" && styles["state-pill-error"],
-                "mono",
-              )}
-              data-tour="clip-state"
-              style={
-                {
-                  "--pill-color": `var(--state-${clip.state.toLowerCase()})`,
-                } as CSSProperties
-              }
-            >
-              {clip.state}
-            </span>
-          )}
-        </div>
+        <Link href="/clips" className={styles["back-link"]} title="Back to clips">
+          <ChevronLeft className="size-4" aria-hidden="true" />
+          <span className="sr-only">Clips</span>
+        </Link>
+        <h1 className={styles["page-title"]} title={clipName}>
+          {clipName}
+        </h1>
         {clip && (
-          <p className={cn(styles["clip-meta"], "mono")}>{clipMeta(clip)}</p>
+          <span className={cn(styles["clip-meta"], "mono")}>
+            {clipMeta(clip)}
+          </span>
+        )}
+        {clip && (
+          <span
+            className={cn(
+              styles["state-pill"],
+              clip.state === "ERROR" && styles["state-pill-error"],
+              "mono",
+            )}
+            data-tour="clip-state"
+            style={
+              {
+                "--pill-color": `var(--state-${clip.state.toLowerCase()})`,
+              } as CSSProperties
+            }
+          >
+            {clip.state}
+          </span>
         )}
       </header>
 
@@ -345,180 +380,172 @@ export default function ClipDetailPage() {
           </div>
 
           <aside className={styles.inspector} aria-label="Clip settings">
-            <section
-              className={cn(
-                "grid gap-3 rounded-lg border border-border bg-card p-4",
-                nextStep.kind === "error" && "border-destructive/60",
-              )}
-            >
-              <div className="grid gap-1">
-                <span className="font-mono text-[11px] tracking-[0.12em] text-muted-foreground">
-                  NEXT STEP
-                </span>
-                <h2
-                  className={cn(
-                    "text-[15px] font-semibold",
-                    nextStep.kind === "error" && "text-destructive",
-                  )}
-                >
-                  {nextStep.title}
-                </h2>
-                <p
-                  className="text-xs leading-relaxed [overflow-wrap:anywhere] text-muted-foreground"
-                  role={nextStep.kind === "error" ? "alert" : undefined}
-                >
-                  {nextStep.description}
-                </p>
-              </div>
-              {nextStep.kind === "active" && (
-                <Button asChild variant="outline">
-                  <Link href="/jobs">View in Jobs</Link>
-                </Button>
-              )}
-              {nextStep.kind === "download" && (
-                <Button asChild size="lg">
-                  <a href={api.preview.downloadUrl(clip.name, "processed")}>
-                    <Download aria-hidden="true" />
-                    Download EXR
-                  </a>
-                </Button>
-              )}
-              {nextStep.kind === "pipeline" && (
-                <Button
-                  size="lg"
-                  onClick={runPipeline}
-                  disabled={submitting || problem != null}
-                  data-tour="clip-pipeline"
-                >
-                  Run pipeline
-                </Button>
-              )}
-              {nextStep.kind === "inference" && (
-                <Button
-                  size="lg"
-                  onClick={runInference}
-                  disabled={submitting || problem != null}
-                  data-tour="clip-pipeline"
-                >
-                  {autoShard ? "Run inference (sharded)" : "Run inference"}
-                </Button>
-              )}
-              {problem &&
-                (nextStep.kind === "pipeline" ||
-                  nextStep.kind === "inference" ||
-                  advancedList.some((id) => id !== "extract")) && (
-                  <p role="alert" className="text-xs text-destructive">
-                    {problem}
-                  </p>
-                )}
-              {estimateMinutes != null && (
-                <p
-                  className="text-center font-mono text-xs text-muted-foreground"
-                  data-tour="clip-cost"
-                >
-                  Estimated GPU time ~{estimateMinutes.toFixed(1)} min
-                </p>
-              )}
-            </section>
-
-            <Accordion
-              type="multiple"
-              value={openSections}
-              onValueChange={setOpenSections}
-              className="px-1"
-              data-tour="clip-inference-form"
-            >
-              <PresetsSection
-                {...shared}
-                outputConfig={outputConfig}
-                onOutputConfigChange={setOutputConfig}
-              />
-              <TimeAwarenessSection {...shared} />
-              <FrameRangeSection
-                {...shared}
-                frameCount={clip.frame_count}
-                currentFrame={currentFrame}
-              />
-              <AlphaHintSection
-                {...shared}
-                clip={clip}
-                onHintChanged={loadClip}
-              />
-              <DespillSection {...shared} />
-              <LinearSection
-                {...shared}
-                linearCapable={clip.linear_capable === true}
-              />
-              <OutputSection
-                {...shared}
-                outputConfig={outputConfig}
-                onOutputConfigChange={setOutputConfig}
-              />
-            </Accordion>
-
-            {advancedList.length > 0 && (
-              <section
-                className="grid gap-2 border-t border-border px-1 pt-4"
-                data-tour="clip-individual"
+            <div className={styles["inspector-body"]}>
+              <Accordion
+                type="multiple"
+                value={openSections}
+                onValueChange={setOpenSections}
+                className="px-1"
+                data-tour="clip-inference-form"
               >
-                <h3 className="font-mono text-[11px] tracking-[0.12em] text-muted-foreground">
-                  OTHER STEPS
-                </h3>
-                {advancedList.map((id) => (
-                  <div key={id} className="flex items-center gap-3">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={stepActions[id]}
-                      disabled={
-                        submitting || (id !== "extract" && problem != null)
-                      }
-                    >
-                      {id === "inference" && autoShard
-                        ? "Run inference (sharded)"
-                        : STEP_BUTTONS[id]}
-                    </Button>
-                    <span className="text-xs text-muted-foreground">
-                      {STEP_DESCRIPTIONS[id]}
-                    </span>
-                  </div>
-                ))}
-              </section>
-            )}
-
-            {clip.has_outputs && (
-              <section
-                className="grid gap-2 border-t border-border px-1 pt-4"
-                data-tour="clip-download"
-              >
-                <h3 className="font-mono text-[11px] tracking-[0.12em] text-muted-foreground">
-                  DOWNLOADS
-                </h3>
-                <div className="flex flex-wrap gap-2">
-                  {DOWNLOADS.map((d) => (
-                    <Button key={d.pass} asChild variant="outline" size="sm">
-                      <a href={api.preview.downloadUrl(clip.name, d.pass)}>
-                        <Download aria-hidden="true" />
-                        {d.label}
-                      </a>
-                    </Button>
-                  ))}
-                </div>
-              </section>
-            )}
-
-            <div className="border-t border-border px-1 pt-4">
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-destructive hover:bg-destructive/15 hover:text-destructive"
-                onClick={() => setConfirmDelete(true)}
-                disabled={submitting}
-              >
-                <Trash2 aria-hidden="true" />
-                Delete clip
-              </Button>
+                <PresetsSection
+                  {...shared}
+                  outputConfig={outputConfig}
+                  onOutputConfigChange={setOutputConfig}
+                />
+                <TimeAwarenessSection {...shared} />
+                <FrameRangeSection
+                  {...shared}
+                  frameCount={clip.frame_count}
+                  currentFrame={currentFrame}
+                />
+                <AlphaHintSection
+                  {...shared}
+                  clip={clip}
+                  onHintChanged={loadClip}
+                />
+                <DespillSection {...shared} />
+                <LinearSection
+                  {...shared}
+                  linearCapable={clip.linear_capable === true}
+                />
+                <OutputSection
+                  {...shared}
+                  outputConfig={outputConfig}
+                  onOutputConfigChange={setOutputConfig}
+                />
+              </Accordion>
             </div>
+
+            <footer className={styles.deliver}>
+              <div className="flex min-h-4 items-center justify-between gap-2 text-[11px]">
+                <span
+                  className={cn(
+                    "min-w-0 truncate",
+                    nextStep.kind === "error" || problem
+                      ? "text-destructive"
+                      : "text-muted-foreground",
+                  )}
+                  role={
+                    nextStep.kind === "error" || problem ? "alert" : undefined
+                  }
+                  title={statusText}
+                >
+                  {statusText}
+                </span>
+                {estimateMinutes != null && (
+                  <span
+                    className="shrink-0 font-mono text-muted-foreground"
+                    data-tour="clip-cost"
+                    title="Estimated GPU time"
+                  >
+                    ~{estimateMinutes.toFixed(1)} GPU min
+                  </span>
+                )}
+              </div>
+              <div className="flex gap-2">
+                {nextStep.kind === "active" && (
+                  <Button asChild variant="outline" className="flex-1">
+                    <Link href="/jobs">View in Jobs</Link>
+                  </Button>
+                )}
+                {nextStep.kind === "download" && (
+                  <Button asChild className="flex-1">
+                    <a href={api.preview.downloadUrl(clip.name, "processed")}>
+                      <Download aria-hidden="true" />
+                      Download EXR
+                    </a>
+                  </Button>
+                )}
+                {(nextStep.kind === "pipeline" ||
+                  nextStep.kind === "inference") && (
+                  <Button
+                    className="flex-1"
+                    onClick={
+                      nextStep.kind === "pipeline" ? runPipeline : runInference
+                    }
+                    disabled={submitting || problem != null}
+                    data-tour="clip-pipeline"
+                  >
+                    <Play aria-hidden="true" />
+                    {nextStep.kind === "pipeline"
+                      ? "Run pipeline"
+                      : autoShard
+                        ? "Run inference (sharded)"
+                        : "Run inference"}
+                  </Button>
+                )}
+                {nextStep.kind === "error" && (
+                  <Button
+                    variant="outline"
+                    className="flex-1 text-destructive hover:bg-destructive/15 hover:text-destructive"
+                    onClick={() => setConfirmDelete(true)}
+                  >
+                    <Trash2 aria-hidden="true" />
+                    Delete clip
+                  </Button>
+                )}
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      variant="outline"
+                      size="icon"
+                      aria-label="More actions"
+                      title="More actions"
+                      data-tour="clip-individual clip-download"
+                    >
+                      <MoreHorizontal aria-hidden="true" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" side="top" className="w-64">
+                    {advancedList.length > 0 && (
+                      <>
+                        <DropdownMenuLabel>STEPS</DropdownMenuLabel>
+                        {advancedList.map((id) => (
+                          <DropdownMenuItem
+                            key={id}
+                            disabled={
+                              submitting ||
+                              (id !== "extract" && problem != null)
+                            }
+                            onSelect={() => void stepActions[id]()}
+                            title={STEP_DESCRIPTIONS[id]}
+                          >
+                            <Play aria-hidden="true" />
+                            {id === "inference" && autoShard
+                              ? "Run inference (sharded)"
+                              : STEP_BUTTONS[id]}
+                          </DropdownMenuItem>
+                        ))}
+                        <DropdownMenuSeparator />
+                      </>
+                    )}
+                    {clip.has_outputs && (
+                      <>
+                        <DropdownMenuLabel>DOWNLOAD</DropdownMenuLabel>
+                        {DOWNLOADS.map((d) => (
+                          <DropdownMenuItem key={d.pass} asChild>
+                            <a href={api.preview.downloadUrl(clip.name, d.pass)}>
+                              <Download aria-hidden="true" />
+                              {d.label}
+                            </a>
+                          </DropdownMenuItem>
+                        ))}
+                        <DropdownMenuSeparator />
+                      </>
+                    )}
+                    <DropdownMenuItem
+                      variant="destructive"
+                      disabled={submitting}
+                      onSelect={() => setConfirmDelete(true)}
+                    >
+                      <Trash2 aria-hidden="true" />
+                      Delete clip
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+            </footer>
           </aside>
         </div>
       ) : null}

@@ -84,8 +84,8 @@ export default function AlphaHintSection({
 
   return (
     <InspectorSection value="hint" title="Alpha Hint" summary={summary}>
-      <div className="flex items-center gap-3 rounded-md border border-border bg-white/[0.02] p-2">
-        <div className="grid size-14 shrink-0 place-items-center overflow-hidden rounded-sm bg-black/60">
+      <div className="flex items-center gap-2.5 rounded-md border border-border bg-white/[0.02] p-1.5">
+        <div className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-sm bg-black/60">
           {present ? (
             <img
               src={api.alphaHints.previewUrl(clip.name, 0, hint.uploaded_at)}
@@ -95,22 +95,19 @@ export default function AlphaHintSection({
             />
           ) : (
             <ImageUp
-              className="size-5 text-muted-foreground"
+              className="size-4 text-muted-foreground"
               aria-hidden="true"
             />
           )}
         </div>
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm text-foreground">
+          <p className="truncate text-xs text-foreground">
             {present ? (hint.filename ?? "Alpha hint") : "No hint"}
           </p>
-          <p className="truncate text-xs text-muted-foreground">
+          <p className="truncate text-[11px] text-muted-foreground">
             {description}
           </p>
         </div>
-      </div>
-
-      <div className="flex gap-2">
         <input
           ref={fileRef}
           type="file"
@@ -122,22 +119,25 @@ export default function AlphaHintSection({
           type="button"
           variant="outline"
           size="sm"
-          className="flex-1"
+          className="h-7 px-2 text-[11px]"
           disabled={progress != null}
           onClick={() => fileRef.current?.click()}
+          title="A matte image, a matte video, or a ZIP of matte frames, at the clip's resolution"
         >
           <ImageUp aria-hidden="true" />
-          {present ? "Replace hint" : "Upload hint"}
+          {present ? "Replace" : "Upload"}
         </Button>
         {present && (
           <Button
             type="button"
-            variant="destructive"
-            size="sm"
+            variant="ghost"
+            size="icon-sm"
+            className="size-7 text-destructive hover:bg-destructive/15 hover:text-destructive"
             onClick={() => setConfirmRemove(true)}
+            aria-label="Remove alpha hint"
+            title="Remove alpha hint"
           >
             <Trash2 aria-hidden="true" />
-            Remove
           </Button>
         )}
       </div>
@@ -149,13 +149,10 @@ export default function AlphaHintSection({
           {error}
         </p>
       )}
-      <FieldHint>
-        A matte image, a matte video, or a ZIP of matte frames, at the
-        clip&apos;s resolution.
-      </FieldHint>
 
       <SwitchField
         label="Use alpha hint"
+        info="Guides the key with your own rough matte: an image for the first processed frame, or a sequence matching the clip or range."
         checked={present && settings.enabled}
         disabled={!present}
         onChange={(enabled) => setHint({ enabled })}
@@ -164,31 +161,35 @@ export default function AlphaHintSection({
       {present && settings.enabled && (
         <>
           <SliderField
-            label="Hint strength"
+            label="Strength"
+            defaultValue={0.95}
+            info="How strongly the model trusts your hint."
             value={settings.strength}
             min={0}
             max={1}
             step={0.01}
             onChange={(strength) => setHint({ strength })}
           />
+          <SwitchField
+            label="Carry forward"
+            info="Reuse the model's own matte as the hint for later frames."
+            checked={settings.carry}
+            onChange={(carry) => setHint({ carry })}
+          />
           <SliderField
-            label="Internal hint strength"
+            label="Carried"
+            defaultValue={0.95}
+            info="How strongly the model trusts its own carried-forward matte on later frames."
             value={settings.internal_strength}
             min={0}
             max={1}
             step={0.01}
+            disabled={!settings.carry}
             onChange={(internal_strength) => setHint({ internal_strength })}
-          />
-          <SwitchField
-            label="Carry hint forward"
-            description="Reuse the model's own matte as the hint for later frames."
-            checked={settings.carry}
-            onChange={(carry) => setHint({ carry })}
           />
           {hint.kind === "image" && (
             <FieldHint>
-              The image is used as the hint for frame {referenceFrame}, the
-              first frame processed.
+              Image applies to frame {referenceFrame} (first processed).
             </FieldHint>
           )}
           {mismatch && (
