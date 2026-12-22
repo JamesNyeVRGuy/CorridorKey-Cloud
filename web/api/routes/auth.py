@@ -1,7 +1,8 @@
-"""Authentication endpoints — login, signup, invite tokens.
+"""Authentication endpoints for session and scoped media-cookie flows.
 
-These routes are always public (no JWT required). They handle
-the auth flow between the frontend and Supabase GoTrue.
+Login, signup, refresh, and invite endpoints handle the frontend/GoTrue flow;
+media-cookie issuance requires a valid session bearer token and clearing it is
+safe to call during logout without authentication.
 
 MVP flow: invite-link based signup. Admin generates tokens,
 shares via Discord/DM. Users sign up at /signup?invite=TOKEN.
@@ -15,16 +16,75 @@ import os
 import secrets
 import time
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, EmailStr
 
-from ..auth import AUTH_ENABLED
+from ..auth import (
+    AUTH_ENABLED,
+    MEDIA_COOKIE_NAME,
+    MEDIA_COOKIE_PATH,
+    MEDIA_COOKIE_TTL,
+    UserContext,
+    _encode_media_token,
+    require_user,
+)
 from ..database import get_storage
 from ..tier_guard import require_admin
 from ..users import get_user_store
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+def _media_cookie_secure(request: Request) -> bool:
+    """Use HTTPS automatically, with an override for local/proxy setups."""
+    setting = os.environ.get("CK_MEDIA_COOKIE_SECURE", "auto").strip().lower()
+    if setting in {"1", "true", "yes", "on"}:
+        return True
+    if setting in {"0", "false", "no", "off"}:
+        return False
+    return request.url.scheme == "https"
+
+
+@router.post("/media-cookie")
+def issue_media_cookie(request: Request):
+    """Mint a short-lived HttpOnly token for browser-only media requests."""
+    if not AUTH_ENABLED:
+        return {"enabled": False}
+    user = require_user(request)
+    token = _encode_media_token(
+        UserContext(
+            user_id=user.user_id,
+            email=user.email,
+            tier=user.tier,
+            org_ids=list(user.org_ids),
+        )
+    )
+    response = Response(status_code=204, headers={"Cache-Control": "private, no-store"})
+    response.set_cookie(
+        key=MEDIA_COOKIE_NAME,
+        value=token,
+        max_age=MEDIA_COOKIE_TTL,
+        path=MEDIA_COOKIE_PATH,
+        secure=_media_cookie_secure(request),
+        httponly=True,
+        samesite="lax",
+    )
+    return response
+
+
+@router.post("/media-cookie/clear")
+def clear_media_cookie(request: Request):
+    """Clear the media cookie on logout; it carries no session authority."""
+    response = Response(status_code=204, headers={"Cache-Control": "private, no-store"})
+    response.delete_cookie(
+        key=MEDIA_COOKIE_NAME,
+        path=MEDIA_COOKIE_PATH,
+        secure=_media_cookie_secure(request),
+        httponly=True,
+        samesite="lax",
+    )
+    return response
 
 
 class LoginRequest(BaseModel):

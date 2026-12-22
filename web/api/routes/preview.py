@@ -175,7 +175,9 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
 def _preview_headers(etag: str, cache_control: str = _PREVIEW_CACHE_CONTROL) -> dict[str, str]:
     return {
         "Cache-Control": cache_control,
+        "Cloudflare-CDN-Cache-Control": "no-store",
         "ETag": etag,
+        "Vary": "Cookie",
         "X-Content-Type-Options": "nosniff",
     }
 
@@ -779,6 +781,8 @@ def download_pass(clip_name: str, pass_name: str, request: Request):
             "Content-Disposition": f'attachment; filename="{zip_name}"',
             "Content-Length": str(file_size),
             "Cache-Control": "private, no-store",
+            "Cloudflare-CDN-Cache-Control": "no-store",
+            "Vary": "Cookie",
             "X-Content-Type-Options": "nosniff",
         },
     )

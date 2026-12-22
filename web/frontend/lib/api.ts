@@ -1,17 +1,31 @@
 /** Typed fetch wrappers for the CorridorKey API. */
 
 import { getToken, refreshToken, logout, getActiveOrgId } from './auth';
+import { getFileTransferBase } from './fileTransfer';
+export { getFileTransferBase } from './fileTransfer';
 
 const BASE = '';
-const RAW_FILE_BASE = `${process.env.NEXT_PUBLIC_CKWEB_FILE_BASE ?? ''}`.trim();
 
-export function getFileTransferBase(): string {
-	if (typeof window === 'undefined') return BASE;
-	if (!RAW_FILE_BASE) return BASE;
-	const withScheme = /^https?:\/\//i.test(RAW_FILE_BASE)
-		? RAW_FILE_BASE
-		: `${window.location.protocol}//${RAW_FILE_BASE}`;
-	return withScheme.replace(/\/+$/, '');
+interface PreviewUrlParams {
+	width?: number;
+	max?: 512 | 720 | 1280;
+	fmt?: 'webp' | 'jpg' | 'png';
+	rev?: string;
+	fps?: number;
+}
+
+function buildPreviewUrl(clipName: string, passName: string, resource: string, params: PreviewUrlParams = {}): string {
+	const base = `${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${encodeURIComponent(passName)}/${resource}`;
+	const query = new URLSearchParams();
+	const orgId = getActiveOrgId();
+	if (orgId) query.set('org', orgId);
+	if (params.width) query.set('width', String(params.width));
+	if (params.max) query.set('max', String(params.max));
+	if (params.fmt) query.set('fmt', params.fmt);
+	if (params.rev) query.set('rev', params.rev);
+	if (params.fps) query.set('fps', String(params.fps));
+	const qs = query.toString();
+	return qs ? `${base}?${qs}` : base;
 }
 
 /** Attach auth + org headers to a request. */
@@ -31,7 +45,7 @@ let _redirecting = false;
 async function handle401(method: string, path: string, opts: RequestInit): Promise<Response | null> {
 	const session = await refreshToken();
 	if (!session) {
-		logout();
+		await logout();
 		// Only redirect once — prevent loop from multiple concurrent 401s.
 		// Reset after 5s so future 401s aren't permanently suppressed.
 		if (!_redirecting && !window.location.pathname.startsWith('/login')) {
@@ -399,22 +413,11 @@ export const api = {
 	},
 	preview: {
 		url: (clipName: string, passName: string, frame: number, widthOrOptions?: number | { max?: 512 | 720 | 1280; fmt?: 'webp' | 'jpg' | 'png'; rev?: string }) => {
-			const fileBase = getFileTransferBase();
-			const base = `${fileBase}/api/preview/${encodeURIComponent(clipName)}/${passName}/${frame}`;
-			const params = new URLSearchParams();
-			const token = localStorage.getItem('ck:auth_token');
-			if (token) params.set('token', token);
-			const orgId = getActiveOrgId();
-			if (orgId) params.set('org', orgId);
-			if (typeof widthOrOptions === 'number') params.set('width', String(widthOrOptions));
-			else if (widthOrOptions) {
-				if (widthOrOptions.max) params.set('max', String(widthOrOptions.max));
-				if (widthOrOptions.fmt) params.set('fmt', widthOrOptions.fmt);
-				if (widthOrOptions.rev) params.set('rev', widthOrOptions.rev);
-			}
-			const qs = params.toString();
-			return qs ? `${base}?${qs}` : base;
-		}
+			const params = typeof widthOrOptions === 'number' ? { width: widthOrOptions } : widthOrOptions;
+			return buildPreviewUrl(clipName, passName, String(frame), params);
+		},
+		downloadUrl: (clipName: string, passName: string) => buildPreviewUrl(clipName, passName, 'download'),
+		videoUrl: (clipName: string, passName: string, fps: number) => buildPreviewUrl(clipName, passName, 'video', { fps }),
 	},
 	nodes: {
 		list: () => request<(import('./stores/nodes').NodeInfo & { can_manage?: boolean })[]>('GET', '/api/farm'),

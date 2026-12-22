@@ -3,7 +3,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ChangeEvent, CSSProperties, PointerEvent, SyntheticEvent } from 'react';
 import { api, getFileTransferBase } from '@/lib/api';
-import { getActiveOrgId } from '@/lib/auth';
 import styles from './FrameViewer.module.css';
 
 type Mode = 'frame' | 'video' | 'compare';
@@ -29,17 +28,6 @@ const RESET_VIEW = { zoom: 1, panX: 0, panY: 0 };
 // routes are server-rendered on demand, so everything that reads localStorage
 // is deferred until after hydration.
 const subscribeNoop = () => () => {};
-
-function authUrl(path: string): string {
-	const params = new URLSearchParams();
-	const token = localStorage.getItem('ck:auth_token');
-	if (token) params.set('token', token);
-	const orgId = getActiveOrgId();
-	if (orgId) params.set('org', orgId);
-	const qs = params.toString();
-	const sep = path.includes('?') ? '&' : '?';
-	return qs ? `${path}${sep}${qs}` : path;
-}
 
 function cx(...names: (string | false | null | undefined)[]): string {
 	return names.filter(Boolean).join(' ');
@@ -417,6 +405,7 @@ export default function FrameViewer({
 			.map((frame) => {
 				const image = new Image();
 				image.decoding = 'async';
+				image.crossOrigin = 'use-credentials';
 				image.src = api.preview.url(clipName, pass, frame, { max: previewTier, fmt: 'webp', rev: previewRev });
 				return image;
 			}));
@@ -449,11 +438,11 @@ export default function FrameViewer({
 			: null;
 	const videoUrl =
 		frameCount > 0
-			? authUrl(`${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${selectedPass}/video?fps=${playbackFps}`)
+			? api.preview.videoUrl(clipName, selectedPass, playbackFps)
 			: null;
 	const downloadUrl =
 		frameCount > 0
-			? authUrl(`${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${selectedPass}/download`)
+			? api.preview.downloadUrl(clipName, selectedPass)
 			: null;
 
 	const passLabel = PASS_LABELS[selectedPass] ?? selectedPass;
@@ -486,8 +475,8 @@ export default function FrameViewer({
 							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
 						) : compareUrl ? (
 							<>
-								<img src={compareUrl} alt={`Compare — ${comparePass}`} onLoad={onImgLoad} style={{ opacity: compareFullResLoaded ? 0 : undefined }} />
-								{fullRes && fullResCompareUrl && <img src={fullResCompareUrl} alt={`Compare — ${comparePass} full resolution`} onLoad={() => markFullResLoaded(fullResCompareUrl)} style={{ opacity: compareFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
+								<img src={compareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass}`} onLoad={onImgLoad} style={{ opacity: compareFullResLoaded ? 0 : undefined }} />
+								{fullRes && fullResCompareUrl && <img src={fullResCompareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass} full resolution`} onLoad={() => markFullResLoaded(fullResCompareUrl)} style={{ opacity: compareFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
 							</>
 						) : null}
 						<span className={cx(styles['compare-label'], 'mono')}>{PASS_LABELS[comparePass] ?? comparePass}</span>
@@ -498,8 +487,8 @@ export default function FrameViewer({
 							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
 						) : imgUrl ? (
 							<>
-								<img src={imgUrl} alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
-								{fullRes && fullResImgUrl && <img src={fullResImgUrl} alt={`Frame ${currentFrame} — ${selectedPass} full resolution`} onLoad={() => markFullResLoaded(fullResImgUrl)} style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
+								<img src={imgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
+								{fullRes && fullResImgUrl && <img src={fullResImgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass} full resolution`} onLoad={() => markFullResLoaded(fullResImgUrl)} style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
 							</>
 						) : null}
 						<span className={cx(styles['compare-label'], 'mono')}>{PASS_LABELS[selectedPass] ?? selectedPass}</span>
@@ -513,8 +502,8 @@ export default function FrameViewer({
 							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
 						) : imgUrl ? (
 							<>
-								<img src={imgUrl} alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
-								{fullRes && fullResImgUrl && <img src={fullResImgUrl} alt={`Frame ${currentFrame} — ${selectedPass} full resolution`} onLoad={() => markFullResLoaded(fullResImgUrl)} style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
+								<img src={imgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
+								{fullRes && fullResImgUrl && <img src={fullResImgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass} full resolution`} onLoad={() => markFullResLoaded(fullResImgUrl)} style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
 							</>
 						) : null}
 					</div>
@@ -524,8 +513,8 @@ export default function FrameViewer({
 							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
 						) : compareUrl ? (
 							<>
-								<img src={compareUrl} alt={`Compare — ${comparePass}`} onLoad={onImgLoad} style={{ opacity: compareFullResLoaded ? 0 : undefined }} />
-								{fullRes && fullResCompareUrl && <img src={fullResCompareUrl} alt={`Compare — ${comparePass} full resolution`} onLoad={() => markFullResLoaded(fullResCompareUrl)} style={{ opacity: compareFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
+								<img src={compareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass}`} onLoad={onImgLoad} style={{ opacity: compareFullResLoaded ? 0 : undefined }} />
+								{fullRes && fullResCompareUrl && <img src={fullResCompareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass} full resolution`} onLoad={() => markFullResLoaded(fullResCompareUrl)} style={{ opacity: compareFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
 							</>
 						) : null}
 					</div>
@@ -563,7 +552,7 @@ export default function FrameViewer({
 					)}
 				</div>
 			) : mode === 'video' && videoUrl ? (
-				<video src={videoUrl} controls loop autoPlay className={styles['video-player']} onLoadedMetadata={onVideoMetadata} />
+				<video src={videoUrl} crossOrigin="use-credentials" controls loop autoPlay className={styles['video-player']} onLoadedMetadata={onVideoMetadata} />
 			) : frameNotReady ? (
 				<div className={styles['not-ready-overlay']}>
 					<span className="mono">Not yet rendered</span>
@@ -571,14 +560,14 @@ export default function FrameViewer({
 				</div>
 			) : imgUrl && !error ? (
 				<>
-					{prevFrameUrl && <img src={prevFrameUrl} alt="Previous frame" className={styles['onion-prev']} />}
-					{nextFrameUrl && <img src={nextFrameUrl} alt="Next frame" className={styles['onion-next']} />}
+					{prevFrameUrl && <img src={prevFrameUrl} crossOrigin="use-credentials" alt="Previous frame" className={styles['onion-prev']} />}
+					{nextFrameUrl && <img src={nextFrameUrl} crossOrigin="use-credentials" alt="Next frame" className={styles['onion-next']} />}
 					<img
 						ref={mainImgRef}
 						src={imgUrl}
 						alt={`Frame ${currentFrame} — ${selectedPass}`}
 						className={loading ? styles.loading : undefined}
-						crossOrigin="anonymous"
+						crossOrigin="use-credentials"
 						onLoad={onImgLoad}
 						onError={onImgError}
 					/>
@@ -586,7 +575,7 @@ export default function FrameViewer({
 						<img
 							src={fullResImgUrl}
 							alt={`Frame ${currentFrame} — ${selectedPass} full resolution`}
-							crossOrigin="anonymous"
+							crossOrigin="use-credentials"
 							onLoad={() => markFullResLoaded(fullResImgUrl)}
 							style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }}
 						/>
