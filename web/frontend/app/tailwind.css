@@ -1,0 +1,78 @@
+/*
+ * Tailwind v4 + shadcn/ui, set up to coexist with the existing CSS modules.
+ *
+ * - Preflight is deliberately NOT imported: app/globals.css already resets
+ *   the page, and Tailwind's reset would restyle every existing button and
+ *   input in the app.
+ * - The default theme goes into a cascade layer, so our unlayered tokens in
+ *   globals.css (--font-sans, --radius-md, ...) win where the names collide.
+ * - Utilities stay unlayered: the global `*` reset in globals.css is also
+ *   unlayered, and layered utilities would lose to it.
+ */
+@layer theme;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css";
+
+/* shadcn semantic colours mapped onto the CorridorKey tokens. */
+@theme inline {
+  --color-background: var(--surface-0);
+  --color-foreground: var(--text-primary);
+  --color-card: var(--surface-2);
+  --color-card-foreground: var(--text-primary);
+  --color-popover: var(--surface-3);
+  --color-popover-foreground: var(--text-primary);
+  --color-primary: var(--accent);
+  --color-primary-foreground: #0c0b08;
+  --color-secondary: var(--surface-4);
+  --color-secondary-foreground: var(--text-primary);
+  --color-muted: var(--surface-3);
+  --color-muted-foreground: var(--text-secondary);
+  --color-accent: var(--surface-4);
+  --color-accent-foreground: var(--text-primary);
+  --color-destructive: var(--state-error);
+  --color-border: rgba(255, 255, 255, 0.1);
+  --color-input: rgba(255, 255, 255, 0.14);
+  --color-ring: var(--accent);
+  --color-info: var(--secondary);
+
+  --animate-accordion-down: accordion-down 160ms ease-out;
+  --animate-accordion-up: accordion-up 160ms ease-out;
+
+  @keyframes accordion-down {
+    from {
+      height: 0;
+    }
+    to {
+      height: var(--radix-accordion-content-height);
+    }
+  }
+  @keyframes accordion-up {
+    from {
+      height: var(--radix-accordion-content-height);
+    }
+    to {
+      height: 0;
+    }
+  }
+}
+
+/*
+ * The small part of preflight that shadcn components rely on, scoped to
+ * elements they render (every shadcn element carries data-slot). :where()
+ * keeps specificity at zero so utility classes always win.
+ */
+:where([data-slot]),
+:where([data-slot])::before,
+:where([data-slot])::after {
+  border: 0 solid var(--color-border);
+}
+
+:where(button[data-slot], input[data-slot], select[data-slot], textarea[data-slot]) {
+  font: inherit;
+  color: inherit;
+  background-color: transparent;
+}
+
+:where(button[data-slot]:not(:disabled)) {
+  cursor: pointer;
+}
