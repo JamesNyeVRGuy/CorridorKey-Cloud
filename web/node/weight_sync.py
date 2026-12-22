@@ -108,7 +108,9 @@ _PINNED_SHA256 = {
     ),
     ("cradio", "model.safetensors"): "23e0c117de49d4ce909150fe6658d470829e6639647c7a5b035ce82e0d5b763c",
     ("moge", "model.pt"): "16b8110e86d5dc5a849db120ca96ef3a223fd30b0c9146d1d81db504073da5f6",
-    ("rvm", _RVM_FILE): "11cfeeec91d188c4f6a4c70b496dedfeb28a90284daa2641ac39bf32da91b366",
+    # Verified from the official Google Storage object; its published MD5 is
+    # checked as well by _stream_download.
+    ("rvm", _RVM_FILE): "8821ba9f5d983b9a3746bb5fe86b9c2ea834fe9985ab7b02438b917438bf2ede",
 }
 _verified_hashes: dict[tuple[str, int, int, str], bool] = {}
 _download_lock_guard = threading.Lock()
@@ -405,7 +407,9 @@ def _stream_download_locked(
             last_pct = -1
             dl_start = _time.time()
             with open(part, "ab" if resume_from else "wb") as f:
-                for chunk in resp.iter_bytes(chunk_size=8 * 1024 * 1024):
+                # Keep writes bounded so a transient disconnect loses at most
+                # one MiB before the next startup resumes from the .part file.
+                for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
                     f.write(chunk)
                     written += len(chunk)
                     if total_size > 10 * 1024 * 1024:
@@ -474,13 +478,23 @@ def _download_from_hf(name: str, local_dir: str) -> None:
                 continue
             os.remove(local_path)
         try:
-            _stream_download(
-                url,
-                local_path,
-                rel_path,
-                expected_md5_b64=_RVM_MD5_B64 if name == "rvm" and rel_path == _RVM_FILE else None,
-                expected_sha256=_PINNED_SHA256.get((name, rel_path)),
-            )
+            for attempt in range(3):
+                try:
+                    _stream_download(
+                        url,
+                        local_path,
+                        rel_path,
+                        expected_md5_b64=_RVM_MD5_B64 if name == "rvm" and rel_path == _RVM_FILE else None,
+                        expected_sha256=_PINNED_SHA256.get((name, rel_path)),
+                    )
+                    break
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    logger.warning("Retrying '%s' download (attempt %d/3)", rel_path, attempt + 2)
+                    import time
+
+                    time.sleep(2**attempt)
             downloaded += 1
             size_mb = os.path.getsize(local_path) / (1024 * 1024)
             logger.info(f"  [{downloaded}] {rel_path} ({size_mb:.1f} MB)")

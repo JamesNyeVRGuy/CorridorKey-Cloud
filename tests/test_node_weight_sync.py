@@ -29,6 +29,14 @@ def test_only_v2_sets_follow_runtime_layout():
     assert weight_sync.HF_REPOS["corridorkey2"]["repo"] == "nikopueringer/CorridorKey2.0"
 
 
+def test_rvm_sha256_matches_official_google_storage_object():
+    # SHA-256 computed from the official object; Google Storage publishes the
+    # matching MD5 ZJb6kj8+tasiJbVeplXu7Q== in x-goog-hash metadata.
+    assert weight_sync._PINNED_SHA256[("rvm", weight_sync._RVM_FILE)] == (
+        "8821ba9f5d983b9a3746bb5fe86b9c2ea834fe9985ab7b02438b917438bf2ede"
+    )
+
+
 def test_weight_sets_always_v2_even_for_legacy_engine(monkeypatch):
     monkeypatch.setenv("CK_ENGINE_VERSION", "v1")
     assert weight_sync.weight_sets_for() is weight_sync.WEIGHT_SETS_V2
@@ -115,6 +123,31 @@ def test_hf_download_urls_revision_and_exclude(monkeypatch, tmp_path):
     fetched.clear()
     weight_sync._download_from_hf("rvm", str(tmp_path / "r"))
     assert list(fetched.values()) == [weight_sync.HF_REPOS["rvm"]["urls"][weight_sync._RVM_FILE]]
+
+
+def test_hf_download_retries_transient_stream_failure_and_keeps_partial(monkeypatch, tmp_path):
+    attempts = []
+    destination = tmp_path / weight_sync._RVM_FILE
+
+    def flaky_stream(url, local_path, label, **kwargs):
+        attempts.append(url)
+        part = local_path + ".part"
+        if len(attempts) == 1:
+            with open(part, "wb") as f:
+                f.write(b"partial")
+            raise OSError("temporary disconnect")
+        assert open(part, "rb").read() == b"partial"
+        with open(local_path, "wb") as f:
+            f.write(b"complete")
+        os.remove(part)
+
+    monkeypatch.setattr(weight_sync, "_stream_download", flaky_stream)
+    monkeypatch.setattr("time.sleep", lambda _delay: None)
+    weight_sync._download_from_hf("rvm", str(tmp_path))
+
+    assert len(attempts) == 2
+    assert destination.read_bytes() == b"complete"
+    assert not (tmp_path / f"{weight_sync._RVM_FILE}.part").exists()
 
 
 def test_stream_download_resumes_part(monkeypatch, tmp_path):
