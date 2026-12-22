@@ -39,7 +39,7 @@ import numpy as np
 os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 import cv2
 
-from corridorkey.color_utils import linear_to_srgb
+from corridorkey.color_utils import linear_to_srgb, srgb_to_linear
 from corridorkey.runtime import (
     InferenceConfig,
     RuntimePaths,
@@ -51,6 +51,7 @@ from corridorkey.runtime import (
 from corridorkey.runtime import (
     run_inference as _v2_run_inference,
 )
+from corridorkey.video_io import corridorkey_despill_average_srgb, make_checker
 
 from .engine import ClipRun, FrameResult, safe_offload
 from .errors import CorridorKeyError, FrameReadError, JobCancelledError
@@ -142,6 +143,8 @@ def build_inference_config(params, output_config, scratch_dir: Path) -> Inferenc
     v2_names = {entry[1] for entry in _PUBLISH_MAP if entry[0] in enabled}
     if not v2_names:
         raise ValueError("no outputs enabled — nothing for CorridorKey v2 to render")
+    if "checker" in v2_names:
+        v2_names.update({"fg", "alpha"})
     return InferenceConfig(
         despill_strength=float(params.despill_strength),
         frame_dir_linear=bool(params.input_is_linear),
@@ -257,6 +260,7 @@ def _invert_linear_outputs(scratch_dir: Path, params) -> None:
         and float(getattr(params, "linear_contrast", 1.0)) == 1.0
     ):
         return
+    color_dirs = []
     for directory in scratch_dir.iterdir():
         output_name = directory.name.lower()
         if (
@@ -265,15 +269,79 @@ def _invert_linear_outputs(scratch_dir: Path, params) -> None:
             or not any(marker in output_name for marker in ("_fg_exr", "_checker_comp", "_cutout_exr"))
         ):
             continue
+        color_dirs.append(directory)
+        if "checker_comp" in output_name:
+            continue
         for path in directory.glob("*.exr"):
+            compression = _exr_compression(path)
             image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
             if image is None:
                 continue
             output = image.astype(np.float32, copy=True)
             channels = output[..., :3] if output.ndim == 3 else output
             channels[...] = _adjust_linear_values(channels, params, inverse=True)
-            if not cv2.imwrite(str(path), output):
+            if getattr(params, "exr_depth", "half") == "half":
+                output = np.clip(output, -65504.0, 65504.0)
+            if not cv2.imwrite(str(path), output, _exr_write_params(params, compression)):
                 raise RuntimeError(f"Could not invert linear adjustment in output: {path}")
+
+    fg_dir = next((directory for directory in color_dirs if directory.name.lower().endswith("_fg_exr")), None)
+    alpha_dir = next((directory for directory in scratch_dir.iterdir() if "_alpha_exr" in directory.name.lower()), None)
+    checker_dirs = [directory for directory in color_dirs if "checker_comp" in directory.name.lower()]
+    if not checker_dirs:
+        return
+    if fg_dir is None or alpha_dir is None:
+        raise RuntimeError("Linear comp inversion requires internal foreground and alpha outputs")
+    fg_by_index = {_parse_frame_index(path.name): path for path in fg_dir.glob("*.exr")}
+    alpha_by_index = {_parse_frame_index(path.name): path for path in alpha_dir.glob("*.exr")}
+    for checker_dir in checker_dirs:
+        for comp_path in checker_dir.glob("*.exr"):
+            index = _parse_frame_index(comp_path.name)
+            fg_path, alpha_path = fg_by_index.get(index), alpha_by_index.get(index)
+            if fg_path is None or alpha_path is None:
+                raise RuntimeError(f"Missing foreground or alpha frame for linear comp frame {index}")
+            fg_bgr = cv2.imread(str(fg_path), cv2.IMREAD_UNCHANGED).astype(np.float32)
+            alpha = cv2.imread(str(alpha_path), cv2.IMREAD_UNCHANGED).astype(np.float32)
+            if alpha.ndim == 3:
+                alpha = alpha[..., 0]
+            fg_rgb = np.ascontiguousarray(fg_bgr[..., :3][..., ::-1].transpose(2, 0, 1))
+            fg_despilled = corridorkey_despill_average_srgb(
+                fg_rgb, strength=float(getattr(params, "despill_strength", 1.0))
+            )
+            checker = make_checker(alpha.shape[0], alpha.shape[1])
+            bg_linear = srgb_to_linear(checker)
+            alpha = np.clip(alpha, 0.0, 1.0)[None, ...]
+            comp_rgb = fg_despilled * alpha + bg_linear * (1.0 - alpha)
+            comp_bgr = np.ascontiguousarray(comp_rgb[::-1].transpose(1, 2, 0))
+            if getattr(params, "exr_depth", "half") == "half":
+                comp_bgr = np.clip(comp_bgr, -65504.0, 65504.0)
+            compression = _exr_compression(comp_path)
+            if not cv2.imwrite(str(comp_path), comp_bgr, _exr_write_params(params, compression)):
+                raise RuntimeError(f"Could not rewrite linear comp output: {comp_path}")
+
+
+def _exr_compression(path: Path) -> int:
+    data = path.read_bytes()
+    cursor = 8
+    while cursor < len(data) and data[cursor] != 0:
+        name_end = data.index(b"\0", cursor)
+        type_end = data.index(b"\0", name_end + 1)
+        size = int.from_bytes(data[type_end + 1 : type_end + 5], "little")
+        value_start = type_end + 5
+        if data[cursor:name_end] == b"compression":
+            return int(data[value_start])
+        cursor = value_start + size
+    return cv2.IMWRITE_EXR_COMPRESSION_ZIP
+
+
+def _exr_write_params(params, compression: int = cv2.IMWRITE_EXR_COMPRESSION_ZIP) -> list[int]:
+    half = getattr(params, "exr_depth", "half") == "half"
+    return [
+        cv2.IMWRITE_EXR_TYPE,
+        cv2.IMWRITE_EXR_TYPE_HALF if half else cv2.IMWRITE_EXR_TYPE_FLOAT,
+        cv2.IMWRITE_EXR_COMPRESSION,
+        compression,
+    ]
 
 
 def _configure_vram(
@@ -380,9 +448,7 @@ def run_clip_inference(
         }
         mixed_frame_extensions = len(extensions) > 1
     adjust_linear = bool(getattr(params, "input_is_linear", False)) and (
-        float(getattr(params, "linear_brightness", 1.0)) != 1.0
-        or float(getattr(params, "linear_contrast", 1.0)) != 1.0
-        or float(getattr(params, "linear_contrast_pivot", 0.18)) != 0.18
+        float(getattr(params, "linear_brightness", 1.0)) != 1.0 or float(getattr(params, "linear_contrast", 1.0)) != 1.0
     )
     if frame_range is not None or (source.is_dir() and (adjust_linear or mixed_frame_extensions)):
         frame_dir = scratch_dir / "selected_input_frames"
