@@ -54,6 +54,8 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_LOG_FORMAT`      | `text`  | `json` for Loki/structured logging         |
 | `CK_DOCS_PUBLIC`     | auto    | `true`/`false` to override API docs access |
 | `CK_STORAGE_BACKEND` | `local` | `s3` for S3-compatible storage             |
+| `CK_PREVIEW_CACHE_TTL_DAYS` | `7` | Evict unused preview caches after N days (`<=0` disables) |
+| `CK_PREVIEW_CACHE_MAX_GB` | `20` | Cap preview cache + MP4 size in GiB (`<=0` disables) |
 
 The web proxy uses `CK_API_PROXY_TIMEOUT_MS` and `CK_PROXY_TIMEOUT_MS` as
 upstream inactivity limits. `CK_REQUEST_TIMEOUT_MS` controls Node's incoming

@@ -273,11 +273,11 @@ class TestMultiResPreviewAndCache:
             decj = cv2.imdecode(np.frombuffer(rj.content, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
             assert decj.shape[:2] == (720, 405)
 
-            # Legacy width alias maps 500 -> nearest allowlisted tier 512.
+            # Legacy width alias maps 500 -> nearest allowlisted tier 512 (thumbnail location).
             rw = client.get("/api/preview/portrait/input/0?width=500", headers={"X-Org-Id": "org_a"})
             assert rw.status_code == 200
             assert rw.headers["content-type"] == "image/webp"
-            assert list((clip_root / ".preview_cache" / "input").glob("*/512/000000.webp"))
+            assert list((clip_root / ".preview_cache" / "_thumbs" / "input").glob("*.webp"))
 
     def test_cache_hit_skips_decode_and_rev_invalidation_prunes_stale(self, preview_env: Path):
         from backend.project import compute_clip_preview_rev
@@ -301,12 +301,12 @@ class TestMultiResPreviewAndCache:
             patch("web.api.org_isolation.get_org_store") as mock_store,
         ):
             mock_store.return_value.is_member.return_value = True
-            # First request populates cache; matching rev returns private immutable.
+            # First request populates thumbnail cache; matching rev returns private immutable.
             r1 = client.get(f"/api/preview/cached_clip/input/0?max=512&rev={rev1}", headers={"X-Org-Id": "org_a"})
             assert r1.status_code == 200
             assert r1.headers["cache-control"] == "private, max-age=31536000, immutable"
-            rev1_dir = clip_root / ".preview_cache" / "input" / rev1
-            assert (rev1_dir / "512" / "000000.webp").is_file()
+            thumbs_dir = clip_root / ".preview_cache" / "_thumbs" / "input"
+            assert (thumbs_dir / f"{rev1}.webp").is_file()
 
             # Second request MUST be a disk cache hit without calling _render_frame_bytes.
             with patch("web.api.routes.preview._render_frame_bytes", side_effect=AssertionError("must hit cache")):
@@ -314,7 +314,7 @@ class TestMultiResPreviewAndCache:
             assert r2.status_code == 200
             assert r2.content == r1.content
 
-            # Update source frame (new color + bump mtime_ns) -> new rev & stale dir pruned.
+            # Update source frame (new color + bump mtime_ns) -> new rev & stale thumbnail pruned.
             arr2 = np.full((800, 600, 3), 200, dtype=np.uint8)
             frame_path = clip_root / "Frames" / "frame_000000.png"
             _write_png(frame_path, arr2)
@@ -326,8 +326,8 @@ class TestMultiResPreviewAndCache:
             assert r3.status_code == 200
             assert r3.content != r1.content
             assert "immutable" not in r3.headers["cache-control"]
-            assert not rev1_dir.exists()
-            assert (clip_root / ".preview_cache" / "input" / rev2 / "512" / "000000.webp").is_file()
+            assert not (thumbs_dir / f"{rev1}.webp").exists()
+            assert (thumbs_dir / f"{rev2}.webp").is_file()
 
     def test_multires_cache_org_isolation_and_extract_thumbnail(self, preview_env: Path):
         from backend.project import compute_clip_preview_rev
@@ -340,7 +340,7 @@ class TestMultiResPreviewAndCache:
         thumb_a = preview.generate_clip_thumbnail(str(root_a))
         assert thumb_a is not None
         assert Path(thumb_a).is_file()
-        assert thumb_a.endswith(f"{compute_clip_preview_rev(str(root_a))}/512/000000.webp")
+        assert thumb_a.endswith(f".preview_cache/_thumbs/input/{compute_clip_preview_rev(str(root_a))}.webp")
 
         class _Svc:
             def scan_clips(self, d):
@@ -365,7 +365,7 @@ class TestMultiResPreviewAndCache:
 
         assert ra.status_code == 200 and rb.status_code == 200
         assert ra.content != rb.content
-        assert (root_b / ".preview_cache" / "input").is_dir()
+        assert (root_b / ".preview_cache" / "_thumbs" / "input").is_dir()
 
     def test_clip_schema_exposes_preview_rev(self, preview_env: Path):
         from backend.project import compute_clip_preview_rev

@@ -28,6 +28,7 @@ from backend.project import compute_pass_preview_rev, is_image_file
 
 from ..deps import get_service
 from ..org_isolation import resolve_clips_dir
+from ..preview_cache import PREVIEW_CACHE_DIRNAME, THUMBS_DIRNAME, touch_cache_file
 from ..tier_guard import require_member
 
 logger = logging.getLogger(__name__)
@@ -306,6 +307,29 @@ def _encode_preview_bytes(img: np.ndarray, fmt: str, *, max_edge: int | None = N
     return buf.tobytes()
 
 
+def _compute_video_etag(fpath: str, size: int, key: str) -> str:
+    """Compute a video ETag independent of mtime so LRU touch never busts 304."""
+    raw = f"{os.path.realpath(fpath)}:{size}:video:{key}"
+    digest = hashlib.sha256(raw.encode()).hexdigest()[:24]
+    return f'"{digest}"'
+
+
+def _prune_stale_thumbs(thumb_pass_dir: str, keep_rev: str) -> None:
+    """Remove cached thumbnails from previous revisions of the same pass."""
+    try:
+        for entry in os.listdir(thumb_pass_dir):
+            if entry.startswith("."):
+                continue
+            stem, _ = os.path.splitext(entry)
+            if stem == keep_rev:
+                continue
+            stale = os.path.join(thumb_pass_dir, entry)
+            if os.path.isfile(stale):
+                _remove_file_quiet(stale)
+    except OSError:
+        logger.debug("Failed to prune stale thumbnails under %s", thumb_pass_dir, exc_info=True)
+
+
 def _prune_stale_revs(pass_cache_dir: str, keep_rev: str) -> None:
     """Remove cached preview directories from previous revisions of the same pass."""
     try:
@@ -319,16 +343,32 @@ def _prune_stale_revs(pass_cache_dir: str, keep_rev: str) -> None:
         logger.debug("Failed to prune stale preview cache under %s", pass_cache_dir, exc_info=True)
 
 
+def _is_thumbnail_request(frame: int, max_edge: int | None) -> bool:
+    return frame == 0 and max_edge == 512
+
+
+def _thumb_cache_path(clip_root: str, pass_name: str, rev: str, fmt: str) -> str:
+    ext, _ = _FORMAT_META[fmt]
+    return os.path.join(clip_root, PREVIEW_CACHE_DIRNAME, THUMBS_DIRNAME, pass_name, f"{rev}.{ext}")
+
+
 def _preview_cache_path(clip_root: str, pass_name: str, rev: str, max_edge: int | None, frame: int, fmt: str) -> str:
     tier = str(max_edge) if max_edge is not None else "full"
     ext, _ = _FORMAT_META[fmt]
-    return os.path.join(clip_root, ".preview_cache", pass_name, rev, tier, f"{frame:06d}.{ext}")
+    return os.path.join(clip_root, PREVIEW_CACHE_DIRNAME, pass_name, rev, tier, f"{frame:06d}.{ext}")
 
 
-def _write_cache_atomic(cache_path: str, data: bytes, pass_cache_dir: str, rev: str) -> None:
-    tier_dir = os.path.dirname(cache_path)
-    os.makedirs(tier_dir, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=os.path.splitext(cache_path)[1], dir=tier_dir)
+def _write_cache_atomic(
+    cache_path: str,
+    data: bytes,
+    prune_dir: str,
+    rev: str,
+    *,
+    is_thumb: bool = False,
+) -> None:
+    target_dir = os.path.dirname(cache_path)
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=os.path.splitext(cache_path)[1], dir=target_dir)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -336,7 +376,10 @@ def _write_cache_atomic(cache_path: str, data: bytes, pass_cache_dir: str, rev: 
     except Exception:
         _remove_file_quiet(tmp_path)
         raise
-    _prune_stale_revs(pass_cache_dir, rev)
+    if is_thumb:
+        _prune_stale_thumbs(prune_dir, rev)
+    else:
+        _prune_stale_revs(prune_dir, rev)
 
 
 def _render_frame_bytes(fpath: str, pass_name: str, max_edge: int | None, fmt: str) -> bytes:
@@ -372,13 +415,18 @@ def generate_clip_thumbnail(clip_root: str, pass_name: str = "input", frame: int
     rev = compute_pass_preview_rev(target_dir)
     if not rev:
         return None
-    cache_path = _preview_cache_path(clip_root, pass_name, rev, 512, frame, "webp")
+    is_thumb = _is_thumbnail_request(frame, 512)
+    if is_thumb:
+        cache_path = _thumb_cache_path(clip_root, pass_name, rev, "webp")
+        prune_dir = os.path.join(clip_root, PREVIEW_CACHE_DIRNAME, THUMBS_DIRNAME, pass_name)
+    else:
+        cache_path = _preview_cache_path(clip_root, pass_name, rev, 512, frame, "webp")
+        prune_dir = os.path.join(clip_root, PREVIEW_CACHE_DIRNAME, pass_name)
     if os.path.isfile(cache_path):
         return cache_path
     fpath = os.path.join(target_dir, files[frame])
     data = _render_frame_bytes(fpath, pass_name, 512, "webp")
-    pass_cache_dir = os.path.join(clip_root, ".preview_cache", pass_name)
-    _write_cache_atomic(cache_path, data, pass_cache_dir, rev)
+    _write_cache_atomic(cache_path, data, prune_dir, rev, is_thumb=is_thumb)
     return cache_path
 
 
@@ -437,16 +485,33 @@ def get_preview_frame(
         data = _render_frame_bytes(fpath, pass_name, None, norm_fmt)
         return Response(content=data, media_type=media_type, headers=headers)
 
-    # Disk cache path for resized previews (isolated inside clip_root).
-    cache_path = _preview_cache_path(clip_root, pass_name, current_rev, max_edge, frame, norm_fmt)
-    if current_rev and os.path.isfile(cache_path):
-        return FileResponse(cache_path, media_type=media_type, headers=headers)
+    # Disk cache path for resized previews (thumbnails stored outside eviction).
+    is_thumb = _is_thumbnail_request(frame, max_edge)
+    if is_thumb:
+        cache_path = _thumb_cache_path(clip_root, pass_name, current_rev, norm_fmt)
+        prune_dir = os.path.join(clip_root, PREVIEW_CACHE_DIRNAME, THUMBS_DIRNAME, pass_name)
+    else:
+        cache_path = _preview_cache_path(clip_root, pass_name, current_rev, max_edge, frame, norm_fmt)
+        prune_dir = os.path.join(clip_root, PREVIEW_CACHE_DIRNAME, pass_name)
+
+    if current_rev:
+        try:
+            with open(cache_path, "rb") as f:
+                cached = f.read()
+        except FileNotFoundError:
+            cached = None
+        except OSError:
+            logger.debug("Failed to read preview cache %s", cache_path, exc_info=True)
+            cached = None
+        if cached is not None:
+            if not is_thumb:
+                touch_cache_file(cache_path)
+            return Response(content=cached, media_type=media_type, headers=headers)
 
     data = _render_frame_bytes(fpath, pass_name, max_edge, norm_fmt)
     if current_rev:
-        pass_cache_dir = os.path.join(clip_root, ".preview_cache", pass_name)
         try:
-            _write_cache_atomic(cache_path, data, pass_cache_dir, current_rev)
+            _write_cache_atomic(cache_path, data, prune_dir, current_rev, is_thumb=is_thumb)
         except OSError:
             logger.warning("Failed to write preview cache %s", cache_path, exc_info=True)
     return Response(content=data, media_type=media_type, headers=headers)
@@ -507,14 +572,22 @@ def get_video_progress(clip_name: str, pass_name: str, request: Request, fps: in
 
 
 def _serve_video_file(request: Request, cache_path: str, clip_name: str, pass_name: str, key: str) -> Response:
+    touch_cache_file(cache_path)
     try:
-        etag = _compute_etag(cache_path, f"video:{key}")
+        st = os.stat(cache_path)
     except OSError as e:
         raise HTTPException(status_code=404, detail="Preview video not found") from e
+    etag = _compute_video_etag(cache_path, st.st_size, key)
     headers = _preview_headers(etag)
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return _not_modified(etag)
-    return FileResponse(cache_path, media_type="video/mp4", filename=f"{clip_name}_{pass_name}.mp4", headers=headers)
+    return FileResponse(
+        cache_path,
+        media_type="video/mp4",
+        filename=f"{clip_name}_{pass_name}.mp4",
+        headers=headers,
+        stat_result=st,
+    )
 
 
 @router.get("/{clip_name}/{pass_name}/video")
