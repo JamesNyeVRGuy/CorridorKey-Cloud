@@ -107,15 +107,20 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-noreply@corridorkey.cloud}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:5173}
-      - CK_ENGINE_VERSION=${CK_ENGINE_VERSION:-v2}
       - HF_HOME=/app/.cache/huggingface
     volumes:
-      # Source hot-reload: everything the API runs lives under web/.
+      # Source hot-reload: API and inference packages are mounted from this checkout.
       # Dependency changes still require an image rebuild (make up-build).
       - ../web:/app/web
+      - ../backend:/app/backend
+      - ../corridorkey:/app/corridorkey
+      - ../third_party:/app/third_party
+      - ../device_utils.py:/app/device_utils.py
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
+      # v2 model weights and foundation models.
       - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
       - ${CK_VMS_DIR:-./vfms}:/app/vfms
+      # Offline HuggingFace fallback cache.
       - hf-cache:/app/.cache/huggingface
     healthcheck:
       test:

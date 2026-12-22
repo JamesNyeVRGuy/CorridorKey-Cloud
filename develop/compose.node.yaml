@@ -38,13 +38,19 @@ services:
       # Only set for shared-storage setups; otherwise files move over HTTP.
       - CK_SHARED_STORAGE=${CK_SHARED_STORAGE:-}
       - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
+      - HF_HOME=/app/.cache/huggingface
     volumes:
       # Shared projects directory — only needed with CK_SHARED_STORAGE.
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
-      # Persist downloaded weights across container restarts
+      # Persist v2 model weights, foundation models, and offline HF cache.
       - node-weights-v2:/app/weights
       - node-weights-foundation:/app/vfms
       - node-hf-cache:/app/.cache/huggingface
+      # Source mounts when building the node image from this checkout.
+      - ../backend:/app/backend
+      - ../corridorkey:/app/corridorkey
+      - ../third_party:/app/third_party
+      - ../device_utils.py:/app/device_utils.py
 
 volumes:
   node-weights-v2:

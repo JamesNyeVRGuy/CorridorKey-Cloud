@@ -28,7 +28,6 @@ services:
       - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
       # HuggingFace cache — only used by the offline HF fallback loader
       - HF_HOME=/app/.cache/huggingface
-      # Optional: HF token for gated repos (HF fallback path only)
     volumes:
       # Mount shared projects directory if using shared storage.
       # Leave CK_SHARED_STORAGE empty to use HTTP file transfer instead.
