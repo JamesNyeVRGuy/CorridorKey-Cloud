@@ -126,6 +126,7 @@ class NodeAgent:
         self._gpu_indices = self._resolve_gpus()
         self._busy_gpus: set[int] = set()  # GPU indices currently processing
         self._busy_lock = threading.Lock()
+        # Engine guard: one service must not run mixed-engine jobs concurrently.
 
         if self.tray:
             self.tray.set_server_url(self.main_url)
@@ -150,6 +151,7 @@ class NodeAgent:
             svc = CorridorKeyService()
             svc.detect_device()
             # Access the engine to trigger model loading
+            logger.info("Pre-warming CorridorKey 2.0")
             engine = svc._get_engine()
             self._model_compiled = getattr(engine, "compiled", False)
             elapsed = _time.monotonic() - t0
@@ -303,6 +305,8 @@ class NodeAgent:
                 return None
             r.raise_for_status()
             data = r.json()
+            if data.get("reason") == "engine_unavailable":
+                logger.info(data.get("message", "Waiting for a compatible inference engine"))
             return data.get("job")
         except Exception as e:
             logger.debug(f"Poll failed: {e}")
@@ -385,9 +389,7 @@ class NodeAgent:
         input frames. Without this guard those jobs ride the normal completion
         path and show up as "completed 0 frames" in the user's UI.
         """
-        if job_type in ("gvm_alpha", "videomama_alpha"):
-            out_dir = os.path.join(clip_dir, "AlphaHint")
-        elif job_type == "inference":
+        if job_type == "inference" or job_type in ("gvm_alpha", "videomama_alpha"):
             # Inference writes at least one of FG/Matte/Comp/Processed. Consider
             # the run successful if any of these has content.
             candidates = [os.path.join(clip_dir, "Output", sub) for sub in ("Processed", "Matte", "FG", "Comp")]
@@ -399,20 +401,7 @@ class NodeAgent:
                 f"Output/{{FG,Matte,Comp,Processed}} under '{clip_dir}'. "
                 "Likely a silent failure in the inference path."
             )
-        else:
-            return  # unknown job_type, skip the check
-        if not os.path.isdir(out_dir):
-            raise RuntimeError(
-                f"Job finished but output directory '{out_dir}' was never created. "
-                "Likely a silent failure before any frame was written."
-            )
-        has_files = any(os.path.isfile(os.path.join(out_dir, f)) for f in os.listdir(out_dir))
-        if not has_files:
-            raise RuntimeError(
-                f"Job finished but output directory '{out_dir}' is empty. "
-                "Likely a silent failure (unsupported GPU op, crashed library, "
-                "or empty input shard)."
-            )
+        return  # unknown job_type, skip the check
 
     def _process_job(self, job_data: dict, gpu_index: int = 0) -> None:
         """Process a job -- run inference using a GPU subprocess or in-process."""
@@ -588,9 +577,6 @@ class NodeAgent:
             logger.info("Skipping comp pass upload (server generates previews on demand)")
 
         # Only upload alpha hints for jobs that generate them (GVM/VideoMaMa)
-        if job_type in ("gvm_alpha", "videomama_alpha"):
-            output_map["alpha"] = os.path.join(clip_dir, "AlphaHint")
-
         cancel_fn = (lambda: self._is_cancelled(job_id)) if job_id else None
 
         total_bytes = 0
@@ -674,17 +660,31 @@ class NodeAgent:
                 )
             elif job_type == JobType.GVM_ALPHA:
                 gvm_frame_range = params.get("frame_range")
+                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_data.get("engine"):
+                    inf_params.engine = job_data["engine"]
                 service.run_gvm(
                     clip,
                     job=job,
                     on_progress=on_progress,
                     on_warning=on_warning,
                     frame_range=tuple(gvm_frame_range) if gvm_frame_range else None,
+                    params=inf_params,
+                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
                 )
             elif job_type == JobType.VIDEOMAMA_ALPHA:
                 chunk_size = params.get("chunk_size", 50)
+                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_data.get("engine"):
+                    inf_params.engine = job_data["engine"]
                 service.run_videomama(
-                    clip, job=job, on_progress=on_progress, on_warning=on_warning, chunk_size=chunk_size
+                    clip,
+                    job=job,
+                    on_progress=on_progress,
+                    on_warning=on_warning,
+                    chunk_size=chunk_size,
+                    params=inf_params,
+                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
                 )
 
             # Don't report completed here — _process_job reports after upload

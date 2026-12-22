@@ -251,6 +251,7 @@ TAG_METADATA = [
         "name": "jobs",
         "description": "GPU job submission and management — inference, GVM alpha, VideoMaMa, "
         "full pipeline, sharded inference, job cancellation and priority. "
+        "Inference and pipeline requests accept a legacy optional `engine` field, but all jobs run CorridorKey 2.0. "
         "Requires `member` tier. Job submissions are rate-limited per tier.",
     },
     {
@@ -274,6 +275,7 @@ TAG_METADATA = [
         "name": "system",
         "description": "System information — GPU/CPU stats, VRAM monitoring, model weight management, "
         "local GPU toggle, VRAM limits, and claim delay configuration. "
+        "The weights endpoints report/download only CorridorKey 2.0 model weights. "
         "Read endpoints require `member` tier; write endpoints require `platform_admin`.",
     },
     {

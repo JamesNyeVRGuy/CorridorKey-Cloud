@@ -42,11 +42,11 @@ services:
       # Shared projects directory — only needed with CK_SHARED_STORAGE.
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
       # Persist downloaded weights across container restarts
-      - node-weights:/app/CorridorKeyModule/checkpoints
-      - node-weights-gvm:/app/gvm_core/weights
-      - node-weights-vm:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
+      - node-weights-v2:/app/weights
+      - node-weights-foundation:/app/vfms
+      - node-hf-cache:/app/.cache/huggingface
 
 volumes:
-  node-weights:
-  node-weights-gvm:
-  node-weights-vm:
+  node-weights-v2:
+  node-weights-foundation:
+  node-hf-cache:
