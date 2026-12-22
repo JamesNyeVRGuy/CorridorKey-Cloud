@@ -86,11 +86,6 @@
 	appearance: auto;
 }
 
-.org-select:focus-visible {
-	outline: 1.5px solid var(--accent);
-	outline-offset: 1px;
-}
-
 .org-label {
 	padding: 6px var(--sp-4);
 	font-size: 12px;
@@ -383,8 +378,8 @@
 	justify-content: center;
 }
 .external-link:hover {
-	color: #5865f2;
-	border-color: #5865f2;
+	color: #7b86f7;
+	border-color: #7b86f7;
 }
 .external-link.support-link:hover {
 	color: var(--accent);
@@ -496,12 +491,6 @@
 	background: var(--surface-3);
 }
 
-.menu-btn:focus-visible,
-.collapse-btn:focus-visible {
-	outline: 1.5px solid var(--accent);
-	outline-offset: 1px;
-}
-
 /* 768px-1439px: narrower rail to give content room */
 @media (min-width: 768px) and (max-width: 1439px) {
 	.sidebar {
@@ -611,9 +600,9 @@
 		top: 2px;
 		right: 4px;
 		margin: 0;
-		min-width: 16px;
-		height: 16px;
-		font-size: 10px;
+		min-width: 18px;
+		height: 18px;
+		font-size: 11px;
 	}
 }
 

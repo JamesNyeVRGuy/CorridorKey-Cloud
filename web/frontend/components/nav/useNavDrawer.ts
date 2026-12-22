@@ -56,7 +56,9 @@ export function useNavDrawer(pathname: string) {
 		}
 		if (wasOpen.current) {
 			wasOpen.current = false;
-			menuButtonRef.current?.focus();
+			if (menuButtonRef.current?.getClientRects().length) {
+				menuButtonRef.current.focus();
+			}
 		}
 	}, [open]);
 

@@ -382,7 +382,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		<>
 			{authChecked && (
 				<div className={styles['layout-root']}>
-					<header className={styles['mobile-topbar']}>
+					<header className={styles['mobile-topbar']} inert={navOpen}>
 						<Link href="/clips" className={`${styles['topbar-logo']} mono`}>
 							CORRIDORKEY
 						</Link>
@@ -420,7 +420,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 							className={cx(styles.sidebar, navOpen && styles.open, navCollapsed && styles.collapsed)}
 						>
 							<div className={styles['sidebar-top']}>
-								<Link href="/clips" className={styles.logo}>
+								<Link href="/clips" className={styles.logo} onClick={closeNav}>
 									<img
 										className={styles['logo-img']}
 										src="/Corridor_Digital_Logo.svg"
@@ -458,9 +458,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											key={item.href}
 											href={item.href}
 											className={cx(styles['nav-link'], isActive(item.href) && styles.active)}
-											aria-current={isActive(item.href) ? 'page' : undefined}
-											title={navCollapsed ? item.label : undefined}
-										>
+										aria-current={isActive(item.href) ? 'page' : undefined}
+										title={navCollapsed ? item.label : undefined}
+										onClick={closeNav}
+									>
 											<span className={styles['nav-icon']}>
 												<NavIcon icon={item.icon} />
 											</span>
@@ -499,7 +500,11 @@ export default function AppShell({ children }: { children: ReactNode }) {
 									<>
 										<VramMeter />
 										<div className={styles['device-row']}>
-											<span className={cx(styles['device-dot'], connected && styles.online)} />
+											<span
+												className={cx(styles['device-dot'], connected && styles.online)}
+												title={connected ? 'LIVE' : 'OFFLINE'}
+												aria-label={connected ? 'LIVE' : 'OFFLINE'}
+											/>
 											<span className={`${styles['device-label']} mono`}>{device}</span>
 											<span
 												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
@@ -513,7 +518,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 										{creditBalance && (
 											<div
 												title="GPU credits"
-												aria-label="GPU credits"
+												aria-label={`GPU credits: ${creditBalance.positive ? '+' : ''}${creditBalance.hours} hours`}
 												role="status"
 												className={cx(
 													styles['credit-indicator'],
@@ -529,7 +534,11 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											</div>
 										)}
 										<div className={styles['device-row']}>
-											<span className={cx(styles['device-dot'], connected && styles.online)} />
+											<span
+												className={cx(styles['device-dot'], connected && styles.online)}
+												title={connected ? 'CONNECTED' : 'OFFLINE'}
+												aria-label={connected ? 'CONNECTED' : 'OFFLINE'}
+											/>
 											<span
 												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
 											>
@@ -567,7 +576,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 										<Link
 											href="/profile"
 											className={`${styles['user-email']} mono`}
-											aria-label="Profile"
+											aria-label={navCollapsed ? 'Profile' : undefined}
 											title="Profile"
 										>
 											<span className={styles.avatar} aria-hidden="true">

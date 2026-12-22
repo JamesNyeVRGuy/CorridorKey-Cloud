@@ -3,8 +3,11 @@
 .pageHeader { display: flex; justify-content: space-between; align-items: flex-start; }
 .headerLeft { display: flex; flex-direction: column; gap: var(--sp-1); }
 .pageTitle { font-family: var(--font-sans); font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
-.fleetStats { display: flex; gap: var(--sp-3); font-size: 11px; color: var(--text-tertiary); }
-.stat { display: flex; align-items: center; gap: 4px; }
+.fleetStats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--sp-2); font-size: 12px; color: var(--text-tertiary); }
+.stat { min-height: 58px; display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.stat strong, .stat small { display: block; }
+.stat strong { color: var(--text-primary); font-size: 16px; }
+.stat small { color: var(--text-tertiary); font-size: 11px; margin-top: 2px; }
 .statDot { width: 6px; height: 6px; border-radius: 50%; }
 .statDot.online { background: var(--state-complete); }
 .statDot.busy { background: var(--accent); }
@@ -140,6 +143,11 @@
 }
 
 .expandActions { display: flex; gap: var(--sp-1); flex-wrap: wrap; }
+.actionGroup { display: flex; flex-direction: column; gap: var(--sp-1); }
+.actionHeading { margin: 0; color: var(--text-secondary); font-size: 12px; font-weight: 600; }
+.dangerZone { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-2); border-top: 1px solid rgba(255, 82, 82, 0.3); padding-top: var(--sp-3); margin-top: var(--sp-1); }
+.requirementsLink { color: var(--text-secondary); font-size: 13px; text-decoration: underline; }
+.emptyActions { display: flex; align-items: center; justify-content: center; gap: var(--sp-3); flex-wrap: wrap; }
 .btnSm {
 	padding: 4px 10px; font-size: 10px; letter-spacing: 0.04em;
 	background: var(--surface-3); border: 1px solid var(--border); border-radius: 4px;

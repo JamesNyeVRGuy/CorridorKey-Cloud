@@ -5,6 +5,8 @@
 .backLink:hover { color: var(--accent); }
 .pageTitle { font-family: var(--font-sans); font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
 .pageSubtitle { font-size: 14px; color: var(--text-secondary); }
+.requirements { padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-2); }
+.requirements ul { margin: var(--sp-2) 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: var(--sp-1); color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
 
 /* Steps indicator */
 .steps { display: flex; gap: 0; border-bottom: 1px solid var(--border); }
