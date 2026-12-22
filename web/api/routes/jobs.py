@@ -358,6 +358,8 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
             continue
         _validate_linear_source(req.params, clip)
         frame_range = _validated_frame_range(req.params, frame_count)
+        if req.params.alpha_hint and req.params.alpha_hint.enabled:
+            _validate_alpha_hint_for_clip(clip_name, clip.root_path, req.params, frame_count, frame_range)
 
         job = GPUJob(
             job_type=JobType.INFERENCE,
@@ -547,6 +549,8 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
         frame_count = clip.input_asset.frame_count if clip.input_asset else 0
         _validate_linear_source(params, clip)
         frame_range = None if state == "EXTRACTING" else _validated_frame_range(params, frame_count)
+        if params.alpha_hint and params.alpha_hint.enabled:
+            _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
         clip_pipeline_params = {**pipeline_params, "frame_range": list(frame_range) if frame_range else None}
 
         if state == "EXTRACTING":

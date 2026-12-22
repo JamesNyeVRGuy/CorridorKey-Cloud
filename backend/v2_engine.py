@@ -403,14 +403,16 @@ def _configure_vram(
         cfg.auto_vram = True
 
 
-def _alpha_hint_runtime(params, hint_dir: Path, scratch_dir: Path, frame_range=None, selected_count=None):
+def _alpha_hint_runtime(params, hint_dir: Path | None, scratch_dir: Path, frame_range=None, selected_count=None):
     """Return runtime hint paths and quality settings from clip hint files."""
     hint_params = getattr(params, "alpha_hint", None) or {}
     if hasattr(hint_params, "__dict__"):
         hint_params = vars(hint_params)
-    hint_files = sorted(hint_dir.glob("*.png")) if hint_dir.is_dir() else []
+    hint_files = sorted(hint_dir.glob("*.png")) if hint_dir is not None and hint_dir.is_dir() else []
     kind = "image" if len(hint_files) == 1 else "sequence"
     try:
+        if hint_dir is None:
+            raise FileNotFoundError("No alpha hint directory")
         with open(hint_dir / ".alpha_hint.json", encoding="utf-8") as stream:
             metadata = json.load(stream)
         if metadata.get("kind") in {"image", "sequence"}:
@@ -423,7 +425,7 @@ def _alpha_hint_runtime(params, hint_dir: Path, scratch_dir: Path, frame_range=N
     initial_hint = str(hint_files[0]) if enabled and kind == "image" and len(hint_files) == 1 else None
     hint_video = None
     if enabled and kind == "sequence" and hint_files:
-        video_path = scratch_dir / "alpha_hint.mp4"
+        video_path = scratch_dir / "alpha_hint.mkv"
         frame_dir = scratch_dir / "alpha_hint_frames"
         frame_dir.mkdir(parents=True, exist_ok=True)
         first = cv2.imread(str(hint_files[0]), cv2.IMREAD_GRAYSCALE)
@@ -440,7 +442,15 @@ def _alpha_hint_runtime(params, hint_dir: Path, scratch_dir: Path, frame_range=N
                 raise ValueError(f"Could not stage alpha hint frame: {path}")
         from .ffmpeg_tools import stitch_video
 
-        stitch_video(str(frame_dir), str(video_path), fps=24.0, pattern="frame_%06d.png", codec="libx264")
+        stitch_video(
+            str(frame_dir),
+            str(video_path),
+            fps=24.0,
+            pattern="frame_%06d.png",
+            codec="ffv1",
+            crf=None,
+            pixel_format="gray",
+        )
         hint_video = str(video_path)
     if enabled and initial_hint is None and hint_video is None:
         raise ValueError("Alpha hint is enabled but no normalized hint image was found")
@@ -540,7 +550,8 @@ def run_clip_inference(
         on_warning,
         device,
     )
-    hint_dir = Path(getattr(params, "alpha_hint_path", "") or "")
+    hint_path = getattr(params, "alpha_hint_path", None)
+    hint_dir = Path(hint_path) if hint_path else None
     hint_range = getattr(params, "alpha_hint_frame_range", frame_range)
     initial_hint, hint_video, quality, carry_quality, carry = _alpha_hint_runtime(
         params, hint_dir, scratch_dir, hint_range, len(frame_numbers)

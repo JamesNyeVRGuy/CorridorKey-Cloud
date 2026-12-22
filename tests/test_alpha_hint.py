@@ -1,7 +1,8 @@
-import asyncio
 import io
 import os
+import stat
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import cv2
@@ -22,7 +23,7 @@ def _png_bytes(ext=".png"):
 
 
 def _request():
-    return SimpleNamespace()
+    return SimpleNamespace(headers={})
 
 
 def _wire_clip(monkeypatch, root):
@@ -34,9 +35,7 @@ def _wire_clip(monkeypatch, root):
 
 def _upload(monkeypatch, root, filename, data):
     _wire_clip(monkeypatch, root)
-    return asyncio.run(
-        clips_routes.upload_alpha_hint("shot", _request(), UploadFile(filename=filename, file=io.BytesIO(data)))
-    )
+    return clips_routes.upload_alpha_hint("shot", _request(), UploadFile(filename=filename, file=io.BytesIO(data)))
 
 
 @pytest.mark.parametrize("ext", [".png", ".jpg", ".tiff", ".exr"])
@@ -65,6 +64,45 @@ def test_alpha_hint_zip_upload_and_zip_slip_rejection(tmp_path, monkeypatch):
         _upload(monkeypatch, root, "bad.zip", bad.getvalue())
     assert not (tmp_path / "outside.png").exists()
 
+    bad_link = io.BytesIO()
+    link_info = zipfile.ZipInfo("linked.png")
+    link_info.external_attr = (stat.S_IFLNK | 0o777) << 16
+    with zipfile.ZipFile(bad_link, "w") as archive:
+        archive.writestr(link_info, "../../outside.png")
+    with pytest.raises(HTTPException, match="Symlinks"):
+        _upload(monkeypatch, root, "link.zip", bad_link.getvalue())
+
+    nonimage = io.BytesIO()
+    with zipfile.ZipFile(nonimage, "w") as archive:
+        archive.writestr("readme.txt", b"not an image")
+    with pytest.raises(HTTPException, match="image files only"):
+        _upload(monkeypatch, root, "not-images.zip", nonimage.getvalue())
+
+
+def test_zip_stream_limit_uses_actual_bytes_not_spoofed_header(tmp_path, monkeypatch):
+    class Info:
+        filename = "frame.png"
+        external_attr = 0
+        file_size = 1
+
+        @staticmethod
+        def is_dir():
+            return False
+
+    class FakeArchive:
+        @staticmethod
+        def infolist():
+            return [Info()]
+
+        @staticmethod
+        def open(_info, _mode):
+            return io.BytesIO(b"decompressed data is larger than one byte")
+
+    monkeypatch.setattr(clips_routes, "_MAX_ZIP_UNCOMPRESSED", 12)
+    with pytest.raises(HTTPException) as error:
+        clips_routes._extract_alpha_zip(FakeArchive(), str(tmp_path / "frames"))
+    assert error.value.status_code == 413
+
 
 def test_alpha_hint_rejects_bad_content_and_oversize(tmp_path, monkeypatch):
     root = tmp_path / "shot"
@@ -80,20 +118,65 @@ def test_alpha_hint_rejects_bad_content_and_oversize(tmp_path, monkeypatch):
 def test_alpha_hint_video_probe_and_extract(tmp_path, monkeypatch):
     root = tmp_path / "shot"
     root.mkdir()
-    monkeypatch.setattr("backend.ffmpeg_tools.probe_video", lambda _path: {"width": 5, "height": 4, "fps": 24})
+    monkeypatch.setattr(
+        "backend.ffmpeg_tools.probe_video",
+        lambda _path, **_kwargs: {"width": 5, "height": 4, "fps": 24, "frame_count": 1},
+    )
 
-    def extract(_source, destination):
+    def extract(_source, destination, **_kwargs):
         os.makedirs(destination)
         with open(os.path.join(destination, "frame.png"), "wb") as stream:
             stream.write(_png_bytes())
+        return 1
 
     monkeypatch.setattr("backend.ffmpeg_tools.extract_frames", extract)
-    result = _upload(monkeypatch, root, "hint.mp4", b"test video bytes")
+    result = _upload(monkeypatch, root, "hint.mp4", b"\x00\x00\x00\x18ftypisomtest data")
     assert result.kind == "sequence" and result.frames == 1
 
-    monkeypatch.setattr("backend.ffmpeg_tools.probe_video", lambda _path: (_ for _ in ()).throw(RuntimeError()))
-    with pytest.raises(HTTPException, match="Invalid alpha hint video"):
+    monkeypatch.setattr(
+        "backend.ffmpeg_tools.probe_video", lambda _path, **_kwargs: (_ for _ in ()).throw(RuntimeError())
+    )
+    with pytest.raises(HTTPException, match="video content must be"):
         _upload(monkeypatch, root, "bad.mov", b"not video")
+
+
+def test_alpha_hint_dimension_mismatch_returns_422(tmp_path, monkeypatch):
+    root = tmp_path / "shot"
+    root.mkdir()
+    frames = tmp_path / "source"
+    frames.mkdir()
+    assert cv2.imwrite(str(frames / "input.png"), np.zeros((4, 6, 3), dtype=np.uint8))
+    clip = _wire_clip(monkeypatch, root)
+    clip.input_asset = SimpleNamespace(asset_type="sequence", path=str(frames), get_frame_files=lambda: ["input.png"])
+    with pytest.raises(HTTPException) as error:
+        clips_routes.upload_alpha_hint(
+            "shot", _request(), UploadFile(filename="hint.png", file=io.BytesIO(_png_bytes()))
+        )
+    assert error.value.status_code == 422
+    assert "do not match clip dimensions" in error.value.detail
+
+
+def test_concurrent_alpha_hint_replacements_leave_one_complete_directory(tmp_path, monkeypatch):
+    root = tmp_path / "shot"
+    root.mkdir()
+    _wire_clip(monkeypatch, root)
+
+    def upload(value):
+        image = np.full((4, 5), value, dtype=np.uint8)
+        ok, encoded = cv2.imencode(".png", image)
+        assert ok
+        return clips_routes.upload_alpha_hint(
+            "shot", _request(), UploadFile(filename="hint.png", file=io.BytesIO(encoded.tobytes()))
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(upload, (50, 200)))
+    assert all(result.present and result.frames == 1 for result in results)
+    alpha_dir = root / "AlphaHint"
+    assert sorted(path.name for path in alpha_dir.iterdir()) == [".alpha_hint.json", "000000.png"]
+    pixel = int(cv2.imread(str(alpha_dir / "000000.png"), cv2.IMREAD_GRAYSCALE)[0, 0])
+    assert pixel in {50, 200}
+    assert not list(root.glob(".AlphaHint-backup-*"))
 
 
 def test_alpha_hint_delete_preview_and_org_scoping(tmp_path, monkeypatch):
@@ -103,6 +186,14 @@ def test_alpha_hint_delete_preview_and_org_scoping(tmp_path, monkeypatch):
     _wire_clip(monkeypatch, root)
     preview = clips_routes.preview_alpha_hint("shot", _request(), frame=0)
     assert preview.media_type == "image/png" and preview.body.startswith(b"\x89PNG")
+    assert preview.headers["Cloudflare-CDN-Cache-Control"] == "no-store"
+    assert preview.headers["Vary"] == "Cookie"
+    assert preview.headers["X-Content-Type-Options"] == "nosniff"
+    assert preview.headers["ETag"]
+    not_modified = clips_routes.preview_alpha_hint(
+        "shot", SimpleNamespace(headers={"If-None-Match": preview.headers["ETag"]}), frame=0
+    )
+    assert not_modified.status_code == 304
     response = clips_routes.delete_alpha_hint("shot", _request())
     assert response.status_code == 204 and not (root / "AlphaHint").exists()
     monkeypatch.setattr(clips_routes, "resolve_clips_dir", lambda _request: str(tmp_path / "other-org"))
@@ -132,17 +223,19 @@ def test_remote_inference_download_includes_hint_and_counts_size(monkeypatch, tm
     calls = []
 
     class FakeTransfer:
-        def download_pass(self, clip_name, pass_name, clip_dir, frame_range=None, is_cancelled=None):
-            calls.append((clip_name, pass_name, frame_range, clip_dir))
+        def download_pass(self, clip_name, pass_name, clip_dir, frame_range=None, is_cancelled=None, max_bytes=None):
+            calls.append((clip_name, pass_name, frame_range, clip_dir, max_bytes))
             return 1, TransferStats(bytes_transferred=8 if pass_name == "alpha" else 10, elapsed_seconds=0.01)
 
     agent.file_transfer = FakeTransfer()
+    monkeypatch.delenv("CK_MAX_NODE_INPUT_BYTES", raising=False)
     monkeypatch.setattr("web.node.config.TEMP_DIR", str(tmp_path))
     base, stats = agent._download_job_files(
         {"clip_name": "shot", "job_type": "inference", "id": "job", "params": {"frame_range": [2, 4]}}
     )
     assert {call[1] for call in calls} == {"input", "alpha"}
     assert next(call for call in calls if call[1] == "alpha")[2] is None
+    assert [call[4] for call in calls] == [10 * 1024**3, 10 * 1024**3 - 10]
     assert stats.bytes_transferred == 18
     assert os.path.isdir(base)
 
@@ -152,6 +245,59 @@ def test_remote_inference_download_includes_hint_and_counts_size(monkeypatch, tm
     import shutil
 
     shutil.rmtree(base, ignore_errors=True)
+
+
+def test_remote_node_cleans_downloaded_alpha_hints_after_job_failure(tmp_path):
+    from types import SimpleNamespace
+
+    from web.node.agent import NodeAgent
+    from web.node.file_transfer import TransferStats
+
+    agent = object.__new__(NodeAgent)
+    agent.file_transfer = SimpleNamespace(set_job_id=lambda _job_id: None)
+    agent._gpu_indices = [0]
+    base = tmp_path / "ck-node-shot-failure"
+    alpha_dir = base / "shot" / "AlphaHint"
+    alpha_dir.mkdir(parents=True)
+    (alpha_dir / "000000.png").write_bytes(_png_bytes())
+    agent._download_job_files = lambda _job: (str(base), TransferStats())
+
+    def fail_job(_job, _clips_dir):
+        raise RuntimeError("inference failed")
+
+    agent._run_single_gpu = fail_job
+    with pytest.raises(RuntimeError, match="inference failed"):
+        agent._process_job({"id": "job", "clip_name": "shot", "job_type": "inference"})
+    assert not base.exists()
+
+
+def test_remote_download_pass_error_is_propagated_and_temp_is_removed(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from web.node.agent import NodeAgent
+
+    agent = object.__new__(NodeAgent)
+    agent.file_transfer = SimpleNamespace(
+        download_pass=lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("network"))
+    )
+    agent._is_cancelled = lambda _job_id: False
+    monkeypatch.setattr("web.node.config.TEMP_DIR", str(tmp_path))
+    with pytest.raises(OSError, match="network"):
+        agent._download_job_files({"clip_name": "shot", "job_type": "inference", "id": "job", "params": {}})
+    clips_dir = tmp_path / "Clips"
+    assert not clips_dir.exists() or list(clips_dir.iterdir()) == []
+
+
+def test_empty_alpha_hint_path_never_reads_working_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.v2_engine import _alpha_hint_runtime
+
+    monkeypatch.chdir(tmp_path)
+    cv2.imwrite("unrelated.png", np.zeros((4, 5), dtype=np.uint8))
+    params = SimpleNamespace(alpha_hint={"enabled": True})
+    with pytest.raises(ValueError, match="no normalized hint"):
+        _alpha_hint_runtime(params, None, tmp_path, selected_count=1)
 
 
 def test_runtime_alpha_hint_parameter_mapping(tmp_path, monkeypatch):

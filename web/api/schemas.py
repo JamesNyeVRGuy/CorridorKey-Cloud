@@ -240,6 +240,13 @@ class PresetSchema(BaseModel):
     created_by: str | None = None
     created_at: float = 0
 
+    @field_validator("params")
+    @classmethod
+    def strip_clip_alpha_hint(cls, value: InferenceParamsSchema) -> InferenceParamsSchema:
+        if value.alpha_hint is not None:
+            return value.model_copy(update={"alpha_hint": None})
+        return value
+
 
 class PresetListResponse(BaseModel):
     presets: list[PresetSchema] = []

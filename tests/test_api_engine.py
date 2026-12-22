@@ -44,6 +44,32 @@ class TestSchemas:
 
 
 class TestJobRoutes:
+    def test_sharded_inference_rejects_enabled_missing_alpha_hint(self, client, monkeypatch, tmp_path):
+        from types import SimpleNamespace
+
+        class Queue:
+            def submit(self, _job):
+                return True
+
+        class Service:
+            def scan_clips(self, _directory):
+                return [
+                    SimpleNamespace(
+                        name="shot",
+                        root_path=str(tmp_path / "shot"),
+                        input_asset=SimpleNamespace(frame_count=4, asset_type="sequence"),
+                    )
+                ]
+
+        monkeypatch.setattr(jobs_routes, "get_queue", lambda: Queue())
+        monkeypatch.setattr(jobs_routes, "get_service", lambda: Service())
+        response = client.post(
+            "/api/jobs/inference/sharded",
+            json={"clip_names": ["shot"], "params": {"alpha_hint": {"enabled": True}}},
+        )
+        assert response.status_code == 422
+        assert "no uploaded hint" in response.json()["detail"]
+
     def test_invalid_engine_is_422(self, client):
         r = client.post("/api/jobs/inference", json={"clip_names": ["a"], "engine": "v3"})
         assert r.status_code == 422

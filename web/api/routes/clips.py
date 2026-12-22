@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
+import hashlib
 import json
 import logging
 import os
 import shutil
 import stat
+import struct
 import tempfile
+import threading
 import zipfile
 
 import cv2
@@ -28,6 +33,10 @@ router = APIRouter(prefix="/api/clips", tags=["clips"], dependencies=[Depends(re
 _clips_dir: str = ""
 _MAX_ZIP_MEMBERS = 20_000
 _MAX_ZIP_UNCOMPRESSED = 20 * 1024**3
+_MAX_HINT_FRAMES = 100_000
+_MAX_IMAGE_PIXELS = 100_000_000
+_lock_guard = threading.Lock()
+_clip_locks: dict[str, threading.RLock] = {}
 
 
 def _validate_image_magic(data: bytes, ext: str) -> None:
@@ -43,26 +52,92 @@ def _validate_image_magic(data: bytes, ext: str) -> None:
         raise HTTPException(400, "Alpha hint content does not match its image type")
 
 
-def _validate_zip(archive: zipfile.ZipFile, root: str) -> list[zipfile.ZipInfo]:
+def _clip_lock(root: str) -> threading.RLock:
+    key = os.path.realpath(root)
+    with _lock_guard:
+        return _clip_locks.setdefault(key, threading.RLock())
+
+
+def _atomic_replace_directory(staged: str, target: str, backup: str) -> None:
+    """Atomically exchange a completed hint tree where the OS supports it."""
+    if not os.path.lexists(target):
+        os.replace(staged, target)
+        return
+    if os.name == "posix":
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            renameat2 = libc.renameat2
+            renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            renameat2.restype = ctypes.c_int
+            result = renameat2(-100, os.fsencode(staged), -100, os.fsencode(target), 2)  # RENAME_EXCHANGE
+            if result == 0:
+                return
+            error = ctypes.get_errno()
+            if error not in {errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}:
+                raise OSError(error, os.strerror(error), target)
+        except AttributeError:
+            pass
+    moved_old = False
+    if os.path.lexists(target):
+        os.replace(target, backup)
+        moved_old = True
+    try:
+        os.replace(staged, target)
+    except Exception:
+        if moved_old and not os.path.lexists(target):
+            os.replace(backup, target)
+        raise
+    if moved_old:
+        if os.path.isdir(backup) and not os.path.islink(backup):
+            shutil.rmtree(backup)
+        else:
+            os.unlink(backup)
+
+
+def _validate_zip_member(info: zipfile.ZipInfo) -> str:
+    mode = info.external_attr >> 16
+    if stat.S_ISLNK(mode):
+        raise HTTPException(400, "Symlinks are not allowed in alpha hint ZIP files")
+    name = info.filename
+    if "\x00" in name:
+        raise HTTPException(400, "NUL bytes are not allowed in alpha hint ZIP paths")
+    name = name.replace("\\", "/")
+    if name.startswith("/") or (len(name) > 1 and name[1] == ":"):
+        raise HTTPException(400, "Absolute paths are not allowed in alpha hint ZIP files")
+    if ".." in name.split("/"):
+        raise HTTPException(400, "Unsafe path in alpha hint ZIP")
+    return name
+
+
+def _extract_alpha_zip(archive: zipfile.ZipFile, destination: str) -> list[str]:
+    os.makedirs(destination, exist_ok=True)
     infos = archive.infolist()
     if len(infos) > _MAX_ZIP_MEMBERS:
         raise HTTPException(400, "Alpha hint ZIP contains too many members")
+    from backend.natural_sort import natural_sort_key
+
+    validated = [(info, _validate_zip_member(info)) for info in infos]
+    files = [(info, name) for info, name in validated if not info.is_dir()]
+    image_extensions = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"}
+    if any(os.path.splitext(name)[1].lower() not in image_extensions for _, name in files):
+        raise HTTPException(400, "Alpha hint ZIP may contain image files only")
+    ordered = sorted(files, key=lambda pair: natural_sort_key(pair[1]))
     total = 0
-    root_real = os.path.realpath(root)
-    for info in infos:
-        mode = info.external_attr >> 16
-        if stat.S_ISLNK(mode):
-            raise HTTPException(400, "Symlinks are not allowed in alpha hint ZIP files")
-        name = info.filename.replace("\\", "/")
-        if name.startswith("/") or (len(name) > 1 and name[1] == ":"):
-            raise HTTPException(400, "Absolute paths are not allowed in alpha hint ZIP files")
-        destination = os.path.realpath(os.path.join(root, *name.split("/")))
-        if destination != root_real and not destination.startswith(root_real + os.sep):
-            raise HTTPException(400, "Unsafe path in alpha hint ZIP")
-        total += info.file_size
-        if total > _MAX_ZIP_UNCOMPRESSED:
-            raise HTTPException(413, "Alpha hint ZIP exceeds the uncompressed size limit")
-    return infos
+    extracted = []
+    for index, (info, name) in enumerate(ordered):
+        ext = os.path.splitext(name)[1].lower()
+        target = os.path.join(destination, f"{index:06d}{ext}")
+        try:
+            with archive.open(info, "r") as source, open(target, "wb") as output:
+                while chunk := source.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > _MAX_ZIP_UNCOMPRESSED:
+                        raise HTTPException(413, "Alpha hint ZIP exceeds the uncompressed size limit")
+                    output.write(chunk)
+        except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+            raise HTTPException(400, "Invalid or unreadable alpha hint ZIP member") from exc
+        extracted.append(target)
+    return extracted
 
 
 def set_clips_dir(path: str) -> None:
@@ -125,7 +200,19 @@ def _clip_to_schema(clip) -> ClipSchema:
 
 
 def _alpha_info(root: str) -> AlphaHintInfo:
+    with _clip_lock(root):
+        return _alpha_info_unlocked(root)
+
+
+def _alpha_info_unlocked(root: str) -> AlphaHintInfo:
     path = os.path.join(root, "AlphaHint")
+    if os.path.islink(path):
+        return AlphaHintInfo()
+    try:
+        if os.path.commonpath((os.path.realpath(root), os.path.realpath(path))) != os.path.realpath(root):
+            return AlphaHintInfo()
+    except ValueError:
+        return AlphaHintInfo()
     files = (
         sorted((f for f in os.listdir(path) if f.lower().endswith(".png")), key=str.casefold)
         if os.path.isdir(path)
@@ -160,93 +247,207 @@ def _alpha_info(root: str) -> AlphaHintInfo:
 
 
 def _find_clip(request: Request, name: str):
-    clip = next((c for c in get_service().scan_clips(resolve_clips_dir(request)) if c.name == name), None)
+    clips_dir = resolve_clips_dir(request)
+    clip = next((c for c in get_service().scan_clips(clips_dir) if c.name == name), None)
     if clip is None:
         raise HTTPException(status_code=404, detail=f"Clip '{name}' not found")
+    real_clips = os.path.realpath(clips_dir)
+    real_clip = os.path.realpath(clip.root_path)
+    try:
+        contained = real_clip != real_clips and os.path.commonpath((real_clips, real_clip)) == real_clips
+    except ValueError:
+        contained = False
+    if not contained:
+        raise HTTPException(403, "Clip path is outside the projects directory")
     return clip
 
 
+def _stream_upload(file: UploadFile, destination: str, limit: int) -> tuple[int, bytes]:
+    total = 0
+    header = b""
+    stream = file.file
+    stream.seek(0)
+    with open(destination, "wb") as output:
+        while chunk := stream.read(1024 * 1024):
+            total += len(chunk)
+            if total > limit:
+                raise HTTPException(413, f"Alpha hint exceeds maximum upload size ({limit} bytes)")
+            if len(header) < 32:
+                header += chunk[: 32 - len(header)]
+            output.write(chunk)
+    return total, header
+
+
+def _clip_dimensions(clip) -> tuple[int, int] | None:
+    asset = getattr(clip, "input_asset", None)
+    if not asset:
+        return None
+    try:
+        if asset.asset_type == "video":
+            from backend.ffmpeg_tools import probe_video
+
+            info = probe_video(asset.path)
+            return (int(info.get("width", 0)), int(info.get("height", 0)))
+        if asset.asset_type == "sequence":
+            names = asset.get_frame_files() if hasattr(asset, "get_frame_files") else sorted(os.listdir(asset.path))
+            if names:
+                image = cv2.imread(os.path.join(asset.path, names[0]), cv2.IMREAD_UNCHANGED)
+                if image is not None:
+                    return (int(image.shape[1]), int(image.shape[0]))
+    except Exception:
+        logger.debug("Could not determine clip dimensions", exc_info=True)
+    return None
+
+
+def _decode_alpha_frame(path: str, ext: str) -> np.ndarray:
+    with open(path, "rb") as source:
+        header = source.read(32)
+    _validate_image_magic(header, ext)
+    if ext == ".exr":
+        try:
+            with open(path, "rb") as source:
+                source.seek(8)
+                while True:
+                    name = source.read(1)
+                    if name == b"\x00":
+                        break
+                    while name and name != b"\x00":
+                        name = source.read(1)
+                    attr_type = bytearray()
+                    while byte := source.read(1):
+                        if byte == b"\x00":
+                            break
+                        attr_type.extend(byte)
+                    size_bytes = source.read(4)
+                    if not size_bytes:
+                        break
+                    attr_size = struct.unpack("<I", size_bytes)[0]
+                    value = source.read(attr_size)
+                    if attr_type == b"box2i" and attr_size == 16:
+                        xmin, ymin, xmax, ymax = struct.unpack("<iiii", value)
+                        if (xmax - xmin + 1) * (ymax - ymin + 1) > _MAX_IMAGE_PIXELS:
+                            raise HTTPException(413, "Alpha hint image dimensions exceed the maximum pixel count")
+                        break
+                    if attr_size > 16 * 1024 * 1024:
+                        break
+        except HTTPException:
+            raise
+        except (OSError, struct.error):
+            pass
+    else:
+        try:
+            from PIL import Image
+
+            with Image.open(path) as image:
+                if image.width * image.height > _MAX_IMAGE_PIXELS:
+                    raise HTTPException(413, "Alpha hint image dimensions exceed the maximum pixel count")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(400, "Alpha hint content is not a supported image") from exc
+    image = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    if image is None:
+        raise HTTPException(400, "Alpha hint content is not a supported image")
+    if image.shape[0] * image.shape[1] > _MAX_IMAGE_PIXELS:
+        raise HTTPException(413, "Alpha hint image dimensions exceed the maximum pixel count")
+    if image.ndim == 3:
+        image = image[:, :, 3] if image.shape[2] == 4 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    if image.ndim != 2:
+        raise HTTPException(400, "Alpha hint must contain grayscale or color images")
+    if image.dtype != np.uint8:
+        if image.dtype == np.uint16:
+            image = image.astype(np.float32) / 65535.0
+        else:
+            image = image.astype(np.float32)
+            if np.nanmax(image) > 1.0:
+                image /= np.nanmax(image)
+        image = np.clip(image, 0, 1).astype(np.float32) * 255
+        image = image.astype(np.uint8)
+    return image
+
+
 @router.post("/{name}/alpha-hint", response_model=AlphaHintInfo)
-async def upload_alpha_hint(name: str, request: Request, file: UploadFile):
+def upload_alpha_hint(name: str, request: Request, file: UploadFile):
     clip = _find_clip(request, name)
-    filename = os.path.basename(file.filename or "upload")
-    ext = os.path.splitext(filename)[1].lower()
+    ext = os.path.splitext(os.path.basename(file.filename or "upload"))[1].lower()
     if ext not in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr", ".mp4", ".mov", ".zip"}:
         raise HTTPException(400, "Unsupported alpha hint type")
+    from ..storage_quota import check_storage_quota, finish_upload
     from .upload import _MAX_UPLOAD_BYTES
 
-    chunks = []
-    total = 0
-    while chunk := await file.read(1024 * 1024):
-        total += len(chunk)
-        if total > _MAX_UPLOAD_BYTES:
-            raise HTTPException(413, "Alpha hint exceeds maximum upload size")
-        chunks.append(chunk)
-    data = b"".join(chunks)
-    if len(data) < 4:
-        raise HTTPException(400, "Invalid or empty alpha hint")
-    with tempfile.TemporaryDirectory(dir=clip.root_path) as tmp:
-        source = os.path.join(tmp, "source" + ext)
-        with open(source, "wb") as out:
-            out.write(data)
-        paths = []
-        if ext == ".zip":
-            try:
-                with zipfile.ZipFile(source) as archive:
-                    _validate_zip(archive, os.path.join(tmp, "zip"))
-                    archive.extractall(os.path.join(tmp, "zip"))
-                for base, _, names in os.walk(os.path.join(tmp, "zip")):
-                    paths.extend(
-                        os.path.join(base, f)
-                        for f in names
-                        if os.path.splitext(f)[1].lower() in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"}
-                    )
-            except zipfile.BadZipFile as exc:
-                raise HTTPException(400, "Invalid ZIP alpha hint") from exc
-        elif ext in {".mp4", ".mov"}:
-            from backend.ffmpeg_tools import extract_frames, probe_video
+    check_storage_quota(request)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".alpha-upload-", dir=clip.root_path) as tmp:
+            source = os.path.join(tmp, "source" + ext)
+            size, header = _stream_upload(file, source, _MAX_UPLOAD_BYTES)
+            if size < 4:
+                raise HTTPException(400, "Invalid or empty alpha hint")
+            paths = []
+            if ext == ".zip":
+                try:
+                    with zipfile.ZipFile(source) as archive:
+                        paths = _extract_alpha_zip(archive, os.path.join(tmp, "zip_frames"))
+                except zipfile.BadZipFile as exc:
+                    raise HTTPException(400, "Invalid ZIP alpha hint") from exc
+            elif ext in {".mp4", ".mov"}:
+                if len(header) < 12 or header[4:8] != b"ftyp":
+                    raise HTTPException(400, "Alpha hint video content must be an MP4 or MOV file")
+                from backend.ffmpeg_tools import extract_frames, probe_video
 
-            try:
-                probe_video(source)
-                extract_frames(source, os.path.join(tmp, "frames"))
-            except Exception as exc:
-                raise HTTPException(400, "Invalid alpha hint video") from exc
-            paths = [os.path.join(tmp, "frames", f) for f in os.listdir(os.path.join(tmp, "frames"))]
-        else:
-            _validate_image_magic(data, ext)
-            paths = [source]
-        if not paths:
-            raise HTTPException(400, "No image frames found")
-        paths.sort()
-        outdir = os.path.join(tmp, "AlphaHint")
-        os.makedirs(outdir)
-        for i, path in enumerate(paths):
-            raw = np.fromfile(path, dtype=np.uint8)
-            image = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
-            if image is None:
-                raise HTTPException(400, "Alpha hint content is not a supported image")
-            if image.ndim == 3:
-                image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-            if image.ndim != 2:
-                raise HTTPException(400, "Alpha hint must contain grayscale or color images")
-            if image.dtype != np.uint8:
-                image = np.clip(image / (65535 if image.dtype == np.uint16 else 1), 0, 1) * 255
-                image = image.astype(np.uint8)
-            if not cv2.imwrite(os.path.join(outdir, f"{i:06d}.png"), image):
-                raise HTTPException(400, "Could not normalize alpha hint")
-        hint_kind = "image" if ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"} else "sequence"
-        with open(os.path.join(outdir, ".alpha_hint.json"), "w", encoding="utf-8") as metadata:
-            json.dump({"kind": hint_kind}, metadata)
-        target = os.path.join(clip.root_path, "AlphaHint")
-        old = target + ".old"
-        if os.path.exists(old):
-            shutil.rmtree(old)
-        if os.path.exists(target):
-            os.replace(target, old)
-        os.replace(outdir, target)
-        if os.path.exists(old):
-            shutil.rmtree(old)
-    return _alpha_info(clip.root_path)
+                clip_asset = getattr(clip, "input_asset", None)
+                frame_limit = clip_asset.frame_count if clip_asset and clip_asset.frame_count > 0 else _MAX_HINT_FRAMES
+                try:
+                    info = probe_video(source, input_format="mov", protocol_whitelist="file")
+                    if info.get("frame_count", 0) > frame_limit:
+                        raise HTTPException(413, f"Alpha hint video exceeds clip frame limit ({frame_limit})")
+                    count = extract_frames(
+                        source,
+                        os.path.join(tmp, "video_frames"),
+                        total_frames=info.get("frame_count", 0),
+                        max_frames=frame_limit,
+                        input_format="mov",
+                        timeout=300,
+                    )
+                    if count > frame_limit:
+                        raise HTTPException(413, f"Alpha hint video exceeds clip frame limit ({frame_limit})")
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    raise HTTPException(400, "Invalid alpha hint video") from exc
+                paths = [os.path.join(tmp, "video_frames", f) for f in os.listdir(os.path.join(tmp, "video_frames"))]
+            else:
+                _validate_image_magic(header, ext)
+                paths = [source]
+            if not paths:
+                raise HTTPException(400, "No image frames found")
+            paths.sort(key=lambda path: os.path.basename(path).casefold())
+            outdir = os.path.join(tmp, "AlphaHint")
+            os.makedirs(outdir)
+            expected = _clip_dimensions(clip)
+            for i, path in enumerate(paths):
+                frame_ext = os.path.splitext(path)[1].lower()
+                if frame_ext == ".png" and ext in {".mp4", ".mov"}:
+                    frame_ext = ".png"
+                image = _decode_alpha_frame(path, frame_ext)
+                height, width = image.shape
+                if expected and expected[0] > 0 and expected[1] > 0 and (width, height) != expected:
+                    raise HTTPException(
+                        422,
+                        "Alpha hint dimensions "
+                        f"{width}x{height} do not match clip dimensions {expected[0]}x{expected[1]}",
+                    )
+                if not cv2.imwrite(os.path.join(outdir, f"{i:06d}.png"), image):
+                    raise HTTPException(400, "Could not normalize alpha hint")
+            hint_kind = "image" if ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"} else "sequence"
+            with open(os.path.join(outdir, ".alpha_hint.json"), "w", encoding="utf-8") as metadata:
+                json.dump({"kind": hint_kind}, metadata)
+            target = os.path.join(clip.root_path, "AlphaHint")
+            backup = os.path.join(clip.root_path, f".AlphaHint-backup-{threading.get_ident()}-{os.urandom(6).hex()}")
+            with _clip_lock(clip.root_path):
+                _atomic_replace_directory(outdir, target, backup)
+        return _alpha_info(clip.root_path)
+    finally:
+        finish_upload(request)
 
 
 @router.get("/{name}/alpha-hint", response_model=AlphaHintInfo)
@@ -256,21 +457,42 @@ def get_alpha_hint(name: str, request: Request):
 
 @router.delete("/{name}/alpha-hint", status_code=204)
 def delete_alpha_hint(name: str, request: Request):
-    path = os.path.join(_find_clip(request, name).root_path, "AlphaHint")
-    shutil.rmtree(path, ignore_errors=True)
+    clip = _find_clip(request, name)
+    path = os.path.join(clip.root_path, "AlphaHint")
+    with _clip_lock(clip.root_path):
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path, ignore_errors=True)
+        elif os.path.lexists(path):
+            os.unlink(path)
     return Response(status_code=204)
 
 
 @router.get("/{name}/alpha-hint/preview")
 def preview_alpha_hint(name: str, request: Request, frame: int = Query(0, ge=0)):
-    root = _find_clip(request, name).root_path
-    info = _alpha_info(root)
-    if not info.present or frame >= info.frames:
-        raise HTTPException(404, "Alpha hint frame not found")
-    path = os.path.join(
-        root, "AlphaHint", sorted(f for f in os.listdir(os.path.join(root, "AlphaHint")) if f.endswith(".png"))[frame]
-    )
-    return Response(open(path, "rb").read(), media_type="image/png", headers={"Cache-Control": "private, max-age=60"})
+    clip = _find_clip(request, name)
+    root = clip.root_path
+    with _clip_lock(root):
+        info = _alpha_info_unlocked(root)
+        if not info.present or frame >= info.frames:
+            raise HTTPException(404, "Alpha hint frame not found")
+        files = sorted(f for f in os.listdir(os.path.join(root, "AlphaHint")) if f.lower().endswith(".png"))
+        path = os.path.join(root, "AlphaHint", files[frame])
+        try:
+            with open(path, "rb") as source:
+                data = source.read()
+        except OSError as exc:
+            raise HTTPException(404, "Alpha hint frame not found") from exc
+        etag = '"' + hashlib.sha256(data).hexdigest() + '"'
+    headers = {
+        "Cache-Control": "private, max-age=60",
+        "Cloudflare-CDN-Cache-Control": "no-store",
+        "Vary": "Cookie",
+        "X-Content-Type-Options": "nosniff",
+        "ETag": etag,
+    }
+    if request.headers.get("If-None-Match", "") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(data, media_type="image/png", headers=headers)
 
 
 @router.get("", response_model=ClipListResponse, summary="List all clips")

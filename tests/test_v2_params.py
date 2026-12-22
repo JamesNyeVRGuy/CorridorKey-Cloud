@@ -281,6 +281,43 @@ def test_remote_per_file_transfer_uses_inclusive_range(tmp_path, monkeypatch, fr
     assert inclusive_frame_slice(["f0.exr", "f1.exr", "f2.exr"], frame_range) == expected
 
 
+def test_remote_per_file_transfer_enforces_remaining_byte_budget(tmp_path, monkeypatch):
+    from web.node.file_transfer import TransferSizeExceeded
+
+    class Stream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def raise_for_status(self):
+            return None
+
+        def iter_bytes(self, chunk_size):
+            return [b"too many bytes"]
+
+    class Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def stream(self, *_args, **_kwargs):
+            return Stream()
+
+    monkeypatch.setattr("web.node.file_transfer.httpx.Client", Client)
+    transfer = FileTransfer("http://server", "node")
+    transfer.list_files = lambda *_args: ("AlphaHint", ["000000.png"])
+    with pytest.raises(TransferSizeExceeded, match="byte limit"):
+        transfer._download_per_file("clip", "alpha", str(tmp_path), None, max_bytes=3)
+    assert not (tmp_path / "AlphaHint" / "000000.png.part").exists()
+
+
 def test_pipeline_jobs_keep_per_clip_ranges(monkeypatch):
     from types import SimpleNamespace
 

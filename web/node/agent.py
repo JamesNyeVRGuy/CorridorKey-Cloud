@@ -13,6 +13,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -429,61 +430,55 @@ class NodeAgent:
         dl_stats = TransferStats()
         ul_stats = TransferStats()
 
-        if use_shared:
-            clips_dir = str(Path(job_data.get("shared_clip_root", "")).parent)
-        else:
-            clips_dir, dl_stats = self._download_job_files(job_data)
-            if dl_stats.mbps > 0:
-                logger.info(f"Download complete: {dl_stats.mbps:.1f} MB/s")
-            # Keep the requested range so inference can preserve source numbering.
-            if job_data.get("params", {}).get("frame_range"):
-                job_data = {**job_data, "params": {**job_data["params"], "_frame_range_subset": True}}
+        clips_dir = None
+        try:
+            if use_shared:
+                clips_dir = str(Path(job_data.get("shared_clip_root", "")).parent)
+            else:
+                clips_dir, dl_stats = self._download_job_files(job_data)
+                if dl_stats.mbps > 0:
+                    logger.info(f"Download complete: {dl_stats.mbps:.1f} MB/s")
+                if job_data.get("params", {}).get("frame_range"):
+                    job_data = {**job_data, "params": {**job_data["params"], "_frame_range_subset": True}}
 
-        if len(self._gpu_indices) == 1:
-            self._run_single_gpu(job_data, clips_dir)
-        else:
-            self._run_subprocess_gpu(job_data, clips_dir, gpu_index)
+            if len(self._gpu_indices) == 1:
+                self._run_single_gpu(job_data, clips_dir)
+            else:
+                self._run_subprocess_gpu(job_data, clips_dir, gpu_index)
 
-        # Verify output was actually produced before we report completion.
-        # Catches silent failures (e.g. torch op skipped on unsupported GPU,
-        # libs crash after emitting success, empty input shard).
-        clip_output_dir = os.path.join(clips_dir, clip_name)
-        self._verify_output_produced(job_data.get("job_type", ""), clip_output_dir)
+            clip_output_dir = os.path.join(clips_dir, clip_name)
+            self._verify_output_produced(job_data.get("job_type", ""), clip_output_dir)
+            if self._is_cancelled(job_id):
+                logger.info(f"Job {job_id} cancelled before upload -- skipping result upload")
+                self._report_result(job_id, "cancelled", download_mbps=dl_stats.mbps)
+                return
 
-        # Check cancellation before uploading (avoid wasting bandwidth)
-        if self._is_cancelled(job_id):
-            logger.info(f"Job {job_id} cancelled before upload -- skipping result upload")
+            if not use_shared and clips_dir:
+                out_cfg = job_data.get("params", {}).get("output_config", {})
+                enabled_outputs = [
+                    k
+                    for k, enabled in [
+                        ("fg", out_cfg.get("fg_enabled", False)),
+                        ("matte", out_cfg.get("matte_enabled", False)),
+                        ("comp", out_cfg.get("comp_enabled", True)),
+                        ("processed", out_cfg.get("processed_enabled", True)),
+                    ]
+                    if enabled
+                ] or None
+                ul_stats = self._upload_results(
+                    clip_name,
+                    clips_dir,
+                    job_type=job_data.get("job_type", ""),
+                    job_id=job_id,
+                    enabled_outputs=enabled_outputs,
+                )
+                if ul_stats.mbps > 0:
+                    logger.info(f"Upload complete: {ul_stats.mbps:.1f} MB/s")
+
+            self._report_result(job_id, "completed", download_mbps=dl_stats.mbps, upload_mbps=ul_stats.mbps)
+        finally:
             if not use_shared and clips_dir:
                 self._cleanup_temp(clips_dir)
-            self._report_result(job_id, "cancelled", download_mbps=dl_stats.mbps)
-            return
-
-        # Upload results BEFORE reporting completion
-        if not use_shared and clips_dir:
-            out_cfg = job_data.get("params", {}).get("output_config", {})
-            enabled_outputs = [
-                k
-                for k, enabled in [
-                    ("fg", out_cfg.get("fg_enabled", False)),
-                    ("matte", out_cfg.get("matte_enabled", False)),
-                    ("comp", out_cfg.get("comp_enabled", True)),
-                    ("processed", out_cfg.get("processed_enabled", True)),
-                ]
-                if enabled
-            ] or None
-            ul_stats = self._upload_results(
-                clip_name,
-                clips_dir,
-                job_type=job_data.get("job_type", ""),
-                job_id=job_id,
-                enabled_outputs=enabled_outputs,
-            )
-            if ul_stats.mbps > 0:
-                logger.info(f"Upload complete: {ul_stats.mbps:.1f} MB/s")
-            self._cleanup_temp(clips_dir)
-
-        # Only report completed after results are uploaded to the server
-        self._report_result(job_id, "completed", download_mbps=dl_stats.mbps, upload_mbps=ul_stats.mbps)
 
     def _download_job_files(self, job_data: dict) -> tuple:
         """Download input files for a job. Returns (clips_dir, TransferStats).
@@ -523,41 +518,33 @@ class NodeAgent:
         def cancel_fn() -> bool:
             return self._is_cancelled(job_id)
 
-        # Collect per-thread stats
-        thread_stats: list[TransferStats] = []
-        stats_lock = threading.Lock()
-
-        def _download_with_stats(pass_name: str, pass_fr: tuple[int, int] | None) -> None:
-            _count, stats = self.file_transfer.download_pass(
-                clip_name, pass_name, clip_dir, frame_range=pass_fr, is_cancelled=cancel_fn
-            )
-            with stats_lock:
-                thread_stats.append(stats)
-
-        # Download passes in parallel -- use wall-clock time for effective throughput
-        import time as _time
-
-        t0 = _time.monotonic()
-        if len(passes) > 1:
-            threads = []
-            for pass_name, pass_fr in passes:
-                t = threading.Thread(target=_download_with_stats, args=(pass_name, pass_fr), daemon=True)
-                t.start()
-                threads.append(t)
-            for t in threads:
-                t.join()
-        elif passes:
-            _download_with_stats(passes[0][0], passes[0][1])
-        wall_elapsed = _time.monotonic() - t0
-
-        # Combine: sum bytes across threads, use wall-clock for elapsed
-        total_bytes = sum(s.bytes_transferred for s in thread_stats)
         max_input_bytes = int(os.environ.get("CK_MAX_NODE_INPUT_BYTES", str(10 * 1024**3)))
-        if total_bytes > max_input_bytes:
+        total_bytes = 0
+        t0 = time.monotonic()
+        try:
+            for pass_name, pass_fr in passes:
+                remaining = max_input_bytes - total_bytes
+                if remaining < 0:
+                    raise RuntimeError(
+                        f"Job input transfer including alpha hints exceeds limit ({max_input_bytes} bytes)"
+                    )
+                _count, stats = self.file_transfer.download_pass(
+                    clip_name,
+                    pass_name,
+                    clip_dir,
+                    frame_range=pass_fr,
+                    is_cancelled=cancel_fn,
+                    max_bytes=remaining,
+                )
+                total_bytes += stats.bytes_transferred
+                if total_bytes > max_input_bytes:
+                    raise RuntimeError(
+                        f"Job input transfer including alpha hints exceeds limit ({max_input_bytes} bytes)"
+                    )
+        except Exception:
             shutil.rmtree(base_dir, ignore_errors=True)
-            raise RuntimeError(f"Job input transfer including alpha hints exceeds limit ({max_input_bytes} bytes)")
-        combined = TransferStats(bytes_transferred=total_bytes, elapsed_seconds=wall_elapsed)
-
+            raise
+        combined = TransferStats(bytes_transferred=total_bytes, elapsed_seconds=time.monotonic() - t0)
         return base_dir, combined
 
     def _upload_results(
