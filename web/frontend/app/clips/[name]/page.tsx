@@ -246,7 +246,8 @@ export default function ClipDetailPage() {
     queuedJobs.find((j) => j.clip_name === clipName) ??
     null;
   const completedFrames =
-    activeJobForClip?.status === "running"
+    activeJobForClip?.status === "running" &&
+    activeJobForClip.phase !== "first_pass"
       ? activeJobForClip.current_frame
       : -1;
 
@@ -466,12 +467,53 @@ export default function ClipDetailPage() {
             </div>
 
             <footer className={styles.deliver}>
+              {activeJobForClip?.status === "running" && (
+                <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-3)]">
+                  <div
+                    className={cn(
+                      "h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none",
+                      activeJobForClip.phase === "first_pass"
+                        ? "bg-[var(--progress-prepass)]"
+                        : "bg-[var(--accent)]",
+                      activeJobForClip.phase === "first_pass" &&
+                        (activeJobForClip.phase_total ?? 0) === 0 &&
+                        "animate-pulse motion-reduce:animate-none",
+                    )}
+                    style={{
+                      width: `${
+                        activeJobForClip.phase === "first_pass"
+                          ? (activeJobForClip.phase_total ?? 0) > 0
+                            ? Math.min(
+                                100,
+                                ((activeJobForClip.phase_current ?? 0) /
+                                  (activeJobForClip.phase_total ?? 1)) *
+                                  100,
+                              )
+                            : 30
+                          : activeJobForClip.total_frames > 0
+                            ? Math.min(
+                                100,
+                                (activeJobForClip.current_frame /
+                                  activeJobForClip.total_frames) *
+                                  100,
+                              )
+                            : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              )}
               <div className="flex min-h-4 items-start justify-between gap-2 text-[11px] leading-snug">
                 <span
                   className={cn(
                     // Wraps (up to a few lines) so long errors stay readable on touch.
                     "line-clamp-4 min-w-0 [overflow-wrap:anywhere]",
-                    statusIsError ? "text-destructive" : "text-muted-foreground",
+                    statusIsError
+                      ? "text-destructive"
+                      : activeJobForClip?.status === "running" &&
+                          activeJobForClip.phase === "first_pass"
+                        ? "text-[var(--progress-prepass)]"
+                        : "text-muted-foreground",
                   )}
                   role={statusIsError ? "alert" : undefined}
                   title={statusText ?? undefined}

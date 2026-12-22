@@ -211,12 +211,24 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const handleMessage = useCallback(
 		(msg: WSMessage) => {
 			if (msg.type === 'job:progress') {
-				const d = msg.data as { job_id: string; clip_name: string; current: number; total: number };
-				const found = updateJobFromWS(d.job_id, {
+				const d = msg.data as {
+					job_id: string;
+					clip_name: string;
+					current: number;
+					total: number;
+					phase?: '' | 'first_pass' | 'keying';
+					phase_current?: number;
+					phase_total?: number;
+				};
+				const updates: Partial<import('@/lib/api').Job> = {
 					current_frame: d.current,
 					total_frames: d.total,
 					status: 'running',
-				});
+				};
+				if (d.phase !== undefined) updates.phase = d.phase;
+				if (d.phase_current !== undefined) updates.phase_current = d.phase_current;
+				if (d.phase_total !== undefined) updates.phase_total = d.phase_total;
+				const found = updateJobFromWS(d.job_id, updates);
 				// Job not in stores yet — fetch it
 				if (!found) refreshJobs();
 			} else if (msg.type === 'job:status') {
@@ -601,37 +613,59 @@ export default function AppShell({ children }: { children: ReactNode }) {
 						</nav>
 
 						<main inert={navOpen} className={styles.content}>
-							{runningJobs.map((rJob) => (
-								<div key={rJob.id} className={styles['activity-bar']}>
-									<div className={`${styles['activity-info']} mono`}>
-										<span className={styles['activity-type']}>
-											{rJob.job_type.replace('_', ' ')}
-										</span>
-										<span className={styles['activity-clip']}>{rJob.clip_name}</span>
-										{rJob.total_frames > 0 && rJob.current_frame >= rJob.total_frames ? (
-											<span className={cx(styles['activity-pct'], styles.uploading)}>
-												Uploading{rJob.upload_pass ? ` ${rJob.upload_pass.toUpperCase()}` : ''}...
+							{runningJobs.map((rJob) => {
+								const isFirstPass = rJob.phase === 'first_pass';
+								const isKeying = rJob.phase === 'keying';
+								const pCur = rJob.phase_current ?? 0;
+								const pTot = rJob.phase_total ?? 0;
+								const barWidth = isFirstPass
+									? pTot > 0
+										? Math.min(100, (pCur / pTot) * 100)
+										: 30
+									: rJob.total_frames > 0
+										? Math.min(100, (rJob.current_frame / rJob.total_frames) * 100)
+										: 0;
+								return (
+									<div key={rJob.id} className={styles['activity-bar']}>
+										<div className={`${styles['activity-info']} mono`}>
+											<span
+												className={cx(
+													styles['activity-type'],
+													isFirstPass && styles['activity-prepass'],
+												)}
+											>
+												{rJob.job_type.replace('_', ' ')}
 											</span>
-										) : rJob.total_frames > 0 ? (
-											<span className={styles['activity-pct']}>
-												{Math.round((rJob.current_frame / rJob.total_frames) * 100)}%
-											</span>
-										) : null}
+											<span className={styles['activity-clip']}>{rJob.clip_name}</span>
+											{isFirstPass ? (
+												<span className={cx(styles['activity-pct'], styles['activity-prepass'])}>
+													{pTot > 0 ? `First pass · window ${pCur} of ${pTot}` : 'First pass…'}
+												</span>
+											) : rJob.total_frames > 0 && rJob.current_frame >= rJob.total_frames ? (
+												<span className={cx(styles['activity-pct'], styles.uploading)}>
+													Uploading{rJob.upload_pass ? ` ${rJob.upload_pass.toUpperCase()}` : ''}...
+												</span>
+											) : rJob.total_frames > 0 ? (
+												<span className={styles['activity-pct']}>
+													{isKeying
+														? `Keying · ${rJob.current_frame} of ${rJob.total_frames} frames`
+														: `${Math.round((rJob.current_frame / rJob.total_frames) * 100)}%`}
+												</span>
+											) : null}
+										</div>
+										<div className={styles['activity-track']}>
+											<div
+												className={cx(
+													styles['activity-fill'],
+													isFirstPass && styles['activity-fill-prepass'],
+													isFirstPass && pTot === 0 && styles['activity-fill-indeterminate'],
+												)}
+												style={{ width: `${barWidth}%` }}
+											/>
+										</div>
 									</div>
-									<div className={styles['activity-track']}>
-										<div
-											className={styles['activity-fill']}
-											style={{
-												width: `${
-													rJob.total_frames > 0
-														? (rJob.current_frame / rJob.total_frames) * 100
-														: 0
-												}%`,
-											}}
-										/>
-									</div>
-								</div>
-							))}
+								);
+							})}
 							{children}
 						</main>
 					</div>

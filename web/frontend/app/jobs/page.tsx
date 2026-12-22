@@ -19,6 +19,9 @@ interface ShardGroup {
 	shards: Job[];
 	current_frame: number;
 	total_frames: number;
+	phase?: Job['phase'];
+	phase_current?: number;
+	phase_total?: number;
 	completed: number;
 	running: number;
 	failed: number;
@@ -58,12 +61,25 @@ function groupShards(jobs: Job[]): (Job | ShardGroup)[] {
 	}
 	const result: (Job | ShardGroup)[] = [];
 	for (const [group_id, shards] of groups) {
+		const activeShards = shards.filter((j) => j.status === 'running');
+		const allFirstPass =
+			activeShards.length > 0 && activeShards.every((j) => j.phase === 'first_pass');
+		const allKeying =
+			activeShards.length > 0 && activeShards.every((j) => j.phase === 'keying');
+		const phase: Job['phase'] = allFirstPass ? 'first_pass' : allKeying ? 'keying' : '';
 		result.push({
 			group_id,
 			clip_name: shards[0].clip_name,
 			shards: shards.sort((a, b) => a.shard_index - b.shard_index),
 			current_frame: shards.reduce((s, j) => s + j.current_frame, 0),
 			total_frames: shards.reduce((s, j) => s + j.total_frames, 0),
+			phase,
+			phase_current: allFirstPass
+				? activeShards.reduce((s, j) => s + (j.phase_current ?? 0), 0)
+				: undefined,
+			phase_total: allFirstPass
+				? activeShards.reduce((s, j) => s + (j.phase_total ?? 0), 0)
+				: undefined,
 			completed: shards.filter((j) => j.status === 'completed').length,
 			running: shards.filter((j) => j.status === 'running').length,
 			failed: shards.filter((j) => j.status === 'failed').length,
@@ -311,7 +327,15 @@ export default function JobsPage() {
 						<span className={`${styles['shard-group-info']} mono`}>{info}</span>
 						<span className={`${styles['shard-group-expand']} mono`}>{open ? '▲' : '▼'}</span>
 					</div>
-					{withProgress && <ProgressBar current={g.current_frame} total={g.total_frames} />}
+					{withProgress && (
+						<ProgressBar
+							current={g.current_frame}
+							total={g.total_frames}
+							phase={g.phase}
+							phaseCurrent={g.phase_current}
+							phaseTotal={g.phase_total}
+						/>
+					)}
 				</button>
 				{open && g.shards.map((job, j) => renderShard(job, j))}
 			</div>

@@ -16,6 +16,10 @@
 	--accent-glow: rgba(255, 242, 3, 0.05);
 	--accent-strong: rgba(255, 242, 3, 0.18);
 
+	/* First-pass progress orange (>= 5:1 on --surface-3) */
+	--progress-prepass: #ff9d2e;
+	--progress-prepass-dim: #d97706;
+
 	/* Secondary: Corridor cyan blue */
 	--secondary: #009ADA;
 	--secondary-hover: #00B5FF;
