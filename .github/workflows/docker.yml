@@ -23,6 +23,10 @@ permissions:
 
 jobs:
   build-web:
+    # Paused while the Next.js frontend stack lands on main: intermediate
+    # merges would publish broken corridorkey-web images. Manual runs
+    # (workflow_dispatch) still work. Revert this condition to resume.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
