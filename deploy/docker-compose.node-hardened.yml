@@ -53,7 +53,6 @@ services:
       # HuggingFace cache — read-only root FS, so this must be a volume.
       # Only used by the offline HF fallback loader (bundled weights are primary).
       - HF_HOME=/app/.cache/huggingface
-      # Optional: HF token for gated repos (HF fallback path only)
 
     volumes:
       # tmpfs for frame processing — RAM-only, nothing hits disk
