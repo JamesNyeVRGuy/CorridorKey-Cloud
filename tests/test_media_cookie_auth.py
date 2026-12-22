@@ -61,7 +61,7 @@ def media_client(monkeypatch, tmp_path):
     def preview(request: Request):
         return {"user_id": request.state.user.user_id}
 
-    @app.get("/api/clips/test/alpha-hint/preview")
+    @app.get("/api/preview/test/alpha-hint")
     def alpha_hint_preview(request: Request):
         return {"user_id": request.state.user.user_id}
 
@@ -91,7 +91,7 @@ def test_media_cookie_is_short_lived_http_only_and_required(media_client):
     assert "secure" not in set_cookie
     assert "max-age=900" in set_cookie
     assert media_client.get("/api/preview/test").json() == {"user_id": "user-a"}
-    assert media_client.get("/api/clips/test/alpha-hint/preview").json() == {"user_id": "user-a"}
+    assert media_client.get("/api/preview/test/alpha-hint").json() == {"user_id": "user-a"}
 
     claims = jwt.decode(
         media_client.cookies.get(MEDIA_COOKIE_NAME),
@@ -120,6 +120,7 @@ def test_media_cookie_obeys_org_isolation_and_is_not_general_api_auth(media_clie
     assert media_client.get("/api/preview/org-b/clip").status_code == 403
     assert media_client.get("/api/protected").status_code == 401
     assert media_client.get("/api/clips/test").status_code == 401
+    assert media_client.get("/api/clips/test/alpha-hint").status_code == 401
     assert media_client.post("/api/preview/test").status_code == 401
 
 

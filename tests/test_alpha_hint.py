@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from starlette.datastructures import UploadFile
 
 from web.api.routes import clips as clips_routes
+from web.api.routes import preview as preview_routes
 from web.api.schemas import InferenceParamsSchema
 
 
@@ -104,6 +105,41 @@ def test_zip_stream_limit_uses_actual_bytes_not_spoofed_header(tmp_path, monkeyp
     assert error.value.status_code == 413
 
 
+def test_corrupt_zip_deflate_is_a_400(tmp_path):
+    import zlib
+
+    class Info:
+        filename = "frame.png"
+        external_attr = 0
+
+        @staticmethod
+        def is_dir():
+            return False
+
+    class BrokenStream:
+        def read(self, _size):
+            raise zlib.error("invalid deflate stream")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class FakeArchive:
+        @staticmethod
+        def infolist():
+            return [Info()]
+
+        @staticmethod
+        def open(_info, _mode):
+            return BrokenStream()
+
+    with pytest.raises(HTTPException) as error:
+        clips_routes._extract_alpha_zip(FakeArchive(), str(tmp_path / "frames"))
+    assert error.value.status_code == 400
+
+
 def test_alpha_hint_rejects_bad_content_and_oversize(tmp_path, monkeypatch):
     root = tmp_path / "shot"
     root.mkdir()
@@ -113,6 +149,21 @@ def test_alpha_hint_rejects_bad_content_and_oversize(tmp_path, monkeypatch):
     with pytest.raises(HTTPException) as error:
         _upload(monkeypatch, root, "big.png", _png_bytes())
     assert error.value.status_code == 413
+
+
+@pytest.mark.parametrize("window", [(0, 0, -1, 1), (-1, 0, 2, 2)])
+def test_exr_rejects_negative_or_inverted_windows(tmp_path, monkeypatch, window):
+    encoded = bytearray(_png_bytes(".exr"))
+    marker = b"dataWindow\x00box2i\x00"
+    offset = encoded.find(marker)
+    assert offset >= 0
+    size_offset = offset + len(marker)
+    value_offset = size_offset + 4
+    encoded[value_offset : value_offset + 16] = __import__("struct").pack("<iiii", *window)
+    path = tmp_path / "invalid.exr"
+    path.write_bytes(encoded)
+    with pytest.raises(HTTPException, match="negative or inverted"):
+        clips_routes._decode_alpha_frame(str(path), ".exr")
 
 
 def test_alpha_hint_video_probe_and_extract(tmp_path, monkeypatch):
@@ -130,7 +181,10 @@ def test_alpha_hint_video_probe_and_extract(tmp_path, monkeypatch):
         return 1
 
     monkeypatch.setattr("backend.ffmpeg_tools.extract_frames", extract)
-    result = _upload(monkeypatch, root, "hint.mp4", b"\x00\x00\x00\x18ftypisomtest data")
+    _wire_clip(monkeypatch, root)
+    result = clips_routes.upload_alpha_hint(
+        "shot", _request(), UploadFile(filename="hint.mp4", file=io.BytesIO(b"\x00\x00\x00\x18ftypisomtest data"))
+    )
     assert result.kind == "sequence" and result.frames == 1
 
     monkeypatch.setattr(
@@ -138,6 +192,30 @@ def test_alpha_hint_video_probe_and_extract(tmp_path, monkeypatch):
     )
     with pytest.raises(HTTPException, match="video content must be"):
         _upload(monkeypatch, root, "bad.mov", b"not video")
+
+
+def test_alpha_hint_unknown_video_frame_count_counts_output_and_keeps_cap(tmp_path, monkeypatch):
+    root = tmp_path / "shot"
+    root.mkdir()
+    clip = _wire_clip(monkeypatch, root)
+    clip.input_asset = SimpleNamespace(frame_count=3)
+    monkeypatch.setattr("backend.ffmpeg_tools.probe_video", lambda *_args, **_kwargs: {"frame_count": 0})
+    observed = {}
+
+    def extract(_source, destination, **kwargs):
+        observed.update(kwargs)
+        os.makedirs(destination)
+        for i in range(2):
+            with open(os.path.join(destination, f"frame_{i:06d}.png"), "wb") as stream:
+                stream.write(_png_bytes())
+        return 2
+
+    monkeypatch.setattr("backend.ffmpeg_tools.extract_frames", extract)
+    result = clips_routes.upload_alpha_hint(
+        "shot", _request(), UploadFile(filename="hint.mp4", file=io.BytesIO(b"\x00\x00\x00\x18ftypisomtest data"))
+    )
+    assert result.frames == 2
+    assert observed["total_frames"] == 0 and observed["max_frames"] == 3
 
 
 def test_alpha_hint_dimension_mismatch_returns_422(tmp_path, monkeypatch):
@@ -184,16 +262,23 @@ def test_alpha_hint_delete_preview_and_org_scoping(tmp_path, monkeypatch):
     root.mkdir()
     _upload(monkeypatch, root, "hint.png", _png_bytes())
     _wire_clip(monkeypatch, root)
-    preview = clips_routes.preview_alpha_hint("shot", _request(), frame=0)
+    _wire_clip(monkeypatch, root)
+    preview = preview_routes.preview_alpha_hint("shot", _request(), frame=0)
     assert preview.media_type == "image/png" and preview.body.startswith(b"\x89PNG")
     assert preview.headers["Cloudflare-CDN-Cache-Control"] == "no-store"
     assert preview.headers["Vary"] == "Cookie"
     assert preview.headers["X-Content-Type-Options"] == "nosniff"
     assert preview.headers["ETag"]
-    not_modified = clips_routes.preview_alpha_hint(
+    not_modified = preview_routes.preview_alpha_hint(
         "shot", SimpleNamespace(headers={"If-None-Match": preview.headers["ETag"]}), frame=0
     )
     assert not_modified.status_code == 304
+    weak_list = preview_routes.preview_alpha_hint(
+        "shot",
+        SimpleNamespace(headers={"If-None-Match": f'"other", W/{preview.headers["ETag"]}'}),
+        frame=0,
+    )
+    assert weak_list.status_code == 304
     response = clips_routes.delete_alpha_hint("shot", _request())
     assert response.status_code == 204 and not (root / "AlphaHint").exists()
     monkeypatch.setattr(clips_routes, "resolve_clips_dir", lambda _request: str(tmp_path / "other-org"))

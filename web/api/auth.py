@@ -35,7 +35,7 @@ AUTH_ENABLED = os.environ.get("CK_AUTH_ENABLED", "false").strip().lower() in ("t
 JWT_SECRET = os.environ.get("CK_JWT_SECRET", "").strip()
 JWT_ALGORITHMS = ["HS256"]
 MEDIA_COOKIE_NAME = "ck_media"
-MEDIA_COOKIE_PATH = "/api"
+MEDIA_COOKIE_PATH = "/api/preview"
 MEDIA_COOKIE_ISSUER = "corridorkey-media"
 try:
     MEDIA_COOKIE_TTL = max(60, min(3600, int(os.environ.get("CK_MEDIA_COOKIE_TTL_SECONDS", "900"))))
@@ -295,10 +295,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         media_cookie = False
         if auth_header.startswith("Bearer "):
             token = auth_header[7:]
-        elif request.method == "GET" and (
-            path.startswith("/api/preview/")
-            or (path.startswith("/api/clips/") and path.endswith("/alpha-hint/preview"))
-        ):
+        elif request.method == "GET" and path.startswith("/api/preview/"):
             token = request.cookies.get(MEDIA_COOKIE_NAME, "")
             media_cookie = bool(token)
         else:

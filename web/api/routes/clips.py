@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import hashlib
 import json
 import logging
 import os
@@ -14,10 +13,11 @@ import struct
 import tempfile
 import threading
 import zipfile
+import zlib
 
 import cv2
 import numpy as np
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile
 
 from backend.project import compute_clip_preview_rev
 
@@ -134,7 +134,7 @@ def _extract_alpha_zip(archive: zipfile.ZipFile, destination: str) -> list[str]:
                     if total > _MAX_ZIP_UNCOMPRESSED:
                         raise HTTPException(413, "Alpha hint ZIP exceeds the uncompressed size limit")
                     output.write(chunk)
-        except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+        except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, zlib.error) as exc:
             raise HTTPException(400, "Invalid or unreadable alpha hint ZIP member") from exc
         extracted.append(target)
     return extracted
@@ -307,12 +307,15 @@ def _decode_alpha_frame(path: str, ext: str) -> np.ndarray:
         try:
             with open(path, "rb") as source:
                 source.seek(8)
+                boxes = {}
                 while True:
-                    name = source.read(1)
-                    if name == b"\x00":
+                    name = bytearray()
+                    while byte := source.read(1):
+                        if byte == b"\x00":
+                            break
+                        name.extend(byte)
+                    if not name:
                         break
-                    while name and name != b"\x00":
-                        name = source.read(1)
                     attr_type = bytearray()
                     while byte := source.read(1):
                         if byte == b"\x00":
@@ -323,13 +326,16 @@ def _decode_alpha_frame(path: str, ext: str) -> np.ndarray:
                         break
                     attr_size = struct.unpack("<I", size_bytes)[0]
                     value = source.read(attr_size)
-                    if attr_type == b"box2i" and attr_size == 16:
+                    if attr_type == b"box2i" and bytes(name) in {b"dataWindow", b"displayWindow"} and attr_size == 16:
                         xmin, ymin, xmax, ymax = struct.unpack("<iiii", value)
-                        if (xmax - xmin + 1) * (ymax - ymin + 1) > _MAX_IMAGE_PIXELS:
-                            raise HTTPException(413, "Alpha hint image dimensions exceed the maximum pixel count")
-                        break
+                        if xmin < 0 or ymin < 0 or xmax < xmin or ymax < ymin:
+                            raise HTTPException(400, "Alpha hint EXR has a negative or inverted image window")
+                        boxes[bytes(name)] = (xmin, ymin, xmax, ymax)
                     if attr_size > 16 * 1024 * 1024:
                         break
+                for xmin, ymin, xmax, ymax in boxes.values():
+                    if (xmax - xmin + 1) * (ymax - ymin + 1) > _MAX_IMAGE_PIXELS:
+                        raise HTTPException(413, "Alpha hint image dimensions exceed the maximum pixel count")
         except HTTPException:
             raise
         except (OSError, struct.error):
@@ -398,12 +404,13 @@ def upload_alpha_hint(name: str, request: Request, file: UploadFile):
                 frame_limit = clip_asset.frame_count if clip_asset and clip_asset.frame_count > 0 else _MAX_HINT_FRAMES
                 try:
                     info = probe_video(source, input_format="mov", protocol_whitelist="file")
-                    if info.get("frame_count", 0) > frame_limit:
+                    probed_count = int(info.get("frame_count", 0) or 0)
+                    if probed_count > frame_limit:
                         raise HTTPException(413, f"Alpha hint video exceeds clip frame limit ({frame_limit})")
                     count = extract_frames(
                         source,
                         os.path.join(tmp, "video_frames"),
-                        total_frames=info.get("frame_count", 0),
+                        total_frames=max(0, probed_count),
                         max_frames=frame_limit,
                         input_format="mov",
                         timeout=300,
@@ -415,6 +422,8 @@ def upload_alpha_hint(name: str, request: Request, file: UploadFile):
                 except Exception as exc:
                     raise HTTPException(400, "Invalid alpha hint video") from exc
                 paths = [os.path.join(tmp, "video_frames", f) for f in os.listdir(os.path.join(tmp, "video_frames"))]
+                if not probed_count:
+                    count = len(paths)
             else:
                 _validate_image_magic(header, ext)
                 paths = [source]
@@ -465,34 +474,6 @@ def delete_alpha_hint(name: str, request: Request):
         elif os.path.lexists(path):
             os.unlink(path)
     return Response(status_code=204)
-
-
-@router.get("/{name}/alpha-hint/preview")
-def preview_alpha_hint(name: str, request: Request, frame: int = Query(0, ge=0)):
-    clip = _find_clip(request, name)
-    root = clip.root_path
-    with _clip_lock(root):
-        info = _alpha_info_unlocked(root)
-        if not info.present or frame >= info.frames:
-            raise HTTPException(404, "Alpha hint frame not found")
-        files = sorted(f for f in os.listdir(os.path.join(root, "AlphaHint")) if f.lower().endswith(".png"))
-        path = os.path.join(root, "AlphaHint", files[frame])
-        try:
-            with open(path, "rb") as source:
-                data = source.read()
-        except OSError as exc:
-            raise HTTPException(404, "Alpha hint frame not found") from exc
-        etag = '"' + hashlib.sha256(data).hexdigest() + '"'
-    headers = {
-        "Cache-Control": "private, max-age=60",
-        "Cloudflare-CDN-Cache-Control": "no-store",
-        "Vary": "Cookie",
-        "X-Content-Type-Options": "nosniff",
-        "ETag": etag,
-    }
-    if request.headers.get("If-None-Match", "") == etag:
-        return Response(status_code=304, headers=headers)
-    return Response(data, media_type="image/png", headers=headers)
 
 
 @router.get("", response_model=ClipListResponse, summary="List all clips")
