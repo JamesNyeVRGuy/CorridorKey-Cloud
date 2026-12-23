@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -115,7 +116,7 @@ def test_sweep_run_recorded(env):
 def test_retention_run_recorded(env, monkeypatch):
     base, _, _ = env
 
-    def _cleanup(_base, *, stats):
+    def _cleanup(_base, *, stats, should_stop):
         stats.update(deleted=2, bytes_freed=500, errors=["delete failed for 'x'"])
 
     monkeypatch.setattr(clip_retention, "cleanup_once", _cleanup)
@@ -146,8 +147,8 @@ def test_cleanup_loop_records_both_jobs(env, monkeypatch):
     monkeypatch.setattr(stop, "wait", lambda _timeout: None)
     real = cache_runs.run_sweep
 
-    def _sweep_then_stop(path):
-        real(path)
+    def _sweep_then_stop(path, **kwargs):
+        real(path, **kwargs)
         stop.set()
 
     monkeypatch.setattr(cache_runs, "run_sweep", _sweep_then_stop)
@@ -333,6 +334,13 @@ def test_forced_overflow_warns(env):
     assert "frequent_cap_evictions" in warning["reasons"]
 
 
+def test_warning_window_ignores_manual_runs():
+    manual = [_sweep_record(trigger="manual", cap_evicted=1) for _ in range(10)]
+    scheduled = [_sweep_record(cap_evicted=0)]
+    warning = cache_runs.overflow_warning(manual + scheduled, None)
+    assert warning == {"active": False, "reasons": [], "cap_eviction_runs": 0, "window_runs": 1}
+
+
 def test_near_cap_warning():
     sizes = {"previews_bytes": 95, "videos_bytes": 0, "thumbnails_bytes": 500}
     sweeps = [_sweep_record(sizes=sizes)]
@@ -345,16 +353,161 @@ def test_metrics_exposed(env, monkeypatch):
     base, _, _ = env
     monkeypatch.setattr(metrics, "METRICS_ENABLED", True)
     monkeypatch.setattr(metrics, "_METRICS_TOKEN", "")
+    monkeypatch.setattr(cache_runs, "_eviction_counts", dict.fromkeys(("ttl", "cap", "orphan"), 0))
     files = _clip_files(base)
-    _file(files["preview"].with_name("000002.webp"), 50, age=30 * 86400)
-    cache_runs.run_sweep(str(base))
-    last = cache_runs.run_sweep(str(base))  # counters stay cumulative
-
     app = FastAPI()
     app.include_router(metrics.router)
-    text = TestClient(app).get("/metrics").text
+    client = TestClient(app)
+
+    _file(files["preview"].with_name("000002.webp"), 50, age=30 * 86400)
+    cache_runs.run_sweep(str(base))
+    assert 'ck_preview_cache_evictions_total{reason="ttl"} 1' in client.get("/metrics").text
+    for name in ("000003.webp", "000004.webp"):
+        _file(files["preview"].with_name(name), 50, age=30 * 86400)
+    cache_runs.run_sweep(str(base))
+    # Losing the stored history must not lower the counter.
+    (base.parent / "corridorkey_server_state.json").unlink()
+    last = cache_runs.run_sweep(str(base))
+    text = client.get("/metrics").text
 
     assert 'ck_preview_cache_bytes{kind="videos"} 1000' in text
-    assert 'ck_preview_cache_evictions_total{reason="ttl"} 1' in text
+    assert 'ck_preview_cache_evictions_total{reason="ttl"} 3' in text
     assert 'ck_preview_cache_evictions_total{reason="cap"} 0' in text
     assert f"ck_preview_cache_last_sweep_timestamp {last['finished_at']}" in text
+
+
+def test_next_run_per_job(env):
+    base, client, _ = env
+    retention = cache_runs.run_retention(str(base))
+    sweep = cache_runs.run_sweep(str(base))
+    cache_runs.run_sweep(str(base), trigger="manual")
+    body = client.get(API).json()
+
+    assert body["next_run_at"] == sweep["finished_at"] + 3600
+    assert body["next_run_at_by_job"] == {
+        JOB_SWEEP: sweep["finished_at"] + 3600,
+        JOB_RETENTION: retention["finished_at"] + 3600,
+    }
+
+
+def test_postgres_failure_falls_back(env, monkeypatch, caplog):
+    base, _, _ = env
+
+    class _Conn:
+        def cursor(self):
+            raise RuntimeError("database down")
+
+    @contextmanager
+    def _down():
+        yield _Conn()
+
+    monkeypatch.setattr(cache_runs, "get_pg_conn", _down)
+    monkeypatch.setattr(cache_runs, "_down_stores", set())
+    files = _clip_files(base)
+    old = _file(files["preview"].with_name("000002.webp"), age=30 * 86400)
+
+    first = cache_runs.run_sweep(str(base))
+    second = cache_runs.run_sweep(str(base))
+
+    assert not old.exists() and first["error"] is None
+    assert cache_runs.list_runs() == [second, first]
+    assert sum("Postgres run history unavailable" in r.message for r in caplog.records) == 1
+
+
+def test_redis_failure_falls_back_to_json(env, monkeypatch):
+    def _down():
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(cache_runs, "_redis", _down)
+    monkeypatch.setattr(cache_runs, "_down_stores", set())
+    run = _sweep_record()
+    cache_runs.record_run(run)
+    assert cache_runs.list_runs() == [run]
+
+
+@pytest.mark.parametrize("reply", [0, ConnectionError("redis down")])
+def test_failed_renewal_marks_lease_lost(monkeypatch, reply):
+    from web.api import redis_client
+
+    class _Redis:
+        def eval(self, *args):
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+    monkeypatch.setattr(redis_client, "get_redis", _Redis)
+    lease = clip_retention._keep_lock_alive("token", ttl_ms=300)
+    deadline = time.time() + 5
+    while not lease.lost() and time.time() < deadline:
+        time.sleep(0.01)
+    assert lease.lost()
+    lease.stop()
+
+
+def test_lease_expires_without_renewal():
+    lease = clip_retention._LockLease(10)
+    assert not lease.lost()
+    lease.renewed_at -= 11
+    assert lease.lost()
+
+
+@pytest.mark.parametrize("mode", ["sweep_now", "clear_all"])
+def test_lost_lock_stops_deletion(env, mode):
+    base, _, _ = env
+    files = _clip_files(base)
+    old = [_file(files["preview"].with_name(f"{i:06d}.webp"), age=30 * 86400) for i in range(2, 6)]
+
+    def _lost_after_first_delete() -> bool:
+        return not all(path.exists() for path in old + [files["preview"], files["video"]])
+
+    run = cache_runs.run_sweep(str(base), mode=mode, should_stop=_lost_after_first_delete)
+
+    assert run["error"] == "cleanup lock lost"
+    assert sum(path.exists() for path in old) == 3
+    assert run["expired"] + run["cleared"] == 1
+    assert cache_runs.list_runs()[0] == run
+
+
+def test_lost_lock_stops_retention(env, monkeypatch):
+    base, _, _ = env
+    clips = [base / "org" / "proj" / "clips" / name for name in ("a", "b", "c")]
+    for clip in clips:
+        _file(clip / "Output" / "Comp" / "frame.png")
+
+    class _Clip:
+        def __init__(self, path):
+            self.name, self.root_path = path.name, str(path)
+
+    monkeypatch.setattr("backend.clip_state.scan_clips_dir", lambda *a, **k: [_Clip(p) for p in clips])
+    monkeypatch.setattr(clip_retention, "_get_org_tier", lambda _org: "member")
+    monkeypatch.setattr(clip_retention, "_get_clip_age_days", lambda *a: 999)
+
+    run = cache_runs.run_retention(str(base), should_stop=lambda: not (clips[0] / "Output").exists())
+
+    assert run["error"] == "cleanup lock lost" and run["retention_deleted"] == 1
+    assert [(clip / "Output").exists() for clip in clips] == [False, True, True]
+
+
+@pytest.mark.parametrize(("attempted", "walks"), [(0, 1), (1, 2)])
+def test_retention_remeasures_after_delete_attempt(env, monkeypatch, attempted, walks):
+    base, _, _ = env
+    calls = []
+    monkeypatch.setattr(
+        preview_cache, "measure_preview_cache", lambda _base: calls.append(1) or preview_cache.SweepResult()
+    )
+    monkeypatch.setattr(
+        clip_retention, "cleanup_once", lambda _base, *, stats, should_stop: stats.update(attempted=attempted)
+    )
+    cache_runs.run_retention(str(base))
+    assert len(calls) == walks
+
+
+def test_manual_run_releases_lock_when_worker_raises(env, monkeypatch):
+    base, _, _ = env
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cache_runs, "run_sweep", _boom)
+    cache_runs.start_manual_run(str(base), "sweep_now")
+    _wait_for_lock()
