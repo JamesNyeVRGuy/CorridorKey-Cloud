@@ -1,11 +1,16 @@
-"""One-time import of the old JSON state file into Postgres.
+"""Migrate the old JSON state file into Postgres (manual, one-time).
 
 Releases that could run without a database kept server state in
-``<clips_dir>/corridorkey_server_state.json``. On startup that file is copied
-into Postgres and renamed to ``*.imported``. Data already in Postgres always
-wins, and a file older than the database's last settings write only fills keys
-that have neither a setting nor any rows in their table. Only key names are
-logged: values include tokens and webhook URLs.
+``<clips_dir>/corridorkey_server_state.json``. The API no longer reads it and
+refuses to start while it is present (see ``check_no_legacy_state``). Run this
+module once to copy it into Postgres; the file is then renamed to
+``*.imported``:
+
+    CK_DATABASE_URL=... python -m web.api.legacy_state_import [--clips-dir DIR]
+
+Data already in Postgres always wins, and a file older than the database's last
+settings write only fills keys that have neither a setting nor any rows in
+their table. Only key names are logged: values include tokens and webhook URLs.
 
 Alembic revisions 004-012 copied the matching ``ck.settings`` blobs into their
 own tables, but only once, when each revision ran. A file imported later needs
@@ -304,9 +309,9 @@ def _import_file(claimed: str, path: str, storage: StorageBackend) -> list[str]:
 def import_legacy_state(clips_dir: str, storage: StorageBackend) -> list[str]:
     """Import the legacy state file, if present. Returns the key names imported.
 
-    The file is renamed before it is read so only one API instance imports it.
-    A database error propagates and restores the name for the next start. An
-    unreadable file also keeps its name, but does not stop startup.
+    The file is renamed before it is read so two concurrent runs cannot both
+    import it. A database error propagates and restores the name for a retry.
+    An unreadable file also keeps its name.
     """
     path = os.path.join(clips_dir, STATE_FILE)
     claimed = f"{path}.importing.{uuid.uuid4().hex}"
@@ -321,3 +326,59 @@ def import_legacy_state(clips_dir: str, storage: StorageBackend) -> list[str]:
     except BaseException:
         _release(claimed, path)
         raise
+
+
+class LegacyStateFound(RuntimeError):
+    """The JSON state file has not been migrated into Postgres yet."""
+
+
+MIGRATE_COMMAND = "python -m web.api.legacy_state_import"
+
+
+def check_no_legacy_state(clips_dir: str) -> None:
+    """Refuse to start while unmigrated (or half-migrated) JSON state exists."""
+    path = os.path.join(clips_dir, STATE_FILE)
+    leftovers = [path] if os.path.isfile(path) else []
+    leftovers += sorted(glob.glob(f"{glob.escape(path)}.importing.*"))
+    if leftovers:
+        raise LegacyStateFound(
+            "CorridorKey no longer supports the JSON storage backend and found "
+            f"{', '.join(leftovers)}. Migrate it into Postgres before starting the API: "
+            f"run `{MIGRATE_COMMAND}` (see 'Breaking change: Postgres-only storage' in deploy/DEPLOY.md)."
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    from .database import get_storage
+    from .migrate import run_migrations
+
+    parser = argparse.ArgumentParser(description="Migrate corridorkey_server_state.json into Postgres.")
+    parser.add_argument("--clips-dir", default=os.environ.get("CK_CLIPS_DIR", ""), help="default: $CK_CLIPS_DIR")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+    if not args.clips_dir:
+        parser.error("--clips-dir or CK_CLIPS_DIR is required")
+    path = os.path.join(args.clips_dir, STATE_FILE)
+    orphans = glob.glob(f"{glob.escape(path)}.importing.*")
+    if not os.path.isfile(path):
+        if orphans:
+            logger.error(f"Interrupted import left {', '.join(orphans)}; rename it back to {STATE_FILE} and rerun")
+            return 1
+        logger.info(f"No {STATE_FILE} in {args.clips_dir}; nothing to migrate")
+        return 0
+    if not run_migrations():
+        logger.error("Database migrations failed; fix CK_MIGRATION_URL / CK_DATABASE_URL and rerun")
+        return 1
+    imported = import_legacy_state(args.clips_dir, get_storage())
+    if os.path.isfile(path):
+        logger.error(f"{path} could not be read; it was left in place")
+        return 1
+    logger.info(f"Done: {len(imported)} key(s) imported. Delete the .imported file once you have checked the data.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

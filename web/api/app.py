@@ -20,7 +20,7 @@ from backend.project import projects_root
 
 from .database import get_storage
 from .deps import get_service, get_state
-from .legacy_state_import import import_legacy_state
+from .legacy_state_import import check_no_legacy_state
 from .metrics import router as metrics_router
 from .reaper import start_reaper
 from .routes import (
@@ -233,9 +233,9 @@ async def lifespan(app: FastAPI):
         logger.error(app.state.migration_error)
 
     # Postgres is required: raises here, at startup, when it is not available.
-    storage = get_storage()
-    if app.state.migration_error is None:
-        import_legacy_state(clips_dir, storage)
+    get_storage()
+    # The JSON storage backend is gone; unmigrated state must be imported by hand first.
+    check_no_legacy_state(clips_dir)
 
     # Set base clips dir for org isolation (CRKY-10)
     from .org_isolation import set_base_clips_dir

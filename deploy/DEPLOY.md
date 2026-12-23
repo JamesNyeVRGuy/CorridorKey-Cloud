@@ -1,5 +1,11 @@
 # CorridorKey Cloud Deployment Guide
 
+> **Breaking change: Postgres-only storage.** The JSON file storage backend has been removed. Updating an
+> existing install **forces a migration**: the API refuses to start while `corridorkey_server_state.json` is
+> still in the Projects directory, or without a working `CK_DATABASE_URL`. Migrating is the first step of
+> the update; follow [Breaking change: Postgres-only storage](#breaking-change-postgres-only-storage)
+> before starting the new version.
+
 Email confirmation is **on by default in production** (`docker-compose.web.yml`)
 and off in the dev and reload stacks. With it on, new accounts stay `pending`
 until the user opens the emailed link (`/auth/confirm`). It requires
@@ -325,18 +331,40 @@ docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml \
   -f docker-compose.caddy.yml --env-file .env up -d
 ```
 
-## Upgrading to Postgres-only storage
+## Breaking change: Postgres-only storage
 
-The API now needs Postgres even with `CK_AUTH_ENABLED=false`, and refuses to start without a working `CK_DATABASE_URL`. There is no JSON file fallback any more.
+CorridorKey no longer has a JSON file storage backend. Postgres is required in every mode, including `CK_AUTH_ENABLED=false`, and the API refuses to start when:
 
-**Dev and reload stacks with an existing database volume:** the `postgres` role that `CK_DATABASE_URL` connects as was never given a password, so the API had been falling back to the JSON file without saying so. Init scripts do not rerun on an existing volume, so set it once (add your `-f` compose file and `--env-file`):
+- `CK_DATABASE_URL` is missing or cannot connect (the error names the user and host, never the password), or
+- `corridorkey_server_state.json` (old JSON state) or a `corridorkey_server_state.json.importing.<id>` file (an interrupted migration) is in the Projects directory. The error tells you to run the migration below.
 
-```bash
-docker compose exec supabase-db psql -U supabase_admin -d corridorkey \
-  -c "ALTER USER postgres WITH PASSWORD '<POSTGRES_PASSWORD>'"
-```
+Nothing is migrated automatically. Do these steps in order **before** starting the new version:
 
-**Existing JSON state:** on first start, `corridorkey_server_state.json` in the Projects directory is imported into Postgres and renamed to `corridorkey_server_state.json.imported`. Data already in Postgres is never overwritten. If the file is newer than the last write to `ck.settings` (or that table is empty), rows it has and Postgres lacks are added; an older file is treated as a leftover and only fills keys that have neither a `ck.settings` entry nor any rows in their own table (the others are named in a warning), so copy or restore the file with its timestamp preserved (`cp -p`). If the API was killed during the import, the file is left as `corridorkey_server_state.json.importing.<id>`: rename it back to `corridorkey_server_state.json` to retry. The renamed file still contains node tokens and webhook URLs; delete it once you have checked the import.
+1. **Migrate the JSON state (first step).** Stop the API, then back up the file, keeping its timestamp (the migration uses it):
+
+   ```bash
+   cp -p <projects-dir>/corridorkey_server_state.json ~/corridorkey_server_state.json.bak
+   ```
+
+   Dev and reload stacks with an existing database volume also need the `postgres` role password set once. It was never set, which is why those stacks had been quietly running on the JSON file:
+
+   ```bash
+   docker compose exec supabase-db psql -U supabase_admin -d corridorkey \
+     -c "ALTER USER postgres WITH PASSWORD '<POSTGRES_PASSWORD>'"
+   ```
+
+   Then run the migration with the new image (add your `-f` compose files and `--env-file`). It runs the database migrations, copies the file into Postgres and renames it to `corridorkey_server_state.json.imported`:
+
+   ```bash
+   docker compose run --rm corridorkey-api /app/.venv/bin/python -m web.api.legacy_state_import
+   ```
+
+   From source: `CK_DATABASE_URL=... CK_CLIPS_DIR=<projects-dir> uv run python -m web.api.legacy_state_import`.
+
+2. **Start the new version** as usual and check users, orgs, node tokens and settings.
+3. **Delete the `.imported` file and your backup** once you have checked the data: they contain node tokens and webhook URLs.
+
+How the migration treats existing data: data already in Postgres is never overwritten. If the file is newer than the last write to `ck.settings` (or that table is empty), the deployment was running on the file, so rows it has and Postgres lacks are added. An older file is treated as a leftover and only fills keys that have neither a `ck.settings` entry nor any rows in their own table; the others are named in a warning. If the migration is interrupted it leaves `corridorkey_server_state.json.importing.<id>`: rename it back to `corridorkey_server_state.json` and run it again. Fresh installs with no JSON file skip step 1 (apart from having Postgres).
 
 ## Upgrading from the `server.js` layout
 

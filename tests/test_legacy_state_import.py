@@ -307,3 +307,55 @@ def test_live_file_merges_into_tables_that_have_rows(tmp_path, memory_storage, m
 
     assert import_legacy_state(str(tmp_path), memory_storage) == ["node_tokens"]
     assert executed == [("ck.node_tokens", {"t": {}})]
+
+
+# --- Startup guard and the manual migration command ---
+
+
+def test_startup_refuses_unmigrated_state(tmp_path):
+    legacy.check_no_legacy_state(str(tmp_path))  # nothing there: starts
+    _write(tmp_path, {"a": 1})
+    with pytest.raises(legacy.LegacyStateFound, match="python -m web.api.legacy_state_import"):
+        legacy.check_no_legacy_state(str(tmp_path))
+
+
+def test_startup_refuses_interrupted_import(tmp_path):
+    (tmp_path / f"{STATE_FILE}.importing.abc").write_text("{}")
+    with pytest.raises(legacy.LegacyStateFound, match="importing.abc"):
+        legacy.check_no_legacy_state(str(tmp_path))
+
+
+def test_startup_allows_imported_file(tmp_path):
+    (tmp_path / f"{STATE_FILE}.imported").write_text("{}")
+    legacy.check_no_legacy_state(str(tmp_path))
+
+
+def test_cli_migrates_then_startup_is_allowed(tmp_path, memory_storage, monkeypatch):
+    monkeypatch.setattr("web.api.migrate.run_migrations", lambda: True)
+    monkeypatch.setattr("web.api.database.get_storage", lambda: memory_storage)
+    _write(tmp_path, {"a": 1})
+
+    assert legacy.main(["--clips-dir", str(tmp_path)]) == 0
+
+    assert memory_storage.get_setting("a") == 1
+    assert _names(tmp_path) == [f"{STATE_FILE}.imported"]
+    legacy.check_no_legacy_state(str(tmp_path))
+    assert legacy.main(["--clips-dir", str(tmp_path)]) == 0  # nothing left to do
+
+
+def test_cli_fails_on_migration_error_or_unreadable_file(tmp_path, memory_storage, monkeypatch):
+    monkeypatch.setattr("web.api.database.get_storage", lambda: memory_storage)
+    _write(tmp_path, {"a": 1})
+    monkeypatch.setattr("web.api.migrate.run_migrations", lambda: False)
+    assert legacy.main(["--clips-dir", str(tmp_path)]) == 1
+    assert _names(tmp_path) == [STATE_FILE]
+
+    monkeypatch.setattr("web.api.migrate.run_migrations", lambda: True)
+    _write(tmp_path, "not json")
+    assert legacy.main(["--clips-dir", str(tmp_path)]) == 1
+    assert _names(tmp_path) == [STATE_FILE]
+
+
+def test_cli_reports_interrupted_import(tmp_path):
+    (tmp_path / f"{STATE_FILE}.importing.abc").write_text("{}")
+    assert legacy.main(["--clips-dir", str(tmp_path)]) == 1
