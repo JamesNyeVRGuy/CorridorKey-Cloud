@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 _LOCK_KEY = "ck:lock:cleanup"
 _SETTINGS_KEY = "clip_retention_policy"
+_LOCK_TTL_MS = 55000
+# Stands in for the Redis lock on single-instance deployments.
+_local_lock = threading.Lock()
 
 _DEFAULT_RETENTION = {
     "pending": 7,
@@ -272,8 +275,12 @@ def _sweep_cas_dir(cas_dir: str, org_id: str) -> tuple[int, int]:
     return freed_total, removed
 
 
-def cleanup_once(base_clips_dir: str) -> dict[str, list[str]]:
-    """Scan all orgs and delete expired clips. Returns {org_id: [deleted_clip_names]}."""
+def cleanup_once(base_clips_dir: str, *, stats: dict | None = None) -> dict[str, list[str]]:
+    """Scan all orgs and delete expired clips. Returns {org_id: [deleted_clip_names]}.
+
+    *stats*, when given, is filled as the run progresses with ``bytes_freed``,
+    ``deleted`` and ``errors``.
+    """
     from backend.clip_state import scan_clips_dir
 
     from .storage_quota import invalidate_usage_cache
@@ -286,6 +293,8 @@ def cleanup_once(base_clips_dir: str) -> dict[str, list[str]]:
     if not os.path.isdir(base_clips_dir):
         return {}
 
+    stats = {} if stats is None else stats
+    stats.update(bytes_freed=0, deleted=0, errors=[])
     result: dict[str, list[str]] = {}
     total_freed = 0
     cas_removed = 0
@@ -299,6 +308,7 @@ def cleanup_once(base_clips_dir: str) -> dict[str, list[str]]:
         if os.path.isdir(cas_dir):
             freed, removed = _sweep_cas_dir(cas_dir, org_id)
             total_freed += freed
+            stats["bytes_freed"] += freed
             cas_removed += removed
 
         tier = _get_org_tier(org_id)
@@ -308,7 +318,8 @@ def cleanup_once(base_clips_dir: str) -> dict[str, list[str]]:
 
         try:
             clips = scan_clips_dir(org_dir, allow_standalone_videos=False)
-        except Exception:
+        except Exception as e:
+            stats["errors"].append(f"scan failed for org {org_id}: {type(e).__name__}")
             logger.warning(f"Failed to scan org {org_id} for cleanup", exc_info=True)
             continue
 
@@ -328,13 +339,16 @@ def cleanup_once(base_clips_dir: str) -> dict[str, list[str]]:
 
                 if freed > 0:
                     total_freed += freed
+                    stats["bytes_freed"] += freed
+                    stats["deleted"] += 1
                     deleted_names.append(clip.name)
                     logger.info(
                         f"Cleanup: deleted {'clip' if policy.delete_mode == 'full' else 'outputs'} "
                         f"'{clip.name}' in org {org_id} (age={age_days:.0f}d, freed={freed / 1e6:.1f}MB)"
                     )
                     manager.send_clip_deleted(clip.name, org_id=org_id)
-            except Exception:
+            except Exception as e:
+                stats["errors"].append(f"delete failed for '{clip.name}' in org {org_id}: {type(e).__name__}")
                 logger.warning(f"Failed to delete clip '{clip.name}' in org {org_id}", exc_info=True)
 
         if deleted_names:
@@ -354,15 +368,13 @@ def cleanup_once(base_clips_dir: str) -> dict[str, list[str]]:
     return result
 
 
-def _acquire_lock(ttl_ms: int = 55000) -> str | None:
+def _acquire_lock(ttl_ms: int = _LOCK_TTL_MS) -> str | None:
     """Acquire distributed cleanup lock. Returns token or None."""
     from .redis_client import get_redis, is_redis_configured
 
-    if not is_redis_configured():
-        return "local"
-    r = get_redis()
+    r = get_redis() if is_redis_configured() else None
     if r is None:
-        return "local"
+        return "local" if _local_lock.acquire(blocking=False) else None
     token = uuid.uuid4().hex
     if r.set(_LOCK_KEY, token, nx=True, px=ttl_ms):
         return token
@@ -373,9 +385,11 @@ def _release_lock(token: str) -> None:
     """Release the distributed cleanup lock."""
     from .redis_client import get_redis, is_redis_configured
 
-    if not is_redis_configured() or token == "local":
+    if token == "local":
+        if _local_lock.locked():
+            _local_lock.release()
         return
-    r = get_redis()
+    r = get_redis() if is_redis_configured() else None
     if r is None:
         return
     # Safe release: only delete if we still own it
@@ -386,8 +400,42 @@ def _release_lock(token: str) -> None:
         logger.debug("Failed to release cleanup lock", exc_info=True)
 
 
+def _keep_lock_alive(token: str, ttl_ms: int = _LOCK_TTL_MS) -> threading.Event:
+    """Renew the Redis lock while a long run holds it. Set the returned event to stop."""
+    from .redis_client import get_redis
+
+    done = threading.Event()
+    if token == "local":
+        return done
+
+    def _renew() -> None:
+        lua = (
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end return 0"
+        )
+        while not done.wait(ttl_ms / 3000):
+            try:
+                get_redis().eval(lua, 1, _LOCK_KEY, token, ttl_ms)
+            except Exception:
+                logger.warning("Failed to renew cleanup lock", exc_info=True)
+
+    threading.Thread(target=_renew, daemon=True, name="cleanup-lock-renew").start()
+    return done
+
+
+def is_cleanup_running() -> bool:
+    """True while any instance holds the cleanup lock."""
+    from .redis_client import get_redis, is_redis_configured
+
+    r = get_redis() if is_redis_configured() else None
+    if r is None:
+        return _local_lock.locked()
+    return bool(r.exists(_LOCK_KEY))
+
+
 def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
     """Background thread: run cleanup on interval."""
+    from .cache_runs import run_retention, run_sweep
+
     logger.info("Clip cleanup daemon started")
     while not stop_event.is_set():
         policy = get_retention_policy()
@@ -397,19 +445,16 @@ def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
 
         token = _acquire_lock()
         if token is None:
-            logger.debug("Cleanup lock held by another instance, skipping")
+            logger.debug("Cleanup lock held by another run, skipping")
             continue
+        renewing = _keep_lock_alive(token)
         try:
-            cleanup_once(base_clips_dir)
+            run_retention(base_clips_dir)
+            run_sweep(base_clips_dir)
         except Exception:
             logger.exception("Clip cleanup error")
-        try:
-            from .preview_cache import sweep_preview_cache_configured
-
-            sweep_preview_cache_configured(base_clips_dir)
-        except Exception:
-            logger.exception("Preview cache sweep error")
         finally:
+            renewing.set()
             _release_lock(token)
 
 

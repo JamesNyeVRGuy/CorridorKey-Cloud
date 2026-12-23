@@ -55,6 +55,15 @@ groups:
           summary: "High job failure rate"
           description: "More than 30% of jobs have failed."
 
+      # Preview cache keeps hitting its size cap
+      - alert: PreviewCacheOverflow
+        expr: changes(ck_preview_cache_evictions_total{reason="cap"}[24h]) >= 6
+        labels:
+          severity: warning
+        annotations:
+          summary: "Preview cache is evicting on its size cap"
+          description: "{{ $value }} sweeps in 24h removed files to stay under the cap; consider raising it."
+
       # Server down (no metrics scraped)
       - alert: ServerDown
         expr: up{job="corridorkey"} == 0

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
@@ -664,23 +664,9 @@ def update_retention(req: RetentionPolicyUpdate):
     }
 
 
-@router.get("/preview-cache")
-def preview_cache_stats():
-    from ..database import get_storage
-    from ..preview_cache import _parse_float_env, DEFAULT_MAX_GB, DEFAULT_TTL_DAYS
-    storage = get_storage()
-    cfg = storage.get_setting("preview_cache_policy", {}) or {}
-    runs = storage.get_setting("preview_cache_runs", []) or []
-    return {"cap_gb": cfg.get("max_gb", _parse_float_env("CK_PREVIEW_CACHE_MAX_GB", DEFAULT_MAX_GB)),
-            "ttl_days": cfg.get("ttl_days", _parse_float_env("CK_PREVIEW_CACHE_TTL_DAYS", DEFAULT_TTL_DAYS)),
-            "last_runs": runs[:2], "warning": any(r.get("lru_removed", 0) for r in runs[:24])}
-
-
-@router.get("/preview-cache/runs")
-def preview_cache_runs(job: str | None = None, limit: int = 50):
-    from ..database import get_storage
-    runs = (get_storage().get_setting("preview_cache_runs", []) or [])[:max(1, min(limit, 200))]
-    return [r for r in runs if not job or r.get("job") == job]
+# ---------------------------------------------------------------------------
+# Preview cache monitoring (CKC-62)
+# ---------------------------------------------------------------------------
 
 
 class PreviewCacheSettings(BaseModel):
@@ -688,18 +674,76 @@ class PreviewCacheSettings(BaseModel):
     ttl_days: float
 
 
+class PreviewCacheClear(BaseModel):
+    mode: Literal["sweep_now", "clear_previews", "clear_all"]
+
+
+@router.get("/preview-cache")
+def preview_cache_stats():
+    """Sizes, settings, last runs, totals and overflow warning."""
+    from ..cache_runs import cache_stats
+
+    return cache_stats()
+
+
+@router.get("/preview-cache/runs")
+def preview_cache_runs(
+    job: Literal["preview_cache_sweep", "clip_retention"] | None = None,
+    limit: int = 50,
+):
+    """Recorded sweep and retention runs, newest first."""
+    from ..cache_runs import list_runs
+
+    return {"runs": list_runs(job, _clamp_limit(limit))}
+
+
 @router.put("/preview-cache/settings")
 def update_preview_cache_settings(req: PreviewCacheSettings, request: Request):
+    """Change the cap and TTL; applies from the next sweep."""
+    from ..preview_cache import get_preview_cache_policy, set_preview_cache_policy
+
     if not 1 <= req.cap_gb <= 10000 or not 0 <= req.ttl_days <= 365:
-        raise HTTPException(status_code=400, detail="cap_gb must be 1–10000 and ttl_days 0–365")
-    from ..database import get_storage
-    from ..audit import audit_from_request
-    storage = get_storage()
-    old = storage.get_setting("preview_cache_policy", {}) or {}
-    new = {"max_gb": req.cap_gb, "ttl_days": req.ttl_days}
-    storage.set_setting("preview_cache_policy", new)
-    audit_from_request("preview_cache.settings", request, target_type="preview_cache", target_id="policy", details={"old": old, "new": new})
+        raise HTTPException(status_code=400, detail="cap_gb must be 1-10000 and ttl_days 0-365")
+    old_cap, old_ttl = get_preview_cache_policy()
+    new = {"cap_gb": req.cap_gb, "ttl_days": req.ttl_days}
+    set_preview_cache_policy(req.cap_gb, req.ttl_days)
+    audit_from_request(
+        "preview_cache.settings",
+        request,
+        target_type="preview_cache",
+        target_id="policy",
+        details={"old": {"cap_gb": old_cap, "ttl_days": old_ttl}, "new": new},
+    )
     return new
+
+
+@router.post("/preview-cache/clear", status_code=202)
+def clear_preview_cache(req: PreviewCacheClear, request: Request):
+    """Start a manual sweep or clear in the background."""
+    from ..cache_runs import CleanupBusy, CleanupCooldown, start_manual_run
+    from ..org_isolation import get_base_clips_dir
+
+    base = get_base_clips_dir()
+    if not base:
+        raise HTTPException(status_code=503, detail="Clips directory is not configured")
+    try:
+        run_id = start_manual_run(base, req.mode)
+    except CleanupBusy:
+        raise HTTPException(status_code=409, detail="A cleanup run is already in progress") from None
+    except CleanupCooldown as e:
+        raise HTTPException(
+            status_code=429,
+            detail="A manual run was just started; try again shortly",
+            headers={"Retry-After": str(e.retry_after)},
+        ) from None
+    audit_from_request(
+        "preview_cache.clear",
+        request,
+        target_type="preview_cache",
+        target_id=run_id,
+        details={"mode": req.mode, "run_id": run_id},
+    )
+    return {"run_id": run_id, "mode": req.mode, "status": "started"}
 
 
 # ---------------------------------------------------------------------------
