@@ -564,6 +564,10 @@ def is_image_file(filename: str) -> bool:
 _PASS_REV_CACHE: OrderedDict[str, tuple[int, str, int, int, str]] = OrderedDict()
 _PASS_REV_CACHE_LOCK = threading.Lock()
 _MAX_PASS_REV_CACHE = 2048
+# Bump when preview rendering changes, so cached previews (on disk and in
+# browsers, which cache them as immutable per revision) are rebuilt.
+# 2: 16-bit PNG frames scaled to 8 bits instead of saturating to white.
+PREVIEW_RENDER_VERSION = 2
 
 
 def invalidate_preview_rev(path: str) -> None:
@@ -632,7 +636,7 @@ def compute_pass_preview_rev(target_dir: str) -> str:
             _PASS_REV_CACHE.pop(key, None)
         return ""
 
-    raw = f"{os.path.basename(target_dir)}:{count}:{newest_ns}"
+    raw = f"{os.path.basename(target_dir)}:{count}:{newest_ns}:r{PREVIEW_RENDER_VERSION}"
     rev = hashlib.sha256(raw.encode()).hexdigest()[:12]
     with _PASS_REV_CACHE_LOCK:
         _PASS_REV_CACHE[key] = (dir_mtime_ns, sample_path, sample_mtime_ns, sample_size, rev)
