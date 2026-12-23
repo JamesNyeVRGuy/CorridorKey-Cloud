@@ -170,24 +170,28 @@ def summarise(setting: dict, rows: list[dict], baseline: dict) -> dict:
 
 def markdown(clip: Path, profiles: dict, baselines: dict, floors: dict, results: list[dict], notes: list[str]) -> str:
     out = ["# Shard seam test", "", f"Clip: `{clip}`", *notes]
+    out.append("A later shard that starts at frame 0 renders the same history as the whole clip, so it proves nothing.")
     for mode, (chunk, stride) in profiles.items():
         baseline = baselines[mode]
         out += ["", f"## Time awareness `{mode}` (chunk {chunk}, stride {stride})", ""]
         out.append("Differences from the whole render; the worst frame within one window of a shard boundary.")
         out += [
             "",
-            "| shards | preroll | tail | alpha mean | alpha max | fg mean | fg max | fg×alpha mean | passes |",
-            "|---|---|---|---|---|---|---|---|---|",
+            "| shards | preroll | tail | later shards start at | alpha mean | alpha max | fg mean | fg max "
+            "| fg×alpha mean | passes |",
+            "|---|---|---|---|---|---|---|---|---|---|",
         ]
         cells = ("alpha_mean", "alpha_max", "fg_mean", "fg_max", "fgp_mean")
-        out.append("| **baseline** (frame to frame) | | | " + " | ".join(f"{baseline[m]:.5f}" for m in cells) + " | |")
+        cells_text = " | ".join(f"{baseline[m]:.5f}" for m in cells)
+        out.append(f"| **baseline** (frame to frame) | | | | {cells_text} | |")
         if mode in floors:
-            out.append("| whole vs whole again | | | " + " | ".join(f"{floors[mode][m]:.5f}" for m in cells) + " | |")
+            cells_text = " | ".join(f"{floors[mode][m]:.5f}" for m in cells)
+            out.append(f"| whole vs whole again | | | | {cells_text} | |")
         mine = [r for r in results if r["mode"] == mode]
         for r in mine:
             values = " | ".join(f"{r[m]:.5f}" for m in cells)
             verdict = "yes" if r["passes"] else "no"
-            out.append(f"| {r['shards']} | {r['preroll']} | {r['tail']} | {values} | {verdict} |")
+            out.append(f"| {r['shards']} | {r['preroll']} | {r['tail']} | {r['starts']} | {values} | {verdict} |")
         out += ["", "Worst frame per boundary (by alpha mean):", ""]
         for r in mine:
             frames = ", ".join(
@@ -204,6 +208,11 @@ def markdown(clip: Path, profiles: dict, baselines: dict, floors: dict, results:
         else:
             out.append("**No tested setting** keeps the boundary differences at or below the baseline.")
     return "\n".join(out) + "\n"
+
+
+def write_summary(args, profiles, baselines, floors, results, notes) -> None:
+    rendered = {mode: profiles[mode] for mode in baselines}
+    (args.out / "summary.md").write_text(markdown(args.clip, rendered, baselines, floors, results, notes))
 
 
 def main() -> None:
@@ -270,16 +279,17 @@ def main() -> None:
                     outputs = [renderer.render(f"s{rs}-{re}_k{ks}-{ke}", (rs, re), (ks, ke)) for rs, re, ks, ke in plan]
                     rows = compare(whole, outputs, plan, names, max(profile[0], 24))
                     setting = {"mode": mode, "shards": shards, "preroll": preroll, "tail": tail}
-                    results.append(summarise(setting, rows, baselines[mode]))
+                    starts = ", ".join(str(shard[0]) for shard in plan[1:])
+                    results.append({**summarise(setting, rows, baselines[mode]), "starts": starts})
                     csv_rows += [{**setting, **row} for row in rows]
                     # Write after every setting so a long run can be read while it goes.
                     with open(args.out / "seam.csv", "w", newline="") as stream:
                         writer = csv.DictWriter(stream, fieldnames=list(csv_rows[0]))
                         writer.writeheader()
                         writer.writerows(csv_rows)
-                    (args.out / "summary.md").write_text(
-                        markdown(args.clip, {m: profiles[m] for m in baselines}, baselines, floors, results, notes)
-                    )
+                    write_summary(args, profiles, baselines, floors, results, notes)
+    # Again at the end: notes about deduplicated profiles are added after the last setting.
+    write_summary(args, profiles, baselines, floors, results, notes)
     print((args.out / "summary.md").read_text())
 
 
