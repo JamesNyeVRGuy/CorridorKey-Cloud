@@ -680,7 +680,7 @@ def change_password(req: ChangePasswordRequest, request: Request):
         try:
             from ..email import send_password_changed_email
 
-            if not send_password_changed_email(email):
+            if not send_password_changed_email(email, sessions_revoked=other_sessions_revoked):
                 logger.warning("change_password: notification email failed for user_id=%s", user_id)
         except Exception:
             logger.warning("change_password: notification email error for user_id=%s", user_id, exc_info=True)

@@ -1145,7 +1145,7 @@ def test_change_password_email_failure_does_not_fail_request(env, monkeypatch):
     monkeypatch.setattr(auth_routes, "is_smtp_configured", lambda: True)
 
     fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
-    monkeypatch.setattr(email_mod, "send_password_changed_email", lambda _to: False)
+    monkeypatch.setattr(email_mod, "send_password_changed_email", lambda _to, **_kw: False)
     r1 = client.put(
         "/api/auth/password",
         headers=headers,
@@ -1155,7 +1155,7 @@ def test_change_password_email_failure_does_not_fail_request(env, monkeypatch):
 
     fake.grants = [{"access_token": "temp-token-2", "user": {"id": UID}}]
 
-    def boom(_to):
+    def boom(_to, **_kw):
         raise RuntimeError("smtp down")
 
     monkeypatch.setattr(email_mod, "send_password_changed_email", boom)
@@ -1275,3 +1275,15 @@ def test_change_password_passes_whitespace_through_unchanged(env, monkeypatch):
     )
     assert r.status_code == 200
     assert fake.last_password == "  new password 1  "
+
+
+def test_password_changed_email_matches_revocation_outcome(monkeypatch):
+    from web.api import email as email_mod
+
+    sent = []
+    monkeypatch.setattr(email_mod, "send_email", lambda to, subject, html, text=None: sent.append((html, text)) or True)
+    email_mod.send_password_changed_email("owner@example.com", sessions_revoked=True)
+    email_mod.send_password_changed_email("owner@example.com", sessions_revoked=False)
+    assert "were signed out" in sent[0][0] and "were signed out" in sent[0][1]
+    assert "could not be signed out" in sent[1][0] and "could not be signed out" in sent[1][1]
+    assert "{" not in sent[0][0] and "{" not in sent[1][1]
