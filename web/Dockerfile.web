@@ -22,6 +22,9 @@ FROM node:20-slim AS runtime
 ENV NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1
 WORKDIR /app
 COPY --from=build --chown=node:node /app/.next/standalone ./
+# public/ is small; keeping it here lets Next serve any public file the edge
+# does not list explicitly (the edge serves the listed brand assets itself).
+COPY --from=build --chown=node:node /app/public ./public
 USER node
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
