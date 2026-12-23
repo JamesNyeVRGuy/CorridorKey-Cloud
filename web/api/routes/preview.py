@@ -39,6 +39,39 @@ _clips_dir: str = ""
 _cache_dir: str = ""
 
 _PREVIEW_CACHE_CONTROL = "private, max-age=3600, stale-while-revalidate=86400"
+
+
+@router.get("/{clip_name}/alpha-hint")
+def preview_alpha_hint(clip_name: str, request: Request, frame: int = Query(0, ge=0)):
+    """Serve normalized alpha hints through the narrowly scoped media-cookie path."""
+    from .clips import _alpha_info_unlocked, _clip_lock, _find_clip
+
+    clip = _find_clip(request, clip_name)
+    root = clip.root_path
+    with _clip_lock(root):
+        info = _alpha_info_unlocked(root)
+        if not info.present or frame >= info.frames:
+            raise HTTPException(404, "Alpha hint frame not found")
+        files = sorted(f for f in os.listdir(os.path.join(root, "AlphaHint")) if f.lower().endswith(".png"))
+        path = os.path.join(root, "AlphaHint", files[frame])
+        try:
+            with open(path, "rb") as source:
+                data = source.read()
+        except OSError as exc:
+            raise HTTPException(404, "Alpha hint frame not found") from exc
+        etag = '"' + hashlib.sha256(data).hexdigest() + '"'
+    headers = {
+        "Cache-Control": "private, max-age=60",
+        "Cloudflare-CDN-Cache-Control": "no-store",
+        "Vary": "Cookie",
+        "X-Content-Type-Options": "nosniff",
+        "ETag": etag,
+    }
+    if _etag_matches(request.headers.get("If-None-Match"), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(data, media_type="image/png", headers=headers)
+
+
 _PREVIEW_IMMUTABLE_CACHE_CONTROL = "private, max-age=31536000, immutable"
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _ALLOWED_MAX_EDGES = (512, 720, 1280)

@@ -23,6 +23,7 @@ BGR(A) order, which matches cv2.imwrite's expectation — no channel swap.
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import os
 import re
@@ -402,6 +403,66 @@ def _configure_vram(
         cfg.auto_vram = True
 
 
+def _alpha_hint_runtime(params, hint_dir: Path | None, scratch_dir: Path, frame_range=None, selected_count=None):
+    """Return runtime hint paths and quality settings from clip hint files."""
+    hint_params = getattr(params, "alpha_hint", None) or {}
+    if hasattr(hint_params, "__dict__"):
+        hint_params = vars(hint_params)
+    hint_files = sorted(hint_dir.glob("*.png")) if hint_dir is not None and hint_dir.is_dir() else []
+    kind = "image" if len(hint_files) == 1 else "sequence"
+    try:
+        if hint_dir is None:
+            raise FileNotFoundError("No alpha hint directory")
+        with open(hint_dir / ".alpha_hint.json", encoding="utf-8") as stream:
+            metadata = json.load(stream)
+        if metadata.get("kind") in {"image", "sequence"}:
+            kind = metadata["kind"]
+    except (OSError, ValueError):
+        pass
+    enabled = bool(hint_params.get("enabled"))
+    if enabled and selected_count is not None and len(hint_files) > selected_count and frame_range is not None:
+        hint_files = hint_files[frame_range[0] : frame_range[1] + 1]
+    initial_hint = str(hint_files[0]) if enabled and kind == "image" and len(hint_files) == 1 else None
+    hint_video = None
+    if enabled and kind == "sequence" and hint_files:
+        video_path = scratch_dir / "alpha_hint.mkv"
+        frame_dir = scratch_dir / "alpha_hint_frames"
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        first = cv2.imread(str(hint_files[0]), cv2.IMREAD_GRAYSCALE)
+        if first is None:
+            raise ValueError(f"Could not read alpha hint frame: {hint_files[0]}")
+        h, w = first.shape[:2]
+        for index, path in enumerate(hint_files):
+            frame = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+            if frame is None:
+                raise ValueError(f"Could not read alpha hint frame: {path}")
+            if frame.shape != (h, w):
+                frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_LINEAR)
+            if not cv2.imwrite(str(frame_dir / f"frame_{index:06d}.png"), frame):
+                raise ValueError(f"Could not stage alpha hint frame: {path}")
+        from .ffmpeg_tools import stitch_video
+
+        stitch_video(
+            str(frame_dir),
+            str(video_path),
+            fps=24.0,
+            pattern="frame_%06d.png",
+            codec="ffv1",
+            crf=None,
+            pixel_format="gray",
+        )
+        hint_video = str(video_path)
+    if enabled and initial_hint is None and hint_video is None:
+        raise ValueError("Alpha hint is enabled but no normalized hint image was found")
+    return (
+        initial_hint,
+        hint_video,
+        float(hint_params.get("strength", 0.95)),
+        float(hint_params.get("internal_strength", 0.95)),
+        bool(hint_params.get("carry", True)),
+    )
+
+
 def run_clip_inference(
     model,
     input_path,
@@ -489,14 +550,23 @@ def run_clip_inference(
         on_warning,
         device,
     )
+    hint_path = getattr(params, "alpha_hint_path", None)
+    hint_dir = Path(hint_path) if hint_path else None
+    hint_range = getattr(params, "alpha_hint_frame_range", frame_range)
+    initial_hint, hint_video, quality, carry_quality, carry = _alpha_hint_runtime(
+        params, hint_dir, scratch_dir, hint_range, len(frame_numbers)
+    )
+    cfg.hint_quality = quality
+    cfg.carry_hint_quality = carry_quality
+    cfg.carry_hint = carry
     _v2_run_inference(
         model,
         str(input_for_runtime),
         str(scratch_dir),
         cfg,
         WriterConfig(),
-        initial_hint_path=None,
-        hint_video_path=None,
+        initial_hint_path=initial_hint,
+        hint_video_path=hint_video,
         on_progress=_progress,
     )
     if adjust_linear:
@@ -700,6 +770,9 @@ class V2InferenceEngine:
                 on_progress(clip.name, min(frames_done, selected_count), selected_count)
 
         t_start = time.monotonic()
+        if getattr(params, "alpha_hint", None):
+            params.alpha_hint_path = os.path.join(clip.root_path, "AlphaHint")
+            params.alpha_hint_frame_range = requested_range
         scratch = make_scratch_dir(getattr(job, "id", None) or f"{clip.name}_{time.time_ns()}", requested_range)
         try:
             with gpu_lock:

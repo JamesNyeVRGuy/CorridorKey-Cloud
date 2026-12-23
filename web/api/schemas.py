@@ -10,6 +10,16 @@ from pydantic import BaseModel, Field, field_validator
 # --- Clips ---
 
 
+class AlphaHintInfo(BaseModel):
+    present: bool = False
+    kind: Literal["image", "sequence"] | None = None
+    frames: int = 0
+    width: int = 0
+    height: int = 0
+    filename: str | None = None
+    uploaded_at: float | None = None
+
+
 class ClipAssetSchema(BaseModel):
     path: str
     asset_type: str
@@ -31,6 +41,10 @@ class ClipSchema(BaseModel):
     folder_name: str | None = None
     project_name: str | None = None
     preview_rev: str = ""
+    alpha_hint: AlphaHintInfo = Field(default_factory=AlphaHintInfo)
+    width: int | None = None
+    height: int | None = None
+    fps: float | None = None
 
 
 class FolderSchema(BaseModel):
@@ -47,6 +61,14 @@ class ClipListResponse(BaseModel):
 # --- Jobs ---
 
 
+class AlphaHintParams(BaseModel):
+    enabled: bool = False
+    strength: float = Field(0.95, ge=0.0, le=1.0)
+    internal_strength: float = Field(0.95, ge=0.0, le=1.0)
+    carry: bool = True
+    reference_frame: int = Field(0, ge=0)
+
+
 class InferenceParamsSchema(BaseModel):
     input_is_linear: bool = False
     despill_strength: float = Field(1.0, ge=0.0, le=1.0)
@@ -57,6 +79,7 @@ class InferenceParamsSchema(BaseModel):
     linear_contrast: float = Field(1.0, ge=0.1, le=10.0)
     linear_contrast_pivot: float = Field(0.18, ge=0.01, le=1.0)
     exr_depth: Literal["half", "float"] = "half"
+    alpha_hint: AlphaHintParams | None = None
     auto_despeckle: bool = True
     despeckle_size: int = Field(400, ge=1)
     refiner_scale: float = Field(1.0, ge=0.0)
@@ -216,6 +239,13 @@ class PresetSchema(BaseModel):
     is_default: bool = False
     created_by: str | None = None
     created_at: float = 0
+
+    @field_validator("params")
+    @classmethod
+    def strip_clip_alpha_hint(cls, value: InferenceParamsSchema) -> InferenceParamsSchema:
+        if value.alpha_hint is not None:
+            return value.model_copy(update={"alpha_hint": None})
+        return value
 
 
 class PresetListResponse(BaseModel):

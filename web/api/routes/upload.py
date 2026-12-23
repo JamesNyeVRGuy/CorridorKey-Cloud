@@ -374,72 +374,20 @@ async def upload_images(
         finish_upload(request)
 
 
-@router.post("/alpha/{clip_name}", summary="Upload alpha hint frames")
-async def upload_alpha_hint(clip_name: str, file: UploadFile, request: Request):
-    """Upload alpha hint frames (zip) for an existing clip.
-
-    Extracts images into the clip's AlphaHint/ directory.
-    Transitions clip from RAW -> READY.
-    """
+@router.post("/alpha/{clip_name}", summary="Upload alpha hint frames (legacy path)")
+def upload_alpha_hint_legacy(clip_name: str, file: UploadFile, request: Request):
+    """Compatibility alias for the normalized, secured clip-scoped endpoint."""
     if not file.filename:
         raise HTTPException(status_code=400, detail="No filename provided")
-
     safe_name = os.path.basename(file.filename)
     if not safe_name.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="Expected a .zip file containing alpha hint frames")
 
-    service = get_service()
-    clips = service.scan_clips(resolve_clips_dir(request))
-    clip = next((c for c in clips if c.name == clip_name), None)
-    if clip is None:
-        raise HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
+    from .clips import _clip_to_schema, _find_clip, upload_alpha_hint
 
-    check_storage_quota(request)
-    try:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            zip_path = os.path.join(tmpdir, safe_name)
-            try:
-                await _save_upload(file, zip_path)
-            except HTTPException:
-                raise
-            except Exception as e:
-                raise HTTPException(status_code=500, detail="Failed to save upload") from e
-
-            extract_dir = os.path.join(tmpdir, "extracted")
-            try:
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    safe_extract_zip(zf, extract_dir)
-            except zipfile.BadZipFile:
-                raise HTTPException(status_code=400, detail="Invalid zip file") from None
-
-            image_files = [f for f in os.listdir(extract_dir) if is_image_file(f)]
-            if not image_files:
-                subdirs = [d for d in os.listdir(extract_dir) if os.path.isdir(os.path.join(extract_dir, d))]
-                if len(subdirs) == 1:
-                    extract_dir = os.path.join(extract_dir, subdirs[0])
-                    image_files = [f for f in os.listdir(extract_dir) if is_image_file(f)]
-
-            if not image_files:
-                raise HTTPException(status_code=400, detail="No image files found in zip")
-
-            alpha_dir = os.path.join(clip.root_path, "AlphaHint")
-            os.makedirs(alpha_dir, exist_ok=True)
-
-            for fname in sorted(image_files):
-                src = os.path.join(extract_dir, fname)
-                dst = os.path.join(alpha_dir, fname)
-                shutil.copy2(src, dst)
-
-        clips = service.scan_clips(resolve_clips_dir(request))
-        updated = next((c for c in clips if c.name == clip_name), None)
-
-        return {
-            "status": "ok",
-            "clip": _clips_mod._clip_to_schema(updated) if updated else None,
-            "alpha_frames": len(image_files),
-        }
-    finally:
-        finish_upload(request)
+    info = upload_alpha_hint(clip_name, request, file)
+    clip = _find_clip(request, clip_name)
+    return {"status": "ok", "clip": _clip_to_schema(clip), "alpha_frames": info.frames}
 
 
 @router.post("/mask/{clip_name}", summary="Upload VideoMaMa mask frames")

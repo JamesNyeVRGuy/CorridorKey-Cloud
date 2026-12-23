@@ -47,6 +47,10 @@ class TransferCancelled(Exception):
     """Raised when a file transfer is cancelled mid-stream."""
 
 
+class TransferSizeExceeded(RuntimeError):
+    """Raised when streamed node input bytes exceed the job budget."""
+
+
 # Transient HTTP status codes worth retrying (server restart, load balancer hiccup)
 _RETRY_STATUSES = {401, 502, 503, 504}
 _MAX_RETRIES = 3
@@ -110,6 +114,7 @@ class FileTransfer:
         clip_dir: str,
         frame_range: tuple[int, int] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[int, TransferStats]:
         """Download files for a clip pass into the correct subdirectory.
 
@@ -127,15 +132,17 @@ class FileTransfer:
         """
         # Try bundle download first
         try:
-            count, stats = self._download_bundle(clip_name, pass_name, clip_dir, frame_range, is_cancelled)
+            count, stats = self._download_bundle(clip_name, pass_name, clip_dir, frame_range, is_cancelled, max_bytes)
             if count > 0:
                 return count, stats
         except TransferCancelled:
             raise
+        except TransferSizeExceeded:
+            raise
         except Exception as e:
             logger.debug(f"Bundle download failed, falling back to per-file: {e}")
 
-        return self._download_per_file(clip_name, pass_name, clip_dir, frame_range, is_cancelled)
+        return self._download_per_file(clip_name, pass_name, clip_dir, frame_range, is_cancelled, max_bytes)
 
     def _download_bundle(
         self,
@@ -144,6 +151,7 @@ class FileTransfer:
         clip_dir: str,
         frame_range: tuple[int, int] | None,
         is_cancelled: Callable[[], bool] | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[int, TransferStats]:
         """Download files as a tar stream (single HTTP request)."""
         params = {}
@@ -164,6 +172,8 @@ class FileTransfer:
                 for chunk in resp.iter_bytes(chunk_size=8 * 1024 * 1024):
                     if is_cancelled and is_cancelled():
                         raise TransferCancelled(f"Download cancelled: {clip_name}/{pass_name}")
+                    if max_bytes is not None and buf.tell() + len(chunk) > max_bytes:
+                        raise TransferSizeExceeded(f"Job input transfer exceeded the {max_bytes}-byte limit")
                     buf.write(chunk)
                 net_elapsed = _time.monotonic() - t0
                 net_bytes = buf.tell()
@@ -171,6 +181,7 @@ class FileTransfer:
 
                 # Extract tar (CPU work, not timed)
                 count = 0
+                extracted_bytes = 0
                 with tarfile.open(fileobj=buf, mode="r|") as tar:
                     for member in tar:
                         if member.isfile():
@@ -179,7 +190,13 @@ class FileTransfer:
                             with open(dest, "wb") as f:
                                 extracted = tar.extractfile(member)
                                 if extracted:
-                                    f.write(extracted.read())
+                                    while chunk := extracted.read(1024 * 1024):
+                                        extracted_bytes += len(chunk)
+                                        if max_bytes is not None and extracted_bytes > max_bytes:
+                                            raise TransferSizeExceeded(
+                                                f"Expanded job inputs exceeded the {max_bytes}-byte limit"
+                                            )
+                                        f.write(chunk)
                             count += 1
 
         stats = TransferStats(bytes_transferred=net_bytes, elapsed_seconds=net_elapsed)
@@ -196,6 +213,7 @@ class FileTransfer:
         clip_dir: str,
         frame_range: tuple[int, int] | None,
         is_cancelled: Callable[[], bool] | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[int, TransferStats]:
         """Download files one at a time (fallback)."""
         directory, files = self.list_files(clip_name, pass_name)
@@ -223,7 +241,7 @@ class FileTransfer:
             tmp_path = dest_path + ".part"
             file_bytes = 0
 
-            def _do_download(u=url, tp=tmp_path, dp=dest_path):
+            def _do_download(u=url, tp=tmp_path, dp=dest_path, current_total=total_bytes):
                 nonlocal file_bytes
                 with _transfer_semaphore, httpx.Client(timeout=self.timeout, headers=self._headers) as client:
                     try:
@@ -231,6 +249,10 @@ class FileTransfer:
                             resp.raise_for_status()
                             with open(tp, "wb") as f:
                                 for chunk in resp.iter_bytes(chunk_size=8 * 1024 * 1024):
+                                    if max_bytes is not None and current_total + file_bytes + len(chunk) > max_bytes:
+                                        raise TransferSizeExceeded(
+                                            f"Job input transfer exceeded the {max_bytes}-byte limit"
+                                        )
                                     f.write(chunk)
                                     file_bytes += len(chunk)
                         os.replace(tp, dp)

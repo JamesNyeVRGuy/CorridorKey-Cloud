@@ -241,6 +241,8 @@ def submit_inference(req: InferenceJobRequest, request: Request):
         if clip:
             _validate_linear_source(params, clip)
         frame_range = _validated_frame_range(params, frame_count)
+        if clip is not None:
+            _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
         selected_frames = _selected_count(frame_count, frame_range)
         est = estimate_gpu_seconds("inference", selected_frames)
 
@@ -280,6 +282,27 @@ def _validated_frame_range(params: InferenceParamsSchema, frame_count: int) -> t
             detail=f"Invalid frame range {start}..{end} for clip with {frame_count} frames",
         )
     return start, end
+
+
+def _validate_alpha_hint_for_clip(
+    clip_name: str, clip_root: str, params: InferenceParamsSchema, frame_count: int, frame_range
+):
+    alpha = params.alpha_hint
+    if not alpha or not alpha.enabled:
+        return
+    from .clips import _alpha_info
+
+    info = _alpha_info(clip_root)
+    if not info.present:
+        raise HTTPException(422, f"Clip '{clip_name}' has alpha hint enabled but no uploaded hint")
+    start = frame_range[0] if frame_range else 0
+    if info.kind == "image" and alpha.reference_frame != start:
+        raise HTTPException(422, f"Single-image alpha hints must reference the first processed frame ({start})")
+    if info.kind == "sequence" and info.frames not in {
+        frame_count,
+        (frame_range[1] - start + 1) if frame_range else frame_count,
+    }:
+        raise HTTPException(422, "Alpha hint sequence frame count must match the clip or selected frame range")
 
 
 def _validate_linear_source(params: InferenceParamsSchema, clip) -> None:
@@ -335,6 +358,8 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
             continue
         _validate_linear_source(req.params, clip)
         frame_range = _validated_frame_range(req.params, frame_count)
+        if req.params.alpha_hint and req.params.alpha_hint.enabled:
+            _validate_alpha_hint_for_clip(clip_name, clip.root_path, req.params, frame_count, frame_range)
 
         job = GPUJob(
             job_type=JobType.INFERENCE,
@@ -524,6 +549,8 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
         frame_count = clip.input_asset.frame_count if clip.input_asset else 0
         _validate_linear_source(params, clip)
         frame_range = None if state == "EXTRACTING" else _validated_frame_range(params, frame_count)
+        if params.alpha_hint and params.alpha_hint.enabled:
+            _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
         clip_pipeline_params = {**pipeline_params, "frame_range": list(frame_range) if frame_range else None}
 
         if state == "EXTRACTING":
