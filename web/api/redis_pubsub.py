@@ -25,7 +25,6 @@ async def _subscribe_loop(instance_id: str) -> None:
     import redis.asyncio as aioredis
 
     from .redis_client import get_redis_url
-    from .ws import manager
 
     url = get_redis_url()
     if not url:
@@ -51,18 +50,7 @@ async def _subscribe_loop(instance_id: str) -> None:
                     continue
 
                 if channel == "ck:ws:broadcast":
-                    if data.get("instance_id") == instance_id:
-                        continue  # echo suppression
-
-                    msg = data.get("message")
-                    if msg is None:
-                        continue
-
-                    org_id = data.get("org_id")
-                    if data.get("admin_only"):
-                        await manager._broadcast_admin_only(msg)
-                    else:
-                        await manager._broadcast(msg, org_id)
+                    await _relay_broadcast(data, instance_id)
 
                 elif channel == "ck:ws:cancel":
                     _handle_cancel(data)
@@ -85,6 +73,24 @@ async def _subscribe_loop(instance_id: str) -> None:
             except Exception:
                 pass
             await asyncio.sleep(2)
+
+
+async def _relay_broadcast(data: dict, instance_id: str) -> None:
+    """Deliver another instance's event to the local connections subscribed to it."""
+    from .ws import manager
+
+    if data.get("instance_id") == instance_id:
+        return  # echo suppression
+
+    msg = data.get("message")
+    if msg is None:
+        return
+
+    topics = data.get("topics") or []
+    if data.get("admin_only"):
+        await manager._broadcast_admin_only(msg, topics)
+    else:
+        await manager._broadcast(msg, data.get("org_id"), topics)
 
 
 def _handle_cancel(data: dict) -> None:
