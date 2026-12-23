@@ -217,7 +217,7 @@ async def run_dual_servers(
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, _request_shutdown)
-        except NotImplementedError:
+        except (NotImplementedError, RuntimeError):
             pass
 
     edge_task = asyncio.create_task(edge_server.serve(), name="ck-api-edge")
@@ -236,11 +236,18 @@ async def run_dual_servers(
                 raise exc
         if pending:
             await asyncio.gather(*pending)
+    except asyncio.CancelledError:
+        _request_shutdown()
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
                 loop.remove_signal_handler(sig)
-            except (NotImplementedError, ValueError):
+            except (NotImplementedError, RuntimeError, ValueError):
                 pass
 
 
