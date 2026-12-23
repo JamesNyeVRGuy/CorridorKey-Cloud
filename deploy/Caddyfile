@@ -39,6 +39,9 @@
 # forwarded headers from this listener without relying on container IP ranges.
 (api_proxy) {
 	reverse_proxy https://{$CK_API_UPSTREAM_HOST:corridorkey-api}:{$CK_API_TLS_PORT:3443} {
+		# Send only the client IP Caddy resolved (honouring trusted_proxies), so the
+		# API never mistakes an outer proxy hop for the client.
+		header_up X-Forwarded-For {client_ip}
 		flush_interval -1
 		transport http {
 			tls
