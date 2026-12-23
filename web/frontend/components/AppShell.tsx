@@ -4,7 +4,11 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { connect, disconnect, onMessage, isConnected, type WSMessage } from '@/lib/ws';
+import { liveSocket, pageVisibility, type WSMessage } from '@/lib/ws';
+import { skipResync } from '@/lib/liveSocket';
+import { startPolling } from '@/lib/poller';
+import { announceJobFinish } from '@/lib/stores/jobToasts';
+import { useLiveStatus } from '@/lib/useLiveUpdates';
 import { refreshClips } from '@/lib/stores/clips';
 import { refreshJobs, updateJobFromWS, useJobs } from '@/lib/stores/jobs';
 import { formatUploadPassLabel } from '@/lib/uploadProgress';
@@ -129,7 +133,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const [authEnabled, setAuthEnabled] = useState(false);
 	const [creditBalance, setCreditBalance] = useState<{ hours: string; positive: boolean } | null>(null);
 	const [banner, setBanner] = useState<{ message: string; level: string } | null>(null);
-	const [connected, setConnected] = useState(false);
+	const { active: live, connected } = useLiveStatus();
 	const {
 		open: navOpen,
 		close: closeNav,
@@ -139,6 +143,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	} = useNavDrawer(pathname);
 
 	const storesInitialized = useRef(false);
+	const storesFetchedAt = useRef(0);
 
 	const userOrgs = useOrgs((s) => s.userOrgs);
 	const userOrgIds = new Set(userOrgs.map((org) => org.org_id));
@@ -208,7 +213,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			// Use active org (from store or localStorage), not hardcoded first org
 			const orgId = getActiveOrgId();
 			if (orgId) {
-				const credits = await fetch(`/api/orgs/${orgId}/credits`, { headers }).then((r) => r.json());
+				const res = await fetch(`/api/orgs/${orgId}/credits`, { headers });
+				if (!res.ok) return;
+				const credits = await res.json();
 				const hrs = (credits.balance_seconds / 3600).toFixed(1);
 				setCreditBalance({ hours: hrs, positive: credits.balance_seconds >= 0 });
 			}
@@ -216,6 +223,20 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			/* ignore */
 		}
 	}, []);
+
+	// Everything that socket events keep current, refetched over REST. The
+	// `jobs` topic covers jobs, clips and credits; `nodes` covers nodes.
+	const refreshLiveStores = useCallback(
+		(jobs: boolean, nodes: boolean) => {
+			if (jobs) {
+				refreshJobs();
+				refreshClips();
+				refreshCredits();
+			}
+			if (nodes) refreshNodes();
+		},
+		[refreshCredits],
+	);
 
 	const handleMessage = useCallback(
 		(msg: WSMessage) => {
@@ -243,13 +264,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			} else if (msg.type === 'job:status') {
 				const d = msg.data as { job_id: string; status: string; error?: string };
 				updateJobFromWS(d.job_id, { status: d.status, error_message: d.error ?? null });
-				if (d.status === 'completed') {
-					toast.success(`Job completed: ${d.job_id}`);
-				} else if (d.status === 'failed') {
-					toast.error(`Job failed: ${d.error ?? d.job_id}`);
-				} else if (d.status === 'cancelled') {
-					toast.warning(`Job cancelled: ${d.job_id}`);
-				}
+				announceJobFinish(d.job_id, d.status, d.error);
 				refreshJobs();
 				refreshClips();
 				if (d.status === 'completed' || d.status === 'failed') refreshCredits();
@@ -280,19 +295,42 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	);
 
 	const initAppStores = useCallback(() => {
-		// connect() is idempotent (doConnect() early-returns while OPEN/CONNECTING)
-		// and lives outside the flag guard so the socket is re-established after a
-		// StrictMode remount, whose cleanup called disconnect().
-		connect();
 		if (storesInitialized.current) return;
 		storesInitialized.current = true;
 		refreshDevice();
-		refreshClips();
-		refreshJobs();
-		refreshNodes();
 		loadUserOrgs();
-		refreshCredits();
-	}, [refreshCredits]);
+		storesFetchedAt.current = Date.now();
+		refreshLiveStores(true, true);
+	}, [refreshLiveStores]);
+
+	// Listening is free; pages that show live state open the socket (useLiveUpdates).
+	useEffect(() => {
+		const unsubscribeMessage = liveSocket.onMessage(handleMessage);
+		const unsubscribeSync = liveSocket.onSync((gained, first) => {
+			if (!skipResync(first, storesFetchedAt.current)) {
+				refreshLiveStores(gained.has('jobs'), gained.has('nodes'));
+			}
+		});
+		return () => {
+			unsubscribeMessage();
+			unsubscribeSync();
+		};
+	}, [handleMessage, refreshLiveStores]);
+
+	// What the page's socket topics do not cover (everything, on pages without the
+	// socket) is polled, to keep the sidebar, activity bar and toasts current.
+	useEffect(() => {
+		if (!authChecked || isPublicPage) return;
+		const poll = () => {
+			const topics = liveSocket.getTopics();
+			refreshLiveStores(!topics.has('jobs'), !topics.has('nodes'));
+		};
+		return startPolling({ poll, ...pageVisibility });
+	}, [authChecked, isPublicPage, refreshLiveStores]);
+
+	useEffect(() => {
+		useSystem.setState({ wsConnected: connected });
+	}, [connected]);
 
 	// Re-check when navigating from public page (login/signup) to app page
 	useEffect(() => {
@@ -305,8 +343,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 	useEffect(() => {
 		let cancelled = false;
-		let unsubWs: (() => void) | null = null;
-		let connectionCheck: ReturnType<typeof setInterval> | null = null;
 
 		const currentPath = window.location.pathname;
 		const token = !!window.localStorage.getItem('ck:auth_token');
@@ -357,29 +393,17 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 			setAuthChecked(true);
 
-			// Only connect and refresh stores on app pages, not login/signup/pending
+			// Only load stores on app pages, not login/signup/pending
 			if (isPublic) return;
 
 			initAppStores();
-
-			unsubWs = onMessage(handleMessage);
-
-			connectionCheck = setInterval(() => {
-				const c = isConnected();
-				setConnected(c);
-				useSystem.setState({ wsConnected: c });
-			}, 1000);
-
 		})();
 
 		return () => {
 			cancelled = true;
 			bannerController.abort();
-			unsubWs?.();
-			if (connectionCheck) clearInterval(connectionCheck);
-			disconnect();
 		};
-	}, [router, initAppStores, fetchBanner, handleMessage]);
+	}, [router, initAppStores, fetchBanner]);
 
 	async function handleLogout() {
 		await logout();
@@ -521,17 +545,21 @@ export default function AppShell({ children }: { children: ReactNode }) {
 								{!authEnabled || user?.tier === 'platform_admin' ? (
 									<>
 										<div className={styles['device-row']}>
-											<span
-												className={cx(styles['device-dot'], connected && styles.online)}
-												title={connected ? 'LIVE' : 'OFFLINE'}
-												aria-label={connected ? 'LIVE' : 'OFFLINE'}
-											/>
+											{live && (
+												<span
+													className={cx(styles['device-dot'], connected && styles.online)}
+													title={connected ? 'LIVE' : 'OFFLINE'}
+													aria-label={connected ? 'LIVE' : 'OFFLINE'}
+												/>
+											)}
 											<span className={`${styles['device-label']} mono`}>{device}</span>
-											<span
-												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
-											>
-												{connected ? 'LIVE' : 'OFFLINE'}
-											</span>
+											{live && (
+												<span
+													className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+												>
+													{connected ? 'LIVE' : 'OFFLINE'}
+												</span>
+											)}
 										</div>
 									</>
 								) : (
@@ -554,18 +582,20 @@ export default function AppShell({ children }: { children: ReactNode }) {
 												</span>
 											</div>
 										)}
-										<div className={styles['device-row']}>
-											<span
-												className={cx(styles['device-dot'], connected && styles.online)}
-												title={connected ? 'CONNECTED' : 'OFFLINE'}
-												aria-label={connected ? 'CONNECTED' : 'OFFLINE'}
-											/>
-											<span
-												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
-											>
-												{connected ? 'CONNECTED' : 'OFFLINE'}
-											</span>
-										</div>
+										{live && (
+											<div className={styles['device-row']}>
+												<span
+													className={cx(styles['device-dot'], connected && styles.online)}
+													title={connected ? 'CONNECTED' : 'OFFLINE'}
+													aria-label={connected ? 'CONNECTED' : 'OFFLINE'}
+												/>
+												<span
+													className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+												>
+													{connected ? 'CONNECTED' : 'OFFLINE'}
+												</span>
+											</div>
+										)}
 									</>
 								)}
 								<div className={styles['external-links']}>

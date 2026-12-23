@@ -55,7 +55,7 @@ def _reap_once(queue: JobState, nodes: NodeState) -> None:
         if node is None or not node.is_alive:
             logger.warning(f"Reaping orphan job [{job.id}]: node '{job.claimed_by}' is dead, requeuing")
             queue.requeue_job(job)
-            manager.send_job_status(job.id, JobStatus.QUEUED.value, org_id=job.org_id)
+            manager.send_job_status(job.id, JobStatus.QUEUED.value, org_id=job.org_id, clip_name=job.clip_name)
             from .node_reputation import record_job_failed
 
             record_job_failed(job.claimed_by)
@@ -72,7 +72,7 @@ def _reap_once(queue: JobState, nodes: NodeState) -> None:
                     f"(node '{job.claimed_by}' is alive), requeuing"
                 )
                 queue.requeue_job(job)
-                manager.send_job_status(job.id, JobStatus.QUEUED.value, org_id=job.org_id)
+                manager.send_job_status(job.id, JobStatus.QUEUED.value, org_id=job.org_id, clip_name=job.clip_name)
                 from .node_reputation import record_job_failed
 
                 record_job_failed(job.claimed_by)

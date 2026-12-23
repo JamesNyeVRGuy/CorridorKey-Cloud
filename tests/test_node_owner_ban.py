@@ -14,11 +14,8 @@ TOKEN = "tok-owner-1"
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    from web.api import database as db_mod
-    from web.api import node_tokens, persist
+    from web.api import node_tokens
 
-    persist.init(str(tmp_path))
-    db_mod._backend = None
     store = UserStore()
     store.record_signup("owner-1", "o@example.com", name="o")
     store.set_tier("owner-1", "member", approved_by="admin-0")
@@ -34,7 +31,6 @@ def env(tmp_path, monkeypatch):
     app = FastAPI()
     app.include_router(nodes_routes.router)
     yield TestClient(app), store, record
-    db_mod._backend = None
 
 
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}

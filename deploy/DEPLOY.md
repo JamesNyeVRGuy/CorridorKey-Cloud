@@ -1,5 +1,11 @@
 # CorridorKey Cloud Deployment Guide
 
+> **Breaking change: Postgres-only storage.** The JSON file storage backend has been removed. Updating an
+> existing install **forces a migration**: the API refuses to start while `corridorkey_server_state.json` is
+> still in the Projects directory, or without a working `CK_DATABASE_URL`. Migrating is the first step of
+> the update; follow [Breaking change: Postgres-only storage](#breaking-change-postgres-only-storage)
+> before starting the new version.
+
 Email confirmation is **on by default in production** (`docker-compose.web.yml`)
 and off in the dev and reload stacks. With it on, new accounts stay `pending`
 until the user opens the emailed link (`/auth/confirm`). It requires
@@ -40,6 +46,8 @@ Everything lives in a single `.env` file. Key rules:
   Fix with: `dos2unix .env` or `sed -i 's/\r$//' .env`
 - **Three secrets must match**: `JWT_SECRET`, `CK_JWT_SECRET`, and `GOTRUE_JWT_SECRET` must all be the same value. GoTrue signs JWTs with it, CorridorKey validates with it.
 
+Postgres is required in every mode. Without a working `CK_DATABASE_URL` the API does not start.
+
 ### Required Variables (for auth mode)
 
 | Variable                 | Description                                                     |
@@ -67,7 +75,7 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_WEIGHTS_DIR`     | `./weights` | Host directory for CorridorKey 2.0 model weights |
 | `CK_VMS_DIR`         | `./vfms` | Host directory for C-RADIO, MoGe, and RVM foundation models |
 | `CK_PREVIEW_CACHE_TTL_DAYS` | `7` | Evict unused preview caches after N days (`<=0` disables) |
-| `CK_PREVIEW_CACHE_MAX_GB` | `20` | Cap preview cache + MP4 size in GiB (`<=0` disables). Platform admins can override this and the TTL at runtime via `PUT /api/admin/preview-cache/settings`. Sweep run history is kept in Postgres only (`ck.cache_runs`); without it the jobs still run but are not recorded |
+| `CK_PREVIEW_CACHE_MAX_GB` | `20` | Cap preview cache + MP4 size in GiB (`<=0` disables). Platform admins can override this and the TTL at runtime via `PUT /api/admin/preview-cache/settings`. Sweep run history is kept in Postgres (`ck.cache_runs`); if the database is unreachable the jobs still run but are not recorded |
 
 `caddy-edge` streams requests directly to `corridorkey-api` without buffering
 request bodies (`flush_interval -1`). Transport timeouts are controlled by Caddy
@@ -308,7 +316,7 @@ In `deploy/docker-compose.reload.yml` and `develop/compose.yaml`, `caddy-edge` r
 | ---------------------------------- | ---------------------------------------------- |
 | `docker-compose.dev.yml`           | Full stack: CK + Supabase + `caddy-edge` (builds from source) |
 | `docker-compose.reload.yml`        | Full stack with `next dev` hot reload behind `caddy-edge` |
-| `docker-compose.web.yml`           | Split `caddy-edge`, Next.js standalone web, and FastAPI API services |
+| `docker-compose.web.yml`           | Split `caddy-edge`, Next.js standalone web, FastAPI API, Redis and Postgres (`supabase-db`) services |
 | `docker-compose.node.yml`          | Render farm node agent with persistent v2 weights, foundation models, and HF cache |
 | `docker-compose.node-hardened.yml` | Hardened node (read-only, dropped caps)        |
 | `docker-compose.monitoring.yml`    | Prometheus + Grafana + Loki                    |
@@ -325,6 +333,45 @@ docker compose -f docker-compose.dev.yml -f docker-compose.monitoring.yml --env-
 docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml \
   -f docker-compose.caddy.yml --env-file .env up -d
 ```
+
+## Breaking change: Postgres-only storage
+
+CorridorKey no longer has a JSON file storage backend. Postgres is required in every mode, including `CK_AUTH_ENABLED=false`, and the API refuses to start when:
+
+- `CK_DATABASE_URL` is missing or cannot connect (the error names the user and host, never the password), or
+- `corridorkey_server_state.json` (old JSON state) or a `corridorkey_server_state.json.importing.<id>` file (an interrupted migration) is in the Projects directory. The error tells you to run the migration below.
+
+Nothing is migrated automatically. Do these steps in order **before** starting the new version:
+
+1. **Migrate the JSON state (first step).** Stop the API, then back up the file, keeping its timestamp (the migration uses it):
+
+   ```bash
+   cp -p <projects-dir>/corridorkey_server_state.json ~/corridorkey_server_state.json.bak
+   ```
+
+   Dev and reload stacks with an existing database volume also need the `postgres` role password set once. It was never set, which is why those stacks had been quietly running on the JSON file:
+
+   ```bash
+   docker compose exec supabase-db psql -U supabase_admin -d corridorkey \
+     -c "ALTER USER postgres WITH PASSWORD '<POSTGRES_PASSWORD>'"
+   ```
+
+   Then run the migration with the new image (add your `-f` compose files and `--env-file`). It runs the database migrations, copies the file into Postgres and renames it to `corridorkey_server_state.json.imported`:
+
+   ```bash
+   docker compose run --rm corridorkey-api /app/.venv/bin/python -m web.api.legacy_state_import
+   ```
+
+   From source: `CK_DATABASE_URL=... CK_CLIPS_DIR=<projects-dir> uv run python -m web.api.legacy_state_import`.
+
+2. **Start the new version** as usual and check users, orgs, node tokens and settings.
+3. **Delete the `.imported` file and your backup** once you have checked the data: they contain node tokens and webhook URLs.
+
+How the migration treats existing data: data already in Postgres is never overwritten. If the file is newer than the last write to `ck.settings` (or that table is empty), the deployment was running on the file, so rows it has and Postgres lacks are added. An older file is treated as a leftover and only fills keys that have neither a `ck.settings` entry nor any rows in their own table; the others are listed in a summary at the end of the run. If you know such a file is newer than the database, rename the `.imported` file back, `touch` it and run the migration again; this also restores entries deleted from Postgres since the file was written. If the migration is interrupted it leaves `corridorkey_server_state.json.importing.<id>`: rename it back to `corridorkey_server_state.json` and run it again.
+
+**If the migration stops on a conflict** it exits 1, keeps the file in place and names the key, table and constraint (keys before it may already be imported; rerunning is safe): fix the clashing rows in Postgres and run it again. For `orgs` / `orgs_one_personal_per_owner`, Postgres already has a personal org for an owner whose personal org in the file has a different ID; list them with `SELECT org_id, owner_id, created_at FROM ck.orgs WHERE personal`, check that nothing is stored under `<projects-dir>/<org_id>` for the database's one, then delete that row so the file's org (which owns the existing clips) can be imported.
+
+Fresh installs with no JSON file skip step 1 (apart from having Postgres).
 
 ## Upgrading from the `server.js` layout
 
@@ -414,16 +461,14 @@ make that explicit and to protect the API.
   requests the same path, including users in other orgs. Never enable
   **Cache Everything** on `/api/preview/*`, and never strip cookies or ignore
   the query string on any `/api` rule.
-- WebSocket handshakes (`/ws`) still carry the session token in the `token`
-  query parameter, because browsers cannot set headers on a WebSocket
-  upgrade. WebSockets are never cached, but the URL appears in logs (below).
+- WebSocket connections (`/ws`) send the session token as their first message,
+  so it is not part of the URL.
 
 ### Redact `token` from logs
 
-The `/ws` handshake carries the session token in the `token` query parameter,
-so Cloudflare edge logs, Caddy access logs and backend logs can contain
-credentials. Preview and download URLs no longer do (they use the `ck_media`
-cookie), but older log files from before the cookie change may. When
+Current releases do not put session tokens in URLs: `/ws` authenticates with
+its first message, and preview and download URLs use the `ck_media` cookie.
+Log files written by older releases may still contain credentials. When
 reviewing, sharing or archiving logs:
 
 - Scrub `token=` values (replace with `***`) before pasting logs anywhere
@@ -657,6 +702,7 @@ docker exec $(docker ps -q -f name=supabase-db) \
   psql -U supabase_admin -d corridorkey -c "
     ALTER ROLE supabase_auth_admin WITH PASSWORD 'YOUR_POSTGRES_PASSWORD';
     ALTER ROLE authenticator WITH PASSWORD 'YOUR_POSTGRES_PASSWORD';
+    ALTER ROLE postgres WITH PASSWORD 'YOUR_POSTGRES_PASSWORD';
   "
 ```
 

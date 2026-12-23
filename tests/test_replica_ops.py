@@ -363,6 +363,7 @@ class TestSigterm:
                     except httpx.TransportError:
                         await asyncio.sleep(0.05)
                 async with connect(f"ws://{base}/ws") as ws:
+                    await asyncio.wait_for(ws.recv(), 5)  # "ready"
                     in_flight = asyncio.create_task(http.get(f"http://{base}/slow", timeout=10))
                     await asyncio.sleep(0.3)
                     os.kill(os.getpid(), signal.SIGTERM)

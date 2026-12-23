@@ -53,6 +53,7 @@ import {
   useDefaultParams,
 } from "@/lib/stores/settings";
 import { toast } from "@/lib/stores/toasts";
+import { useLiveUpdates } from "@/lib/useLiveUpdates";
 import { cn } from "@/lib/utils";
 import { advancedSteps, getNextStep } from "./nextStep";
 import type { StepId } from "./nextStep";
@@ -225,6 +226,13 @@ export default function ClipDetailPage() {
       cancelled = true;
     };
   }, [fetchClip, applyClip]);
+
+  // Catch up after a (re)connect; a failure keeps what is on screen.
+  useLiveUpdates(["jobs", `clip:${clipName}`], () => {
+    fetchClip()
+      .then((res) => applyClip(res.clip, res.estimates))
+      .catch(() => {});
+  });
 
   // Refresh when the clips store reports a state or preview revision change.
   useEffect(() => {

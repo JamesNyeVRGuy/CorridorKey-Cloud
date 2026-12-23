@@ -220,6 +220,8 @@ async def run_dual_servers(
     loop = asyncio.get_running_loop()
     drain_task: asyncio.Task | None = None
 
+    stop_requested = False
+
     def _request_shutdown() -> None:
         edge_server.should_exit = True
         internal_server.should_exit = True
@@ -231,7 +233,8 @@ async def run_dual_servers(
             _request_shutdown()
 
     def _on_signal() -> None:
-        nonlocal drain_task
+        nonlocal drain_task, stop_requested
+        stop_requested = True
         if drain_task is not None:
             # Second signal: stop waiting for in-flight requests.
             edge_server.force_exit = internal_server.force_exit = True
@@ -267,6 +270,11 @@ async def run_dual_servers(
                 raise exc
         if pending:
             await asyncio.gather(*pending)
+        # uvicorn's serve() returns normally when lifespan startup fails (for
+        # example no Postgres, or unmigrated JSON state). Exit non-zero like
+        # uvicorn.run does, so orchestrators see a failed start.
+        if not stop_requested and not (edge_server.started and internal_server.started):
+            raise SystemExit(3)
     except asyncio.CancelledError:
         # Ask both servers to stop gracefully (finishing lifespan shutdown) and
         # only hard-cancel them if that does not complete in time.

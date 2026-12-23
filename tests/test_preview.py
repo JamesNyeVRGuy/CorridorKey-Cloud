@@ -64,11 +64,7 @@ def preview_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import web.api.orgs as orgs_mod
     import web.api.tier_guard as tg_mod
     from web.api import auth as auth_mod
-    from web.api import database as db_mod
-    from web.api import persist
 
-    persist.init(str(tmp_path))
-    db_mod._backend = None
     orgs_mod._org_store = None
     set_base_clips_dir(str(tmp_path))
     preview.set_clips_dir(str(tmp_path))
@@ -79,7 +75,6 @@ def preview_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     yield tmp_path
 
-    db_mod._backend = None
     orgs_mod._org_store = None
 
 

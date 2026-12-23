@@ -1,9 +1,16 @@
 """WebSocket endpoint and connection manager for real-time updates.
 
-Supports JWT authentication (CRKY-13): when auth is enabled, clients
-must pass a valid JWT as a query parameter (?token=...). Connections
-without a valid token are rejected. When auth is disabled, all
-connections are accepted (backward compatible).
+Supports JWT authentication (CRKY-13): when auth is enabled, the client's
+first message must be {"type": "auth", "token": "<JWT>"}. The token is never
+read from the URL, which ends up in proxy and access logs. Connections
+without a valid token are closed. When auth is disabled, all connections
+are accepted (backward compatible).
+
+The server sends {"type": "ready"} once a connection is registered. The client
+then picks what it wants with {"type": "subscribe", "topics": [...]}, which
+replaces the previous set, or drops some with {"type": "unsubscribe", ...}. Each
+is answered with {"type": "subscribed", "data": {"topics": [...]}}. Until it has
+subscribed, a connection receives only these control frames. See ws_topics.py.
 """
 
 from __future__ import annotations
@@ -13,6 +20,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,6 +28,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from .distributed import INSTANCE_ID
 from .shutdown import is_draining
+from .ws_topics import MAX_TOPICS_PER_CONNECTION, topics_for, valid_topics
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +40,9 @@ _PROGRESS_DEBOUNCE_INTERVAL = 0.5
 
 # Global connection cap (prevents resource exhaustion via many accounts or unauthenticated mode)
 MAX_TOTAL_CONNECTIONS = int(os.environ.get("CK_MAX_WS_CONNECTIONS", "500").strip())
+
+# How long an accepted socket may wait before sending its auth message
+AUTH_TIMEOUT_SECONDS = 5.0
 
 
 # RFC 6455 "service restart": the client should reconnect.
@@ -48,6 +60,7 @@ class AuthenticatedConnection:
     org_ids: list[str] = field(default_factory=list)
     is_admin: bool = False
     expires_at: float = 0  # JWT exp claim — 0 means no expiry check
+    topics: set[str] = field(default_factory=set)
 
 
 class ConnectionManager:
@@ -71,10 +84,12 @@ class ConnectionManager:
         org_ids: list[str] | None = None,
         is_admin: bool = False,
         expires_at: float = 0,
+        accepted: bool = False,
     ) -> bool:
-        """Accept a WebSocket connection. Returns False if rejected."""
+        """Register a WebSocket, accepting it unless already accepted. Returns False if rejected."""
         if is_draining():
-            await ws.accept()
+            if not accepted:
+                await ws.accept()
             await ws.close(code=CLOSE_SERVICE_RESTART, reason=RESTART_REASON)
             return False
         # Global connection limit
@@ -87,7 +102,8 @@ class ConnectionManager:
             if user_conns >= self.MAX_CONNECTIONS_PER_USER:
                 await ws.close(code=4029, reason="Too many connections")
                 return False
-        await ws.accept()
+        if not accepted:
+            await ws.accept()
         conn = AuthenticatedConnection(
             ws=ws, user_id=user_id, org_ids=org_ids or [], is_admin=is_admin, expires_at=expires_at
         )
@@ -98,6 +114,22 @@ class ConnectionManager:
     def disconnect(self, ws: WebSocket) -> None:
         self._connections = [c for c in self._connections if c.ws is not ws]
         logger.info(f"WebSocket disconnected ({len(self._connections)} total)")
+
+    def subscribe(self, ws: WebSocket, requested: object) -> list[str]:
+        """Replace a connection's topics. Returns the set now in effect."""
+        return self._set_topics(ws, lambda _: valid_topics(requested))
+
+    def unsubscribe(self, ws: WebSocket, requested: object) -> list[str]:
+        """Drop topics from a connection. Returns the set still in effect."""
+        removed = set(valid_topics(requested))
+        return self._set_topics(ws, lambda current: [t for t in current if t not in removed])
+
+    def _set_topics(self, ws: WebSocket, change: Callable[[set[str]], list[str]]) -> list[str]:
+        for conn in self._connections:
+            if conn.ws is ws:
+                conn.topics = set(change(conn.topics)[:MAX_TOPICS_PER_CONNECTION])
+                return sorted(conn.topics)
+        return []
 
     async def close_user(self, user_id: str, code: int = 4003) -> None:
         """Close every active socket owned by a user."""
@@ -132,16 +164,31 @@ class ConnectionManager:
     def connection_count(self) -> int:
         return len(self._connections)
 
-    async def _broadcast(self, message: dict[str, Any], org_id: str | None = None) -> None:
-        """Broadcast to connections, optionally filtered by org_id."""
+    async def _broadcast(self, message: dict[str, Any], org_id: str | None, topics: list[str]) -> None:
+        """Send to the connections subscribed to any of the topics, filtered by org_id."""
+        # Org filtering: admins see all, others only see their orgs' events.
+        # Empty org_ids means "sees nothing" (not "sees everything").
+        await self._send(
+            message,
+            topics,
+            lambda conn: not org_id or conn.is_admin or org_id in conn.org_ids,
+        )
+
+    async def _broadcast_admin_only(self, message: dict[str, Any], topics: list[str]) -> None:
+        """Send to the admin connections subscribed to any of the topics."""
+        await self._send(message, topics, lambda conn: conn.is_admin)
+
+    async def _send(
+        self,
+        message: dict[str, Any],
+        topics: list[str],
+        allowed: Callable[[AuthenticatedConnection], bool],
+    ) -> None:
         payload = json.dumps(message)
         dead: list[WebSocket] = []
         for conn in list(self._connections):  # snapshot to avoid mutation during iteration
-            # Org filtering: admins see all, others only see their orgs' events.
-            # Empty org_ids means "sees nothing" (not "sees everything").
-            if org_id and not conn.is_admin:
-                if not conn.org_ids or org_id not in conn.org_ids:
-                    continue
+            if conn.topics.isdisjoint(topics) or not allowed(conn):
+                continue
             try:
                 await conn.ws.send_text(payload)
             except Exception:
@@ -151,13 +198,14 @@ class ConnectionManager:
 
     def broadcast_sync(self, message: dict[str, Any], org_id: str | None = None) -> None:
         """Thread-safe broadcast from the worker thread."""
+        topics = topics_for(message)
         if self._connections and self._loop is not None:
             try:
-                asyncio.run_coroutine_threadsafe(self._broadcast(message, org_id), self._loop)
+                asyncio.run_coroutine_threadsafe(self._broadcast(message, org_id, topics), self._loop)
             except RuntimeError:
                 pass
         # Publish to Redis for cross-instance fan-out (CRKY-105 Phase 3)
-        self._publish_to_redis(message, org_id=org_id)
+        self._publish_to_redis(message, topics, org_id=org_id)
 
     def send_job_progress(
         self,
@@ -185,22 +233,31 @@ class ConnectionManager:
             org_id=org_id,
         )
 
-    def send_job_status(self, job_id: str, status: str, error: str | None = None, org_id: str | None = None) -> None:
+    def send_job_status(
+        self,
+        job_id: str,
+        status: str,
+        error: str | None = None,
+        org_id: str | None = None,
+        clip_name: str | None = None,
+    ) -> None:
         if status in ("completed", "cancelled", "failed"):
             self._progress_tracker.pop(job_id, None)
         self.broadcast_sync(
             {
                 "type": "job:status",
-                "data": {"job_id": job_id, "status": status, "error": error},
+                "data": {"job_id": job_id, "clip_name": clip_name, "status": status, "error": error},
             },
             org_id=org_id,
         )
 
-    def send_job_warning(self, job_id: str, message: str, org_id: str | None = None) -> None:
+    def send_job_warning(
+        self, job_id: str, message: str, org_id: str | None = None, clip_name: str | None = None
+    ) -> None:
         self.broadcast_sync(
             {
                 "type": "job:warning",
-                "data": {"job_id": job_id, "message": message},
+                "data": {"job_id": job_id, "clip_name": clip_name, "message": message},
             },
             org_id=org_id,
         )
@@ -243,32 +300,20 @@ class ConnectionManager:
             org_id=org_id,
         )
 
-    async def _broadcast_admin_only(self, message: dict[str, Any]) -> None:
-        """Broadcast only to admin connections."""
-        payload = json.dumps(message)
-        dead: list[WebSocket] = []
-        for conn in list(self._connections):
-            if not conn.is_admin:
-                continue
-            try:
-                await conn.ws.send_text(payload)
-            except Exception:
-                dead.append(conn.ws)
-        for ws in dead:
-            self.disconnect(ws)
-
     def send_vram_update(self, vram: dict) -> None:
         msg = {"type": "vram:update", "data": vram}
+        topics = topics_for(msg)
         if self._connections and self._loop is not None:
             try:
-                asyncio.run_coroutine_threadsafe(self._broadcast_admin_only(msg), self._loop)
+                asyncio.run_coroutine_threadsafe(self._broadcast_admin_only(msg, topics), self._loop)
             except RuntimeError:
                 pass
-        self._publish_to_redis(msg, admin_only=True)
+        self._publish_to_redis(msg, topics, admin_only=True)
 
     def _publish_to_redis(
         self,
         message: dict[str, Any],
+        topics: list[str],
         org_id: str | None = None,
         admin_only: bool = False,
     ) -> None:
@@ -283,7 +328,8 @@ class ConnectionManager:
 
         # Debounce high-frequency progress events
         if message.get("type") == "job:progress":
-            job_id = message.get("data", {}).get("job_id", "")
+            data = message.get("data")
+            job_id = data.get("job_id", "") if isinstance(data, dict) else ""
             now = time.monotonic()
             if now - self._progress_tracker.get(job_id, 0.0) < _PROGRESS_DEBOUNCE_INTERVAL:
                 return
@@ -298,6 +344,7 @@ class ConnectionManager:
                     "instance_id": _INSTANCE_ID,
                     "org_id": org_id,
                     "admin_only": admin_only,
+                    "topics": topics,
                     "message": message,
                 }
             )
@@ -340,11 +387,46 @@ def _validate_ws_token(token: str) -> dict[str, Any] | None:
         return None
 
 
+def _handle_client_message(ws: WebSocket, raw: str) -> str | None:
+    """Apply a subscription message. Returns the reply, or None for anything else."""
+    try:
+        message = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(message, dict):
+        return None
+    if message.get("type") == "subscribe":
+        topics = manager.subscribe(ws, message.get("topics"))
+    elif message.get("type") == "unsubscribe":
+        topics = manager.unsubscribe(ws, message.get("topics"))
+    else:
+        return None
+    return json.dumps({"type": "subscribed", "data": {"topics": topics}})
+
+
+# Sockets accepted but not yet authenticated. Bounded separately so they
+# cannot take slots from registered connections. The count is per process, which
+# is the whole API container: each one runs a single process.
+_pending_auth = 0
+
+
+async def _receive_auth_token(ws: WebSocket) -> str:
+    """Read the first message. Returns "" if it is not a usable auth message."""
+    try:
+        message = json.loads(await asyncio.wait_for(ws.receive_text(), AUTH_TIMEOUT_SECONDS))
+    except (TimeoutError, ValueError, KeyError):  # KeyError: binary frame
+        return ""
+    if not isinstance(message, dict) or message.get("type") != "auth":
+        return ""
+    token = message.get("token")
+    return token if isinstance(token, str) else ""
+
+
 async def websocket_endpoint(ws: WebSocket) -> None:
     """WebSocket endpoint with optional JWT authentication.
 
-    When CK_AUTH_ENABLED=true, requires ?token=<JWT> query parameter.
-    When disabled, accepts all connections.
+    When CK_AUTH_ENABLED=true, requires an auth message carrying a JWT
+    within AUTH_TIMEOUT_SECONDS. When disabled, accepts all connections.
     """
     from .auth import AUTH_ENABLED, account_state
 
@@ -354,28 +436,35 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     expires_at: float = 0
 
     if AUTH_ENABLED:
-        token = ws.query_params.get("token", "")
-        if not token:
-            logger.debug("WebSocket rejected: no token in query params")
+        global _pending_auth
+        if MAX_TOTAL_CONNECTIONS > 0 and _pending_auth >= MAX_TOTAL_CONNECTIONS:
+            await ws.close(code=4029, reason="Server connection limit reached")
+            return
+        _pending_auth += 1
+        try:
             await ws.accept()
+            token = await _receive_auth_token(ws)
+        except WebSocketDisconnect:
+            return
+        finally:
+            _pending_auth -= 1
+        if not token:
+            logger.debug("WebSocket rejected: no auth message")
             await ws.close(code=4001, reason="Missing token")
             return
         claims = _validate_ws_token(token)
         if claims is None:
             logger.debug("WebSocket rejected: JWT validation failed")
-            await ws.accept()
             await ws.close(code=4001, reason="Invalid token")
             return
         user_id = claims.get("sub", "")
         if not user_id:
-            await ws.accept()
             await ws.close(code=4001, reason="Invalid token")
             return
         expires_at = claims.get("exp", 0)
         app_metadata = claims.get("app_metadata", {})
         tier, banned = account_state(user_id, claims)
         if banned:
-            await ws.accept()
             await ws.close(code=4003, reason="Account suspended")
             return
 
@@ -388,7 +477,14 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             org_ids = app_metadata.get("org_ids", [])
 
     is_admin = (tier == "platform_admin") if AUTH_ENABLED else True
-    if not await manager.connect(ws, user_id=user_id, org_ids=org_ids, is_admin=is_admin, expires_at=expires_at):
+    if not await manager.connect(
+        ws,
+        user_id=user_id,
+        org_ids=org_ids,
+        is_admin=is_admin,
+        expires_at=expires_at,
+        accepted=AUTH_ENABLED,
+    ):
         return  # Connection was rejected (limit reached)
 
     # A ban can land after the first account-state check and before connect()
@@ -420,8 +516,11 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
     watchdog = asyncio.create_task(_expiry_watchdog()) if expires_at > 0 else None
     try:
+        await ws.send_text(json.dumps({"type": "ready", "data": {}}))
         while True:
-            await ws.receive_text()
+            reply = _handle_client_message(ws, await ws.receive_text())
+            if reply:
+                await ws.send_text(reply)
     except WebSocketDisconnect:
         pass
     except Exception:
