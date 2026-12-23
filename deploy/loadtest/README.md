@@ -58,7 +58,8 @@ k6 run -e BASE_URL=https://staging.example.com -e TOKENS=./tokens.json \
 ```
 
 Variables: `BASE_URL`, `WS_URL` (default `BASE_URL` + `/ws`), `TOKENS`,
-`SOCKETS`, `RAMP`, `HOLD`, `REST_RPS`.
+`SOCKETS`, `RAMP`, `HOLD`, `REST_RPS`, `TOPICS` (comma-separated topics each socket
+subscribes to after `ready`, default `jobs`).
 
 ## What to watch
 

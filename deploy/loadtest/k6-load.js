@@ -12,6 +12,7 @@ const SOCKETS = Number(__ENV.SOCKETS || 10);
 const RAMP = __ENV.RAMP || '30s';
 const HOLD = __ENV.HOLD || '1m';
 const REST_RPS = Number(__ENV.REST_RPS || 5);
+const TOPICS = (__ENV.TOPICS || 'jobs').split(',').filter(Boolean);
 
 // Empty when the target runs with auth disabled.
 const tokens = new SharedArray('tokens', () =>
@@ -64,6 +65,7 @@ export function socket() {
 	const token = tokenFor(__VU);
 	const started = Date.now();
 	let ready = false;
+	let counted = false; // a failed handshake is recorded once
 
 	ws.connect(WS_URL, {}, (conn) => {
 		conn.on('open', () => conn.send(JSON.stringify({ type: 'auth', token })));
@@ -71,8 +73,15 @@ export function socket() {
 			if (ready || JSON.parse(data).type !== 'ready') return;
 			ready = true;
 			readyTime.add(Date.now() - started);
+			readyRate.add(true);
+			// Servers with topic subscriptions only deliver events for subscribed topics.
+			conn.send(JSON.stringify({ type: 'subscribe', topics: TOPICS }));
 		});
 		conn.on('close', (code) => {
+			if (!ready && !counted) {
+				counted = true;
+				readyRate.add(false);
+			}
 			if (code === 1012) restarts.add(1);
 			else if (code === 4001) authCloses.add(1);
 			else if (code === 4029) limitCloses.add(1);
@@ -82,7 +91,8 @@ export function socket() {
 		}, 10000);
 	});
 
-	readyRate.add(ready);
+	// ws_ready is recorded inside the handlers: sockets held to the end of the
+	// test are stopped before ws.connect returns.
 	// The connection ended: wait with jitter before reconnecting, like the browser.
 	sleep(Math.random() * 5);
 }
