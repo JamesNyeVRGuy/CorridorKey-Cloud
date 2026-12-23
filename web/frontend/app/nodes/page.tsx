@@ -18,8 +18,6 @@ type LocalCpu = { cpu_percent: number; cpu_count: number; ram_total_gb: number; 
 
 const ALL_JOB_TYPES = [
 	{ value: 'inference', label: 'Inference' },
-	{ value: 'gvm_alpha', label: 'GVM Alpha' },
-	{ value: 'videomama_alpha', label: 'VideoMaMa' },
 ];
 
 const noopSubscribe = () => () => {};
@@ -64,13 +62,13 @@ function formatDuration(s: number): string {
 }
 
 function formatJobType(t: string): string {
-	const labels: Record<string, string> = { inference: 'Inference', gvm_alpha: 'GVM Alpha', videomama_alpha: 'VideoMaMa' };
+	const labels: Record<string, string> = { inference: 'Inference' };
 	return labels[t] ?? t;
 }
 
 function formatTypes(node: NodeInfo): string {
 	if (!node.accepted_types.length) return 'all types';
-	const labels: Record<string, string> = { inference: 'Inf', gvm_alpha: 'GVM', videomama_alpha: 'VMa' };
+	const labels: Record<string, string> = { inference: 'Inf' };
 	return node.accepted_types.map((t) => labels[t] ?? t).join(', ');
 }
 

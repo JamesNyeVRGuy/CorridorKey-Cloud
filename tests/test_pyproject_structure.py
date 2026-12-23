@@ -1,7 +1,8 @@
-"""Structural validation tests for pyproject.toml extras configuration.
+"""Structural validation tests for pyproject.toml configuration.
 
-Validates that the pyproject.toml correctly defines CUDA/MLX extras,
-scoped index sources, and conflict groups to eliminate lockfile drift.
+Validates that the pyproject.toml correctly defines the CUDA extra,
+scoped index sources, conflict groups, and the CorridorKey 2.0 dependency
+set (vendored wheel package, v2 runtime pins) to eliminate lockfile drift.
 """
 
 from __future__ import annotations
@@ -47,17 +48,21 @@ class TestCudaExtra:
 
 
 # ---------------------------------------------------------------------------
-# Requirement 3.1, 3.2, 3.3: MLX optional extra
+# CorridorKey 2.0: the v1 MLX extra is gone
 # ---------------------------------------------------------------------------
 
 
-class TestMlxExtra:
-    """Validates: Requirements 3.1, 3.2, 3.3"""
+class TestMlxExtraRemoved:
+    """v2 requires CUDA unconditionally, and corridorkey-mlx needs numpy>=2,
+    which conflicts with the v2 numpy<2 pin — the extra must stay removed."""
 
-    def test_mlx_extra_contains_corridorkey_mlx(self, pyproject: dict) -> None:
-        mlx_deps = pyproject["project"]["optional-dependencies"]["mlx"]
-        mlx_dep_names = [d.split(";")[0].strip() for d in mlx_deps]
-        assert "corridorkey-mlx" in mlx_dep_names
+    def test_mlx_extra_is_absent(self, pyproject: dict) -> None:
+        extras = pyproject["project"]["optional-dependencies"]
+        assert "mlx" not in extras
+
+    def test_corridorkey_mlx_has_no_source(self, pyproject: dict) -> None:
+        sources = pyproject["tool"]["uv"]["sources"]
+        assert "corridorkey-mlx" not in sources
 
 
 # ---------------------------------------------------------------------------
@@ -109,43 +114,74 @@ class TestUvSources:
 
 
 # ---------------------------------------------------------------------------
-# Requirement 4.1: Conflict group between cuda and mlx
+# Conflict group between cuda and rocm
 # ---------------------------------------------------------------------------
 
 
 class TestConflicts:
-    """Validates: Requirements 4.1"""
-
-    def test_cuda_mlx_conflict_declared(self, pyproject: dict) -> None:
+    def test_cuda_rocm_conflict_declared(self, pyproject: dict) -> None:
         conflicts = pyproject["tool"]["uv"]["conflicts"]
         # conflicts is a list of conflict groups; each group is a list of dicts
         extras_in_groups = [
             {entry["extra"] for entry in group} for group in conflicts if all("extra" in entry for entry in group)
         ]
-        assert {"cuda", "mlx", "rocm"} in extras_in_groups, (
-            "Expected a conflict group containing 'cuda', 'mlx', and 'rocm' extras"
-        )
+        assert {"cuda", "rocm"} in extras_in_groups, "Expected a conflict group containing the 'cuda' and 'rocm' extras"
 
 
 # ---------------------------------------------------------------------------
-# Requirement 6.2: timm git source override preserved
+# CorridorKey 2.0 dependency set
 # ---------------------------------------------------------------------------
 
 
-class TestTimmSourcePreserved:
-    """Validates: Requirements 6.2"""
+def _dep_name(dep: str) -> str:
+    """Extract the bare distribution name from a PEP 508 requirement string."""
+    base = dep.split(";")[0].strip()
+    if " @ " in base:  # direct URL reference: keep the name before the URL
+        base = base.split(" @ ")[0]
+    for sep in ("==", ">=", "<=", "~=", "!=", ">", "<"):
+        base = base.split(sep)[0]
+    return base.strip()
 
-    def test_timm_source_is_git(self, pyproject: dict) -> None:
-        timm_src = pyproject["tool"]["uv"]["sources"]["timm"]
-        assert "git" in timm_src, "timm source should be a git override"
 
-    def test_timm_git_url(self, pyproject: dict) -> None:
-        timm_src = pyproject["tool"]["uv"]["sources"]["timm"]
-        assert timm_src["git"] == "https://github.com/Raiden129/pytorch-image-models-fix"
+class TestV2Dependencies:
+    def test_version_is_2(self, pyproject: dict) -> None:
+        assert pyproject["project"]["version"] == "2.0.0"
 
-    def test_timm_git_branch(self, pyproject: dict) -> None:
-        timm_src = pyproject["tool"]["uv"]["sources"]["timm"]
-        assert timm_src["branch"] == "fix/hiera-flash-attention-global-4d"
+    def test_timm_is_plain_pypi(self, pyproject: dict) -> None:
+        deps = pyproject["project"]["dependencies"]
+        timm_entries = [d for d in deps if _dep_name(d) == "timm"]
+        assert timm_entries == ["timm>=1.0"]
+        sources = pyproject["tool"]["uv"]["sources"]
+        assert "timm" not in sources, "timm must resolve from PyPI, not the v1 git fork"
+
+    def test_v2_runtime_pins_present(self, pyproject: dict) -> None:
+        names = {_dep_name(d) for d in pyproject["project"]["dependencies"]}
+        for required in ("safetensors", "scipy", "transformers", "timm", "einops", "numpy", "opencv-python"):
+            assert required in names, f"missing v2 runtime dep: {required}"
+
+    def test_utils3d_is_inline_git_dep(self, pyproject: dict) -> None:
+        deps = pyproject["project"]["dependencies"]
+        utils3d_entries = [d for d in deps if _dep_name(d) == "utils3d"]
+        assert len(utils3d_entries) == 1, "utils3d must be declared exactly once"
+        assert "EasternJournalist/utils3d" in utils3d_entries[0]
+        assert "83bfa5bda008803f6521ce9547f94023b8afeddd" in utils3d_entries[0]
+
+    def test_v1_pipeline_deps_removed(self, pyproject: dict) -> None:
+        names = {_dep_name(d) for d in pyproject["project"]["dependencies"]}
+        for removed in ("diffusers", "accelerate", "peft", "PIMS", "easydict", "imageio", "kornia", "matplotlib", "av"):
+            assert removed not in names, f"v1 pipeline dep should be removed: {removed}"
+        assert "v1" not in pyproject["project"]["optional-dependencies"]
+
+    def test_wheel_packages_is_corridorkey_only(self, pyproject: dict) -> None:
+        packages = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"]
+        assert packages == ["corridorkey"]
+
+    def test_ruff_excludes_vendored_code(self, pyproject: dict) -> None:
+        excludes = pyproject["tool"]["ruff"]["extend-exclude"]
+        assert "corridorkey/" in excludes
+        assert "third_party/" in excludes
+        assert "gvm_core/" in excludes
+        assert "VideoMaMaInferenceModule/" in excludes
 
 
 # ---------------------------------------------------------------------------

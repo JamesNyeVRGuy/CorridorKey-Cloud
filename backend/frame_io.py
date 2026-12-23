@@ -12,14 +12,24 @@ _load_frames_for_videomama, _load_mask_frames_for_videomama).
 from __future__ import annotations
 
 import logging
+import os
 from typing import Callable
+
+# Enable OpenEXR support (must be before cv2 import)
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
 
 import cv2
 import numpy as np
 
-from CorridorKeyModule.core.color_utils import linear_to_srgb
-
 from .validators import normalize_mask_channels, normalize_mask_dtype
+
+
+def _linear_to_srgb(x: np.ndarray) -> np.ndarray:
+    """sRGB-encode scene-linear data with CorridorKey 2.0 color utilities."""
+    from corridorkey.color_utils import linear_to_srgb
+
+    return linear_to_srgb(x)
+
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +68,7 @@ def read_image_frame(fpath: str, gamma_correct_exr: bool = False) -> np.ndarray 
         img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         result = np.maximum(img_rgb, 0.0).astype(np.float32)
         if gamma_correct_exr:
-            result = linear_to_srgb(result).astype(np.float32)
+            result = _linear_to_srgb(result).astype(np.float32)
         return result
     else:
         img = cv2.imread(fpath)

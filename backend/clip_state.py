@@ -53,8 +53,11 @@ class ClipState(Enum):
 # Valid transitions: from_state -> set of allowed to_states
 _TRANSITIONS: dict[ClipState, set[ClipState]] = {
     ClipState.EXTRACTING: {ClipState.RAW, ClipState.ERROR},
-    ClipState.RAW: {ClipState.MASKED, ClipState.READY, ClipState.ERROR},
-    ClipState.MASKED: {ClipState.READY, ClipState.ERROR},
+    # v2 note: RAW/MASKED may go straight to COMPLETE — v2 inference requires
+    # only an input asset (no AlphaHint pre-pass), so a completed run can
+    # finish from either state.
+    ClipState.RAW: {ClipState.MASKED, ClipState.READY, ClipState.COMPLETE, ClipState.ERROR},
+    ClipState.MASKED: {ClipState.READY, ClipState.COMPLETE, ClipState.ERROR},
     ClipState.READY: {ClipState.COMPLETE, ClipState.ERROR},
     ClipState.COMPLETE: {ClipState.READY},  # reprocess with different params
     ClipState.ERROR: {ClipState.RAW, ClipState.MASKED, ClipState.READY, ClipState.EXTRACTING},
@@ -344,8 +347,10 @@ class ClipEntry:
           EXTRACTING — video source exists but no frame sequence yet
           RAW       — frame sequence exists, no alpha/mask/output
         """
-        # Check COMPLETE first: outputs exist and cover all input frames
-        if self.alpha_asset is not None and self.input_asset is not None:
+        # Check COMPLETE first: outputs exist and cover all input frames.
+        # v2 note: alpha_asset is no longer required — v2 inference needs only
+        # an input asset, so completed outputs alone mark the clip COMPLETE.
+        if self.input_asset is not None:
             completed = self.completed_stems()
             if completed and len(completed) >= self.input_asset.frame_count:
                 self.state = ClipState.COMPLETE

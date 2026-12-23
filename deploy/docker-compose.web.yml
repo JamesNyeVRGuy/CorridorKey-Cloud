@@ -64,6 +64,7 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-https://corridorkey.cloud}
+      - HF_HOME=/app/.cache/huggingface
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
@@ -71,9 +72,9 @@ services:
       # CKC-8 / PR-3 handles enabling CK_REQUIRE_EMAIL_CONFIRMATION after auth v2 and SMTP are live.
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
-      - ${CK_WEIGHTS_DIR:-./weights}/corridorkey:/app/CorridorKeyModule/checkpoints
-      - ${CK_WEIGHTS_DIR:-./weights}/gvm:/app/gvm_core/weights
-      - ${CK_WEIGHTS_DIR:-./weights}/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
+      - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
+      - ${CK_VMS_DIR:-./vfms}:/app/vfms
+      - hf-cache:/app/.cache/huggingface
 
   corridorkey-web:
     image: ghcr.io/jamesnyevrguy/corridorkey-web:latest
@@ -106,3 +107,4 @@ services:
 
 volumes:
   redis-data:
+  hf-cache:

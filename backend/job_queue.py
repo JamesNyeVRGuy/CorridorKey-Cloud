@@ -41,6 +41,9 @@ class JobType(Enum):
     VIDEO_STITCH = "video_stitch"
 
 
+_WAITING_ENGINE_PREFIX = "Waiting for a node with "
+
+
 class JobStatus(Enum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -253,6 +256,8 @@ class GPUJobQueue:
         accepted_types: list[str] | None = None,
         org_id: str | None = None,
         exclude_orgs: set[str] | None = None,
+        engines: list[str] | None = None,
+        default_engine: str | None = None,
     ) -> GPUJob | None:
         """Atomically pop the next job and mark it as running.
 
@@ -287,6 +292,8 @@ class GPUJobQueue:
                     continue
 
                 del self._queue[i]
+                if job.error_message and job.error_message.startswith(_WAITING_ENGINE_PREFIX):
+                    job.error_message = None
                 job.status = JobStatus.RUNNING
                 job.claimed_by = claimer_id
                 job.started_at = time.time()

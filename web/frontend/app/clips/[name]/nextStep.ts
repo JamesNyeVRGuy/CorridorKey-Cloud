@@ -1,6 +1,6 @@
 import type { Clip, Job } from '@/lib/api';
 
-export type EstimateType = 'inference' | 'gvm_alpha' | 'videomama_alpha';
+export type EstimateType = 'inference';
 
 export type NextStepKind = 'active' | 'error' | 'download' | 'pipeline' | 'videomama' | 'inference';
 
@@ -24,8 +24,6 @@ export type StepId = 'extract' | 'inference' | 'gvm' | 'videomama' | 'pipeline';
 
 const JOB_LABELS: Record<string, string> = {
 	inference: 'Inference',
-	gvm_alpha: 'GVM Alpha',
-	videomama_alpha: 'VideoMaMa',
 	extract: 'Frame extraction',
 	pipeline: 'Pipeline',
 };
@@ -66,31 +64,26 @@ export function getNextStep(
 		case 'EXTRACTING':
 			return {
 				kind: 'pipeline',
-				title: 'Run full pipeline',
-				description: 'Extract frames, generate alpha hints (GVM) and key the footage.',
-				estimateTypes: ['gvm_alpha', 'inference'],
+				title: 'Run inference',
+				description: 'Extract frames and key the footage with CorridorKey 2.0.',
+				estimateTypes: ['inference'],
 			};
 		case 'RAW':
 			return {
 				kind: 'pipeline',
-				title: 'Run full pipeline',
-				description: 'Generate alpha hints (GVM), then key the footage.',
-				estimateTypes: ['gvm_alpha', 'inference'],
+				title: 'Run inference',
+				description: 'Key the footage with CorridorKey 2.0.',
+				estimateTypes: ['inference'],
 			};
 		case 'READY':
 			return {
 				kind: 'pipeline',
-				title: 'Run full pipeline',
-				description: 'Alpha hints are ready. Key the footage.',
+				title: 'Run inference',
+				description: 'Key the footage with CorridorKey 2.0.',
 				estimateTypes: ['inference'],
 			};
 		case 'MASKED':
-			return {
-				kind: 'videomama',
-				title: 'Run VideoMaMa',
-				description: 'Generate alpha hints from your uploaded mask (VideoMaMa).',
-				estimateTypes: ['videomama_alpha'],
-			};
+			return { kind: 'inference', title: 'Run inference', description: 'Key the footage with CorridorKey 2.0.', estimateTypes: ['inference'] };
 		case 'COMPLETE':
 			return { kind: 'inference', title: 'Run inference', description: 'Re-key the footage.', estimateTypes: ['inference'] };
 		default:

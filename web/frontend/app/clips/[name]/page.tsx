@@ -100,7 +100,7 @@ export default function ClipDetailPage() {
 		const c = await api.clips.get(clipName);
 		const estimates: CostEstimates = {};
 		if (c.frame_count > 0) {
-			const types = ['inference', 'gvm_alpha', 'videomama_alpha'];
+			const types = ['inference'];
 			const shards = autoShard ? 0 : 1;
 			await Promise.all(
 				types.map(async (t) => {
@@ -169,8 +169,8 @@ export default function ClipDetailPage() {
 
 	const canExtract = clip?.state === 'EXTRACTING';
 	const canRunInference = clip?.state === 'READY' || clip?.state === 'COMPLETE';
-	const canRunGVM = clip?.state === 'RAW' || clip?.state === 'READY' || clip?.state === 'COMPLETE';
-	const canRunVideoMaMa = clip?.state === 'MASKED';
+	const canRunGVM = false;
+	const canRunVideoMaMa = false;
 	const canRunPipeline = clip?.state === 'EXTRACTING' || clip?.state === 'RAW' || clip?.state === 'READY';
 
 	// Track render progress for this clip's active job
@@ -196,7 +196,7 @@ export default function ClipDetailPage() {
 	}
 
 	const runPipeline = () =>
-		submit(() => api.jobs.submitPipeline([clip!.name], 'gvm', params, outputConfig), 'Pipeline started');
+		submit(() => api.jobs.submitPipeline([clip!.name], undefined, params, outputConfig), 'Pipeline started');
 	const extractFrames = () => submit(() => api.jobs.submitExtract([clip!.name]));
 	const runInference = () =>
 		submit(() =>
@@ -204,8 +204,6 @@ export default function ClipDetailPage() {
 				? api.jobs.submitShardedInference([clip!.name], params, outputConfig)
 				: api.jobs.submitInference([clip!.name], params, outputConfig)
 		);
-	const runGVM = () => submit(() => api.jobs.submitGVM([clip!.name]));
-	const runVideoMaMa = () => submit(() => api.jobs.submitVideoMaMa([clip!.name]));
 
 	const nextStep = getNextStep(clip ?? { state: 'RAW', has_outputs: false, error_message: null }, activeJobForClip);
 	const estimateMinutes = (() => {
@@ -230,8 +228,8 @@ export default function ClipDetailPage() {
 	const stepActions: Record<StepId, () => Promise<void>> = {
 		extract: extractFrames,
 		inference: runInference,
-		gvm: runGVM,
-		videomama: runVideoMaMa,
+		gvm: runInference,
+		videomama: runInference,
 		pipeline: runPipeline,
 	};
 
@@ -365,12 +363,7 @@ export default function ClipDetailPage() {
 							)}
 							{nextStep.kind === 'pipeline' && (
 								<button type="button" className={cx(styles.btn, styles['btn-hero'])} onClick={runPipeline} disabled={submitting} data-tour="clip-pipeline">
-									Run full pipeline
-								</button>
-							)}
-							{nextStep.kind === 'videomama' && (
-								<button type="button" className={cx(styles.btn, styles['btn-hero'])} onClick={runVideoMaMa} disabled={submitting} data-tour="clip-pipeline">
-									Run VideoMaMa
+									Run pipeline
 								</button>
 							)}
 							{nextStep.kind === 'inference' && (

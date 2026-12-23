@@ -55,6 +55,10 @@ class InferenceParamsSchema(BaseModel):
     refiner_scale: float = Field(1.0, ge=0.0)
 
 
+# Legacy optional engine field; accepted during rollout but inference always uses v2.
+EngineChoice = Literal["v1", "v2"]
+
+
 class OutputConfigSchema(BaseModel):
     fg_enabled: bool = True
     fg_format: str = "exr"
@@ -82,6 +86,7 @@ class PipelineJobRequest(BaseModel):
     params: InferenceParamsSchema = InferenceParamsSchema()
     output_config: OutputConfigSchema = OutputConfigSchema()
     preset_id: str | None = None
+    engine: EngineChoice | None = None
 
 
 class InferenceJobRequest(BaseModel):
@@ -90,6 +95,7 @@ class InferenceJobRequest(BaseModel):
     output_config: OutputConfigSchema = OutputConfigSchema()
     frame_range: tuple[int, int] | None = None
     preset_id: str | None = None
+    engine: EngineChoice | None = None
 
 
 class GVMJobRequest(BaseModel):
