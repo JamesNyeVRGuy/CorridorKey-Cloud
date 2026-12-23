@@ -224,6 +224,16 @@ mv "${TMPDIR}/api-server.crt" "$API_CRT"
 chmod 600 "$EDGE_KEY" "$API_KEY"
 chmod 644 "$EDGE_CRT" "$API_CRT"
 
+# The API container runs as uid 1000 (appuser), so its private key must be
+# readable by that uid. Caddy runs as root and can read edge-client.key as is.
+API_UID="${CK_API_UID:-1000}"
+if [ "$(id -u)" -eq 0 ]; then
+    chown "${API_UID}:${API_UID}" "$API_KEY"
+elif [ "$(id -u)" -ne "$API_UID" ]; then
+    echo "WARNING: api-server.key is owned by uid $(id -u), but the API container runs as uid ${API_UID}." >&2
+    echo "         Run: sudo chown ${API_UID}:${API_UID} ${API_KEY}  (or re-run this script as root)." >&2
+fi
+
 if [ "$need_ca" -eq 1 ]; then
     echo "Generated mTLS CA and leaf certificates in ${CERT_DIR}:"
     echo "  CA:          ca.key (600, keep offline in production), ca.crt (${CA_DAYS}d)"

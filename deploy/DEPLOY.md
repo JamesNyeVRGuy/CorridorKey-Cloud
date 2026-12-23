@@ -103,6 +103,11 @@ gitignored and dockerignored, with keys `chmod 600`):
 ./scripts/gen-edge-certs.sh
 ```
 
+The API container runs as uid 1000, so `api-server.key` must be readable by
+that uid. Run as root, the script chowns the key to `CK_API_UID` (default
+1000); run as any other user whose uid is not 1000, it prints the `chown`
+command to run. Caddy runs as root and needs no change.
+
 Files produced:
 
 - `ca.key` / `ca.crt` — private EC P-256 CA (~10 years). Keep `ca.key` offline
