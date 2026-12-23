@@ -8,7 +8,7 @@ import type { NodeInfo } from '@/lib/stores/nodes';
 import {
 	CENTER_COLOR,
 	CENTER_RADIUS,
-	DEFAULT_GRAPH_STYLE,
+	IDLE_EDGE_OPACITY,
 	IDLE_ORBIT_DELAY_MS,
 	PHASE_COLOR_FALLBACK,
 	PHASE_COLOR_VAR,
@@ -17,18 +17,15 @@ import {
 	STATUS_COLOR_VAR,
 	buildGraphAriaLabel,
 	computeOrbitLayouts,
-	getBlockSlabCount,
-	getGraphStyleConfig,
+	distributeLedsAcrossUnits,
 	getNodeGpuCount,
 	getNodePositionAtTime,
 	getNodeStatus,
 	getNodeStatusLabel,
 	getNodeVramSummary,
 	getPhaseAnimationState,
-	getRingTilt,
 	isLocalGpuNode,
 	resolveNodePhase,
-	type GraphStyle,
 	type NodeOrbitLayout,
 	type NodePhase,
 	type NodeVisualStatus,
@@ -40,8 +37,7 @@ export interface NodeGraphProps {
 	runningJobs: Job[];
 	localGpuCount?: number;
 	selectedNodeId?: string | null;
-	graphStyle?: GraphStyle;
-	onSelectNode: (nodeId: string) => void;
+	onSelectNode: (nodeId: string | null) => void;
 	onWebGLUnavailable?: () => void;
 }
 
@@ -69,23 +65,18 @@ interface NodeVisual {
 	phase: NodePhase;
 	progressRatio: number | null;
 	layout: NodeOrbitLayout;
-	slabCount: number;
+	unitCount: number;
+	ledCount: number;
+	totalHeight: number;
 	group: THREE.Group;
-	visualGroup: THREE.Group;
+	serverGroup: THREE.Group;
 	pickMesh: THREE.Mesh;
-	sphereMat: THREE.MeshStandardMaterial | null;
-	basicFillMat: THREE.MeshBasicMaterial | null;
-	outlineMat: THREE.MeshBasicMaterial | null;
-	outlineMesh: THREE.Mesh | null;
-	wireLineMat: THREE.LineBasicMaterial | null;
-	wirePointsMat: THREE.PointsMaterial | null;
-	wirePoints: THREE.Points | null;
-	blockBodyMat: THREE.MeshStandardMaterial | null;
-	blockLedMats: THREE.MeshBasicMaterial[];
-	halo: THREE.Sprite | null;
-	haloMaterial: THREE.SpriteMaterial | null;
-	gpuRing: THREE.Mesh | null;
-	selectRing: THREE.Mesh;
+	innerSolidMat: THREE.MeshBasicMaterial;
+	edgeLineMat: THREE.LineBasicMaterial;
+	bayLineMat: THREE.LineBasicMaterial;
+	ledMats: THREE.MeshBasicMaterial[];
+	selectBox: THREE.LineSegments;
+	selectBoxMat: THREE.LineBasicMaterial;
 	progressArc: THREE.Mesh;
 	line: THREE.Line;
 	lineMaterial: THREE.LineBasicMaterial;
@@ -95,19 +86,28 @@ interface NodeVisual {
 	particlePositions: Float32Array;
 	dirMarker: THREE.Mesh;
 	dirMarkerMaterial: THREE.MeshBasicMaterial;
-	labelSprite: THREE.Sprite | null;
-	labelMat: THREE.SpriteMaterial | null;
-	labelTexture: THREE.CanvasTexture | null;
+	labelSprite: THREE.Sprite;
+	labelMat: THREE.SpriteMaterial;
+	labelTexture: THREE.CanvasTexture;
 	labelText: string;
+	disposableGeometries: THREE.BufferGeometry[];
 	disposableMaterials: THREE.Material[];
 	currentColor: THREE.Color;
 	brightColor: THREE.Color;
 	phaseColor: THREE.Color;
+	ledColor: THREE.Color;
 	animation: ReturnType<typeof getPhaseAnimationState>;
 }
 
 const PARTICLE_COUNT = 6;
 const WHITE = new THREE.Color('#ffffff');
+const LED_OFF_COLOR = new THREE.Color('#3b3d42');
+
+// Wireframe rack-server proportions (roughly 2 : 0.55 : 1.4 width : height : depth)
+const SERVER_W = 1.6;
+const SERVER_H = 0.44;
+const SERVER_D = 1.12;
+const SERVER_GAP = 0.1;
 
 function readCssColor(varName: string, fallback: string): string {
 	if (typeof window === 'undefined') return fallback;
@@ -136,10 +136,6 @@ function createGlowTexture(): THREE.CanvasTexture {
 	return texture;
 }
 
-/**
- * Centred label drawn directly over the centre shape (no pill background).
- * Uses two crisp lines so the text fits comfortably inside the shape width.
- */
 function createCenterLabelTexture(): THREE.CanvasTexture {
 	const width = 512;
 	const height = 256;
@@ -200,66 +196,14 @@ function createNodeLabelTexture(name: string): THREE.CanvasTexture {
 	return texture;
 }
 
-function buildOrbitRingGeometry(radius: number, tiltX: number, tiltZ: number): THREE.BufferGeometry {
-	const segments = 96;
-	const points: THREE.Vector3[] = [];
-	const cosX = Math.cos(tiltX);
-	const sinX = Math.sin(tiltX);
-	const cosZ = Math.cos(tiltZ);
-	const sinZ = Math.sin(tiltZ);
-	for (let i = 0; i < segments; i++) {
-		const theta = (i / segments) * Math.PI * 2;
-		const x0 = Math.cos(theta) * radius;
-		const z0 = Math.sin(theta) * radius;
-		const y1 = -z0 * sinX;
-		const z1 = z0 * cosX;
-		const x2 = x0 * cosZ - y1 * sinZ;
-		const y2 = x0 * sinZ + y1 * cosZ;
-		points.push(new THREE.Vector3(x2, y2, z1));
-	}
-	return new THREE.BufferGeometry().setFromPoints(points);
-}
-
-function createRoundedRectShape(width: number, depth: number, radius: number): THREE.Shape {
-	const shape = new THREE.Shape();
-	const hw = width / 2;
-	const hd = depth / 2;
-	const r = Math.min(radius, hw, hd);
-	shape.moveTo(-hw + r, -hd);
-	shape.lineTo(hw - r, -hd);
-	shape.quadraticCurveTo(hw, -hd, hw, -hd + r);
-	shape.lineTo(hw, hd - r);
-	shape.quadraticCurveTo(hw, hd, hw - r, hd);
-	shape.lineTo(-hw + r, hd);
-	shape.quadraticCurveTo(-hw, hd, -hw, hd - r);
-	shape.lineTo(-hw, -hd + r);
-	shape.quadraticCurveTo(-hw, -hd, -hw + r, -hd);
-	return shape;
-}
-
-function createRoundedSlabGeometry(width: number, height: number, depth: number, cornerRadius: number): THREE.BufferGeometry {
-	const shape = createRoundedRectShape(width, depth, cornerRadius);
-	const geo = new THREE.ExtrudeGeometry(shape, {
-		depth: height,
-		bevelEnabled: true,
-		bevelThickness: Math.min(0.025, height * 0.2),
-		bevelSize: Math.min(0.025, cornerRadius * 0.25),
-		bevelSegments: 2,
-	});
-	// Rotate so extruded thickness runs along Y, then centre at origin
-	geo.rotateX(-Math.PI / 2);
-	geo.center();
-	return geo;
-}
-
-function createUniqueVerticesGeometry(source: THREE.BufferGeometry, scale = 1): THREE.BufferGeometry {
+function createUniqueVerticesGeometry(source: THREE.BufferGeometry): THREE.BufferGeometry {
 	const pos = source.getAttribute('position');
 	const seen = new Set<string>();
 	const coords: number[] = [];
 	for (let i = 0; i < pos.count; i++) {
-		const x = pos.getX(i) * scale;
-		const y = pos.getY(i) * scale;
-		const z = pos.getZ(i) * scale;
+		const x = pos.getX(i);
+		const y = pos.getY(i);
+		const z = pos.getZ(i);
 		const key = `${x.toFixed(3)},${y.toFixed(3)},${z.toFixed(3)}`;
 		if (!seen.has(key)) {
 			seen.add(key);
@@ -268,6 +212,20 @@ function createUniqueVerticesGeometry(source: THREE.BufferGeometry, scale = 1): 
 	}
 	const geo = new THREE.BufferGeometry();
 	geo.setAttribute('position', new THREE.Float32BufferAttribute(coords, 3));
+	return geo;
+}
+
+function createDriveBayLinesGeometry(): THREE.BufferGeometry {
+	const z = SERVER_D / 2 + 0.012;
+	const leftX = -SERVER_W / 2 + 0.14;
+	const rightX = 0.08;
+	const yOffsets = [-0.11, 0, 0.11];
+	const verts: number[] = [];
+	for (const y of yOffsets) {
+		verts.push(leftX, y, z, rightX, y, z);
+	}
+	const geo = new THREE.BufferGeometry();
+	geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
 	return geo;
 }
 
@@ -286,7 +244,6 @@ export default function NodeGraph({
 	runningJobs,
 	localGpuCount = 0,
 	selectedNodeId = null,
-	graphStyle = DEFAULT_GRAPH_STYLE,
 	onSelectNode,
 	onWebGLUnavailable,
 }: NodeGraphProps) {
@@ -324,7 +281,7 @@ export default function NodeGraph({
 		selectedNodeIdRef.current = selectedNodeId;
 		reducedMotionRef.current = reducedMotion;
 		syncSceneRef.current?.();
-	}, [nodes, runningJobs, localGpuCount, selectedNodeId, reducedMotion, graphStyle]);
+	}, [nodes, runningJobs, localGpuCount, selectedNodeId, reducedMotion]);
 
 	useEffect(() => {
 		const container = containerRef.current;
@@ -348,16 +305,17 @@ export default function NodeGraph({
 			return;
 		}
 
-		const styleCfg = getGraphStyleConfig(graphStyle);
 		const width = Math.max(container.clientWidth, 1);
 		const height = Math.max(container.clientHeight, 1);
 		renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 		renderer.setSize(width, height, false);
-		renderer.toneMapping = graphStyle === 'network' || graphStyle === 'hex' ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping;
+		renderer.toneMapping = THREE.ACESFilmicToneMapping;
 		renderer.toneMappingExposure = 1.08;
 		host.appendChild(renderer.domElement);
 
 		const canvas = renderer.domElement;
+		canvas.tabIndex = -1;
+		canvas.setAttribute('data-node-graph-canvas', 'true');
 		canvas.setAttribute('role', 'img');
 		canvas.setAttribute('aria-label', buildGraphAriaLabel(nodesRef.current));
 
@@ -366,7 +324,7 @@ export default function NodeGraph({
 		const aspect = width / height;
 		const isPortrait = aspect < 1.1;
 		const camera = new THREE.PerspectiveCamera(44, aspect, 0.2, 160);
-		camera.position.set(0, isPortrait ? 12.2 : 9.4, isPortrait ? 27.5 : 17.2);
+		camera.position.set(0, isPortrait ? 12.6 : 9.2, isPortrait ? 28.5 : 17.6);
 
 		const controls = new OrbitControls(camera, canvas);
 		controls.enableDamping = true;
@@ -374,22 +332,7 @@ export default function NodeGraph({
 		controls.enablePan = false;
 		controls.minDistance = 5.5;
 		controls.maxDistance = 32;
-		controls.target.set(0, isPortrait ? -1.4 : -0.25, 0);
-
-		// Lighting (used by lit styles: orbit and blocks)
-		const ambientLight = new THREE.AmbientLight('#b8d4e8', graphStyle === 'blocks' ? 1.1 : 0.85);
-		scene.add(ambientLight);
-		const keyLight = new THREE.DirectionalLight('#ffffff', graphStyle === 'blocks' ? 1.45 : 1.25);
-		keyLight.position.set(10, 14, 12);
-		scene.add(keyLight);
-		const rimLight = new THREE.DirectionalLight('#009ADA', 0.9);
-		rimLight.position.set(-10, -4, -12);
-		scene.add(rimLight);
-		if (graphStyle === 'orbit') {
-			const coreLight = new THREE.PointLight('#009ADA', 14, 24, 1.5);
-			coreLight.position.set(0, 0, 0);
-			scene.add(coreLight);
-		}
+		controls.target.set(0, isPortrait ? -1.5 : -0.2, 0);
 
 		// Shared textures & geometries (all disposed on unmount)
 		const disposableSharedGeos: THREE.BufferGeometry[] = [];
@@ -406,232 +349,76 @@ export default function NodeGraph({
 		const glowTexture = createGlowTexture();
 		const centerLabelTexture = createCenterLabelTexture();
 
-		const unitSphereGeo = trackGeo(new THREE.SphereGeometry(1, 32, 24));
-		const unitCircleGeo = trackGeo(new THREE.CircleGeometry(1, 48));
-		const unitCircleOutlineGeo = trackGeo(new THREE.RingGeometry(1.0, 1.09, 48));
-		const unitHexGeo = trackGeo(new THREE.CircleGeometry(1, 6));
-		unitHexGeo.rotateZ(Math.PI / 6);
-		const unitHexOutlineGeo = trackGeo(new THREE.RingGeometry(1.0, 1.1, 6));
-		unitHexOutlineGeo.rotateZ(Math.PI / 6);
+		// Centre icosahedron geometries
+		const centerIcoBaseGeo = new THREE.IcosahedronGeometry(1, 0);
+		const centerIcoEdgesGeo = trackGeo(new THREE.EdgesGeometry(centerIcoBaseGeo));
+		const centerIcoSolidGeo = trackGeo(new THREE.IcosahedronGeometry(0.98, 0));
+		const centerIcoVertsGeo = trackGeo(createUniqueVerticesGeometry(centerIcoBaseGeo));
+		centerIcoBaseGeo.dispose();
 
-		const unitIcoBaseGeo = new THREE.IcosahedronGeometry(1, 0);
-		const unitIcoEdgesGeo = trackGeo(new THREE.EdgesGeometry(unitIcoBaseGeo));
-		const unitIcoSolidGeo = trackGeo(new THREE.IcosahedronGeometry(0.98, 0));
-		const unitIcoVertsGeo = trackGeo(createUniqueVerticesGeometry(unitIcoBaseGeo, 1));
-		unitIcoBaseGeo.dispose();
+		// Wireframe rack-server geometries
+		const unitBoxBaseGeo = new THREE.BoxGeometry(SERVER_W, SERVER_H, SERVER_D);
+		const serverUnitEdgesGeo = trackGeo(new THREE.EdgesGeometry(unitBoxBaseGeo));
+		const serverUnitSolidGeo = trackGeo(new THREE.BoxGeometry(SERVER_W - 0.04, SERVER_H - 0.04, SERVER_D - 0.04));
+		unitBoxBaseGeo.dispose();
+		const driveBayLinesGeo = trackGeo(createDriveBayLinesGeometry());
+		const ledDotGeo = trackGeo(new THREE.CircleGeometry(0.052, 14));
+		const unitHitGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
+		const selectUnitBaseGeo = new THREE.BoxGeometry(1, 1, 1);
+		const selectBoxEdgesGeo = trackGeo(new THREE.EdgesGeometry(selectUnitBaseGeo));
+		selectUnitBaseGeo.dispose();
 
-		const SLAB_W = 1.08;
-		const SLAB_H = 0.17;
-		const SLAB_D = 0.72;
-		const SLAB_GAP = 0.11;
-		const blockSlabGeo = trackGeo(createRoundedSlabGeometry(SLAB_W, SLAB_H, SLAB_D, 0.12));
-		const blockLedGeo = trackGeo(new THREE.BoxGeometry(SLAB_W * 0.78, SLAB_H * 0.44, 0.035));
-		const blockHitGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
-		const centerBlockGeo = trackGeo(createRoundedSlabGeometry(CENTER_RADIUS * 1.65, CENTER_RADIUS * 1.18, CENTER_RADIUS * 1.5, 0.34));
-		const centerBlockBandGeo = trackGeo(createRoundedSlabGeometry(CENTER_RADIUS * 1.69, 0.11, CENTER_RADIUS * 1.54, 0.35));
-
-		const multiGpuRingGeo = trackGeo(new THREE.RingGeometry(1.28, 1.42, 48));
-		const selectRingGeo = trackGeo(new THREE.RingGeometry(1.48, 1.62, graphStyle === 'hex' ? 6 : 48));
-		if (graphStyle === 'hex') selectRingGeo.rotateZ(Math.PI / 6);
 		const coneGeo = trackGeo(new THREE.ConeGeometry(0.16, 0.42, 10));
 		coneGeo.rotateX(Math.PI / 2);
 
-		// Subtle background starfield (orbit style only)
-		let stars: THREE.Points | null = null;
-		if (styleCfg.showStarfield) {
-			const starCount = 220;
-			const starPositions = new Float32Array(starCount * 3);
-			for (let i = 0; i < starCount; i++) {
-				const r = 24 + Math.random() * 34;
-				const theta = Math.random() * Math.PI * 2;
-				const phi = Math.acos(2 * Math.random() - 1);
-				starPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-				starPositions[i * 3 + 1] = r * Math.cos(phi);
-				starPositions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
-			}
-			const starGeo = trackGeo(new THREE.BufferGeometry());
-			starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
-			const starMat = trackMat(
-				new THREE.PointsMaterial({
-					color: '#9ad6f2',
-					size: 0.14,
-					transparent: true,
-					opacity: 0.32,
-					depthWrite: false,
-				}),
-			);
-			stars = new THREE.Points(starGeo, starMat);
-			scene.add(stars);
-		}
-
-		// Centre "CorridorKey Cloud" hub
+		// Centre wireframe icosahedron hub + centred "CorridorKey Cloud" label
 		const centerColorCss = readCssColor('--secondary', CENTER_COLOR);
 		const centerColor = new THREE.Color(centerColorCss);
 		const centerBrightColor = centerColor.clone().lerp(WHITE, 0.45);
 		const centerGroup = new THREE.Group();
 		scene.add(centerGroup);
 
-		let centerPickMesh: THREE.Mesh;
-		let centerBillboardGroup: THREE.Group | null = null;
-		let centerOrbitMat: THREE.MeshStandardMaterial | null = null;
-		let centerHaloMat: THREE.SpriteMaterial | null = null;
-		let centerLocalRing: THREE.Mesh | null = null;
-		let centerWireGroup: THREE.Group | null = null;
-		let centerWireSolidMat: THREE.MeshBasicMaterial | null = null;
-		let centerFlatFillMat: THREE.MeshBasicMaterial | null = null;
-		let centerBlockBandMat: THREE.MeshBasicMaterial | null = null;
+		const centerWireGroup = new THREE.Group();
+		centerGroup.add(centerWireGroup);
+		const centerScale = CENTER_RADIUS * 1.12;
 
-		if (graphStyle === 'orbit') {
-			centerOrbitMat = trackMat(
-				new THREE.MeshStandardMaterial({
-					color: centerColor,
-					emissive: centerColor,
-					emissiveIntensity: 0.55,
-					roughness: 0.25,
-					metalness: 0.35,
-				}),
-			);
-			centerPickMesh = new THREE.Mesh(unitSphereGeo, centerOrbitMat);
-			centerPickMesh.scale.setScalar(CENTER_RADIUS);
-			centerGroup.add(centerPickMesh);
-
-			centerHaloMat = trackMat(
-				new THREE.SpriteMaterial({
-					map: glowTexture,
-					color: centerColor,
-					transparent: true,
-					opacity: 0.55,
-					blending: THREE.AdditiveBlending,
-					depthWrite: false,
-				}),
-			);
-			const centerHalo = new THREE.Sprite(centerHaloMat);
-			centerHalo.scale.setScalar(CENTER_RADIUS * 4.4);
-			centerGroup.add(centerHalo);
-
-			const localRingGeo = trackGeo(new THREE.TorusGeometry(CENTER_RADIUS + 0.36, 0.025, 10, 72));
-			const localRingMat = trackMat(
-				new THREE.MeshBasicMaterial({
-					color: centerColor,
-					transparent: true,
-					opacity: 0.45,
-				}),
-			);
-			centerLocalRing = new THREE.Mesh(localRingGeo, localRingMat);
-			centerLocalRing.rotation.x = Math.PI * 0.42;
-			centerLocalRing.visible = localGpuCountRef.current > 0;
-			centerGroup.add(centerLocalRing);
-		} else if (graphStyle === 'network' || graphStyle === 'hex') {
-			centerBillboardGroup = new THREE.Group();
-			centerGroup.add(centerBillboardGroup);
-			const fillGeo = graphStyle === 'hex' ? unitHexGeo : unitCircleGeo;
-			const outlineGeo = graphStyle === 'hex' ? unitHexOutlineGeo : unitCircleOutlineGeo;
-			const scale = graphStyle === 'hex' ? CENTER_RADIUS * 1.12 : CENTER_RADIUS * 1.05;
-
-			centerFlatFillMat = trackMat(
-				new THREE.MeshBasicMaterial({
-					color: centerColor.clone().multiplyScalar(0.88),
-					side: THREE.DoubleSide,
-				}),
-			);
-			centerPickMesh = new THREE.Mesh(fillGeo, centerFlatFillMat);
-			centerPickMesh.scale.setScalar(scale);
-			centerBillboardGroup.add(centerPickMesh);
-
-			const outlineMat = trackMat(
-				new THREE.MeshBasicMaterial({
-					color: centerBrightColor,
-					transparent: true,
-					opacity: 0.92,
-					side: THREE.DoubleSide,
-				}),
-			);
-			const outlineMesh = new THREE.Mesh(outlineGeo, outlineMat);
-			outlineMesh.scale.setScalar(scale);
-			centerBillboardGroup.add(outlineMesh);
-
-			const innerRingGeo = trackGeo(
-				new THREE.RingGeometry(scale * 1.2, scale * 1.24, graphStyle === 'hex' ? 6 : 48),
-			);
-			if (graphStyle === 'hex') innerRingGeo.rotateZ(Math.PI / 6);
-			const innerRingMat = trackMat(
-				new THREE.MeshBasicMaterial({
-					color: centerColor,
-					transparent: true,
-					opacity: 0.35,
-					side: THREE.DoubleSide,
-				}),
-			);
-			centerLocalRing = new THREE.Mesh(innerRingGeo, innerRingMat);
-			centerLocalRing.visible = localGpuCountRef.current > 0;
-			centerBillboardGroup.add(centerLocalRing);
-		} else if (graphStyle === 'wire') {
-			centerWireGroup = new THREE.Group();
-			centerGroup.add(centerWireGroup);
-			const scale = CENTER_RADIUS * 1.12;
-
-			centerWireSolidMat = trackMat(
-				new THREE.MeshBasicMaterial({
-					color: centerColor,
-					transparent: true,
-					opacity: 0.24,
-					depthWrite: false,
-				}),
-			);
-			centerPickMesh = new THREE.Mesh(unitIcoSolidGeo, centerWireSolidMat);
-			centerPickMesh.scale.setScalar(scale);
-			centerWireGroup.add(centerPickMesh);
-
-			const wireMat = trackMat(
-				new THREE.LineBasicMaterial({
-					color: centerBrightColor,
-					transparent: true,
-					opacity: 0.9,
-				}),
-			);
-			const wireLines = new THREE.LineSegments(unitIcoEdgesGeo, wireMat);
-			wireLines.scale.setScalar(scale);
-			centerWireGroup.add(wireLines);
-
-			const vertMat = trackMat(
-				new THREE.PointsMaterial({
-					color: '#ffffff',
-					size: 0.19,
-					transparent: true,
-					opacity: 0.9,
-				}),
-			);
-			const verts = new THREE.Points(unitIcoVertsGeo, vertMat);
-			verts.scale.setScalar(scale);
-			centerWireGroup.add(verts);
-		} else {
-			// blocks hub: rounded cube/chassis with glowing accent band
-			const hubBodyMat = trackMat(
-				new THREE.MeshStandardMaterial({
-					color: '#1a242c',
-					emissive: centerColor,
-					emissiveIntensity: 0.16,
-					roughness: 0.38,
-					metalness: 0.45,
-				}),
-			);
-			centerPickMesh = new THREE.Mesh(centerBlockGeo, hubBodyMat);
-			centerGroup.add(centerPickMesh);
-
-			centerBlockBandMat = trackMat(
-				new THREE.MeshBasicMaterial({
-					color: centerBrightColor,
-					transparent: true,
-					opacity: 0.92,
-				}),
-			);
-			const band = new THREE.Mesh(centerBlockBandGeo, centerBlockBandMat);
-			centerGroup.add(band);
-		}
-
+		const centerWireSolidMat = trackMat(
+			new THREE.MeshBasicMaterial({
+				color: centerColor,
+				transparent: true,
+				opacity: 0.24,
+				depthWrite: false,
+			}),
+		);
+		const centerPickMesh = new THREE.Mesh(centerIcoSolidGeo, centerWireSolidMat);
+		centerPickMesh.scale.setScalar(centerScale);
 		centerPickMesh.userData = { kind: 'center' };
+		centerWireGroup.add(centerPickMesh);
 
-		// Centred "CorridorKey Cloud" label ON the centre shape (all styles, no pill background)
+		const centerWireMat = trackMat(
+			new THREE.LineBasicMaterial({
+				color: centerBrightColor,
+				transparent: true,
+				opacity: 0.9,
+			}),
+		);
+		const centerWireLines = new THREE.LineSegments(centerIcoEdgesGeo, centerWireMat);
+		centerWireLines.scale.setScalar(centerScale);
+		centerWireGroup.add(centerWireLines);
+
+		const centerVertMat = trackMat(
+			new THREE.PointsMaterial({
+				color: '#ffffff',
+				size: 0.19,
+				transparent: true,
+				opacity: 0.9,
+			}),
+		);
+		const centerVerts = new THREE.Points(centerIcoVertsGeo, centerVertMat);
+		centerVerts.scale.setScalar(centerScale);
+		centerWireGroup.add(centerVerts);
+
+		// Centred "CorridorKey Cloud" label directly over the centre icosahedron (no pill background)
 		const centerLabelMat = trackMat(
 			new THREE.SpriteMaterial({
 				map: centerLabelTexture,
@@ -646,15 +433,11 @@ export default function NodeGraph({
 		centerLabelSprite.scale.set(CENTER_RADIUS * 1.72, CENTER_RADIUS * 0.86, 1);
 		centerGroup.add(centerLabelSprite);
 
-		// Dynamic ring lines, node visuals, and edges
-		const ringsGroup = new THREE.Group();
-		scene.add(ringsGroup);
 		const nodesGroup = new THREE.Group();
 		scene.add(nodesGroup);
 		const linksGroup = new THREE.Group();
 		scene.add(linksGroup);
 
-		const ringObjects = new Map<number, { line: THREE.LineLoop; geo: THREE.BufferGeometry; mat: THREE.LineBasicMaterial }>();
 		const visuals = new Map<string, NodeVisual>();
 		const clickableMeshes: THREE.Object3D[] = [centerPickMesh];
 
@@ -663,53 +446,16 @@ export default function NodeGraph({
 			linksGroup.remove(v.line);
 			linksGroup.remove(v.particles);
 			linksGroup.remove(v.dirMarker);
-			for (const mat of v.disposableMaterials) {
-				mat.dispose();
-			}
-			v.labelTexture?.dispose();
-			v.labelMat?.dispose();
+			for (const g of v.disposableGeometries) g.dispose();
+			for (const m of v.disposableMaterials) m.dispose();
+			v.labelTexture.dispose();
+			v.labelMat.dispose();
 			v.progressArc.geometry.dispose();
 			v.line.geometry.dispose();
 			v.lineMaterial.dispose();
 			v.particles.geometry.dispose();
 			v.particleMaterial.dispose();
 			v.dirMarkerMaterial.dispose();
-		}
-
-		function rebuildRings(layouts: Map<string, NodeOrbitLayout>) {
-			const needed = new Map<number, number>();
-			for (const layout of layouts.values()) {
-				const existing = needed.get(layout.ringIndex);
-				if (existing === undefined) needed.set(layout.ringIndex, layout.ringRadius);
-			}
-			if (styleCfg.showOrbitRings) {
-				if (needed.size === 0) needed.set(0, 5.2);
-				for (const [idx, obj] of ringObjects.entries()) {
-					if (!needed.has(idx)) {
-						ringsGroup.remove(obj.line);
-						obj.geo.dispose();
-						obj.mat.dispose();
-						ringObjects.delete(idx);
-					}
-				}
-				for (const [idx, radius] of needed.entries()) {
-					if (!ringObjects.has(idx)) {
-						const { tiltX, tiltZ } = getRingTilt(idx);
-						const geo = buildOrbitRingGeometry(radius, tiltX, tiltZ);
-						const mat = new THREE.LineBasicMaterial({
-							color: '#009ADA',
-							transparent: true,
-							opacity: Math.max(0.11, 0.28 - idx * 0.04),
-						});
-						const line = new THREE.LineLoop(geo, mat);
-						ringsGroup.add(line);
-						ringObjects.set(idx, { line, geo, mat });
-					}
-				}
-			}
-
-			const maxRing = Math.max(0, ...needed.keys());
-			controls.maxDistance = Math.max(32, 18 + maxRing * 7);
 		}
 
 		function getStatusColor(status: NodeVisualStatus): THREE.Color {
@@ -721,199 +467,117 @@ export default function NodeGraph({
 			return new THREE.Color(readCssColor(PHASE_COLOR_VAR[phase], PHASE_COLOR_FALLBACK[phase]));
 		}
 
-		function buildNodeVisual(
+		function buildServerVisual(
 			node: NodeInfo,
 			layout: NodeOrbitLayout,
 			status: NodeVisualStatus,
 			color: THREE.Color,
 			brightColor: THREE.Color,
 			phaseColor: THREE.Color,
-			gpuCount: number,
-			slabCount: number,
 		): NodeVisual {
 			const group = new THREE.Group();
-			const visualGroup = new THREE.Group();
-			group.add(visualGroup);
+			const serverGroup = new THREE.Group();
+			group.add(serverGroup);
 
+			const disposableGeometries: THREE.BufferGeometry[] = [];
 			const disposableMaterials: THREE.Material[] = [];
 			const keepMat = <T extends THREE.Material>(m: T): T => {
 				disposableMaterials.push(m);
 				return m;
 			};
 
-			let pickMesh: THREE.Mesh;
-			let sphereMat: THREE.MeshStandardMaterial | null = null;
-			let basicFillMat: THREE.MeshBasicMaterial | null = null;
-			let outlineMat: THREE.MeshBasicMaterial | null = null;
-			let outlineMesh: THREE.Mesh | null = null;
-			let wireLineMat: THREE.LineBasicMaterial | null = null;
-			let wirePointsMat: THREE.PointsMaterial | null = null;
-			let wirePoints: THREE.Points | null = null;
-			let blockBodyMat: THREE.MeshStandardMaterial | null = null;
-			const blockLedMats: THREE.MeshBasicMaterial[] = [];
-			let halo: THREE.Sprite | null = null;
-			let haloMaterial: THREE.SpriteMaterial | null = null;
-			let gpuRing: THREE.Mesh | null = null;
+			const unitCount = layout.unitCount;
+			const ledCount = layout.ledCount;
+			const totalHeight = unitCount * SERVER_H + (unitCount - 1) * SERVER_GAP;
+			const ledsPerUnit = distributeLedsAcrossUnits(ledCount, unitCount);
 
-			if (graphStyle === 'orbit') {
-				sphereMat = keepMat(
-					new THREE.MeshStandardMaterial({
-						color: color.clone(),
-						emissive: color.clone(),
-						emissiveIntensity: 0.35,
-						roughness: 0.32,
-						metalness: 0.25,
-						transparent: true,
-						opacity: 1,
-					}),
-				);
-				pickMesh = new THREE.Mesh(unitSphereGeo, sphereMat);
-				visualGroup.add(pickMesh);
+			const innerSolidMat = keepMat(
+				new THREE.MeshBasicMaterial({
+					color: color.clone(),
+					transparent: true,
+					opacity: 0.14,
+					depthWrite: false,
+				}),
+			);
+			const edgeLineMat = keepMat(
+				new THREE.LineBasicMaterial({
+					color: brightColor.clone(),
+					transparent: true,
+					opacity: 0.92,
+				}),
+			);
+			const bayLineMat = keepMat(
+				new THREE.LineBasicMaterial({
+					color: color.clone(),
+					transparent: true,
+					opacity: 0.62,
+				}),
+			);
 
-				haloMaterial = keepMat(
-					new THREE.SpriteMaterial({
-						map: glowTexture,
-						color: color.clone(),
-						transparent: true,
-						opacity: 0.45,
-						blending: THREE.AdditiveBlending,
-						depthWrite: false,
-					}),
-				);
-				halo = new THREE.Sprite(haloMaterial);
-				group.add(halo);
+			const ledMats: THREE.MeshBasicMaterial[] = [];
+			for (let u = 0; u < unitCount; u++) {
+				const unitY = -totalHeight / 2 + SERVER_H / 2 + u * (SERVER_H + SERVER_GAP);
 
-				if (gpuCount > 1) {
-					const ringMat = keepMat(
-						new THREE.MeshBasicMaterial({
-							color: color.clone(),
-							transparent: true,
-							opacity: 0.42,
-							side: THREE.DoubleSide,
-						}),
-					);
-					gpuRing = new THREE.Mesh(multiGpuRingGeo, ringMat);
-					gpuRing.rotation.x = Math.PI / 2;
-					group.add(gpuRing);
-				}
-			} else if (graphStyle === 'network' || graphStyle === 'hex') {
-				const fillGeo = graphStyle === 'hex' ? unitHexGeo : unitCircleGeo;
-				const outlineGeo = graphStyle === 'hex' ? unitHexOutlineGeo : unitCircleOutlineGeo;
+				const solid = new THREE.Mesh(serverUnitSolidGeo, innerSolidMat);
+				solid.position.y = unitY;
+				serverGroup.add(solid);
 
-				basicFillMat = keepMat(
-					new THREE.MeshBasicMaterial({
-						color: color.clone(),
-						transparent: true,
-						opacity: 0.92,
-						side: THREE.DoubleSide,
-					}),
-				);
-				pickMesh = new THREE.Mesh(fillGeo, basicFillMat);
-				visualGroup.add(pickMesh);
+				const edges = new THREE.LineSegments(serverUnitEdgesGeo, edgeLineMat);
+				edges.position.y = unitY;
+				serverGroup.add(edges);
 
-				outlineMat = keepMat(
-					new THREE.MeshBasicMaterial({
-						color: brightColor.clone(),
-						transparent: true,
-						opacity: 0.95,
-						side: THREE.DoubleSide,
-					}),
-				);
-				outlineMesh = new THREE.Mesh(outlineGeo, outlineMat);
-				visualGroup.add(outlineMesh);
-			} else if (graphStyle === 'wire') {
-				basicFillMat = keepMat(
-					new THREE.MeshBasicMaterial({
-						color: color.clone(),
-						transparent: true,
-						opacity: 0.16,
-						depthWrite: false,
-					}),
-				);
-				pickMesh = new THREE.Mesh(unitIcoSolidGeo, basicFillMat);
-				visualGroup.add(pickMesh);
+				const bays = new THREE.LineSegments(driveBayLinesGeo, bayLineMat);
+				bays.position.y = unitY;
+				serverGroup.add(bays);
 
-				wireLineMat = keepMat(
-					new THREE.LineBasicMaterial({
-						color: brightColor.clone(),
-						transparent: true,
-						opacity: 0.9,
-					}),
-				);
-				const wireLines = new THREE.LineSegments(unitIcoEdgesGeo, wireLineMat);
-				visualGroup.add(wireLines);
-
-				wirePointsMat = keepMat(
-					new THREE.PointsMaterial({
-						color: brightColor.clone(),
-						size: 0.16,
-						transparent: true,
-						opacity: 0.95,
-					}),
-				);
-				wirePoints = new THREE.Points(unitIcoVertsGeo, wirePointsMat);
-				visualGroup.add(wirePoints);
-			} else {
-				// blocks: stacked rounded slabs (1 per GPU, max 4)
-				blockBodyMat = keepMat(
-					new THREE.MeshStandardMaterial({
-						color: '#1e2026',
-						emissive: color.clone(),
-						emissiveIntensity: 0.14,
-						roughness: 0.36,
-						metalness: 0.5,
-						transparent: true,
-						opacity: 1,
-					}),
-				);
-				const totalH = slabCount * SLAB_H + (slabCount - 1) * SLAB_GAP;
-				for (let i = 0; i < slabCount; i++) {
-					const y = -totalH / 2 + SLAB_H / 2 + i * (SLAB_H + SLAB_GAP);
-					const slab = new THREE.Mesh(blockSlabGeo, blockBodyMat);
-					slab.position.y = y;
-					visualGroup.add(slab);
-
+				// Front-panel LED dots on the right side of each unit
+				const unitLeds = ledsPerUnit[u] ?? 0;
+				const ledZ = SERVER_D / 2 + 0.015;
+				const startX = 0.24;
+				const spacingX = 0.16;
+				for (let l = 0; l < unitLeds; l++) {
 					const ledMat = keepMat(
 						new THREE.MeshBasicMaterial({
 							color: brightColor.clone(),
 							transparent: true,
 							opacity: 0.95,
+							side: THREE.DoubleSide,
 						}),
 					);
-					blockLedMats.push(ledMat);
-					const led = new THREE.Mesh(blockLedGeo, ledMat);
-					led.position.set(0, y, SLAB_D / 2 + 0.02);
-					visualGroup.add(led);
+					ledMats.push(ledMat);
+					const led = new THREE.Mesh(ledDotGeo, ledMat);
+					led.position.set(startX + l * spacingX, unitY, ledZ);
+					serverGroup.add(led);
 				}
-
-				const hitMat = keepMat(
-					new THREE.MeshBasicMaterial({
-						transparent: true,
-						opacity: 0,
-						depthWrite: false,
-					}),
-				);
-				pickMesh = new THREE.Mesh(blockHitGeo, hitMat);
-				pickMesh.scale.set(SLAB_W + 0.16, Math.max(0.45, totalH + 0.14), SLAB_D + 0.16);
-				visualGroup.add(pickMesh);
 			}
 
-			pickMesh.userData = { kind: 'node', nodeId: node.node_id };
-
-			const selectMat = keepMat(
+			// Invisible hit box enclosing the full stacked server for reliable raycasting
+			const hitMat = keepMat(
 				new THREE.MeshBasicMaterial({
-					color: '#fff203',
 					transparent: true,
-					opacity: 0.85,
-					side: THREE.DoubleSide,
+					opacity: 0,
+					depthWrite: false,
 				}),
 			);
-			const selectRing = new THREE.Mesh(selectRingGeo, selectMat);
-			selectRing.visible = false;
-			group.add(selectRing);
+			const pickMesh = new THREE.Mesh(unitHitGeo, hitMat);
+			pickMesh.scale.set(SERVER_W + 0.2, Math.max(0.55, totalHeight + 0.18), SERVER_D + 0.2);
+			pickMesh.userData = { kind: 'node', nodeId: node.node_id };
+			serverGroup.add(pickMesh);
 
-			const arcGeo = new THREE.RingGeometry(1.18, 1.32, graphStyle === 'hex' ? 6 : 32, 1, Math.PI / 2, 0.01);
-			if (graphStyle === 'hex') arcGeo.rotateZ(Math.PI / 6);
+			// Selection wireframe highlight box around the server
+			const selectBoxMat = keepMat(
+				new THREE.LineBasicMaterial({
+					color: '#fff203',
+					transparent: true,
+					opacity: 0.95,
+				}),
+			);
+			const selectBox = new THREE.LineSegments(selectBoxEdgesGeo, selectBoxMat);
+			selectBox.scale.set(SERVER_W + 0.34, totalHeight + 0.28, SERVER_D + 0.34);
+			selectBox.visible = false;
+			serverGroup.add(selectBox);
+
+			const arcGeo = new THREE.RingGeometry(1.18, 1.28, 32, 1, Math.PI / 2, 0.01);
 			const arcMat = keepMat(
 				new THREE.MeshBasicMaterial({
 					color: phaseColor.clone(),
@@ -926,23 +590,18 @@ export default function NodeGraph({
 			progressArc.visible = false;
 			group.add(progressArc);
 
-			// Node name label underneath each node for non-orbit styles
-			let labelSprite: THREE.Sprite | null = null;
-			let labelMat: THREE.SpriteMaterial | null = null;
-			let labelTexture: THREE.CanvasTexture | null = null;
-			if (styleCfg.showNodeLabels) {
-				labelTexture = createNodeLabelTexture(node.name);
-				labelMat = new THREE.SpriteMaterial({
-					map: labelTexture,
-					transparent: true,
-					depthTest: false,
-					depthWrite: false,
-				});
-				labelSprite = new THREE.Sprite(labelMat);
-				labelSprite.renderOrder = 25;
-				labelSprite.scale.set(2.3, 0.52, 1);
-				group.add(labelSprite);
-			}
+			// Node name label beneath the server
+			const labelTexture = createNodeLabelTexture(node.name);
+			const labelMat = new THREE.SpriteMaterial({
+				map: labelTexture,
+				transparent: true,
+				depthTest: false,
+				depthWrite: false,
+			});
+			const labelSprite = new THREE.Sprite(labelMat);
+			labelSprite.renderOrder = 25;
+			labelSprite.scale.set(2.35, 0.53, 1);
+			group.add(labelSprite);
 
 			nodesGroup.add(group);
 
@@ -952,10 +611,9 @@ export default function NodeGraph({
 			const lineMaterial = new THREE.LineBasicMaterial({
 				color: phaseColor.clone(),
 				transparent: true,
-				opacity: 0.5,
+				opacity: IDLE_EDGE_OPACITY,
 			});
 			const line = new THREE.Line(lineGeo, lineMaterial);
-			line.visible = false;
 			linksGroup.add(line);
 
 			const particlePositions = new Float32Array(PARTICLE_COUNT * 3);
@@ -964,7 +622,7 @@ export default function NodeGraph({
 			const particleMaterial = new THREE.PointsMaterial({
 				map: glowTexture,
 				color: phaseColor.clone(),
-				size: 0.58,
+				size: 0.56,
 				transparent: true,
 				opacity: 0.98,
 				blending: THREE.AdditiveBlending,
@@ -990,23 +648,18 @@ export default function NodeGraph({
 				phase: null,
 				progressRatio: null,
 				layout,
-				slabCount,
+				unitCount,
+				ledCount,
+				totalHeight,
 				group,
-				visualGroup,
+				serverGroup,
 				pickMesh,
-				sphereMat,
-				basicFillMat,
-				outlineMat,
-				outlineMesh,
-				wireLineMat,
-				wirePointsMat,
-				wirePoints,
-				blockBodyMat,
-				blockLedMats,
-				halo,
-				haloMaterial,
-				gpuRing,
-				selectRing,
+				innerSolidMat,
+				edgeLineMat,
+				bayLineMat,
+				ledMats,
+				selectBox,
+				selectBoxMat,
 				progressArc,
 				line,
 				lineMaterial,
@@ -1020,10 +673,12 @@ export default function NodeGraph({
 				labelMat,
 				labelTexture,
 				labelText: node.name,
+				disposableGeometries,
 				disposableMaterials,
 				currentColor: color.clone(),
 				brightColor: brightColor.clone(),
 				phaseColor: phaseColor.clone(),
+				ledColor: color.clone(),
 				animation: getPhaseAnimationState(status, { phase: null, current: 0, total: 0 }, false),
 			};
 		}
@@ -1035,12 +690,8 @@ export default function NodeGraph({
 			const selId = selectedNodeIdRef.current;
 
 			canvas.setAttribute('aria-label', buildGraphAriaLabel(rawNodes));
-			if (centerLocalRing) {
-				centerLocalRing.visible = localGpuCountRef.current > 0;
-			}
 
-			const layouts = computeOrbitLayouts(rawNodes, graphStyle);
-			rebuildRings(layouts);
+			const layouts = computeOrbitLayouts(rawNodes);
 
 			const activeIds = new Set(rawNodes.map((n) => n.node_id));
 			for (const [id, vis] of visuals.entries()) {
@@ -1049,6 +700,10 @@ export default function NodeGraph({
 					visuals.delete(id);
 				}
 			}
+
+			// Adjust max zoom distance for larger multi-ring fleets
+			const maxRing = Math.max(0, ...[...layouts.values()].map((l) => l.ringIndex));
+			controls.maxDistance = Math.max(32, 18 + maxRing * 7.5);
 
 			clickableMeshes.length = 0;
 			clickableMeshes.push(centerPickMesh);
@@ -1061,21 +716,19 @@ export default function NodeGraph({
 				const progress = resolveNodePhase(node, jobs);
 				const animation = getPhaseAnimationState(status, progress, reduced);
 				const color = getStatusColor(status);
-				const brightColor = color.clone().lerp(WHITE, 0.42);
+				const brightColor = color.clone().lerp(WHITE, 0.36);
 				const phaseColor = getPhaseColor(progress.phase, color);
-				const gpuCount = getNodeGpuCount(node);
-				const slabCount = getBlockSlabCount(gpuCount);
+				const ledColor = status === 'offline' ? LED_OFF_COLOR.clone() : progress.phase ? phaseColor.clone() : color.clone();
 
 				let vis = visuals.get(node.node_id);
-				// Rebuild blocks visual if GPU slab count changed
-				if (vis && graphStyle === 'blocks' && vis.slabCount !== slabCount) {
+				if (vis && (vis.unitCount !== layout.unitCount || vis.ledCount !== layout.ledCount)) {
 					disposeVisual(vis);
 					visuals.delete(node.node_id);
 					vis = undefined;
 				}
 
 				if (!vis) {
-					vis = buildNodeVisual(node, layout, status, color, brightColor, phaseColor, gpuCount, slabCount);
+					vis = buildServerVisual(node, layout, status, color, brightColor, phaseColor);
 					visuals.set(node.node_id, vis);
 				}
 
@@ -1087,11 +740,11 @@ export default function NodeGraph({
 				vis.currentColor = color;
 				vis.brightColor = brightColor;
 				vis.phaseColor = phaseColor;
+				vis.ledColor = ledColor;
 				vis.animation = animation;
 
-				// Refresh node label sprite only if the node's display name changed
-				if (vis.labelSprite && vis.labelMat && vis.labelText !== node.name) {
-					vis.labelTexture?.dispose();
+				if (vis.labelText !== node.name) {
+					vis.labelTexture.dispose();
 					const nextTex = createNodeLabelTexture(node.name);
 					vis.labelTexture = nextTex;
 					vis.labelMat.map = nextTex;
@@ -1099,96 +752,44 @@ export default function NodeGraph({
 					vis.labelText = node.name;
 				}
 
-				// Apply base visual styling per style
-				if (graphStyle === 'blocks') {
-					const totalH = vis.slabCount * SLAB_H + (vis.slabCount - 1) * SLAB_GAP;
-					vis.visualGroup.scale.setScalar(1);
-					if (vis.blockBodyMat) {
-						vis.blockBodyMat.emissive.copy(color);
-						vis.blockBodyMat.opacity = animation.dimFactor;
-						vis.blockBodyMat.emissiveIntensity = status === 'offline' ? 0.04 : status === 'paused' ? 0.09 : 0.16;
-					}
-					for (const ledMat of vis.blockLedMats) {
-						ledMat.color.copy(status === 'offline' ? color : brightColor);
-						ledMat.opacity = status === 'offline' ? 0.35 : 0.95;
-					}
-					if (vis.labelSprite) {
-						vis.labelSprite.position.set(0, -(totalH / 2 + 0.62), 0);
-					}
-					vis.selectRing.scale.setScalar(0.84);
-				} else {
-					vis.visualGroup.scale.setScalar(layout.radius);
-					if (vis.sphereMat) {
-						vis.sphereMat.color.copy(color);
-						vis.sphereMat.emissive.copy(color);
-						vis.sphereMat.opacity = animation.dimFactor;
-						vis.sphereMat.emissiveIntensity = status === 'offline' ? 0.08 : status === 'paused' ? 0.16 : 0.35;
-					}
-					if (vis.haloMaterial && vis.halo) {
-						vis.haloMaterial.color.copy(color);
-						vis.haloMaterial.opacity = status === 'offline' ? 0.08 : status === 'paused' ? 0.18 : 0.42;
-						vis.halo.scale.setScalar(layout.radius * 3.4);
-					}
-					if (vis.gpuRing) {
-						vis.gpuRing.scale.setScalar(layout.radius);
-						(vis.gpuRing.material as THREE.MeshBasicMaterial).color.copy(color);
-					}
-					if (vis.basicFillMat) {
-						vis.basicFillMat.color.copy(color);
-						vis.basicFillMat.opacity =
-							graphStyle === 'wire'
-								? status === 'offline'
-									? 0.06
-									: 0.16
-								: status === 'offline'
-									? 0.38
-									: status === 'paused'
-										? 0.68
-										: 0.92;
-					}
-					if (vis.outlineMat) {
-						vis.outlineMat.color.copy(status === 'offline' ? color : brightColor);
-						vis.outlineMat.opacity = status === 'offline' ? 0.38 : 0.95;
-					}
-					if (vis.wireLineMat) {
-						vis.wireLineMat.color.copy(status === 'offline' ? color : brightColor);
-						vis.wireLineMat.opacity = status === 'offline' ? 0.35 : 0.9;
-					}
-					if (vis.wirePointsMat) {
-						vis.wirePointsMat.color.copy(status === 'offline' ? color : brightColor);
-						vis.wirePointsMat.opacity = status === 'offline' ? 0.35 : 0.95;
-					}
-					if (vis.labelSprite) {
-						vis.labelSprite.position.set(0, -(layout.radius * 1.28 + 0.42), 0);
-					}
-					vis.selectRing.scale.setScalar(layout.radius);
+				// Apply base server material properties
+				vis.innerSolidMat.color.copy(color);
+				vis.innerSolidMat.opacity = status === 'offline' ? 0.05 : status === 'paused' ? 0.09 : 0.14;
+				vis.edgeLineMat.color.copy(status === 'offline' ? color : brightColor);
+				vis.edgeLineMat.opacity = status === 'offline' ? 0.34 : status === 'paused' ? 0.65 : 0.92;
+				vis.bayLineMat.color.copy(color);
+				vis.bayLineMat.opacity = status === 'offline' ? 0.2 : 0.6;
+
+				for (const ledMat of vis.ledMats) {
+					ledMat.color.copy(ledColor);
+					ledMat.opacity = status === 'offline' ? 0.2 : 0.95;
 				}
 
-				vis.selectRing.visible = selId === node.node_id;
+				vis.selectBox.visible = selId === node.node_id;
 
-				// Progress arc around node when determinate progress is known
+				const scaledHalfH = (vis.totalHeight * layout.scale) / 2;
+				const scaledHalfD = (SERVER_D * layout.scale) / 2;
+				const labelOffsetY = Math.max(scaledHalfH + scaledHalfD * 0.6 + 0.84, layout.scale * 1.72);
+				vis.labelSprite.position.set(0, -labelOffsetY, 0);
+
 				if (animation.progressRatio !== null && animation.lineActive) {
 					const arcAngle = Math.max(0.08, animation.progressRatio * Math.PI * 2);
 					vis.progressArc.geometry.dispose();
-					const arcGeo = new THREE.RingGeometry(1.22, 1.32, graphStyle === 'hex' ? 6 : 32, 1, Math.PI / 2, -arcAngle);
-					if (graphStyle === 'hex') arcGeo.rotateZ(Math.PI / 6);
-					vis.progressArc.geometry = arcGeo;
-					vis.progressArc.scale.setScalar(graphStyle === 'blocks' ? 0.82 : layout.radius);
+					vis.progressArc.geometry = new THREE.RingGeometry(1.16, 1.25, 32, 1, Math.PI / 2, -arcAngle);
+					vis.progressArc.scale.setScalar(layout.scale * 0.92);
 					(vis.progressArc.material as THREE.MeshBasicMaterial).color.copy(phaseColor);
 					vis.progressArc.visible = true;
 				} else {
 					vis.progressArc.visible = false;
 				}
 
-				// Edge visibility: orbit shows only during transfers; other styles always show faint edges
-				const showEdge = styleCfg.showIdleEdges || animation.lineActive;
-				vis.line.visible = showEdge;
+				vis.line.visible = true;
 				if (animation.lineActive) {
 					vis.lineMaterial.color.copy(phaseColor);
 					vis.lineMaterial.opacity = animation.flowDirection === 'none' ? 0.68 : 0.6;
 				} else {
 					vis.lineMaterial.color.copy(color);
-					vis.lineMaterial.opacity = status === 'offline' ? 0.08 : styleCfg.idleEdgeOpacity;
+					vis.lineMaterial.opacity = status === 'offline' ? 0.08 : IDLE_EDGE_OPACITY;
 				}
 
 				vis.particles.visible = animation.lineActive && animation.flowDirection !== 'none' && !reduced;
@@ -1313,20 +914,15 @@ export default function NodeGraph({
 			const dy = ev.clientY - pointerDownY;
 			if (Math.hypot(dx, dy) > 6) return;
 
-			const rect = canvas.getBoundingClientRect();
 			const hit = pickAtClientPos(ev.clientX, ev.clientY);
-			if (ev.pointerType === 'touch') {
-				if (hit?.kind === 'node') {
-					hoveredId = hit.vis.nodeId;
-					setTooltip(buildTooltipForVisual(hit.vis, ev.clientX - rect.left, ev.clientY - rect.top, true));
-				} else {
-					hoveredId = null;
-					setTooltip(null);
-				}
-				return;
-			}
 			if (hit?.kind === 'node') {
+				hoveredId = hit.vis.nodeId;
+				setTooltip(null);
 				onSelectNodeRef.current(hit.vis.nodeId);
+			} else {
+				hoveredId = null;
+				setTooltip(null);
+				onSelectNodeRef.current(null);
 			}
 		}
 
@@ -1411,35 +1007,12 @@ export default function NodeGraph({
 			controls.autoRotateSpeed = 0.45;
 			controls.update();
 
-			// Centre shape subtle animation / billboarding
-			if (centerBillboardGroup) {
-				centerBillboardGroup.quaternion.copy(camera.quaternion);
-			}
-			if (centerOrbitMat && centerHaloMat) {
-				const centerPulse = reduced ? 0.55 : 0.52 + Math.sin(elapsedSec * 1.4) * 0.1;
-				centerOrbitMat.emissiveIntensity = centerPulse;
-				centerHaloMat.opacity = reduced ? 0.5 : 0.48 + Math.sin(elapsedSec * 1.4) * 0.1;
-			}
-			if (centerLocalRing && !reduced) {
-				centerLocalRing.rotation.z += dt * 0.22;
-			}
-			if (centerWireGroup && !reduced) {
+			// Centre icosahedron slow rotation and soft glow pulse
+			if (!reduced) {
 				centerWireGroup.rotation.y += dt * 0.16;
 				centerWireGroup.rotation.x += dt * 0.08;
 			}
-			if (centerWireSolidMat) {
-				centerWireSolidMat.opacity = reduced ? 0.22 : 0.2 + Math.sin(elapsedSec * 1.4) * 0.05;
-			}
-			if (centerFlatFillMat) {
-				pulseColor.copy(centerColor).lerp(WHITE, reduced ? 0 : 0.04 + Math.sin(elapsedSec * 1.4) * 0.04);
-				centerFlatFillMat.color.copy(pulseColor);
-			}
-			if (centerBlockBandMat) {
-				centerBlockBandMat.opacity = reduced ? 0.92 : 0.78 + Math.sin(elapsedSec * 1.4) * 0.16;
-			}
-			if (stars && !reduced) {
-				stars.rotation.y += dt * 0.01;
-			}
+			centerWireSolidMat.opacity = reduced ? 0.22 : 0.2 + Math.sin(elapsedSec * 1.4) * 0.05;
 
 			tmpQuat.copy(camera.quaternion);
 
@@ -1448,130 +1021,66 @@ export default function NodeGraph({
 				const [x, y, z] = getNodePositionAtTime(vis.layout, elapsedSec, reduced, speedMult);
 				vis.group.position.set(x, y, z);
 
-				vis.selectRing.quaternion.copy(tmpQuat);
 				vis.progressArc.quaternion.copy(tmpQuat);
 
-				if (styleCfg.billboarded) {
-					vis.visualGroup.quaternion.copy(tmpQuat);
-				} else if (graphStyle === 'wire' && !reduced) {
-					vis.visualGroup.rotation.y = elapsedSec * 0.45 + vis.layout.bobPhase;
-					vis.visualGroup.rotation.x = elapsedSec * 0.25 + vis.layout.bobPhase * 0.5;
-				} else if (graphStyle === 'blocks') {
-					// Face outward gently so the glowing front bezel reads clearly
-					vis.visualGroup.lookAt(camera.position.x, y, camera.position.z);
-				}
-
-				if (vis.gpuRing && !reduced) {
-					vis.gpuRing.rotation.z += dt * 0.35;
+				// Rack servers face roughly toward camera with a gentle slow yaw sway (no spinning)
+				vis.serverGroup.lookAt(camera.position.x, y, camera.position.z);
+				if (!reduced) {
+					vis.serverGroup.rotateY(Math.sin(elapsedSec * 0.65 + vis.layout.bobPhase) * 0.24);
 				}
 
 				const isHovered = hoveredId === vis.nodeId;
-				const hoverScale = isHovered ? 1.2 : 1;
+				const isSelected = selectedNodeIdRef.current === vis.nodeId;
 				const pulseWave = vis.animation.pulse
 					? 0.5 + 0.5 * Math.sin(elapsedSec * vis.animation.pulseSpeed + vis.layout.bobPhase)
 					: 0;
+				const scaleMult = (isHovered ? 1.12 : isSelected ? 1.07 : 1) * (1 + pulseWave * vis.animation.pulseStrength * 0.04);
+				vis.serverGroup.scale.setScalar(vis.layout.scale * scaleMult);
 
-				if (graphStyle === 'blocks') {
-					vis.visualGroup.scale.setScalar(hoverScale * (1 + pulseWave * vis.animation.pulseStrength * 0.08));
-					if (vis.blockBodyMat) {
-						const baseGlow = vis.status === 'offline' ? 0.04 : vis.status === 'paused' ? 0.09 : 0.16;
-						vis.blockBodyMat.emissiveIntensity = vis.animation.pulse
-							? baseGlow + pulseWave * vis.animation.pulseStrength * 0.65
-							: isHovered
-								? baseGlow + 0.28
-								: baseGlow;
-					}
-					for (const ledMat of vis.blockLedMats) {
-						if (vis.animation.pulse) {
-							pulseColor.copy(vis.currentColor).lerp(WHITE, 0.25 + pulseWave * 0.65);
-							ledMat.color.copy(pulseColor);
-							ledMat.opacity = 0.72 + pulseWave * 0.28;
-						} else {
-							ledMat.color.copy(vis.status === 'offline' ? vis.currentColor : vis.brightColor);
-							ledMat.opacity = vis.status === 'offline' ? 0.35 : isHovered ? 1 : 0.9;
-						}
-					}
+				// Inner solid pulse glow
+				const baseInner = vis.status === 'offline' ? 0.05 : vis.status === 'paused' ? 0.09 : 0.14;
+				vis.innerSolidMat.opacity = vis.animation.pulse
+					? baseInner + pulseWave * vis.animation.pulseStrength * 0.36
+					: isHovered || isSelected
+						? baseInner + 0.18
+						: baseInner;
+
+				// Wireframe outline brightness
+				if (vis.animation.pulse) {
+					pulseColor.copy(vis.brightColor).lerp(WHITE, pulseWave * 0.42);
+					vis.edgeLineMat.color.copy(pulseColor);
+					vis.edgeLineMat.opacity = 0.78 + pulseWave * 0.22;
 				} else {
-					const scalePulse = vis.animation.pulse ? 1 + pulseWave * vis.animation.pulseStrength * 0.09 : 1;
-					vis.visualGroup.scale.setScalar(vis.layout.radius * hoverScale * scalePulse);
+					vis.edgeLineMat.color.copy(vis.status === 'offline' ? vis.currentColor : vis.brightColor);
+					vis.edgeLineMat.opacity = isHovered || isSelected ? 1 : vis.status === 'offline' ? 0.34 : 0.9;
+				}
 
-					if (vis.sphereMat && vis.haloMaterial && vis.halo) {
-						if (vis.animation.pulse) {
-							vis.sphereMat.emissiveIntensity = 0.32 + pulseWave * vis.animation.pulseStrength * 1.15;
-							vis.haloMaterial.opacity = 0.34 + pulseWave * vis.animation.pulseStrength * 0.52;
-							vis.halo.scale.setScalar(vis.layout.radius * (3.2 + pulseWave * vis.animation.pulseStrength * 1.1));
-						} else {
-							const baseGlow = vis.status === 'offline' ? 0.08 : vis.status === 'paused' ? 0.16 : 0.32;
-							vis.sphereMat.emissiveIntensity = isHovered ? baseGlow + 0.35 : baseGlow;
-							vis.haloMaterial.opacity = isHovered
-								? 0.72
-								: vis.status === 'offline'
-									? 0.08
-									: vis.status === 'paused'
-										? 0.18
-										: 0.38;
-							vis.halo.scale.setScalar(vis.layout.radius * (isHovered ? 4.0 : 3.2));
-						}
-					}
-
-					if (vis.basicFillMat) {
-						if (graphStyle === 'wire') {
-							const baseOpacity = vis.status === 'offline' ? 0.06 : 0.15;
-							vis.basicFillMat.opacity = vis.animation.pulse
-								? baseOpacity + pulseWave * vis.animation.pulseStrength * 0.42
-								: isHovered
-									? baseOpacity + 0.22
-									: baseOpacity;
-						} else {
-							// Unlit flat circle / hex pulse
-							if (vis.animation.pulse) {
-								pulseColor.copy(vis.currentColor).lerp(WHITE, pulseWave * vis.animation.pulseStrength * 0.48);
-								vis.basicFillMat.color.copy(pulseColor);
-								vis.basicFillMat.opacity = 0.85 + pulseWave * 0.15;
-							} else {
-								pulseColor.copy(vis.currentColor).lerp(WHITE, isHovered ? 0.22 : 0);
-								vis.basicFillMat.color.copy(pulseColor);
-							}
-						}
-					}
-
-					if (vis.outlineMat) {
-						if (vis.animation.pulse) {
-							pulseColor.copy(vis.brightColor).lerp(WHITE, pulseWave * 0.55);
-							vis.outlineMat.color.copy(pulseColor);
-							vis.outlineMat.opacity = 0.8 + pulseWave * 0.2;
-						} else {
-							vis.outlineMat.color.copy(vis.status === 'offline' ? vis.currentColor : vis.brightColor);
-							vis.outlineMat.opacity = isHovered ? 1 : vis.status === 'offline' ? 0.38 : 0.9;
-						}
-					}
-
-					if (vis.wireLineMat) {
-						if (vis.animation.pulse) {
-							pulseColor.copy(vis.brightColor).lerp(WHITE, pulseWave * 0.5);
-							vis.wireLineMat.color.copy(pulseColor);
-							vis.wireLineMat.opacity = 0.78 + pulseWave * 0.22;
-						} else {
-							vis.wireLineMat.color.copy(vis.status === 'offline' ? vis.currentColor : vis.brightColor);
-							vis.wireLineMat.opacity = isHovered ? 1 : vis.status === 'offline' ? 0.35 : 0.88;
-						}
-					}
-
-					if (vis.wirePointsMat) {
-						vis.wirePointsMat.size = vis.animation.pulse ? 0.15 + pulseWave * 0.1 : isHovered ? 0.22 : 0.15;
+				// Front-panel GPU LED pulse (off/dim on offline)
+				for (const ledMat of vis.ledMats) {
+					if (vis.status === 'offline') {
+						ledMat.color.copy(LED_OFF_COLOR);
+						ledMat.opacity = 0.2;
+					} else if (vis.animation.pulse) {
+						pulseColor.copy(vis.ledColor).lerp(WHITE, 0.2 + pulseWave * 0.7);
+						ledMat.color.copy(pulseColor);
+						ledMat.opacity = 0.55 + pulseWave * 0.45;
+					} else {
+						ledMat.color.copy(vis.ledColor);
+						ledMat.opacity = isHovered || isSelected ? 1 : 0.92;
 					}
 				}
 
-				// Edge position (always updated when visible)
-				if (vis.line.visible) {
-					vis.linePositions[0] = 0;
-					vis.linePositions[1] = 0;
-					vis.linePositions[2] = 0;
-					vis.linePositions[3] = x;
-					vis.linePositions[4] = y;
-					vis.linePositions[5] = z;
-					vis.line.geometry.attributes.position.needsUpdate = true;
-				}
+				// Keep selection wireframe bright while panel is open
+				vis.selectBox.visible = isSelected;
+
+				// Edge position
+				vis.linePositions[0] = 0;
+				vis.linePositions[1] = 0;
+				vis.linePositions[2] = 0;
+				vis.linePositions[3] = x;
+				vis.linePositions[4] = y;
+				vis.linePositions[5] = z;
+				vis.line.geometry.attributes.position.needsUpdate = true;
 
 				// Flowing particles along active centre ↔ node link
 				if (vis.animation.lineActive) {
@@ -1624,11 +1133,6 @@ export default function NodeGraph({
 				disposeVisual(vis);
 			}
 			visuals.clear();
-			for (const obj of ringObjects.values()) {
-				obj.geo.dispose();
-				obj.mat.dispose();
-			}
-			ringObjects.clear();
 
 			for (const geo of disposableSharedGeos) geo.dispose();
 			for (const mat of disposableSharedMats) mat.dispose();
@@ -1640,13 +1144,13 @@ export default function NodeGraph({
 				host.removeChild(canvas);
 			}
 		};
-	}, [graphStyle]);
+	}, []);
 
 	const remoteNodes = nodes.filter((n) => !isLocalGpuNode(n));
 	const summary = buildGraphAriaLabel(remoteNodes);
 
 	return (
-		<div ref={containerRef} className={styles.container} data-graph-summary={summary} data-graph-style={graphStyle}>
+		<div ref={containerRef} className={styles.container} data-graph-summary={summary}>
 			<div ref={canvasHostRef} className={styles.canvasHost} />
 
 			<div className={`${styles.legend} mono`} aria-hidden="true">
@@ -1657,9 +1161,11 @@ export default function NodeGraph({
 				<span className={styles.legendItem}><span className={`${styles.legendSwatch} ${styles.offline}`} /> Offline</span>
 			</div>
 
-			<div className={`${styles.hint} mono`} aria-hidden="true">
-				Drag to orbit · Scroll to zoom · Click a node to open its card
-			</div>
+			{!selectedNodeId && (
+				<div className={`${styles.hint} mono`} aria-hidden="true">
+					Drag to orbit · Scroll to zoom · Click a node for details
+				</div>
+			)}
 
 			{tooltip && (
 				<div
@@ -1713,16 +1219,6 @@ export default function NodeGraph({
 									{PHASE_LABEL[tooltip.phase]}
 									{tooltip.progressRatio !== null ? ` · ${Math.round(tooltip.progressRatio * 100)}%` : ''}
 								</div>
-							)}
-
-							{tooltip.interactive && tooltip.nodeId && (
-								<button
-									type="button"
-									className={`${styles.tooltipAction} mono`}
-									onClick={() => onSelectNode(tooltip.nodeId!)}
-								>
-									View node card
-								</button>
 							)}
 						</>
 					)}

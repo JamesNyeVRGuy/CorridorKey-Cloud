@@ -17,6 +17,32 @@
 	transform: translateX(-50%);
 	z-index: 6;
 	width: min(760px, calc(100% - 32px));
+	transition: left 200ms ease-out, right 200ms ease-out, width 200ms ease-out;
+}
+.fleetStatsShifted {
+	left: 16px;
+	right: 388px;
+	transform: none;
+	width: auto;
+	max-width: 760px;
+	margin-inline: auto;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.fleetStatsShifted .stat {
+	padding: 7px 12px;
+	min-height: 48px;
+}
+.fleetStatsShifted .stat strong {
+	font-size: 14px;
+}
+.fleetStatsShifted .stat small {
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+@media (prefers-reduced-motion: reduce) {
+	.fleetStatsDocked {
+		transition: none;
+	}
 }
 .stat {
 	min-height: 54px;
@@ -106,9 +132,17 @@
 	}
 	.fleetStatsDocked {
 		grid-template-columns: repeat(2, minmax(0, 1fr));
+		left: 10px;
+		right: 10px;
 		bottom: 10px;
-		width: calc(100% - 20px);
+		transform: none;
+		width: auto;
 		gap: 6px;
+	}
+	.fleetStatsShifted {
+		left: 10px;
+		right: 10px;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
 	}
 	.stat {
 		min-height: 44px;

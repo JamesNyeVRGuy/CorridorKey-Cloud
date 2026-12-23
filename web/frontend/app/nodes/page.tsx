@@ -11,7 +11,7 @@ import { useJobs } from '@/lib/stores/jobs';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
 import { buildDemoFleet, type DemoScenario } from '@/lib/nodeGraphDemo';
-import { DEFAULT_GRAPH_STYLE, parseGraphStyle, type GraphStyle } from '@/lib/nodeGraph';
+import NodeDetailPanel from '@/components/nodes/NodeDetailPanel';
 import styles from './page.module.css';
 
 const NodeGraph = dynamic(() => import('@/components/nodes/NodeGraph'), {
@@ -103,7 +103,7 @@ export default function NodesPage() {
 	const isAdmin = useSyncExternalStore(noopSubscribe, getIsAdmin, getIsAdminServer);
 
 	const [demoScenario, setDemoScenario] = useState<DemoScenario | null>(null);
-	const [graphStyle, setGraphStyle] = useState<GraphStyle>(DEFAULT_GRAPH_STYLE);
+	const [demoTick, setDemoTick] = useState(0);
 	const [viewMode, setViewMode] = useState<ViewMode>('graph');
 	const [webglUnavailable, setWebglUnavailable] = useState(false);
 	const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -142,11 +142,12 @@ export default function NodesPage() {
 		} catch {
 			/* ignore storage errors */
 		}
-		const params = new URLSearchParams(window.location.search);
-		setGraphStyle(parseGraphStyle(params.get('graphStyle')));
-		if (DEMO_ALLOWED && params.get('demo') === '1') {
-			const raw = params.get('demoMode') as DemoScenario | null;
-			setDemoScenario(raw && VALID_DEMO_SCENARIOS.has(raw) ? raw : 'mixed');
+		if (DEMO_ALLOWED) {
+			const params = new URLSearchParams(window.location.search);
+			if (params.get('demo') === '1') {
+				const raw = params.get('demoMode') as DemoScenario | null;
+				setDemoScenario(raw && VALID_DEMO_SCENARIOS.has(raw) ? raw : 'mixed');
+			}
 		}
 	}, []);
 
@@ -155,7 +156,23 @@ export default function NodesPage() {
 		return buildDemoFleet(demoScenario);
 	}, [demoScenario]);
 
-	const nodes = demoFleet ? demoFleet.nodes : storeNodes;
+	// Keep demo heartbeats fresh so demo statuses stay accurate indefinitely
+	useEffect(() => {
+		if (!demoFleet) return;
+		const id = setInterval(() => setDemoTick((t) => t + 1), 5000);
+		return () => clearInterval(id);
+	}, [demoFleet]);
+
+	const nodes = useMemo(() => {
+		if (!demoFleet) return storeNodes;
+		const now = Date.now() / 1000;
+		void demoTick;
+		return demoFleet.nodes.map((n) => ({
+			...n,
+			last_heartbeat: n.status === 'offline' ? now - 320 : now - 4,
+		}));
+	}, [demoFleet, demoTick, storeNodes]);
+
 	const runningJobs = demoFleet ? demoFleet.runningJobs : storeRunningJobs;
 	const queuedJobs = demoFleet ? demoFleet.queuedCount : storeQueuedJobs;
 	const loaded = demoFleet ? true : storeLoaded;
@@ -170,10 +187,19 @@ export default function NodesPage() {
 		}
 	}
 
-	function handleSelectNodeFromGraph(nodeId: string) {
+	function handleSelectNodeFromGraph(nodeId: string | null) {
+		setSelectedNodeId(nodeId);
+		if (nodeId === null) {
+			requestAnimationFrame(() => {
+				const canvas = document.querySelector('[data-node-graph-canvas="true"]');
+				if (canvas instanceof HTMLElement) canvas.focus();
+			});
+		}
+	}
+
+	function handleManageNode(nodeId: string) {
 		setSelectedNodeId(nodeId);
 		setExpandedNode(nodeId);
-		// Management lives on the cards, so open the node in the List tab.
 		changeViewMode('list');
 		const target = nodes.find((n) => n.node_id === nodeId);
 		if (target && (!isAlive(target) || target.status === 'offline')) {
@@ -659,8 +685,9 @@ export default function NodesPage() {
 	}
 
 	const showGraph = viewMode === 'graph' && !webglUnavailable;
+	const selectedNode = selectedNodeId ? nodes.find((n) => n.node_id === selectedNodeId) ?? null : null;
 	const statsMarkup = (
-		<section className={cx(styles.fleetStats, showGraph && styles.fleetStatsDocked, 'mono')} aria-label="Farm summary">
+		<section className={cx(styles.fleetStats, showGraph && styles.fleetStatsDocked, showGraph && !!selectedNode && styles.fleetStatsShifted, 'mono')} aria-label="Farm summary">
 			<div className={styles.stat}><span className={cx(styles.statDot, styles.online)} /> <span><strong>{onlineCount} / {nodes.length}</strong><small>Online</small></span></div>
 			<div className={styles.stat}><span className={cx(styles.statDot, styles.busy)} /> <span><strong>{busyCount}</strong><small>Busy</small></span></div>
 			<div className={styles.stat}><span><strong>{totalGpus}</strong><small>GPUs · {totalVram.toFixed(0)} GB VRAM</small></span></div>
@@ -719,10 +746,17 @@ export default function NodesPage() {
 						runningJobs={runningJobs}
 						localGpuCount={isAdmin ? localGpus.length : 0}
 						selectedNodeId={selectedNodeId}
-						graphStyle={graphStyle}
 						onSelectNode={handleSelectNodeFromGraph}
 						onWebGLUnavailable={() => setWebglUnavailable(true)}
 					/>
+					{selectedNode && (
+						<NodeDetailPanel
+							node={selectedNode}
+							runningJobs={runningJobs}
+							onClose={() => handleSelectNodeFromGraph(null)}
+							onManageNode={handleManageNode}
+						/>
+					)}
 					{statsMarkup}
 				</div>
 			) : (

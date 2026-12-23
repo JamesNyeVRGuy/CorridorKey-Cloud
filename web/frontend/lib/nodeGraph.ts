@@ -1,18 +1,8 @@
-/** Pure layout, status, and phase animation helpers for the 3D node viewer. */
+/** Pure layout, status, phase, and sizing helpers for the wireframe 3D node viewer. */
 
 export type NodeVisualStatus = 'online' | 'busy' | 'paused' | 'outdated' | 'offline';
 export type NodePhase = 'downloading' | 'processing' | 'uploading' | null;
 export type FlowDirection = 'out' | 'in' | 'none';
-export type GraphStyle = 'orbit' | 'network' | 'hex' | 'wire' | 'blocks';
-
-export interface GraphStyleConfig {
-	showStarfield: boolean;
-	showOrbitRings: boolean;
-	showIdleEdges: boolean;
-	showNodeLabels: boolean;
-	idleEdgeOpacity: number;
-	billboarded: boolean;
-}
 
 export interface GraphGpuSlot {
 	index: number;
@@ -36,21 +26,36 @@ export interface GraphNodeInput {
 	gpu_name?: string;
 	vram_total_gb: number;
 	vram_free_gb: number;
+	current_job_id?: string | null;
 	reputation?: { score: number } | null;
 	phase?: NodePhase;
 }
 
 export interface RunningJobLike {
+	id?: string;
+	clip_name?: string;
 	claimed_by: string | null;
 	phase?: string | null;
 	phase_current?: number;
 	phase_total?: number;
+	current_frame?: number;
+	total_frames?: number;
 }
 
 export interface GraphNodeJobProgress {
 	phase: NodePhase;
 	current: number;
 	total: number;
+}
+
+export interface NodeActivityDetail {
+	phase: NodePhase;
+	label: string;
+	current: number;
+	total: number;
+	progressRatio: number | null;
+	clipName: string | null;
+	jobId: string | null;
 }
 
 export interface NodeOrbitLayout {
@@ -61,7 +66,9 @@ export interface NodeOrbitLayout {
 	tiltX: number;
 	tiltZ: number;
 	orbitSpeed: number;
-	radius: number;
+	scale: number;
+	unitCount: number;
+	ledCount: number;
 	bobPhase: number;
 }
 
@@ -86,43 +93,11 @@ export interface NodeVramSummary {
 export const HEARTBEAT_TIMEOUT_SEC = 60;
 export const IDLE_ORBIT_DELAY_MS = 8000;
 export const CENTER_RADIUS = 1.65;
-export const RING_BASE_RADIUS = 5.2;
-export const RING_SPACING = 2.9;
+export const RING_BASE_RADIUS = 5.6;
+export const RING_SPACING = 3.2;
 export const RING_CAPACITY_BASE = 8;
 export const CENTER_COLOR = '#009ADA';
-
-export const GRAPH_STYLES: readonly GraphStyle[] = ['orbit', 'network', 'hex', 'wire', 'blocks'] as const;
-export const DEFAULT_GRAPH_STYLE: GraphStyle = 'orbit';
-
-export function parseGraphStyle(raw: string | null | undefined): GraphStyle {
-	if (!raw) return DEFAULT_GRAPH_STYLE;
-	const normalized = raw.trim().toLowerCase();
-	if ((GRAPH_STYLES as readonly string[]).includes(normalized)) {
-		return normalized as GraphStyle;
-	}
-	return DEFAULT_GRAPH_STYLE;
-}
-
-export function getGraphStyleConfig(style: GraphStyle): GraphStyleConfig {
-	if (style === 'orbit') {
-		return {
-			showStarfield: true,
-			showOrbitRings: true,
-			showIdleEdges: false,
-			showNodeLabels: false,
-			idleEdgeOpacity: 0,
-			billboarded: false,
-		};
-	}
-	return {
-		showStarfield: false,
-		showOrbitRings: false,
-		showIdleEdges: true,
-		showNodeLabels: true,
-		idleEdgeOpacity: style === 'network' ? 0.18 : 0.16,
-		billboarded: style === 'network' || style === 'hex',
-	};
-}
+export const IDLE_EDGE_OPACITY = 0.16;
 
 export const STATUS_COLOR_VAR: Record<NodeVisualStatus, string> = {
 	online: '--state-complete',
@@ -210,6 +185,18 @@ export function normalizeJobPhase(rawPhase: string | null | undefined): NodePhas
 	return null;
 }
 
+function findMatchedRunningJob(node: GraphNodeInput, runningJobs: RunningJobLike[] = []): RunningJobLike | null {
+	if (isLocalGpuNode(node)) return null;
+	return (
+		runningJobs.find(
+			(job) =>
+				job.claimed_by !== null &&
+				job.claimed_by !== 'local' &&
+				(job.claimed_by === node.node_id || job.claimed_by === node.name),
+		) ?? null
+	);
+}
+
 export function resolveNodePhase(
 	node: GraphNodeInput,
 	runningJobs: RunningJobLike[] = [],
@@ -218,19 +205,17 @@ export function resolveNodePhase(
 		return { phase: null, current: 0, total: 0 };
 	}
 
-	const matchedJob = runningJobs.find(
-		(job) =>
-			job.claimed_by !== null &&
-			job.claimed_by !== 'local' &&
-			(job.claimed_by === node.node_id || job.claimed_by === node.name),
-	);
-
+	const matchedJob = findMatchedRunningJob(node, runningJobs);
 	if (matchedJob) {
 		const normalized = normalizeJobPhase(matchedJob.phase) ?? 'processing';
+		const useFrames =
+			normalized === 'processing' &&
+			(matchedJob.phase_total ?? 0) === 0 &&
+			(matchedJob.total_frames ?? 0) > 0;
 		return {
 			phase: normalized,
-			current: Math.max(0, matchedJob.phase_current ?? 0),
-			total: Math.max(0, matchedJob.phase_total ?? 0),
+			current: Math.max(0, useFrames ? (matchedJob.current_frame ?? 0) : (matchedJob.phase_current ?? 0)),
+			total: Math.max(0, useFrames ? (matchedJob.total_frames ?? 0) : (matchedJob.phase_total ?? 0)),
 		};
 	}
 
@@ -249,6 +234,31 @@ export function resolveNodePhase(
 	}
 
 	return { phase: null, current: 0, total: 0 };
+}
+
+/** Build activity details for the side panel without exposing masked foreign job data. */
+export function resolveNodeActivity(
+	node: GraphNodeInput,
+	runningJobs: RunningJobLike[] = [],
+): NodeActivityDetail {
+	const matchedJob = findMatchedRunningJob(node, runningJobs);
+	const progress = resolveNodePhase(node, runningJobs);
+	const progressRatio =
+		progress.total > 0 ? Math.max(0, Math.min(1, progress.current / progress.total)) : null;
+
+	const label = progress.phase ? PHASE_LABEL[progress.phase] : 'Idle';
+	const clipName = matchedJob?.clip_name ? matchedJob.clip_name : null;
+	const jobId = node.current_job_id || matchedJob?.id || null;
+
+	return {
+		phase: progress.phase,
+		label,
+		current: progress.current,
+		total: progress.total,
+		progressRatio,
+		clipName,
+		jobId,
+	};
 }
 
 export function getNodeGpuCount(node: GraphNodeInput): number {
@@ -274,42 +284,43 @@ export function getNodeVramSummary(node: GraphNodeInput): NodeVramSummary {
 	return { usedGb, totalGb, freeGb: clampedFree, usedPct };
 }
 
-export function getNodeSphereRadius(gpuCount: number): number {
-	const extra = Math.min(4, Math.max(0, gpuCount - 1));
-	return Number((0.44 + extra * 0.09).toFixed(3));
+/** Stacked rack-server units: 1 unit per 2 GPUs, clamped to 1..3. */
+export function getServerUnitCount(gpuCount: number): number {
+	return Math.min(3, Math.max(1, Math.ceil((gpuCount || 1) / 2)));
 }
 
-/** Wider GPU-count radius scaling for flat graph nodes (1 GPU small, 4+ clearly larger). */
-export function getNetworkNodeRadius(gpuCount: number): number {
-	const clamped = Math.min(4, Math.max(1, gpuCount || 1));
-	return Number((0.36 + (clamped - 1) * 0.18).toFixed(3));
+/** Front-panel LED count: 1 LED per GPU, clamped to 1..8. */
+export function getServerLedCount(gpuCount: number): number {
+	return Math.min(8, Math.max(1, Math.round(gpuCount || 1)));
 }
 
-/** Total-VRAM radius scaling for hex nodes (8 GB small to 96+ GB large, clamped). */
-export function getHexNodeRadius(totalVramGb: number): number {
-	const minVram = 8;
-	const maxVram = 96;
-	const clamped = Math.min(maxVram, Math.max(minVram, totalVramGb || 0));
-	const t = (clamped - minVram) / (maxVram - minVram);
-	return Number((0.34 + t * 0.54).toFixed(3));
+/** Overall wireframe server scale so multi-GPU nodes visibly grow. */
+export function getServerScale(gpuCount: number): number {
+	const extra = Math.min(5, Math.max(0, (gpuCount || 1) - 1));
+	return Number((0.68 + extra * 0.08).toFixed(3));
 }
 
-/** Slab count for server-block nodes (one slab per GPU, max 4 shown). */
-export function getBlockSlabCount(gpuCount: number): number {
-	return Math.min(4, Math.max(1, Math.round(gpuCount || 1)));
+/** Distribute LED count evenly across stacked rack units (bottom to top). */
+export function distributeLedsAcrossUnits(ledCount: number, unitCount: number): number[] {
+	const units = Math.max(1, unitCount);
+	const total = Math.max(0, ledCount);
+	const base = Math.floor(total / units);
+	let rem = total % units;
+	return Array.from({ length: units }, () => {
+		const take = base + (rem > 0 ? 1 : 0);
+		if (rem > 0) rem -= 1;
+		return take;
+	});
 }
 
-export function getNodeRadiusForStyle(style: GraphStyle, gpuCount: number, totalVramGb: number): number {
-	switch (style) {
-		case 'network':
-		case 'wire':
-			return getNetworkNodeRadius(gpuCount);
-		case 'hex':
-			return getHexNodeRadius(totalVramGb);
-		case 'blocks':
-		case 'orbit':
-			return getNodeSphereRadius(gpuCount);
-	}
+export function formatRelativeHeartbeat(lastHeartbeatSec: number, nowSec: number = Date.now() / 1000): string {
+	if (!lastHeartbeatSec || lastHeartbeatSec <= 0) return 'Never';
+	const delta = Math.max(0, Math.floor(nowSec - lastHeartbeatSec));
+	if (delta < 5) return 'Just now';
+	if (delta < 60) return `${delta}s ago`;
+	if (delta < 3600) return `${Math.floor(delta / 60)}m ago`;
+	if (delta < 86400) return `${Math.floor(delta / 3600)}h ago`;
+	return `${Math.floor(delta / 86400)}d ago`;
 }
 
 function ringCapacity(ringIndex: number): number {
@@ -331,10 +342,7 @@ export function getRingTilt(ringIndex: number): { tiltX: number; tiltZ: number }
  * Compute deterministic, non-overlapping orbital layouts for orbiting nodes.
  * Excludes any local server GPU entry (`node_id === "local"`).
  */
-export function computeOrbitLayouts(
-	nodes: GraphNodeInput[],
-	style: GraphStyle = DEFAULT_GRAPH_STYLE,
-): Map<string, NodeOrbitLayout> {
+export function computeOrbitLayouts(nodes: GraphNodeInput[]): Map<string, NodeOrbitLayout> {
 	const remoteNodes = nodes.filter((n) => !isLocalGpuNode(n));
 	const ordered = [...remoteNodes].sort((a, b) => {
 		const ha = hashNodeId(a.node_id);
@@ -358,11 +366,10 @@ export function computeOrbitLayouts(
 
 		slice.forEach((node, slotIndex) => {
 			const h = hashNodeId(node.node_id);
-			const jitterR = (((h & 0xff) / 255) - 0.5) * 0.35;
-			const bobPhase = ((h >>> 8) & 0xff) / 255 * Math.PI * 2;
+			const jitterR = ((h & 0xff) / 255 - 0.5) * 0.35;
+			const bobPhase = (((h >>> 8) & 0xff) / 255) * Math.PI * 2;
 			const angle = phaseOffset + (slotIndex / slice.length) * Math.PI * 2;
 			const gpuCount = getNodeGpuCount(node);
-			const vram = getNodeVramSummary(node);
 			layouts.set(node.node_id, {
 				nodeId: node.node_id,
 				ringIndex,
@@ -371,7 +378,9 @@ export function computeOrbitLayouts(
 				tiltX,
 				tiltZ,
 				orbitSpeed: baseSpeed,
-				radius: getNodeRadiusForStyle(style, gpuCount, vram.totalGb),
+				scale: getServerScale(gpuCount),
+				unitCount: getServerUnitCount(gpuCount),
+				ledCount: getServerLedCount(gpuCount),
 				bobPhase,
 			});
 		});
@@ -395,13 +404,11 @@ export function getNodePositionAtTime(
 	const z0 = Math.sin(theta) * layout.ringRadius;
 	const y0 = reducedMotion ? 0 : Math.sin(t * 0.9 + layout.bobPhase) * 0.14;
 
-	// Rotate around X by tiltX
 	const cosX = Math.cos(layout.tiltX);
 	const sinX = Math.sin(layout.tiltX);
 	const y1 = y0 * cosX - z0 * sinX;
 	const z1 = y0 * sinX + z0 * cosX;
 
-	// Rotate around Z by tiltZ
 	const cosZ = Math.cos(layout.tiltZ);
 	const sinZ = Math.sin(layout.tiltZ);
 	const x2 = x0 * cosZ - y1 * sinZ;

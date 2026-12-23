@@ -1,27 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-	DEFAULT_GRAPH_STYLE,
-	GRAPH_STYLES,
 	RING_BASE_RADIUS,
 	RING_SPACING,
 	buildGraphAriaLabel,
 	computeOrbitLayouts,
-	getBlockSlabCount,
-	getGraphStyleConfig,
-	getHexNodeRadius,
-	getNetworkNodeRadius,
+	distributeLedsAcrossUnits,
+	formatRelativeHeartbeat,
 	getNodeGpuCount,
 	getNodePositionAtTime,
-	getNodeRadiusForStyle,
-	getNodeSphereRadius,
 	getNodeStatus,
 	getNodeVramSummary,
 	getPhaseAnimationState,
+	getServerLedCount,
+	getServerScale,
+	getServerUnitCount,
 	hashNodeId,
 	isLocalGpuNode,
 	normalizeJobPhase,
-	parseGraphStyle,
+	resolveNodeActivity,
 	resolveNodePhase,
 } from '../lib/nodeGraph.ts';
 
@@ -40,6 +37,7 @@ function makeNode(overrides = {}) {
 		gpu_name: 'RTX 4090',
 		vram_total_gb: 24,
 		vram_free_gb: 16,
+		current_job_id: null,
 		reputation: { score: 92 },
 		phase: null,
 		...overrides,
@@ -75,10 +73,10 @@ test('normalizeJobPhase maps internal phases cleanly', () => {
 	assert.equal(normalizeJobPhase(null), null);
 });
 
-test('resolveNodePhase matches by node_id or display name and ignores local', () => {
-	const node = makeNode({ node_id: 'n-abc', name: 'Workstation-1', status: 'busy' });
+test('resolveNodePhase and resolveNodeActivity match by node_id or name and omit masked fields', () => {
+	const node = makeNode({ node_id: 'n-abc', name: 'Workstation-1', status: 'busy', current_job_id: null });
 	assert.deepEqual(
-		resolveNodePhase(node, [{ claimed_by: 'Workstation-1', phase: 'downloading', phase_current: 20, phase_total: 100 }]),
+		resolveNodePhase(node, [{ id: 'j-1', clip_name: 'shot01', claimed_by: 'Workstation-1', phase: 'downloading', phase_current: 20, phase_total: 100 }]),
 		{ phase: 'downloading', current: 20, total: 100 },
 	);
 	assert.deepEqual(
@@ -86,8 +84,32 @@ test('resolveNodePhase matches by node_id or display name and ignores local', ()
 		{ phase: 'processing', current: 3, total: 10 },
 	);
 	assert.deepEqual(
-		resolveNodePhase(node, [{ claimed_by: 'n-abc', phase: '' }]),
-		{ phase: 'processing', current: 0, total: 0 },
+		resolveNodePhase(node, [{ claimed_by: 'n-abc', phase: 'keying', current_frame: 40, total_frames: 100 }]),
+		{ phase: 'processing', current: 40, total: 100 },
+	);
+	assert.deepEqual(
+		resolveNodeActivity(makeNode({ status: 'busy', phase: 'uploading', current_job_id: null }), []),
+		{
+			phase: 'uploading',
+			label: 'Uploading results',
+			current: 0,
+			total: 0,
+			progressRatio: null,
+			clipName: null,
+			jobId: null,
+		},
+	);
+	assert.deepEqual(
+		resolveNodeActivity(node, [{ id: 'j-1', clip_name: 'shot01', claimed_by: 'n-abc', phase: 'uploading', phase_current: 75, phase_total: 100 }]),
+		{
+			phase: 'uploading',
+			label: 'Uploading results',
+			current: 75,
+			total: 100,
+			progressRatio: 0.75,
+			clipName: 'shot01',
+			jobId: 'j-1',
+		},
 	);
 	assert.deepEqual(
 		resolveNodePhase(makeNode({ node_id: 'local', name: 'local', status: 'busy', phase: 'uploading' }), [
@@ -95,27 +117,34 @@ test('resolveNodePhase matches by node_id or display name and ignores local', ()
 		]),
 		{ phase: null, current: 0, total: 0 },
 	);
-	// Falls back to public node.phase from /api/farm when job isn't in viewer's runningJobs
-	assert.deepEqual(resolveNodePhase(makeNode({ status: 'busy', phase: 'uploading' }), []), {
-		phase: 'uploading',
-		current: 0,
-		total: 0,
-	});
-	// Falls back to GPU slot phase
-	assert.deepEqual(
-		resolveNodePhase(
-			makeNode({
-				status: 'busy',
-				phase: null,
-				gpus: [{ index: 0, name: 'RTX 4090', vram_total_gb: 24, vram_free_gb: 12, phase: 'downloading' }],
-			}),
-			[],
-		),
-		{ phase: 'downloading', current: 0, total: 0 },
-	);
 });
 
-test('getNodeGpuCount, getNodeVramSummary, and getNodeSphereRadius', () => {
+test('wireframe server unit count, LED count, distribution, and scale helpers', () => {
+	assert.equal(getServerUnitCount(1), 1);
+	assert.equal(getServerUnitCount(2), 1);
+	assert.equal(getServerUnitCount(3), 2);
+	assert.equal(getServerUnitCount(4), 2);
+	assert.equal(getServerUnitCount(5), 3);
+	assert.equal(getServerUnitCount(12), 3);
+
+	assert.equal(getServerLedCount(0), 1);
+	assert.equal(getServerLedCount(1), 1);
+	assert.equal(getServerLedCount(4), 4);
+	assert.equal(getServerLedCount(8), 8);
+	assert.equal(getServerLedCount(16), 8);
+
+	assert.deepEqual(distributeLedsAcrossUnits(1, 1), [1]);
+	assert.deepEqual(distributeLedsAcrossUnits(2, 1), [2]);
+	assert.deepEqual(distributeLedsAcrossUnits(4, 2), [2, 2]);
+	assert.deepEqual(distributeLedsAcrossUnits(5, 3), [2, 2, 1]);
+	assert.deepEqual(distributeLedsAcrossUnits(8, 3), [3, 3, 2]);
+
+	assert.ok(getServerScale(2) > getServerScale(1));
+	assert.ok(getServerScale(4) > getServerScale(2));
+	assert.equal(getServerScale(12), getServerScale(6));
+});
+
+test('getNodeGpuCount and getNodeVramSummary handle multi-GPU and legacy nodes', () => {
 	const dual = makeNode({
 		gpus: [
 			{ index: 0, name: 'A6000', vram_total_gb: 48, vram_free_gb: 36 },
@@ -129,8 +158,6 @@ test('getNodeGpuCount, getNodeVramSummary, and getNodeSphereRadius', () => {
 		freeGb: 48,
 		usedPct: 50,
 	});
-	assert.ok(getNodeSphereRadius(2) > getNodeSphereRadius(1));
-	assert.equal(getNodeSphereRadius(16), getNodeSphereRadius(5));
 
 	const legacy = makeNode({ gpus: [], gpu_name: 'L40', vram_total_gb: 40, vram_free_gb: 10 });
 	assert.equal(getNodeGpuCount(legacy), 1);
@@ -140,6 +167,15 @@ test('getNodeGpuCount, getNodeVramSummary, and getNodeSphereRadius', () => {
 		freeGb: 10,
 		usedPct: 75,
 	});
+});
+
+test('formatRelativeHeartbeat renders compact human ages', () => {
+	assert.equal(formatRelativeHeartbeat(0, NOW), 'Never');
+	assert.equal(formatRelativeHeartbeat(NOW - 2, NOW), 'Just now');
+	assert.equal(formatRelativeHeartbeat(NOW - 18, NOW), '18s ago');
+	assert.equal(formatRelativeHeartbeat(NOW - 185, NOW), '3m ago');
+	assert.equal(formatRelativeHeartbeat(NOW - 7200, NOW), '2h ago');
+	assert.equal(formatRelativeHeartbeat(NOW - 172800, NOW), '2d ago');
 });
 
 test('computeOrbitLayouts is stable across poll ordering, excludes local, and expands rings for 50+ nodes', () => {
@@ -169,13 +205,8 @@ test('getNodePositionAtTime stays static with reduced motion and moves otherwise
 	const layout = layouts.get('n-pos');
 	assert.ok(layout);
 
-	const r0 = getNodePositionAtTime(layout, 0, true);
-	const r1 = getNodePositionAtTime(layout, 12.5, true);
-	assert.deepEqual(r0, r1);
-
-	const m0 = getNodePositionAtTime(layout, 0, false);
-	const m1 = getNodePositionAtTime(layout, 4.0, false);
-	assert.notDeepEqual(m0, m1);
+	assert.deepEqual(getNodePositionAtTime(layout, 0, true), getNodePositionAtTime(layout, 12.5, true));
+	assert.notDeepEqual(getNodePositionAtTime(layout, 0, false), getNodePositionAtTime(layout, 4.0, false));
 });
 
 test('getPhaseAnimationState reflects direction, pulse, offline dim, and reduced motion', () => {
@@ -219,81 +250,4 @@ test('buildGraphAriaLabel summarizes online and busy remote nodes', () => {
 		NOW,
 	);
 	assert.equal(label, 'Render farm 3D graph: 2 nodes online, 1 busy, 3 total');
-});
-
-test('parseGraphStyle accepts known styles case-insensitively and falls back to orbit', () => {
-	assert.equal(DEFAULT_GRAPH_STYLE, 'orbit');
-	for (const style of GRAPH_STYLES) {
-		assert.equal(parseGraphStyle(style), style);
-		assert.equal(parseGraphStyle(` ${style.toUpperCase()} `), style);
-	}
-	assert.equal(parseGraphStyle(''), 'orbit');
-	assert.equal(parseGraphStyle(null), 'orbit');
-	assert.equal(parseGraphStyle(undefined), 'orbit');
-	assert.equal(parseGraphStyle('planets'), 'orbit');
-});
-
-test('style-specific sizing scales network by GPU count, hex by VRAM, and blocks by clamped slabs', () => {
-	const net1 = getNetworkNodeRadius(1);
-	const net4 = getNetworkNodeRadius(4);
-	assert.ok(net4 > net1 * 2);
-	assert.equal(getNetworkNodeRadius(8), net4);
-
-	const hexSmall = getHexNodeRadius(4);
-	const hexMin = getHexNodeRadius(8);
-	const hexMid = getHexNodeRadius(48);
-	const hex96 = getHexNodeRadius(96);
-	const hexHuge = getHexNodeRadius(192);
-	assert.equal(hexSmall, hexMin);
-	assert.ok(hexMid > hexMin);
-	assert.ok(hex96 > hexMid);
-	assert.equal(hexHuge, hex96);
-
-	assert.equal(getBlockSlabCount(0), 1);
-	assert.equal(getBlockSlabCount(1), 1);
-	assert.equal(getBlockSlabCount(3), 3);
-	assert.equal(getBlockSlabCount(4), 4);
-	assert.equal(getBlockSlabCount(9), 4);
-
-	assert.equal(getNodeRadiusForStyle('orbit', 2, 48), getNodeSphereRadius(2));
-	assert.equal(getNodeRadiusForStyle('network', 3, 24), getNetworkNodeRadius(3));
-	assert.equal(getNodeRadiusForStyle('hex', 1, 96), getHexNodeRadius(96));
-	assert.equal(getNodeRadiusForStyle('wire', 4, 24), getNetworkNodeRadius(4));
-	assert.equal(getNodeRadiusForStyle('blocks', 2, 48), getNodeSphereRadius(2));
-
-	const smallVram = makeNode({
-		node_id: 'small',
-		gpus: [{ index: 0, name: 'RTX 3070', vram_total_gb: 8, vram_free_gb: 6 }],
-	});
-	const bigVram = makeNode({
-		node_id: 'big',
-		gpus: [
-			{ index: 0, name: 'A6000', vram_total_gb: 48, vram_free_gb: 24 },
-			{ index: 1, name: 'A6000', vram_total_gb: 48, vram_free_gb: 24 },
-		],
-	});
-	const hexLayouts = computeOrbitLayouts([smallVram, bigVram], 'hex');
-	assert.ok((hexLayouts.get('big')?.radius ?? 0) > (hexLayouts.get('small')?.radius ?? 0) * 2);
-});
-
-test('getGraphStyleConfig distinguishes orbit from graph styles', () => {
-	const orbitCfg = getGraphStyleConfig('orbit');
-	assert.equal(orbitCfg.showStarfield, true);
-	assert.equal(orbitCfg.showOrbitRings, true);
-	assert.equal(orbitCfg.showIdleEdges, false);
-	assert.equal(orbitCfg.showNodeLabels, false);
-
-	const netCfg = getGraphStyleConfig('network');
-	assert.equal(netCfg.showStarfield, false);
-	assert.equal(netCfg.showOrbitRings, false);
-	assert.equal(netCfg.showIdleEdges, true);
-	assert.equal(netCfg.showNodeLabels, true);
-	assert.equal(netCfg.billboarded, true);
-	assert.ok(netCfg.idleEdgeOpacity >= 0.15 && netCfg.idleEdgeOpacity <= 0.22);
-
-	const wireCfg = getGraphStyleConfig('wire');
-	assert.equal(wireCfg.showStarfield, false);
-	assert.equal(wireCfg.showIdleEdges, true);
-	assert.equal(wireCfg.showNodeLabels, true);
-	assert.equal(wireCfg.billboarded, false);
 });
