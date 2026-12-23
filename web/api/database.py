@@ -44,7 +44,8 @@ def _describe_failure(url: str, error: Exception) -> str:
     try:
         parts = urlsplit(url)
         port = parts.port
-        if parts.scheme not in ("postgresql", "postgres") or parts.netloc.count("@") > 1 or parts.query or "@" in parts.path + parts.fragment:
+        stray_at = parts.netloc.count("@") > 1 or "@" in parts.path + parts.fragment
+        if parts.scheme not in ("postgresql", "postgres") or parts.query or stray_at:
             raise ValueError
     except ValueError:
         return "CK_DATABASE_URL is not a plain postgresql://user:password@host/db URL; details withheld"
