@@ -8,6 +8,7 @@ No external dependencies — builds the text format manually.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import time
@@ -20,6 +21,7 @@ from .ws import manager
 
 METRICS_ENABLED = os.environ.get("CK_METRICS_ENABLED", "false").strip().lower() in ("true", "1", "yes")
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["metrics"])
 
 _start_time = time.time()
@@ -301,6 +303,30 @@ def prometheus_metrics(request: Request):
             )
     except Exception:
         pass
+
+    # ── Preview cache ───────────────────────────────────────────
+    try:
+        from .cache_runs import JOB_SWEEP, eviction_counts, latest_sizes, list_runs
+
+        lines.append(_header("ck_preview_cache_evictions_total", "Preview cache files evicted", "counter"))
+        for reason, count in eviction_counts().items():
+            lines.append(_l("ck_preview_cache_evictions_total", count, f'reason="{reason}"'))
+        sweeps = list_runs(JOB_SWEEP)
+        lines.append(_header("ck_preview_cache_bytes", "Preview cache size in bytes at the last sweep"))
+        sized = latest_sizes(sweeps)
+        if sized:
+            for kind in ("previews", "thumbnails", "videos"):
+                lines.append(_l("ck_preview_cache_bytes", sized["sizes"][f"{kind}_bytes"], f'kind="{kind}"'))
+        if sweeps:
+            lines.append(
+                _m(
+                    "ck_preview_cache_last_sweep_timestamp",
+                    sweeps[0]["finished_at"],
+                    "Unix time of the last preview cache sweep",
+                )
+            )
+    except Exception:
+        logger.warning("Failed to export preview cache metrics", exc_info=True)
 
     # ── Build info ──────────────────────────────────────────────
     try:
