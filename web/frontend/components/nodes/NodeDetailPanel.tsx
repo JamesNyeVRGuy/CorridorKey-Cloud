@@ -14,7 +14,11 @@ import styles from './NodeDetailPanel.module.css';
 export interface NodeDetailPanelProps {
 	node: NodeInfo;
 	runningJobs: Job[];
+	/** False while the panel slides out; it stays mounted until onExited. */
+	open?: boolean;
 	onClose: () => void;
+	/** Called when the slide-out finishes, so the parent can unmount it. */
+	onExited?: () => void;
 	onManageNode: (nodeId: string) => void;
 }
 
@@ -45,20 +49,29 @@ function scoreBar(label: string, kind: 'success' | 'speed' | 'uptime' | 'transfe
 	);
 }
 
-export default function NodeDetailPanel({ node, runningJobs, onClose, onManageNode }: NodeDetailPanelProps) {
+export default function NodeDetailPanel({ node, runningJobs, open = true, onClose, onExited, onManageNode }: NodeDetailPanelProps) {
 	const titleId = useId();
 	const panelRef = useRef<HTMLDivElement | null>(null);
-	const prevNodeIdRef = useRef<string | null>(null);
+	const wasOpenRef = useRef(false);
 
 	useEffect(() => {
-		// Move focus into the panel when first opened for accessibility
-		if (prevNodeIdRef.current === null && panelRef.current) {
-			panelRef.current.focus();
+		// Move focus into the panel when it opens. preventScroll stops the
+		// browser scrolling the page, which would jolt the graph.
+		if (open && !wasOpenRef.current && panelRef.current) {
+			panelRef.current.focus({ preventScroll: true });
 		}
-		prevNodeIdRef.current = node.node_id;
-	}, [node.node_id]);
+		wasOpenRef.current = open;
+	}, [open]);
 
 	useEffect(() => {
+		if (open || !onExited) return;
+		// Fallback for when transitionend never fires (reduced motion, hidden tab).
+		const timer = window.setTimeout(onExited, 320);
+		return () => window.clearTimeout(timer);
+	}, [open, onExited]);
+
+	useEffect(() => {
+		if (!open) return;
 		function onKeyDown(ev: KeyboardEvent) {
 			if (ev.key === 'Escape') {
 				ev.preventDefault();
@@ -67,7 +80,7 @@ export default function NodeDetailPanel({ node, runningJobs, onClose, onManageNo
 		}
 		window.addEventListener('keydown', onKeyDown);
 		return () => window.removeEventListener('keydown', onKeyDown);
-	}, [onClose]);
+	}, [open, onClose]);
 
 	const status = getNodeStatus(node);
 	const activity = resolveNodeActivity(node, runningJobs);
@@ -84,8 +97,13 @@ export default function NodeDetailPanel({ node, runningJobs, onClose, onManageNo
 			role="dialog"
 			aria-modal="false"
 			aria-labelledby={titleId}
-			className={styles.panel}
+			aria-hidden={open ? undefined : true}
+			inert={open ? undefined : true}
+			className={`${styles.panel} ${open ? '' : styles.closed}`}
 			data-node-detail-panel={node.node_id}
+			onTransitionEnd={(ev) => {
+				if (!open && ev.target === ev.currentTarget && ev.propertyName === 'transform') onExited?.();
+			}}
 		>
 			<header className={styles.header}>
 				<div className={styles.headerMeta}>

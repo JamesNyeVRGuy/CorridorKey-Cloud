@@ -9,15 +9,25 @@
 	flex-direction: column;
 	border-radius: 14px;
 	border: 1px solid rgba(255, 255, 255, 0.14);
-	background: rgba(14, 13, 10, 0.9);
-	backdrop-filter: blur(14px);
+	/* Opaque instead of backdrop-filter: blurring a live WebGL canvas forces a
+	   re-blur every frame and makes the graph stutter while the panel moves. */
+	background: rgba(14, 13, 10, 0.97);
 	box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
 	color: var(--text-primary);
 	overflow: hidden;
 	transform: translateX(0);
-	transition: transform 200ms ease-out;
+	transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+	will-change: transform;
+	contain: layout paint;
 	outline: none;
-	animation: slideInRight 200ms ease-out;
+	animation: slideInRight 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.panel.closed {
+	transform: translateX(calc(100% + 24px));
+	transition-timing-function: cubic-bezier(0.55, 0, 0.75, 0.2);
+	transition-duration: 200ms;
+	pointer-events: none;
 }
 .panel:focus,
 .panel:focus-visible {
@@ -451,6 +461,9 @@
 		width: auto;
 		max-height: 74%;
 		border-radius: 16px;
-		animation: slideInBottom 200ms ease-out;
+		animation: slideInBottom 280ms cubic-bezier(0.22, 1, 0.36, 1);
+	}
+	.panel.closed {
+		transform: translateY(calc(100% + 24px));
 	}
 }

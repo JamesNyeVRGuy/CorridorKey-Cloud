@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useNodes, refreshNodes, type NodeInfo } from '@/lib/stores/nodes';
@@ -107,6 +107,9 @@ export default function NodesPage() {
 	const [viewMode, setViewMode] = useState<ViewMode>('graph');
 	const [webglUnavailable, setWebglUnavailable] = useState(false);
 	const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+	// The node shown in the detail panel. It outlives selectedNodeId while the
+	// panel slides out, so the closing animation still has content.
+	const [panelNodeId, setPanelNodeId] = useState<string | null>(null);
 
 	const [localGpus, setLocalGpus] = useState<LocalGpu[]>([]);
 	const [localCpu, setLocalCpu] = useState<LocalCpu | null>(null);
@@ -189,13 +192,16 @@ export default function NodesPage() {
 
 	function handleSelectNodeFromGraph(nodeId: string | null) {
 		setSelectedNodeId(nodeId);
+		if (nodeId !== null) setPanelNodeId(nodeId);
 		if (nodeId === null) {
 			requestAnimationFrame(() => {
 				const canvas = document.querySelector('[data-node-graph-canvas="true"]');
-				if (canvas instanceof HTMLElement) canvas.focus();
+				if (canvas instanceof HTMLElement) canvas.focus({ preventScroll: true });
 			});
 		}
 	}
+
+	const handlePanelExited = useCallback(() => setPanelNodeId(null), []);
 
 	function handleManageNode(nodeId: string) {
 		setSelectedNodeId(nodeId);
@@ -686,6 +692,7 @@ export default function NodesPage() {
 
 	const showGraph = viewMode === 'graph' && !webglUnavailable;
 	const selectedNode = selectedNodeId ? nodes.find((n) => n.node_id === selectedNodeId) ?? null : null;
+	const panelNode = panelNodeId ? nodes.find((n) => n.node_id === panelNodeId) ?? null : null;
 	const statsMarkup = (
 		<section className={cx(styles.fleetStats, showGraph && styles.fleetStatsDocked, showGraph && !!selectedNode && styles.fleetStatsShifted, 'mono')} aria-label="Farm summary">
 			<div className={styles.stat}><span className={cx(styles.statDot, styles.online)} /> <span><strong>{onlineCount} / {nodes.length}</strong><small>Online</small></span></div>
@@ -749,11 +756,13 @@ export default function NodesPage() {
 						onSelectNode={handleSelectNodeFromGraph}
 						onWebGLUnavailable={() => setWebglUnavailable(true)}
 					/>
-					{selectedNode && (
+					{panelNode && (
 						<NodeDetailPanel
-							node={selectedNode}
+							node={panelNode}
 							runningJobs={runningJobs}
+							open={!!selectedNode}
 							onClose={() => handleSelectNodeFromGraph(null)}
+							onExited={handlePanelExited}
 							onManageNode={handleManageNode}
 						/>
 					)}
