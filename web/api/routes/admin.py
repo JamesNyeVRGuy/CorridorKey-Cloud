@@ -664,6 +664,44 @@ def update_retention(req: RetentionPolicyUpdate):
     }
 
 
+@router.get("/preview-cache")
+def preview_cache_stats():
+    from ..database import get_storage
+    from ..preview_cache import _parse_float_env, DEFAULT_MAX_GB, DEFAULT_TTL_DAYS
+    storage = get_storage()
+    cfg = storage.get_setting("preview_cache_policy", {}) or {}
+    runs = storage.get_setting("preview_cache_runs", []) or []
+    return {"cap_gb": cfg.get("max_gb", _parse_float_env("CK_PREVIEW_CACHE_MAX_GB", DEFAULT_MAX_GB)),
+            "ttl_days": cfg.get("ttl_days", _parse_float_env("CK_PREVIEW_CACHE_TTL_DAYS", DEFAULT_TTL_DAYS)),
+            "last_runs": runs[:2], "warning": any(r.get("lru_removed", 0) for r in runs[:24])}
+
+
+@router.get("/preview-cache/runs")
+def preview_cache_runs(job: str | None = None, limit: int = 50):
+    from ..database import get_storage
+    runs = (get_storage().get_setting("preview_cache_runs", []) or [])[:max(1, min(limit, 200))]
+    return [r for r in runs if not job or r.get("job") == job]
+
+
+class PreviewCacheSettings(BaseModel):
+    cap_gb: float
+    ttl_days: float
+
+
+@router.put("/preview-cache/settings")
+def update_preview_cache_settings(req: PreviewCacheSettings, request: Request):
+    if not 1 <= req.cap_gb <= 10000 or not 0 <= req.ttl_days <= 365:
+        raise HTTPException(status_code=400, detail="cap_gb must be 1–10000 and ttl_days 0–365")
+    from ..database import get_storage
+    from ..audit import audit_from_request
+    storage = get_storage()
+    old = storage.get_setting("preview_cache_policy", {}) or {}
+    new = {"max_gb": req.cap_gb, "ttl_days": req.ttl_days}
+    storage.set_setting("preview_cache_policy", new)
+    audit_from_request("preview_cache.settings", request, target_type="preview_cache", target_id="policy", details={"old": old, "new": new})
+    return new
+
+
 # ---------------------------------------------------------------------------
 # Site-wide banner (CRKY-148)
 # ---------------------------------------------------------------------------

@@ -408,9 +408,14 @@ def sweep_preview_cache(
 
 
 def sweep_preview_cache_configured(base_clips_dir: str) -> SweepResult:
-    """Run preview cache sweep using TTL and cap from environment variables."""
+    """Run preview cache sweep using persisted settings with environment defaults."""
+    from .database import get_storage
+
+    settings = get_storage().get_setting("preview_cache_policy", {}) or {}
+    ttl_days = settings.get("ttl_days", _parse_float_env("CK_PREVIEW_CACHE_TTL_DAYS", DEFAULT_TTL_DAYS))
+    max_gb = settings.get("max_gb", _parse_float_env("CK_PREVIEW_CACHE_MAX_GB", DEFAULT_MAX_GB))
     return sweep_preview_cache(
         base_clips_dir,
-        ttl_seconds=get_preview_cache_ttl_seconds(),
-        max_bytes=get_preview_cache_max_bytes(),
+        ttl_seconds=None if ttl_days <= 0 else ttl_days * 86400,
+        max_bytes=None if max_gb <= 0 else int(max_gb * _GIB),
     )
