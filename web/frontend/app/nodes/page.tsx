@@ -31,6 +31,7 @@ const ALL_JOB_TYPES = [
 	{ value: 'inference', label: 'Inference' },
 ];
 
+const DEMO_ALLOWED = process.env.NODE_ENV !== 'production' || process.env.NEXT_PUBLIC_CK_NODE_DEMO === '1';
 const noopSubscribe = () => () => {};
 const getIsAdmin = () => getStoredUser()?.tier === 'platform_admin';
 const getIsAdminServer = () => false;
@@ -130,7 +131,8 @@ export default function NodesPage() {
 
 	const healthCanvas = useRef<HTMLCanvasElement | null>(null);
 
-	// Restore Graph/List preference and check dev-only demo flag
+	// Restore Graph/List preference and check the demo flag (dev builds, or
+	// builds made with NEXT_PUBLIC_CK_NODE_DEMO=1 for previews; never in production compose)
 	useEffect(() => {
 		try {
 			const saved = localStorage.getItem(VIEW_STORAGE_KEY);
@@ -138,7 +140,7 @@ export default function NodesPage() {
 		} catch {
 			/* ignore storage errors */
 		}
-		if (process.env.NODE_ENV !== 'production') {
+		if (DEMO_ALLOWED) {
 			const params = new URLSearchParams(window.location.search);
 			if (params.get('demo') === '1') {
 				const raw = params.get('demoMode') as DemoScenario | null;
@@ -148,7 +150,7 @@ export default function NodesPage() {
 	}, []);
 
 	const demoFleet = useMemo(() => {
-		if (process.env.NODE_ENV === 'production' || !demoScenario) return null;
+		if (!DEMO_ALLOWED || !demoScenario) return null;
 		return buildDemoFleet(demoScenario);
 	}, [demoScenario]);
 
