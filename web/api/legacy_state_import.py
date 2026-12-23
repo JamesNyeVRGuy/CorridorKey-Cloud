@@ -3,8 +3,9 @@
 Releases that could run without a database kept server state in
 ``<clips_dir>/corridorkey_server_state.json``. On startup that file is copied
 into Postgres and renamed to ``*.imported``. Data already in Postgres always
-wins, and a file older than the database's last settings write adds no rows for
-keys Postgres already has. Only key names are logged: values include tokens and webhook URLs.
+wins, and a file older than the database's last settings write only fills keys
+that have neither a setting nor any rows in their table. Only key names are
+logged: values include tokens and webhook URLs.
 
 Alembic revisions 004-012 copied the matching ``ck.settings`` blobs into their
 own tables, but only once, when each revision ran. A file imported later needs
@@ -186,16 +187,32 @@ def _clean(key: str, value: object) -> object:
     return cleaned
 
 
-def _merge_tables(storage: StorageBackend, values: dict, stale: bool) -> tuple[set[str], set[str]]:
-    """Copy blobs into their tables. Returns (keys that added rows, keys Postgres rejected).
+def _table_has_rows(table: str) -> bool:
+    with get_pg_conn() as conn:
+        if conn is None:  # in-memory test storage has no tables
+            return False
+        cur = conn.cursor()
+        cur.execute(f"SELECT 1 FROM {table} LIMIT 1")  # table names are constants here
+        found = cur.fetchone() is not None
+        cur.close()
+        return found
 
-    A stale file is only copied for keys Postgres has no setting for: merging the
-    others would bring back rows deleted since, such as revoked node tokens.
-    """
+
+def _has_data(storage: StorageBackend, key: str) -> bool:
+    """Whether Postgres already holds anything for a key, as a setting or as rows."""
+    if storage.has_setting(key):
+        return True
+    if key in _TABLE_COPIES:
+        return _table_has_rows(_TABLE_COPIES[key].split()[2])
+    return key in ("invite_tokens", "job_history") and _table_has_rows(f"ck.{key}")
+
+
+def _merge_tables(values: dict) -> tuple[set[str], set[str]]:
+    """Copy blobs into their tables. Returns (keys that added rows, keys Postgres rejected)."""
     merged: set[str] = set()
     rejected: set[str] = set()
     for key, value in values.items():
-        if key not in _TABLE_COPIES or not value or (stale and storage.has_setting(key)):
+        if key not in _TABLE_COPIES or not value:
             continue
         try:
             if _copy_into_table(key, value):
@@ -256,15 +273,18 @@ def _import_file(claimed: str, path: str, storage: StorageBackend) -> list[str]:
     keys = sorted(state, key=lambda k: order.index(k) if k in order else len(order))
     values = {key: value for key in keys if (value := _clean(key, state[key])) is not _MALFORMED}
     if stale:
-        kept = [key for key in values if storage.has_setting(key)]
-        if kept:
+        # Merging would bring back rows deleted since, such as revoked node
+        # tokens. Decided for every key before anything is written.
+        held = [key for key in values if _has_data(storage, key)]
+        if held:
             logger.warning(
-                f"Legacy state file is older than the database's last write; not merging keys already set: {kept}"
+                f"Legacy state file is older than the database's last write; not importing keys with data: {held}"
             )
+            values = {key: value for key, value in values.items() if key not in held}
 
     # All table copies come before any setting is written. A setting write makes
     # the file look stale to a retry, which must not lose a pending merge.
-    merged, rejected = _merge_tables(storage, values, stale)
+    merged, rejected = _merge_tables(values)
     imported: list[str] = []
     for key, value in values.items():
         if key in rejected:

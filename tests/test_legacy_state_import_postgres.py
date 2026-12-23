@@ -118,3 +118,22 @@ def test_stale_file_does_not_restore_a_deleted_node_token(tmp_path, backend):
     assert _rows("SELECT count(*) FROM ck.node_tokens") == [(0,)]
     assert _rows("SELECT node_id FROM ck.node_configs") == [("n1",)]
     assert (tmp_path / f"{STATE_FILE}.imported").exists()
+
+
+def test_stale_file_does_not_restore_a_token_when_no_settings_blob_exists(tmp_path, backend):
+    # A deployment that has only ever run on Postgres: rows, but no node_tokens blob.
+    backend.set_setting("vram_limit_gb", 12)
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO ck.node_tokens (token, org_id) VALUES ('current', 'o1')")
+        cur.execute("INSERT INTO ck.invite_tokens (token, data) VALUES ('current', '{}')")
+
+    state = {
+        "node_tokens": {"current": {"org_id": "o1"}, "deleted": {"org_id": "o1"}},
+        "invite_tokens": {"deleted": {"used": False}},
+        "node_configs": {"n1": {"paused": True}},
+    }
+    assert _run_import(tmp_path, backend, state, age=3600) == ["node_configs"]
+
+    assert _rows("SELECT token FROM ck.node_tokens") == [("current",)]
+    assert _rows("SELECT token FROM ck.invite_tokens") == [("current",)]
+    assert not backend.has_setting("node_tokens")

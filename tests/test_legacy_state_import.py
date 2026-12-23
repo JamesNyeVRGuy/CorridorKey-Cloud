@@ -27,16 +27,22 @@ def _job(job_id: str) -> dict:
     return {"id": job_id, "job_type": "inference", "clip_name": "c", "status": "completed"}
 
 
-def _fake_tables(monkeypatch, rowcount: int = 1, error: Exception | None = None) -> list:
+def _fake_tables(monkeypatch, rowcount: int = 1, error: Exception | None = None, filled: tuple = ()) -> list:
     """Replace the Postgres connection; returns the (table, value) statements run."""
     executed: list = []
 
     class Cursor:
-        def execute(self, sql, params):
+        def execute(self, sql, params=None):
+            if sql.startswith("SELECT 1 FROM"):
+                self.row = (1,) if sql.split()[3] in filled else None
+                return
             if error:
                 raise error
             executed.append((sql.split()[2], json.loads(params[0])))
             self.rowcount = rowcount
+
+        def fetchone(self):
+            return self.row
 
         def close(self):
             pass
@@ -280,3 +286,24 @@ def test_retry_after_partial_import_has_already_merged_every_table(tmp_path, mem
 
     # "orgs" was stored before the failure, so a retry treats the file as stale.
     assert [table for table, _ in executed] == ["ck.orgs", "ck.webhooks"]
+
+
+def test_stale_file_does_not_touch_tables_that_have_rows(tmp_path, memory_storage, monkeypatch, caplog):
+    executed = _fake_tables(monkeypatch, filled=("ck.node_tokens", "ck.invite_tokens"))
+    memory_storage.set_setting("other", 1)
+    _write(tmp_path, {"node_tokens": {"t": {}}, "invite_tokens": {"i": {}}, "webhooks": {"w": {}}}, age=3600)
+
+    assert import_legacy_state(str(tmp_path), memory_storage) == ["webhooks"]
+
+    assert executed == [("ck.webhooks", {"w": {}})]
+    assert "node_tokens" not in memory_storage.settings
+    assert memory_storage.invite_tokens == {}
+    assert "node_tokens" in caplog.text and "invite_tokens" in caplog.text
+
+
+def test_live_file_merges_into_tables_that_have_rows(tmp_path, memory_storage, monkeypatch):
+    executed = _fake_tables(monkeypatch, filled=("ck.node_tokens",))
+    _write(tmp_path, {"node_tokens": {"t": {}}})
+
+    assert import_legacy_state(str(tmp_path), memory_storage) == ["node_tokens"]
+    assert executed == [("ck.node_tokens", {"t": {}})]
