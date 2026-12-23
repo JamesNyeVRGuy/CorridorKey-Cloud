@@ -16,6 +16,7 @@ from backend.job_queue import JobStatus
 from backend.natural_sort import natsorted
 
 from ..deps import get_node_state, get_queue, get_service
+from ..node_file_names import node_file_aliases
 from ..nodes import GPUSlot, NodeInfo, NodeSchedule
 from ..org_isolation import resolve_node_clips_dir
 from ..path_security import safe_join
@@ -30,6 +31,23 @@ _AUTH_TOKEN = os.environ.get("CK_AUTH_TOKEN", "").strip()
 
 # Max upload size for node file transfers (default 10GB)
 _MAX_UPLOAD_BYTES = int(os.environ.get("CK_MAX_NODE_UPLOAD_BYTES", str(10 * 1024**3)))
+
+# Agents advertising this get no clip names and use the job-keyed file routes.
+_OPAQUE_CAPABILITY = "opaque_job_files_v1"
+
+_PASS_DIRS = {
+    "input": ["Frames", "Input"],
+    "alpha": ["AlphaHint"],
+    "mask": ["VideoMamaMaskHint"],
+    "source": ["Source"],
+}
+_OUTPUT_DIRS = {
+    "fg": "Output/FG",
+    "matte": "Output/Matte",
+    "comp": "Output/Comp",
+    "processed": "Output/Processed",
+    "alpha": "AlphaHint",
+}
 
 
 def _check_node_auth(request: Request) -> None:
@@ -189,26 +207,43 @@ def _node_clips_dir(node_id: str, org_id: str | None = None) -> str:
     return resolve_node_clips_dir(org_id)
 
 
-def _claimed_job_clip(node_id: str, clip_name: str, job_id: str | None):
-    """Return the clip for a job this node is running, or 404.
+def _running_job(node_id: str, job_id: str | None, not_found: HTTPException):
+    """Return the job this node is running, or raise *not_found*.
 
     File transfer is only allowed for a job the scheduler dispatched to this
-    node: it must be running, claimed by this node, and for this clip. The
-    clips dir comes from the job's own org, never from caller input.
+    node: it must be running and claimed by this node.
     """
-    from backend.job_queue import JobStatus
-
-    not_found = HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
     if not job_id:
         raise not_found
     job = get_queue().find_job_by_id(job_id)
-    if job is None or job.claimed_by != node_id or job.clip_name != clip_name or job.status != JobStatus.RUNNING:
+    if job is None or job.claimed_by != node_id or job.status != JobStatus.RUNNING:
         raise not_found
+    return job
+
+
+def _clip_for_job(job, not_found: HTTPException):
+    """Return the job's clip. The clips dir comes from the job's own org, never from caller input."""
     clips = get_service().scan_clips(resolve_node_clips_dir(job.org_id))
-    clip = next((c for c in clips if c.name == clip_name), None)
+    clip = next((c for c in clips if c.name == job.clip_name), None)
     if not clip:
         raise not_found
     return clip
+
+
+def _claimed_job_clip(node_id: str, clip_name: str, job_id: str | None):
+    """Clip-name routes (agents without the opaque capability): the name must match the job."""
+    not_found = HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
+    job = _running_job(node_id, job_id, not_found)
+    if job.clip_name != clip_name:
+        raise not_found
+    return _clip_for_job(job, not_found)
+
+
+def _job_keyed_clip(node_id: str, job_id: str):
+    """Job-keyed routes: resolve (job, clip) without the node ever naming the clip."""
+    not_found = HTTPException(status_code=404, detail="Job not found")
+    job = _running_job(node_id, job_id, not_found)
+    return job, _clip_for_job(job, not_found)
 
 
 def _save_node_config(node_id: str, node: NodeInfo) -> None:
@@ -685,17 +720,21 @@ async def get_next_job(node_id: str, request: Request):
     # Determine if node has shared storage (skip file transfer)
     use_shared = node.shared_storage is not None
 
-    return {
-        "job": {
-            "id": job.id,
-            "job_type": job.job_type.value,
-            "clip_name": job.clip_name,
-            "params": job.params,
-            "use_shared_storage": use_shared,
-            "shared_clip_root": clip.root_path if clip and use_shared else None,
-            "clip": _clips_mod._clip_to_schema(clip).__dict__ if clip else None,
-        }
+    payload = {
+        "id": job.id,
+        "job_type": job.job_type.value,
+        "params": job.params,
+        "use_shared_storage": use_shared,
+        # A shared-storage node reads the clip folder directly, so it needs the path.
+        "shared_clip_root": clip.root_path if clip and use_shared else None,
     }
+    # Clip names often carry client or project names, and the node owner may be
+    # another org. Only agents that predate the job-keyed routes get them.
+    if _OPAQUE_CAPABILITY not in node.capabilities:
+        payload["clip_name"] = job.clip_name
+        payload["clip"] = _clips_mod._clip_to_schema(clip).__dict__ if clip else None
+
+    return {"job": payload}
 
 
 _VALID_JOB_PHASES = {"", "downloading", "first_pass", "keying", "uploading"}
@@ -861,81 +900,69 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
 
 
 # --- File transfer (for nodes without shared storage) ---
+#
+# Two route families share one implementation. ``/jobs/{job_id}/files`` never
+# names the clip and aliases input filenames. ``/files/{clip_name}`` remains for
+# agents without the opaque capability and can be removed after one release.
 
 
-@router.get("/{node_id}/files/{clip_name}/{pass_name}")
-def list_clip_files(node_id: str, clip_name: str, pass_name: str, request: Request, job_id: str | None = Query(None)):
-    """List files available for download for a specific clip pass."""
-    _check_node_identity(request, node_id)
-    _PASS_MAP = {
-        "input": ["Frames", "Input"],
-        "alpha": ["AlphaHint"],
-        "mask": ["VideoMamaMaskHint"],
-        "source": ["Source"],
-    }
-
-    dirs = _PASS_MAP.get(pass_name)
+def _pass_dirs(pass_name: str) -> list[str]:
+    dirs = _PASS_DIRS.get(pass_name)
     if not dirs:
         raise HTTPException(status_code=400, detail=f"Unknown pass: {pass_name}")
-
-    clip = _claimed_job_clip(node_id, clip_name, job_id)
-
-    for d in dirs:
-        target = os.path.join(clip.root_path, d)
-        if os.path.isdir(target):
-            files = natsorted(os.listdir(target))
-            return {"directory": d, "files": files}
-
-    return {"directory": None, "files": []}
+    return dirs
 
 
-@router.get("/{node_id}/files/{clip_name}/{pass_name}/bundle")
-def download_clip_bundle(
-    node_id: str,
-    clip_name: str,
-    pass_name: str,
-    request: Request,
-    start: int = Query(0),
-    end: int = Query(-1),
-    job_id: str | None = Query(None),
-):
-    """Download multiple files as a tar stream. Much faster than one-per-file."""
-    _check_node_identity(request, node_id)
-    _PASS_MAP = {
-        "input": ["Frames", "Input"],
-        "alpha": ["AlphaHint"],
-        "mask": ["VideoMamaMaskHint"],
-        "source": ["Source"],
-    }
+def _output_subdir(pass_name: str) -> str:
+    subdir = _OUTPUT_DIRS.get(pass_name)
+    if not subdir:
+        raise HTTPException(status_code=400, detail=f"Unknown output pass: {pass_name}")
+    return subdir
 
-    dirs = _PASS_MAP.get(pass_name)
-    if not dirs:
-        raise HTTPException(status_code=400, detail=f"Unknown pass: {pass_name}")
 
-    clip = _claimed_job_clip(node_id, clip_name, job_id)
-
-    target_dir = None
-    directory = None
+def _find_pass_dir(clip, dirs: list[str]) -> tuple[str | None, str | None]:
+    """Return (directory_name, path) of the first pass directory that exists."""
     for d in dirs:
         candidate = os.path.join(clip.root_path, d)
         if os.path.isdir(candidate):
-            target_dir = candidate
-            directory = d
-            break
+            return d, candidate
+    return None, None
 
-    if not target_dir:
+
+def _pass_listing(path: str, opaque: bool) -> dict[str, str]:
+    """Ordered {name shown to the node: name on disk}."""
+    names = natsorted(os.listdir(path))
+    return node_file_aliases(names) if opaque else {n: n for n in names}
+
+
+def _list_response(clip, dirs: list[str], opaque: bool) -> dict:
+    directory, path = _find_pass_dir(clip, dirs)
+    if path is None:
+        return {"directory": None, "files": []}
+    return {"directory": directory, "files": list(_pass_listing(path, opaque))}
+
+
+def _bundle_response(clip, pass_name: str, dirs: list[str], start: int, end: int, opaque: bool):
+    directory, target_dir = _find_pass_dir(clip, dirs)
+    if target_dir is None:
         raise HTTPException(status_code=404, detail=f"No files for pass {pass_name}")
 
-    files = natsorted(os.listdir(target_dir))
-    files = inclusive_frame_slice(files, (start, end) if end >= 0 else None)
+    listing = _pass_listing(target_dir, opaque)
+    names = inclusive_frame_slice(list(listing), (start, end) if end >= 0 else None)
+
+    def anonymize(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        info.uid = info.gid = 0
+        info.uname = info.gname = ""
+        return info
 
     def generate_tar():
         buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w|") as tar:
-            for fname in files:
-                fpath = os.path.join(target_dir, fname)
+        # Opaque mode follows symlinks, so a link target (a real path) is never sent.
+        with tarfile.open(fileobj=buf, mode="w|", dereference=opaque) as tar:
+            for name in names:
+                fpath = os.path.join(target_dir, listing[name])
                 if os.path.isfile(fpath):
-                    tar.add(fpath, arcname=os.path.join(directory, fname))
+                    tar.add(fpath, arcname=os.path.join(directory, name), filter=anonymize if opaque else None)
                     buf.seek(0)
                     data = buf.read()
                     buf.seek(0)
@@ -950,57 +977,12 @@ def download_clip_bundle(
     return StreamingResponse(
         generate_tar(),
         media_type="application/x-tar",
-        headers={"X-Tar-Directory": directory, "X-Tar-Count": str(len(files))},
+        headers={"X-Tar-Directory": directory, "X-Tar-Count": str(len(names))},
     )
 
 
-@router.get("/{node_id}/files/{clip_name}/{pass_name}/{filename}")
-def download_clip_file(
-    node_id: str, clip_name: str, pass_name: str, filename: str, request: Request, job_id: str | None = Query(None)
-):
-    """Download a single file from a clip pass. Used by nodes without shared storage."""
-    _check_node_identity(request, node_id)
-    _PASS_MAP = {
-        "input": ["Frames", "Input"],
-        "alpha": ["AlphaHint"],
-        "mask": ["VideoMamaMaskHint"],
-        "source": ["Source"],
-    }
-
-    dirs = _PASS_MAP.get(pass_name)
-    if not dirs:
-        raise HTTPException(status_code=400, detail=f"Unknown pass: {pass_name}")
-
-    clip = _claimed_job_clip(node_id, clip_name, job_id)
-
-    for d in dirs:
-        fpath = safe_join(clip.root_path, d, filename)
-        if os.path.isfile(fpath):
-            return FileResponse(fpath)
-
-    raise HTTPException(status_code=404, detail=f"File not found: {filename}")
-
-
-@router.post("/{node_id}/files/{clip_name}/{pass_name}/bundle")
-async def upload_result_bundle(
-    node_id: str, clip_name: str, pass_name: str, request: Request, job_id: str | None = Query(None)
-):
-    """Upload multiple result files as a tar stream. Much faster than one-per-file."""
-    _check_node_identity(request, node_id)
-    _OUTPUT_MAP = {
-        "fg": "Output/FG",
-        "matte": "Output/Matte",
-        "comp": "Output/Comp",
-        "processed": "Output/Processed",
-        "alpha": "AlphaHint",
-    }
-
-    subdir = _OUTPUT_MAP.get(pass_name)
-    if not subdir:
-        raise HTTPException(status_code=400, detail=f"Unknown output pass: {pass_name}")
-
-    clip = _claimed_job_clip(node_id, clip_name, job_id)
-
+async def _receive_bundle(node_id: str, clip, subdir: str, request: Request) -> tuple[int, int]:
+    """Extract an uploaded tar into the clip's output dir. Returns (file_count, bytes_received)."""
     target_dir = os.path.join(clip.root_path, subdir)
     os.makedirs(target_dir, exist_ok=True)
 
@@ -1053,42 +1035,11 @@ async def upload_result_bundle(
         logger.warning(f"Invalid tar upload from node {node_id}: {e}")
         raise HTTPException(status_code=400, detail="Invalid tar stream") from e
 
-    # Broadcast upload progress for this pass (CRKY-96)
-    if job_id and count > 0:
-        queue = get_queue()
-        job = queue.find_job_by_id(job_id)
-        oid = job.org_id if job else None
-        manager.send_upload_progress(job_id, clip_name, pass_name, total_bytes, count, org_id=oid)
-
-    return {"status": "ok", "count": count}
+    return count, total_bytes
 
 
-@router.post("/{node_id}/files/{clip_name}/{pass_name}/{filename}")
-async def upload_result_file(
-    node_id: str,
-    clip_name: str,
-    pass_name: str,
-    filename: str,
-    file: UploadFile,
-    request: Request,
-    job_id: str | None = Query(None),
-):
-    """Upload a result file from a node. Used by nodes without shared storage."""
-    _check_node_identity(request, node_id)
-    _OUTPUT_MAP = {
-        "fg": "Output/FG",
-        "matte": "Output/Matte",
-        "comp": "Output/Comp",
-        "processed": "Output/Processed",
-        "alpha": "AlphaHint",
-    }
-
-    subdir = _OUTPUT_MAP.get(pass_name)
-    if not subdir:
-        raise HTTPException(status_code=400, detail=f"Unknown output pass: {pass_name}")
-
-    clip = _claimed_job_clip(node_id, clip_name, job_id)
-
+async def _receive_file(clip, subdir: str, filename: str, file: UploadFile) -> int:
+    """Save one uploaded result file. Returns bytes received."""
     target_dir = os.path.join(clip.root_path, subdir)
     os.makedirs(target_dir, exist_ok=True)
 
@@ -1105,12 +1056,157 @@ async def upload_result_file(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail="Failed to save file") from e
+    return total_bytes
 
-    # Broadcast upload progress (CRKY-96)
+
+def _send_upload_progress(job_id: str, clip_name: str, pass_name: str, total_bytes: int, count: int) -> None:
+    """Broadcast upload progress for a pass (CRKY-96)."""
+    job = get_queue().find_job_by_id(job_id)
+    oid = job.org_id if job else None
+    manager.send_upload_progress(job_id, clip_name, pass_name, total_bytes, count, org_id=oid)
+
+
+# --- Job-keyed file routes ---
+
+
+@router.get("/{node_id}/jobs/{job_id}/files/{pass_name}")
+def list_job_files(node_id: str, job_id: str, pass_name: str, request: Request):
+    """List input files of a claimed job's clip, under opaque names."""
+    _check_node_identity(request, node_id)
+    dirs = _pass_dirs(pass_name)
+    _job, clip = _job_keyed_clip(node_id, job_id)
+    return _list_response(clip, dirs, opaque=True)
+
+
+@router.get("/{node_id}/jobs/{job_id}/files/{pass_name}/bundle")
+def download_job_bundle(
+    node_id: str,
+    job_id: str,
+    pass_name: str,
+    request: Request,
+    start: int = Query(0),
+    end: int = Query(-1),
+):
+    """Download a claimed job's input pass as a tar stream."""
+    _check_node_identity(request, node_id)
+    dirs = _pass_dirs(pass_name)
+    _job, clip = _job_keyed_clip(node_id, job_id)
+    return _bundle_response(clip, pass_name, dirs, start, end, opaque=True)
+
+
+@router.get("/{node_id}/jobs/{job_id}/files/{pass_name}/{filename}")
+def download_job_file(node_id: str, job_id: str, pass_name: str, filename: str, request: Request):
+    """Download one input file of a claimed job by its opaque name."""
+    _check_node_identity(request, node_id)
+    dirs = _pass_dirs(pass_name)
+    _job, clip = _job_keyed_clip(node_id, job_id)
+    _directory, path = _find_pass_dir(clip, dirs)
+    real_name = _pass_listing(path, opaque=True).get(filename) if path else None
+    if real_name is not None:
+        fpath = safe_join(path, real_name)
+        if os.path.isfile(fpath):
+            return FileResponse(fpath)
+    raise HTTPException(status_code=404, detail="File not found")
+
+
+@router.post("/{node_id}/jobs/{job_id}/files/{pass_name}/bundle")
+async def upload_job_bundle(node_id: str, job_id: str, pass_name: str, request: Request):
+    """Upload a claimed job's result files as a tar stream."""
+    _check_node_identity(request, node_id)
+    subdir = _output_subdir(pass_name)
+    job, clip = _job_keyed_clip(node_id, job_id)
+    count, total_bytes = await _receive_bundle(node_id, clip, subdir, request)
+    if count > 0:
+        _send_upload_progress(job_id, job.clip_name, pass_name, total_bytes, count)
+    return {"status": "ok", "count": count}
+
+
+@router.post("/{node_id}/jobs/{job_id}/files/{pass_name}/{filename}")
+async def upload_job_file(node_id: str, job_id: str, pass_name: str, filename: str, file: UploadFile, request: Request):
+    """Upload one result file of a claimed job."""
+    _check_node_identity(request, node_id)
+    subdir = _output_subdir(pass_name)
+    job, clip = _job_keyed_clip(node_id, job_id)
+    total_bytes = await _receive_file(clip, subdir, filename, file)
+    _send_upload_progress(job_id, job.clip_name, pass_name, total_bytes, 1)
+    return {"status": "ok"}
+
+
+# --- Clip-name file routes (agents without the opaque capability) ---
+
+
+@router.get("/{node_id}/files/{clip_name}/{pass_name}")
+def list_clip_files(node_id: str, clip_name: str, pass_name: str, request: Request, job_id: str | None = Query(None)):
+    """List files available for download for a specific clip pass."""
+    _check_node_identity(request, node_id)
+    dirs = _pass_dirs(pass_name)
+    clip = _claimed_job_clip(node_id, clip_name, job_id)
+    return _list_response(clip, dirs, opaque=False)
+
+
+@router.get("/{node_id}/files/{clip_name}/{pass_name}/bundle")
+def download_clip_bundle(
+    node_id: str,
+    clip_name: str,
+    pass_name: str,
+    request: Request,
+    start: int = Query(0),
+    end: int = Query(-1),
+    job_id: str | None = Query(None),
+):
+    """Download multiple files as a tar stream. Much faster than one-per-file."""
+    _check_node_identity(request, node_id)
+    dirs = _pass_dirs(pass_name)
+    clip = _claimed_job_clip(node_id, clip_name, job_id)
+    return _bundle_response(clip, pass_name, dirs, start, end, opaque=False)
+
+
+@router.get("/{node_id}/files/{clip_name}/{pass_name}/{filename}")
+def download_clip_file(
+    node_id: str, clip_name: str, pass_name: str, filename: str, request: Request, job_id: str | None = Query(None)
+):
+    """Download a single file from a clip pass. Used by nodes without shared storage."""
+    _check_node_identity(request, node_id)
+    dirs = _pass_dirs(pass_name)
+    clip = _claimed_job_clip(node_id, clip_name, job_id)
+
+    for d in dirs:
+        fpath = safe_join(clip.root_path, d, filename)
+        if os.path.isfile(fpath):
+            return FileResponse(fpath)
+
+    raise HTTPException(status_code=404, detail=f"File not found: {filename}")
+
+
+@router.post("/{node_id}/files/{clip_name}/{pass_name}/bundle")
+async def upload_result_bundle(
+    node_id: str, clip_name: str, pass_name: str, request: Request, job_id: str | None = Query(None)
+):
+    """Upload multiple result files as a tar stream. Much faster than one-per-file."""
+    _check_node_identity(request, node_id)
+    subdir = _output_subdir(pass_name)
+    clip = _claimed_job_clip(node_id, clip_name, job_id)
+    count, total_bytes = await _receive_bundle(node_id, clip, subdir, request)
+    if job_id and count > 0:
+        _send_upload_progress(job_id, clip_name, pass_name, total_bytes, count)
+    return {"status": "ok", "count": count}
+
+
+@router.post("/{node_id}/files/{clip_name}/{pass_name}/{filename}")
+async def upload_result_file(
+    node_id: str,
+    clip_name: str,
+    pass_name: str,
+    filename: str,
+    file: UploadFile,
+    request: Request,
+    job_id: str | None = Query(None),
+):
+    """Upload a result file from a node. Used by nodes without shared storage."""
+    _check_node_identity(request, node_id)
+    subdir = _output_subdir(pass_name)
+    clip = _claimed_job_clip(node_id, clip_name, job_id)
+    total_bytes = await _receive_file(clip, subdir, filename, file)
     if job_id:
-        queue = get_queue()
-        job = queue.find_job_by_id(job_id)
-        oid = job.org_id if job else None
-        manager.send_upload_progress(job_id, clip_name, pass_name, total_bytes, 1, org_id=oid)
-
+        _send_upload_progress(job_id, clip_name, pass_name, total_bytes, 1)
     return {"status": "ok"}

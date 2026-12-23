@@ -151,6 +151,13 @@ The standalone binary ships with CPU torch and downloads GPU acceleration (CUDA 
 | `CK_NODE_PREWARM` | `true` | Pre-load model into VRAM on startup |
 | `CK_NODE_ACCEPTED_TYPES` | | Comma-separated job types to accept (empty = all) |
 
+### What a Node Can See
+
+A node may render jobs for other organizations, so it is given an opaque job ID instead of the clip name, and input files arrive under numbered aliases. Keep in mind:
+
+- **Older agents still receive clip and file names** until they are updated.
+- **Shared storage** nodes can read the mounted projects directly, names included. Only mount it on machines you trust with every project on it. Their logs still use the job ID.
+
 ### Render Farm Features
 
 - **Auto-sharding** — large jobs split across all available GPUs and nodes
