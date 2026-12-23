@@ -217,7 +217,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 					clip_name: string;
 					current: number;
 					total: number;
-					phase?: '' | 'first_pass' | 'keying' | 'uploading';
+					phase?: '' | 'downloading' | 'first_pass' | 'keying' | 'uploading';
 					phase_current?: number;
 					phase_total?: number;
 				};
