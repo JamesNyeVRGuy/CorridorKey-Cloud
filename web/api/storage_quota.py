@@ -50,6 +50,9 @@ def _evict_stale_cache() -> None:
         del _usage_cache[oldest_key]
 
 
+_QUOTA_EXCLUDED_DIRS = frozenset({".preview_cache", ".cache"})
+
+
 def get_org_disk_usage(org_id: str) -> int:
     """Calculate total disk usage for an org in bytes. Cached for 30s."""
     import time
@@ -70,7 +73,8 @@ def get_org_disk_usage(org_id: str) -> int:
     if not os.path.isdir(org_dir):
         return 0
     total = 0
-    for dirpath, _dirnames, filenames in os.walk(org_dir):
+    for dirpath, dirnames, filenames in os.walk(org_dir):
+        dirnames[:] = [d for d in dirnames if d not in _QUOTA_EXCLUDED_DIRS]
         for f in filenames:
             try:
                 total += os.path.getsize(os.path.join(dirpath, f))
