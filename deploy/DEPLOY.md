@@ -313,7 +313,7 @@ In `deploy/docker-compose.reload.yml` and `develop/compose.yaml`, `caddy-edge` r
 | ---------------------------------- | ---------------------------------------------- |
 | `docker-compose.dev.yml`           | Full stack: CK + Supabase + `caddy-edge` (builds from source) |
 | `docker-compose.reload.yml`        | Full stack with `next dev` hot reload behind `caddy-edge` |
-| `docker-compose.web.yml`           | Split `caddy-edge`, Next.js standalone web, and FastAPI API services |
+| `docker-compose.web.yml`           | Split `caddy-edge`, Next.js standalone web, FastAPI API, Redis and Postgres (`supabase-db`) services |
 | `docker-compose.node.yml`          | Render farm node agent with persistent v2 weights, foundation models, and HF cache |
 | `docker-compose.node-hardened.yml` | Hardened node (read-only, dropped caps)        |
 | `docker-compose.monitoring.yml`    | Prometheus + Grafana + Loki                    |
