@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { readInspectorState, updateInspectorState } from "@/lib/inspectorState";
 import { toast } from "@/lib/stores/toasts";
 import type { InferenceParams, OutputConfig, Preset } from "@/lib/api";
 import { Pencil, Plus, Star, Trash2 } from "lucide-react";
@@ -21,6 +22,7 @@ interface PresetSelectorProps {
   currentParams: InferenceParams;
   currentOutputConfig: OutputConfig;
   allowSetDefault?: boolean;
+  rememberSelection?: boolean;
 }
 
 export default function PresetSelector({
@@ -28,6 +30,7 @@ export default function PresetSelector({
   currentParams,
   currentOutputConfig,
   allowSetDefault = false,
+  rememberSelection = false,
 }: PresetSelectorProps) {
   const [presets, setPresets] = useState<Preset[]>([]);
   const [selectedId, setSelectedId] = useState("");
@@ -53,14 +56,32 @@ export default function PresetSelector({
 
   const loadPresets = useCallback(async () => {
     setLoading(true);
-    let defaultId = "";
+    let nextSelectedId = "";
     try {
+      const rememberedId = rememberSelection
+        ? readInspectorState().presetId
+        : undefined;
       const res = await api.presets.list();
       setPresets(res.presets);
-      const def = res.presets.find((p) => p.is_default);
-      if (def) {
-        defaultId = def.id;
-        onApplyRef.current({ ...def.params }, { ...def.output_config });
+
+      const remembered = rememberedId
+        ? res.presets.find((p) => p.id === rememberedId)
+        : undefined;
+      if (remembered) {
+        nextSelectedId = remembered.id;
+        onApplyRef.current(
+          { ...remembered.params },
+          { ...remembered.output_config },
+        );
+      } else {
+        if (rememberSelection && rememberedId) {
+          updateInspectorState({ presetId: null });
+        }
+        const def = res.presets.find((p) => p.is_default);
+        if (def) {
+          nextSelectedId = def.id;
+          onApplyRef.current({ ...def.params }, { ...def.output_config });
+        }
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -69,9 +90,9 @@ export default function PresetSelector({
       // created with its <option> children already present in the same
       // commit (React 18+ batches updates in async continuations).
       setLoading(false);
-      if (defaultId) setSelectedId(defaultId);
+      if (nextSelectedId) setSelectedId(nextSelectedId);
     }
-  }, []);
+  }, [rememberSelection]);
 
   useEffect(() => {
     void loadPresets();
@@ -81,11 +102,17 @@ export default function PresetSelector({
     const preset = presets.find((p) => p.id === selectedId);
     if (!preset) {
       toast.warning("Preset no longer exists — refreshing list.");
+      if (rememberSelection && readInspectorState().presetId === selectedId) {
+        updateInspectorState({ presetId: null });
+      }
       setSelectedId("");
       void loadPresets();
       return;
     }
     onApplyRef.current({ ...preset.params }, { ...preset.output_config });
+    if (rememberSelection) {
+      updateInspectorState({ presetId: preset.id });
+    }
   }
 
   async function saveAsPreset() {
@@ -106,6 +133,9 @@ export default function PresetSelector({
       });
       setPresets((prev) => [...prev, created]);
       setSelectedId(created.id);
+      if (rememberSelection) {
+        updateInspectorState({ presetId: created.id });
+      }
       setShowSaveDialog(false);
       setSaveName("");
       setSaveDesc("");
@@ -164,6 +194,9 @@ export default function PresetSelector({
     try {
       await api.presets.delete(id);
       setPresets((prev) => prev.filter((p) => p.id !== id));
+      if (rememberSelection && readInspectorState().presetId === id) {
+        updateInspectorState({ presetId: null });
+      }
       if (selectedId === id) {
         setSelectedId("");
         setShowEditDialog(false);

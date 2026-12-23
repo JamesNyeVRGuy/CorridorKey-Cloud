@@ -16,7 +16,11 @@ export default function PresetsSection({
   outputConfig,
   onOutputConfigChange,
   allowSetDefault = false,
-}: OutputSectionProps & { allowSetDefault?: boolean }) {
+  rememberSelection = false,
+}: OutputSectionProps & {
+  allowSetDefault?: boolean;
+  rememberSelection?: boolean;
+}) {
   function apply(preset: InferenceParams, config: OutputConfig) {
     // Fields a preset doesn't carry (older presets) reset to defaults rather
     // than keeping whatever was set before.
@@ -31,12 +35,13 @@ export default function PresetsSection({
   }
 
   return (
-    <InspectorSection value="presets" title="Presets">
+    <InspectorSection value="presets" title="Presets" keepMounted={rememberSelection}>
       <PresetSelector
         onApply={apply}
         currentParams={params}
         currentOutputConfig={outputConfig}
         allowSetDefault={allowSetDefault}
+        rememberSelection={rememberSelection}
       />
     </InspectorSection>
   );

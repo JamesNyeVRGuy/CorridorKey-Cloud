@@ -13,6 +13,7 @@ export default function InspectorSection({
   title,
   summary,
   tour,
+  keepMounted = false,
   children,
 }: {
   value: string;
@@ -21,6 +22,8 @@ export default function InspectorSection({
   title: string;
   /** Short state shown on the right of the header, e.g. "Auto" or "All frames". */
   summary?: ReactNode;
+  /** Keep content mounted while collapsed so mount-time hooks still run. */
+  keepMounted?: boolean;
   children: ReactNode;
 }) {
   return (
@@ -35,7 +38,9 @@ export default function InspectorSection({
           )}
         </span>
       </AccordionTrigger>
-      <AccordionContent className="grid gap-1.5">{children}</AccordionContent>
+      <AccordionContent className="grid gap-1.5" forceMount={keepMounted || undefined}>
+        {children}
+      </AccordionContent>
     </AccordionItem>
   );
 }
