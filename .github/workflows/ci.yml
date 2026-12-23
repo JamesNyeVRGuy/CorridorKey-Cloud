@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
 
 env:
   UV_NO_SYNC: 1
@@ -83,3 +83,6 @@ jobs:
 
       - name: Check static routes
         run: npm run check:static-routes
+
+      - name: Check cache headers
+        run: npm run check:cache-headers

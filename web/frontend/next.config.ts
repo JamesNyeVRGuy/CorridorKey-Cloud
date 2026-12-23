@@ -1,12 +1,19 @@
 import type { NextConfig } from 'next';
-import { BRAND_ASSETS, BRAND_CACHE_CONTROL, PAGE_CACHE_CONTROL } from './cache-policy';
+import {
+	BRAND_ASSETS,
+	BRAND_CACHE_CONTROL,
+	CACHED_PAGES,
+	NO_STORE_CACHE_CONTROL,
+	PAGE_CACHE_CONTROL,
+} from './cache-policy';
 
 const cacheControl = (source: string, value: string) => ({
 	source,
 	headers: [{ key: 'Cache-Control', value }],
 });
 
-const PAGE_SOURCE = '/((?!_next/|api/|ws$|ws/).*)';
+// Every path except Next's build output, which keeps its immutable header.
+const ALL_BUT_BUILD_OUTPUT = '/((?!_next/).*)';
 
 const nextConfig: NextConfig = {
 	// Emit a self-contained server bundle (.next/standalone/server.js) for the
@@ -20,14 +27,17 @@ const nextConfig: NextConfig = {
 		isrFlushToDisk: false,
 	},
 	async headers() {
-		// Pages hold no user data (the browser fetches it). Without this Next
-		// sends s-maxage=31536000. /_next/static keeps Next's immutable header.
-		// The last matching rule wins, so brand assets come after the pages.
+		// The last matching rule wins: nothing is cacheable unless listed after
+		// the default. Listed pages hold no user data (the browser fetches it).
 		return [
-			cacheControl(PAGE_SOURCE, PAGE_CACHE_CONTROL),
+			cacheControl(ALL_BUT_BUILD_OUTPUT, NO_STORE_CACHE_CONTROL),
+			...CACHED_PAGES.map((source) => cacheControl(source, PAGE_CACHE_CONTROL)),
 			// Client-side navigation asks the same URL for an RSC payload. Keep it
 			// out of shared caches, or a CDN that ignores Vary could serve it as HTML.
-			{ ...cacheControl(PAGE_SOURCE, 'private, no-store'), has: [{ type: 'header' as const, key: 'rsc' }] },
+			{
+				...cacheControl(ALL_BUT_BUILD_OUTPUT, NO_STORE_CACHE_CONTROL),
+				has: [{ type: 'header' as const, key: 'rsc' }],
+			},
 			...BRAND_ASSETS.map((source) => cacheControl(source, BRAND_CACHE_CONTROL)),
 		];
 	},

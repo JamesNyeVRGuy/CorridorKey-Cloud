@@ -381,6 +381,10 @@ The origin sends its own `Cache-Control`; a CDN should follow it.
 | Page HTML | Cache | `public, max-age=0, s-maxage=60, stale-while-revalidate=86400` |
 | `/Corridor_Digital_Logo.svg`, `/favicon.svg`, `/og-image.png` | Cache | `public, max-age=86400, stale-while-revalidate=604800` |
 
+- Only the pages listed in `CACHED_PAGES` (`web/frontend/cache-policy.ts`) are
+  shared-cacheable. Everything else the web server answers, including
+  `/auth/*`, errors and unknown paths, is `private, no-store`. Add new pages to
+  the list; `npm run check:cache-headers` fails until you do.
 - Page and brand values live in `web/frontend/cache-policy.ts`; the edge's
   static and brand values are in `deploy/Caddyfile`. Change both together.
 - Cloudflare does not cache HTML by default: add a Cache Rule that makes page
