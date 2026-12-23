@@ -101,11 +101,7 @@ def local_gpu_capable(force: bool = False) -> tuple[bool, str | None]:
     global _capability_cache
     now = time.monotonic()
     with _capability_lock:
-        if (
-            not force
-            and _capability_cache is not None
-            and (now - _capability_cache[2]) < _CAPABILITY_TTL_SECONDS
-        ):
+        if not force and _capability_cache is not None and (now - _capability_cache[2]) < _CAPABILITY_TTL_SECONDS:
             return _capability_cache[0], _capability_cache[1]
         capable, reason = _probe_local_gpu_capability()
         _capability_cache = (capable, reason, time.monotonic())
@@ -352,7 +348,7 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
         job.check_cancelled()
 
     def on_warning(message: str) -> None:
-        manager.send_job_warning(job.id, message, org_id=job.org_id)
+        manager.send_job_warning(job.id, message, org_id=job.org_id, clip_name=job.clip_name)
 
     if job.job_type == JobType.INFERENCE:
         params = InferenceParams.from_dict(job.params.get("inference_params", {}))
@@ -441,6 +437,7 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
                 f"Pipeline stopped: {progress.get('failed', 0)} shard(s) failed. "
                 f"Retry failed shards or re-run the pipeline.",
                 org_id=job.org_id,
+                clip_name=job.clip_name,
             )
             return
 
@@ -463,6 +460,7 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
                 job.id,
                 "Pipeline stopped: insufficient GPU credits for next step.",
                 org_id=job.org_id,
+                clip_name=job.clip_name,
             )
             return
 
@@ -492,7 +490,7 @@ def _run_job(service: CorridorKeyService, job: GPUJob, queue: JobState, clips_di
 
 def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, clips_dir: str) -> None:
     """Inner job execution logic."""
-    manager.send_job_status(job.id, JobStatus.RUNNING.value, org_id=job.org_id)
+    manager.send_job_status(job.id, JobStatus.RUNNING.value, org_id=job.org_id, clip_name=job.clip_name)
 
     # Use org-scoped clips dir if the job has an org_id
     job_clips_dir = clips_dir
@@ -515,13 +513,13 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
             _execute_gpu_job(service, job, job_clips_dir)
 
         queue.complete_job(job)
-        manager.send_job_status(job.id, JobStatus.COMPLETED.value, org_id=job.org_id)
+        manager.send_job_status(job.id, JobStatus.COMPLETED.value, org_id=job.org_id, clip_name=job.clip_name)
 
         # Auto-chain next pipeline step
         _chain_next_pipeline_step(job, queue, job_clips_dir, service)
     except JobCancelledError:
         queue.mark_cancelled(job)
-        manager.send_job_status(job.id, JobStatus.CANCELLED.value, org_id=job.org_id)
+        manager.send_job_status(job.id, JobStatus.CANCELLED.value, org_id=job.org_id, clip_name=job.clip_name)
         # Credit partial GPU time consumed before cancellation
         if job.started_at > 0 and job.org_id:
             import time as _t
@@ -541,7 +539,9 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         # Map common errors to actionable user-facing messages
         client_msg = _friendly_error(e)
         queue.fail_job(job, error_msg)  # full detail in server-side history
-        manager.send_job_status(job.id, JobStatus.FAILED.value, error=client_msg, org_id=job.org_id)
+        manager.send_job_status(
+            job.id, JobStatus.FAILED.value, error=client_msg, org_id=job.org_id, clip_name=job.clip_name
+        )
 
 
 # Track running GPU jobs
@@ -631,14 +631,14 @@ def worker_loop(
         def _on_sp_warning(job_id, message):
             job = queue.find_job_by_id(job_id)
             oid = job.org_id if job else None
-            manager.send_job_warning(job_id, message, org_id=oid)
+            manager.send_job_warning(job_id, message, org_id=oid, clip_name=job.clip_name if job else None)
 
         def _on_sp_completed(job_id, clip_name, clip_state):
             job = queue.find_job_by_id(job_id)
             if job:
                 oid = job.org_id
                 queue.complete_job(job)
-                manager.send_job_status(job_id, JobStatus.COMPLETED.value, org_id=oid)
+                manager.send_job_status(job_id, JobStatus.COMPLETED.value, org_id=oid, clip_name=clip_name)
                 manager.send_clip_state_changed(clip_name, clip_state, org_id=oid)
                 # Use org-scoped clips dir for pipeline chaining
                 sp_clips_dir = clips_dir
@@ -658,7 +658,13 @@ def worker_loop(
             if job:
                 oid = job.org_id
                 queue.fail_job(job, error)  # full detail in server-side history
-                manager.send_job_status(job_id, JobStatus.FAILED.value, error="Internal processing error", org_id=oid)
+                manager.send_job_status(
+                    job_id,
+                    JobStatus.FAILED.value,
+                    error="Internal processing error",
+                    org_id=oid,
+                    clip_name=job.clip_name,
+                )
             else:
                 logger.error(f"Subprocess failed job {job_id} but job not found in queue: {error}")
 

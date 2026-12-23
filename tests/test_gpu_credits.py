@@ -15,13 +15,8 @@ from web.api.gpu_credits import (
 @pytest.fixture
 def credits_store(tmp_path):
     """Initialize storage for credit tests."""
-    from web.api import database as db_mod
-    from web.api import persist
 
-    persist.init(str(tmp_path))
-    db_mod._backend = None
     yield
-    db_mod._backend = None
 
 
 class TestOrgCredits:

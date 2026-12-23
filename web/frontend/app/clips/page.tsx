@@ -14,6 +14,7 @@ import { refreshJobs } from '@/lib/stores/jobs';
 import { useOrgs } from '@/lib/stores/orgs';
 import { useAutoShard, useDefaultOutputConfig, useDefaultParams } from '@/lib/stores/settings';
 import { toast } from '@/lib/stores/toasts';
+import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import UploadModal from './UploadModal';
 import { useClipUpload } from './useClipUpload';
 import styles from './page.module.css';
@@ -96,6 +97,11 @@ export default function ClipsPage() {
 			setLoading(false);
 		}
 	}, []);
+
+	// Project cards are page state. Refetch without the loading placeholder.
+	useLiveUpdates(['jobs', 'uploads'], () => {
+		api.projects.list().then(setProjects).catch(() => {});
+	});
 
 	const upload = useClipUpload(projects, loadProjects);
 	const { uploading, uploadProgress, uploadError, setUploadError, handleFiles } = upload;

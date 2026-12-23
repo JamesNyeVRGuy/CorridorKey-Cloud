@@ -13,17 +13,12 @@ from web.api.org_isolation import resolve_clips_dir, set_base_clips_dir, validat
 def setup_isolation(tmp_path):
     """Initialize storage and base clips dir for isolation tests."""
     import web.api.orgs as orgs_mod
-    from web.api import database as db_mod
-    from web.api import persist
 
-    persist.init(str(tmp_path))
-    db_mod._backend = None
     set_base_clips_dir(str(tmp_path))
     orgs_mod._org_store = None
 
     yield tmp_path
 
-    db_mod._backend = None
     orgs_mod._org_store = None
 
 

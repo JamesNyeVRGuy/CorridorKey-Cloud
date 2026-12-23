@@ -1,6 +1,25 @@
 # CorridorKey split web, API, and Caddy edge deployment.
 # Copy deploy/.env.example to deploy/.env before starting.
 services:
+  # Postgres is required: the API refuses to start without it. This is the
+  # same service as in docker-compose.supabase.yml (same name, image, volume
+  # and password), so combining both files keeps a single database.
+  supabase-db:
+    image: supabase/postgres:15.6.1.143
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-corridorkey}
+    volumes:
+      - supabase-db-data:/var/lib/postgresql/data
+      - ./scripts/db/init-roles.sql:/docker-entrypoint-initdb.d/00-init-roles.sql:ro
+      - ./scripts/db/init-db.sql:/docker-entrypoint-initdb.d/99-corridorkey.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U supabase_admin"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -21,6 +40,8 @@ services:
     restart: unless-stopped
     depends_on:
       redis:
+        condition: service_healthy
+      supabase-db:
         condition: service_healthy
     deploy:
       resources:
@@ -46,8 +67,10 @@ services:
       - CK_SUPABASE_URL=${CK_SUPABASE_URL:-}
       - CK_SUPABASE_SERVICE_KEY=${CK_SUPABASE_SERVICE_KEY:-}
       - CK_GOTRUE_INTERNAL_URL=${CK_GOTRUE_INTERNAL_URL:-http://supabase-auth:9999}
-      - CK_DATABASE_URL=${CK_DATABASE_URL:-}
-      - CK_MIGRATION_URL=${CK_MIGRATION_URL:-}
+      # Required: the API does not start without it. Defaults to the
+      # supabase-db service above; set it in .env to use another server.
+      - CK_DATABASE_URL=${CK_DATABASE_URL:-postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/${POSTGRES_DB:-corridorkey}}
+      - CK_MIGRATION_URL=${CK_MIGRATION_URL:-postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/${POSTGRES_DB:-corridorkey}}
       - CK_METRICS_ENABLED=${CK_METRICS_ENABLED:-false}
       - CK_LOG_FORMAT=${CK_LOG_FORMAT:-text}
       - CK_DOCS_PUBLIC=${CK_DOCS_PUBLIC:-}
@@ -157,6 +180,7 @@ services:
       retries: 3
 
 volumes:
+  supabase-db-data:
   redis-data:
   hf-cache:
 

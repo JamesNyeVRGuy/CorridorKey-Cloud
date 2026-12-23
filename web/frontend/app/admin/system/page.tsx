@@ -2,12 +2,14 @@
 
 import { useEffect, useState } from 'react';
 import { adminFetch } from '../adminFetch';
+import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import { LoadError, LoadingState } from '@/components/AsyncState';
 import styles from './page.module.css';
 
 type BannerLevel = 'info' | 'warning' | 'critical';
 
 export default function AdminSystemPage() {
+	useLiveUpdates(['system']);
 	const [bannerMessage, setBannerMessage] = useState('');
 	const [bannerLevel, setBannerLevel] = useState<BannerLevel>('info');
 	const [bannerExpiry, setBannerExpiry] = useState('');
