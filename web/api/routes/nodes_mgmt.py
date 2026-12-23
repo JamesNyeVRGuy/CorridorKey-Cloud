@@ -190,14 +190,20 @@ def list_managed_nodes(request: Request):
             if slot_job_id and not _can_see_job(slot_job):
                 g_data["current_job_id"] = None
 
-        node_job = running_by_id.get(n.current_job_id) if n.current_job_id else None
-        if node_job is None:
-            node_job = running_by_node.get(n.node_id)
-        if node_job is not None:
-            data["phase"] = _node_phase(getattr(node_job, "phase", None))
-        else:
+        # Phase: the node's own current job, else the first busy GPU slot, else any
+        # running job claimed by this node (phase only, never its identity).
+        own_job = running_by_id.get(n.current_job_id) if n.current_job_id else None
+        phase_job = own_job if own_job is not None else (None if slot_phase else running_by_node.get(n.node_id))
+        if own_job is not None:
+            data["phase"] = _node_phase(getattr(own_job, "phase", None))
+        elif slot_phase is not None:
             data["phase"] = slot_phase
-        if data.get("current_job_id") and not _can_see_job(node_job):
+        elif phase_job is not None:
+            data["phase"] = _node_phase(getattr(phase_job, "phase", None))
+        else:
+            data["phase"] = None
+        # Mask the serialized id based on the exact job it names.
+        if data.get("current_job_id") and not _can_see_job(own_job):
             data["current_job_id"] = None
 
         # Version comparison — use build_number for proper ordering

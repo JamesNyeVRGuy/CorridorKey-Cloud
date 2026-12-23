@@ -329,3 +329,83 @@ def test_list_managed_nodes_exposes_phase_without_leaking_other_org_jobs(monkeyp
     # Viewer's own org job id remains visible
     assert payload["n-proc"]["current_job_id"] == j_fp.id
     assert payload["n-proc"]["gpus"][0]["current_job_id"] == j_fp.id
+
+
+def test_current_job_id_masking_uses_the_exact_job_it_names(monkeypatch):
+    """Two jobs on one shared node: the top-level id is masked only by its own job's org."""
+    own = GPUJob(JobType.INFERENCE, "own-clip", claimed_by="n-mixed", org_id="org-viewer")
+    own.status = JobStatus.RUNNING
+    own.phase = "uploading"
+    foreign = GPUJob(JobType.INFERENCE, "secret-clip", claimed_by="n-mixed", org_id="org-other")
+    foreign.status = JobStatus.RUNNING
+    foreign.phase = "downloading"
+
+    def node(node_id, top_job):
+        return NodeInfo(
+            node_id=node_id,
+            name=node_id,
+            host="10.0.0.9",
+            gpus=[
+                GPUSlot(index=0, name="RTX 4090", status="busy", current_job_id=foreign.id),
+                GPUSlot(index=1, name="RTX 4090", status="busy", current_job_id=own.id),
+            ],
+            status="busy",
+            current_job_id=top_job.id,
+            org_id="org-other",
+            visibility="shared",
+        )
+
+    # Queue order puts the foreign job first, so a by-node fallback would pick it.
+    queue = _CopyingQueue([foreign, own])
+    nodes = [node("n-mixed", own)]
+
+    class FakeNodeState:
+        def list_nodes(self):
+            return nodes
+
+    class FakeOrgStore:
+        def get_org(self, org_id):
+            return SimpleNamespace(name=f"Org {org_id}")
+
+        def is_member(self, org_id, _user_id):
+            return org_id == "org-viewer"
+
+        def is_org_admin(self, _org_id, _user_id):
+            return False
+
+        def list_user_orgs(self, _user_id):
+            return [SimpleNamespace(org_id="org-viewer")]
+
+    viewer = UserContext(user_id="u-1", email="v@example.com", tier="member")
+    app = FastAPI()
+    app.include_router(mgmt_routes.router)
+    app.dependency_overrides[mgmt_routes.require_member] = lambda: viewer
+    monkeypatch.setattr(mgmt_routes, "AUTH_ENABLED", True)
+    monkeypatch.setattr(mgmt_routes, "get_current_user", lambda _req: viewer)
+    monkeypatch.setattr(mgmt_routes, "get_node_state", lambda: FakeNodeState())
+    monkeypatch.setattr(mgmt_routes, "get_org_store", lambda: FakeOrgStore())
+    monkeypatch.setattr("web.api.deps.get_queue", lambda: queue)
+    monkeypatch.setattr("web.api.node_reputation.get_all_reputations", lambda: [])
+    client = TestClient(app)
+
+    entry = client.get("/api/farm").json()[0]
+    assert entry["current_job_id"] == own.id  # visible job stays visible
+    assert entry["phase"] == "uploading"  # phase follows the node's own current job
+    assert entry["gpus"][0]["current_job_id"] is None
+    assert entry["gpus"][1]["current_job_id"] == own.id
+
+    nodes[:] = [node("n-mixed", foreign)]
+    entry = client.get("/api/farm").json()[0]
+    assert entry["current_job_id"] is None  # foreign top-level id is masked
+    assert entry["phase"] == "downloading"
+    assert "secret-clip" not in json.dumps(entry)
+
+    # A stale id that names no running job must not inherit visibility from
+    # another job the node happens to be running.
+    stale = node("n-mixed", own)
+    stale.current_job_id = "job-from-another-org-not-running"
+    queue2 = _CopyingQueue([own])
+    monkeypatch.setattr("web.api.deps.get_queue", lambda: queue2)
+    nodes[:] = [stale]
+    entry = client.get("/api/farm").json()[0]
+    assert entry["current_job_id"] is None
