@@ -1033,7 +1033,7 @@ export default function NodeGraph({
 			</div>
 
 			<div className={`${styles.hint} mono`} aria-hidden="true">
-				Drag to orbit · Scroll to zoom · Click node to inspect
+				Drag to orbit · Scroll to zoom · Click a node to open its card
 			</div>
 
 			{tooltip && (

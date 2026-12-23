@@ -172,6 +172,8 @@ export default function NodesPage() {
 	function handleSelectNodeFromGraph(nodeId: string) {
 		setSelectedNodeId(nodeId);
 		setExpandedNode(nodeId);
+		// Management lives on the cards, so open the node in the List tab.
+		changeViewMode('list');
 		const target = nodes.find((n) => n.node_id === nodeId);
 		if (target && (!isAlive(target) || target.status === 'offline')) {
 			setOfflineCollapsed(false);
@@ -677,6 +679,8 @@ export default function NodesPage() {
 						<button
 							type="button"
 							role="tab"
+							id="nodes-tab-graph"
+							aria-controls="nodes-panel"
 							aria-selected={viewMode === 'graph'}
 							className={cx(styles.viewToggleBtn, viewMode === 'graph' && styles.viewToggleActive)}
 							onClick={() => changeViewMode('graph')}
@@ -686,6 +690,8 @@ export default function NodesPage() {
 						<button
 							type="button"
 							role="tab"
+							id="nodes-tab-list"
+							aria-controls="nodes-panel"
 							aria-selected={viewMode === 'list'}
 							className={cx(styles.viewToggleBtn, viewMode === 'list' && styles.viewToggleActive)}
 							onClick={() => changeViewMode('list')}
@@ -704,6 +710,7 @@ export default function NodesPage() {
 				</div>
 			)}
 
+			<div id="nodes-panel" role="tabpanel" aria-labelledby={showGraph ? 'nodes-tab-graph' : 'nodes-tab-list'}>
 			{showGraph ? (
 				<div className={styles.graphStage}>
 					<NodeGraph
@@ -720,7 +727,7 @@ export default function NodesPage() {
 				statsMarkup
 			)}
 
-			{isAdmin && localGpus.length > 0 && (
+			{!showGraph && isAdmin && localGpus.length > 0 && (
 				<div className={styles.localCard} data-tour="nodes-local-gpu">
 					<div className={styles.localHeader}>
 						<span className={`${styles.localLabel} mono`}>LOCAL SERVER GPU</span>
@@ -753,7 +760,7 @@ export default function NodesPage() {
 			)}
 
 			{!loaded && nodes.length === 0 ? (loadError ? <LoadError title="Could not load nodes" message={loadError} onRetry={refreshNodes} /> : <LoadingState label="Loading nodes" />) : nodes.length > 0 ? (
-				<>
+				showGraph ? null : <>
 					{onlineNodes.length > 0 && (
 						<section className={styles.nodeGroup}>
 							<header className={styles.groupHeader}>
@@ -796,6 +803,7 @@ export default function NodesPage() {
 			) : (
 				<EmptyState title="Connect your first render node" hint="Install the node agent on a workstation to add GPU capacity to your organization." action={<div className={styles.emptyActions}><Link href="/nodes/setup" className={`${styles.btnPrimary} mono`} data-tour="nodes-token">Set up a node</Link><Link href="/nodes/setup#requirements" className={styles.requirementsLink}>Node requirements</Link></div>} />
 			)}
+			</div>
 			{removingNode && <ConfirmDialog role="alertdialog" danger title={`Remove ${removingNode.name}?`} body="The node is disconnected and will not reconnect until its agent is restarted and registers again." confirmLabel="Remove node" typedConfirm={removingNode.name} onCancel={() => setRemovingNode(null)} onConfirm={removeNode} />}
 		</div>
 	);
