@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useNodes, refreshNodes, type NodeInfo } from '@/lib/stores/nodes';
 import { api } from '@/lib/api';
@@ -9,7 +10,18 @@ import { getStoredUser } from '@/lib/auth';
 import { useJobs } from '@/lib/stores/jobs';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
+import { buildDemoFleet, type DemoScenario } from '@/lib/nodeGraphDemo';
+import NodeDetailPanel from '@/components/nodes/NodeDetailPanel';
 import styles from './page.module.css';
+
+const NodeGraph = dynamic(() => import('@/components/nodes/NodeGraph'), {
+	ssr: false,
+	loading: () => <div className={styles.graphLoading}><span className="mono">Loading 3D node view…</span></div>,
+});
+
+const VIEW_STORAGE_KEY = 'ck:nodes_view';
+type ViewMode = 'graph' | 'list';
+const VALID_DEMO_SCENARIOS = new Set<DemoScenario>(['mixed', 'idle', 'downloading', 'processing', 'uploading', 'empty', 'crowd']);
 
 type Metrics = Awaited<ReturnType<typeof api.nodes.getMetrics>>;
 type HealthPoint = { ts: number; cpu: number; ram_used: number; ram_total: number };
@@ -20,6 +32,7 @@ const ALL_JOB_TYPES = [
 	{ value: 'inference', label: 'Inference' },
 ];
 
+const DEMO_ALLOWED = process.env.NODE_ENV !== 'production' || process.env.NEXT_PUBLIC_CK_NODE_DEMO === '1';
 const noopSubscribe = () => () => {};
 const getIsAdmin = () => getStoredUser()?.tier === 'platform_admin';
 const getIsAdminServer = () => false;
@@ -81,16 +94,28 @@ function vramPct(total: number, free: number): number {
 }
 
 export default function NodesPage() {
-	const nodes = useNodes((s) => s.nodes);
-	const loaded = useNodes((s) => s.loaded);
-	const loadError = useNodes((s) => s.error);
-	const queuedJobs = useJobs((s) => s.queuedJobs.length);
+	const storeNodes = useNodes((s) => s.nodes);
+	const storeLoaded = useNodes((s) => s.loaded);
+	const storeLoadError = useNodes((s) => s.error);
+	const storeRunningJobs = useJobs((s) => s.runningJobs);
+	const storeQueuedJobs = useJobs((s) => s.queuedJobs.length);
 	// useSyncExternalStore keeps the first client render equal to the server's (false)
 	const isAdmin = useSyncExternalStore(noopSubscribe, getIsAdmin, getIsAdminServer);
+
+	const [demoScenario, setDemoScenario] = useState<DemoScenario | null>(null);
+	const [demoTick, setDemoTick] = useState(0);
+	const [viewMode, setViewMode] = useState<ViewMode>('graph');
+	const [webglUnavailable, setWebglUnavailable] = useState(false);
+	const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+	// The node shown in the detail panel. It outlives selectedNodeId while the
+	// panel slides out, so the closing animation still has content.
+	const [panelNodeId, setPanelNodeId] = useState<string | null>(null);
 
 	const [localGpus, setLocalGpus] = useState<LocalGpu[]>([]);
 	const [localCpu, setLocalCpu] = useState<LocalCpu | null>(null);
 	const [localGpuEnabled, setLocalGpuEnabled] = useState(true);
+	const [localGpuCapable, setLocalGpuCapable] = useState(true);
+	const [localGpuReason, setLocalGpuReason] = useState<string | null>(null);
 	const [scheduleTz, setScheduleTz] = useState<{ timezone: string; abbreviation: string; server_time: string } | null>(null);
 
 	const [expandedNode, setExpandedNode] = useState<string | null>(null);
@@ -113,7 +138,93 @@ export default function NodesPage() {
 
 	const healthCanvas = useRef<HTMLCanvasElement | null>(null);
 
+	// Restore Graph/List preference and check the demo flag (dev builds, or
+	// builds made with NEXT_PUBLIC_CK_NODE_DEMO=1 for previews; never in production compose)
 	useEffect(() => {
+		try {
+			const saved = localStorage.getItem(VIEW_STORAGE_KEY);
+			if (saved === 'graph' || saved === 'list') setViewMode(saved);
+		} catch {
+			/* ignore storage errors */
+		}
+		if (DEMO_ALLOWED) {
+			const params = new URLSearchParams(window.location.search);
+			if (params.get('demo') === '1') {
+				const raw = params.get('demoMode') as DemoScenario | null;
+				setDemoScenario(raw && VALID_DEMO_SCENARIOS.has(raw) ? raw : 'mixed');
+			}
+		}
+	}, []);
+
+	const demoFleet = useMemo(() => {
+		if (!DEMO_ALLOWED || !demoScenario) return null;
+		return buildDemoFleet(demoScenario);
+	}, [demoScenario]);
+
+	// Keep demo heartbeats fresh so demo statuses stay accurate indefinitely
+	useEffect(() => {
+		if (!demoFleet) return;
+		const id = setInterval(() => setDemoTick((t) => t + 1), 5000);
+		return () => clearInterval(id);
+	}, [demoFleet]);
+
+	const nodes = useMemo(() => {
+		if (!demoFleet) return storeNodes;
+		const now = Date.now() / 1000;
+		void demoTick;
+		return demoFleet.nodes.map((n) => ({
+			...n,
+			last_heartbeat: n.status === 'offline' ? now - 320 : now - 4,
+		}));
+	}, [demoFleet, demoTick, storeNodes]);
+
+	const runningJobs = demoFleet ? demoFleet.runningJobs : storeRunningJobs;
+	const queuedJobs = demoFleet ? demoFleet.queuedCount : storeQueuedJobs;
+	const loaded = demoFleet ? true : storeLoaded;
+	const loadError = demoFleet ? null : storeLoadError;
+
+	function changeViewMode(next: ViewMode) {
+		setViewMode(next);
+		try {
+			localStorage.setItem(VIEW_STORAGE_KEY, next);
+		} catch {
+			/* ignore storage errors */
+		}
+	}
+
+	function handleSelectNodeFromGraph(nodeId: string | null) {
+		setSelectedNodeId(nodeId);
+		if (nodeId !== null) setPanelNodeId(nodeId);
+		if (nodeId === null) {
+			requestAnimationFrame(() => {
+				const canvas = document.querySelector('[data-node-graph-canvas="true"]');
+				if (canvas instanceof HTMLElement) canvas.focus({ preventScroll: true });
+			});
+		}
+	}
+
+	const handlePanelExited = useCallback(() => setPanelNodeId(null), []);
+
+	function handleManageNode(nodeId: string) {
+		setSelectedNodeId(nodeId);
+		setExpandedNode(nodeId);
+		changeViewMode('list');
+		const target = nodes.find((n) => n.node_id === nodeId);
+		if (target && (!isAlive(target) || target.status === 'offline')) {
+			setOfflineCollapsed(false);
+		}
+		requestAnimationFrame(() => {
+			setTimeout(() => {
+				const el = document.querySelector(`[data-node-id="${CSS.escape(nodeId)}"]`);
+				if (el instanceof HTMLElement) {
+					el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+				}
+			}, 40);
+		});
+	}
+
+	useEffect(() => {
+		if (demoFleet) return;
 		refreshNodes();
 		const intervals: ReturnType<typeof setInterval>[] = [
 			setInterval(() => {
@@ -125,12 +236,19 @@ export default function NodesPage() {
 		if (isAdmin) {
 			api.system2.localGpus().then(setLocalGpus).catch(() => {});
 			api.system2.localCpu().then(setLocalCpu).catch(() => {});
-			api.system2.getLocalGpu().then((r) => setLocalGpuEnabled(r.enabled)).catch(() => {});
+			api.system2
+				.getLocalGpu()
+				.then((r) => {
+					setLocalGpuEnabled(r.enabled);
+					setLocalGpuCapable(r.capable ?? true);
+					setLocalGpuReason(r.reason ?? null);
+				})
+				.catch(() => {});
 			api.system2.getClaimDelay().catch(() => {});
 			intervals.push(setInterval(() => api.system2.localCpu().then(setLocalCpu).catch(() => {}), 5000));
 		}
 		return () => intervals.forEach(clearInterval);
-	}, [isAdmin]);
+	}, [isAdmin, demoFleet]);
 
 	// Draw the CPU/RAM health graph whenever the canvas or its data changes
 	useEffect(() => {
@@ -305,6 +423,11 @@ export default function NodesPage() {
 		try {
 			await api.system2.setLocalGpu(next);
 			setLocalGpuEnabled(next);
+			const status = await api.system2.getLocalGpu().catch(() => null);
+			if (status) {
+				setLocalGpuCapable(status.capable ?? true);
+				setLocalGpuReason(status.reason ?? null);
+			}
 		} catch (e: unknown) {
 			toast.error(errMsg(e));
 		}
@@ -329,7 +452,7 @@ export default function NodesPage() {
 		const expanded = expandedNode === node.node_id;
 		const bd = node.reputation?.breakdown;
 		return (
-			<div key={node.node_id} className={cx(styles.nodeCard, expanded && styles.expanded)} data-tour="nodes-overview">
+			<div key={node.node_id} data-node-id={node.node_id} className={cx(styles.nodeCard, expanded && styles.expanded, selectedNodeId === node.node_id && styles.selectedFromGraph)} data-tour="nodes-overview">
 				<button className={styles.cardMain} onClick={() => setExpandedNode(expanded ? null : node.node_id)}>
 					<div className={styles.cardTop}>
 						<span className={cx(styles.statusDot, styles[sc])} />
@@ -581,6 +704,18 @@ export default function NodesPage() {
 		);
 	}
 
+	const showGraph = viewMode === 'graph' && !webglUnavailable;
+	const selectedNode = selectedNodeId ? nodes.find((n) => n.node_id === selectedNodeId) ?? null : null;
+	const panelNode = panelNodeId ? nodes.find((n) => n.node_id === panelNodeId) ?? null : null;
+	const statsMarkup = (
+		<section className={cx(styles.fleetStats, showGraph && styles.fleetStatsDocked, showGraph && !!selectedNode && styles.fleetStatsShifted, 'mono')} aria-label="Farm summary">
+			<div className={styles.stat}><span className={cx(styles.statDot, styles.online)} /> <span><strong>{onlineCount} / {nodes.length}</strong><small>Online</small></span></div>
+			<div className={styles.stat}><span className={cx(styles.statDot, styles.busy)} /> <span><strong>{busyCount}</strong><small>Busy</small></span></div>
+			<div className={styles.stat}><span><strong>{totalGpus}</strong><small>GPUs · {totalVram.toFixed(0)} GB VRAM</small></span></div>
+			<div className={styles.stat}><span><strong>{queuedJobs}</strong><small>Queue</small></span></div>
+		</section>
+	);
+
 	return (
 		<div className={styles.page}>
 			<title>Nodes — CorridorKey</title>
@@ -589,18 +724,69 @@ export default function NodesPage() {
 					<h1 className={styles.pageTitle}>Render Farm</h1>
 				</div>
 				<div className={styles.headerActions}>
+					<div className={`${styles.viewToggle} mono`} role="tablist" aria-label="Node view mode">
+						<button
+							type="button"
+							role="tab"
+							id="nodes-tab-graph"
+							aria-controls="nodes-panel"
+							aria-selected={viewMode === 'graph'}
+							className={cx(styles.viewToggleBtn, viewMode === 'graph' && styles.viewToggleActive)}
+							onClick={() => changeViewMode('graph')}
+						>
+							Graph
+						</button>
+						<button
+							type="button"
+							role="tab"
+							id="nodes-tab-list"
+							aria-controls="nodes-panel"
+							aria-selected={viewMode === 'list'}
+							className={cx(styles.viewToggleBtn, viewMode === 'list' && styles.viewToggleActive)}
+							onClick={() => changeViewMode('list')}
+						>
+							List
+						</button>
+					</div>
 					<button className={`${styles.btnGhost} mono`} onClick={() => refreshNodes()}>Refresh</button>
 					<Link href="/nodes/setup" className={`${nodes.length === 0 ? styles.btnGhost : styles.btnPrimary} mono`} data-tour={nodes.length > 0 ? 'nodes-token' : undefined}>+ Add Node</Link>
 				</div>
 			</header>
-			<section className={`${styles.fleetStats} mono`} aria-label="Farm summary">
-				<div className={styles.stat}><span className={cx(styles.statDot, styles.online)} /> <span><strong>{onlineCount} / {nodes.length}</strong><small>Online</small></span></div>
-				<div className={styles.stat}><span className={cx(styles.statDot, styles.busy)} /> <span><strong>{busyCount}</strong><small>Busy</small></span></div>
-				<div className={styles.stat}><span><strong>{totalGpus}</strong><small>GPUs · {totalVram.toFixed(0)} GB VRAM</small></span></div>
-				<div className={styles.stat}><span><strong>{queuedJobs}</strong><small>Queue</small></span></div>
-			</section>
 
-			{isAdmin && localGpus.length > 0 && (
+			{webglUnavailable && (
+				<div className={`${styles.webglNotice} mono`} role="status">
+					3D view unavailable — showing list view.
+				</div>
+			)}
+
+			<div id="nodes-panel" role="tabpanel" aria-labelledby={showGraph ? 'nodes-tab-graph' : 'nodes-tab-list'}>
+			{showGraph ? (
+				<div className={styles.graphStage}>
+					<NodeGraph
+						nodes={nodes}
+						runningJobs={runningJobs}
+						localGpuCount={isAdmin ? localGpus.length : 0}
+						selectedNodeId={selectedNodeId}
+						onSelectNode={handleSelectNodeFromGraph}
+						onWebGLUnavailable={() => setWebglUnavailable(true)}
+					/>
+					{panelNode && (
+						<NodeDetailPanel
+							node={panelNode}
+							runningJobs={runningJobs}
+							open={!!selectedNode}
+							onClose={() => handleSelectNodeFromGraph(null)}
+							onExited={handlePanelExited}
+							onManageNode={handleManageNode}
+						/>
+					)}
+					{statsMarkup}
+				</div>
+			) : (
+				statsMarkup
+			)}
+
+			{!showGraph && isAdmin && localGpus.length > 0 && (
 				<div className={styles.localCard} data-tour="nodes-local-gpu">
 					<div className={styles.localHeader}>
 						<span className={`${styles.localLabel} mono`}>LOCAL SERVER GPU</span>
@@ -609,6 +795,11 @@ export default function NodesPage() {
 							<span className={`${styles.toggleText} mono`}>{localGpuEnabled ? 'ENABLED' : 'DISABLED'}</span>
 						</label>
 					</div>
+					{!localGpuCapable && localGpuReason && (
+						<div className={`${styles.localCpu} mono`}>
+							Local GPU unavailable: {localGpuReason}
+						</div>
+					)}
 					<div className={styles.localGpus}>
 						{localGpus.map((gpu, i) => (
 							<div className={styles.localGpu} key={i}>
@@ -633,7 +824,7 @@ export default function NodesPage() {
 			)}
 
 			{!loaded && nodes.length === 0 ? (loadError ? <LoadError title="Could not load nodes" message={loadError} onRetry={refreshNodes} /> : <LoadingState label="Loading nodes" />) : nodes.length > 0 ? (
-				<>
+				showGraph ? null : <>
 					{onlineNodes.length > 0 && (
 						<section className={styles.nodeGroup}>
 							<header className={styles.groupHeader}>
@@ -676,6 +867,7 @@ export default function NodesPage() {
 			) : (
 				<EmptyState title="Connect your first render node" hint="Install the node agent on a workstation to add GPU capacity to your organization." action={<div className={styles.emptyActions}><Link href="/nodes/setup" className={`${styles.btnPrimary} mono`} data-tour="nodes-token">Set up a node</Link><Link href="/nodes/setup#requirements" className={styles.requirementsLink}>Node requirements</Link></div>} />
 			)}
+			</div>
 			{removingNode && <ConfirmDialog role="alertdialog" danger title={`Remove ${removingNode.name}?`} body="The node is disconnected and will not reconnect until its agent is restarted and registers again." confirmLabel="Remove node" typedConfirm={removingNode.name} onCancel={() => setRemovingNode(null)} onConfirm={removeNode} />}
 		</div>
 	);

@@ -58,6 +58,10 @@ class FakeGoTrue:
         self.link_calls = []
         self.confirmed = True
         self.password_exc = None
+        self.logout_exc = None  # exception or queue of dicts/exceptions
+        self.logout_calls = []
+        self.get_user_exc = None
+        self.users = {}  # uid -> dict
         self.confirm_exc = None
         self.delete_exc = None
         self.lookup = {}  # email -> GoTrue UUID for find_user_id_by_email
@@ -108,8 +112,24 @@ class FakeGoTrue:
 
     def set_password(self, token, pw):
         self.calls.append(("set_password", token))
+        self.last_password = pw
         if self.password_exc:
             raise self.password_exc
+
+    def logout(self, token, *, scope="others"):
+        self.calls.append(("logout", token, scope))
+        self.logout_calls.append((token, scope))
+        exc = self.logout_exc
+        if isinstance(exc, list):
+            exc = exc.pop(0) if exc else None
+        if isinstance(exc, Exception):
+            raise exc
+
+    def get_user(self, uid):
+        self.calls.append(("get_user", uid))
+        if self.get_user_exc:
+            raise self.get_user_exc
+        return self.users.get(uid, {})
 
     def names(self):
         return [c[0] for c in self.calls]
@@ -117,8 +137,10 @@ class FakeGoTrue:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    from web.api import rate_limit
 
     auth_routes._resend_cooldowns.clear()
+    monkeypatch.setattr(rate_limit, "_password_change_counter", rate_limit._SlidingWindow())
 
     store = UserStore()
     fake = FakeGoTrue()
@@ -131,6 +153,8 @@ def env(tmp_path, monkeypatch):
         "verify_token_hash",
         "email_confirmed",
         "set_password",
+        "logout",
+        "get_user",
         "find_user_id_by_email",
     ):
         monkeypatch.setattr(gotrue_admin, name, getattr(fake, name))
@@ -844,3 +868,418 @@ def test_verify_banned_403(env):
         r = client.post("/api/auth/verify", json={"token_hash": "H", "type": t})
         assert r.status_code == 403 and r.json()["code"] == "banned"
     assert rec.tier == "pending"
+
+
+# --- Change Password security tests (CKC-55) ---
+
+
+def _pw_auth(monkeypatch, uid=UID, email="spoofed@example.com"):
+    monkeypatch.setattr("web.api.auth._decode_jwt", lambda t: {"sub": uid, "email": email})
+    return {"Authorization": "Bearer caller-token"}
+
+
+def _pw_client_with_ip(ip: str):
+    from fastapi import Request
+
+    app = FastAPI()
+    app.include_router(auth_routes.router)
+
+    @app.middleware("http")
+    async def set_ip(request: Request, call_next):
+        request.scope["client"] = (ip, 12345)
+        return await call_next(request)
+
+    return TestClient(app)
+
+
+def test_change_password_requires_bearer_token(env):
+    client, fake, _store = env
+    r = client.put("/api/auth/password", json={"current_password": "old-password", "password": "new-password"})
+    assert r.status_code == 401
+    assert fake.calls == []
+
+
+def test_change_password_rejects_missing_or_empty_current_password(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    r_missing = client.put("/api/auth/password", headers=headers, json={"password": "new-password"})
+    assert r_missing.status_code == 422
+    r_empty = client.put(
+        "/api/auth/password", headers=headers, json={"current_password": "", "password": "new-password"}
+    )
+    assert r_empty.status_code == 400
+    assert r_empty.json()["code"] == "missing_current_password"
+    assert fake.calls == []
+
+
+def test_change_password_rejects_short_and_same_password(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+
+    r_short = client.put(
+        "/api/auth/password", headers=headers, json={"current_password": "old-password", "password": "short"}
+    )
+    assert r_short.status_code == 400
+    assert r_short.json()["code"] == "weak_password"
+
+    r_same = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "same-password", "password": "same-password"},
+    )
+    assert r_same.status_code == 400
+    assert r_same.json()["code"] == "same_password"
+    assert fake.calls == []
+
+
+def test_change_password_wrong_current_password_403_and_audited(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch, email="attacker@example.com")
+    fake.grants = [BAD_PW]
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "wrong-password", "password": "new-password-1"},
+    )
+    assert r.status_code == 403
+    assert r.json()["code"] == "invalid_current_password"
+    assert r.json()["detail"] == "Current password is incorrect."
+    assert fake.calls == [("password_grant", "owner@example.com")]
+    assert any(args[0] == "user.password_change_failed" for args, _ in AUDIT)
+
+
+def test_change_password_rate_limit_per_user_and_per_ip(env, monkeypatch):
+    _client, fake, store = env
+    uid2 = str(uuid.uuid4())
+    store.record_signup(UID, "owner@example.com")
+    store.record_signup(uid2, "other@example.com")
+
+    # Per-user limit across different client IPs
+    fake.grants = [BAD_PW] * 10
+    monkeypatch.setattr("web.api.auth._decode_jwt", lambda t: {"sub": UID, "email": "owner@example.com"})
+    for i in range(5):
+        c = _pw_client_with_ip(f"10.0.0.{i + 1}")
+        r = c.put(
+            "/api/auth/password",
+            headers={"Authorization": "Bearer caller-token"},
+            json={"current_password": "wrong-password", "password": "new-password-1"},
+        )
+        assert r.status_code == 403
+    r_limited = _pw_client_with_ip("10.0.0.99").put(
+        "/api/auth/password",
+        headers={"Authorization": "Bearer caller-token"},
+        json={"current_password": "wrong-password", "password": "new-password-1"},
+    )
+    assert r_limited.status_code == 429
+    assert r_limited.json()["code"] == "rate_limited"
+    assert r_limited.headers.get("Retry-After") == "900"
+
+    # Per-IP limit across different users
+    from web.api import rate_limit
+
+    monkeypatch.setattr(rate_limit, "_password_change_counter", rate_limit._SlidingWindow())
+    fake.grants = [BAD_PW] * 10
+    c_shared = _pw_client_with_ip("10.0.1.1")
+    for i in range(5):
+        target_uid = UID if i % 2 == 0 else uid2
+        monkeypatch.setattr("web.api.auth._decode_jwt", lambda t, u=target_uid: {"sub": u})
+        r = c_shared.put(
+            "/api/auth/password",
+            headers={"Authorization": "Bearer caller-token"},
+            json={"current_password": "wrong-password", "password": "new-password-1"},
+        )
+        assert r.status_code == 403
+    uid3 = str(uuid.uuid4())
+    store.record_signup(uid3, "third@example.com")
+    monkeypatch.setattr("web.api.auth._decode_jwt", lambda t: {"sub": uid3})
+    r_ip_limited = c_shared.put(
+        "/api/auth/password",
+        headers={"Authorization": "Bearer caller-token"},
+        json={"current_password": "wrong-password", "password": "new-password-1"},
+    )
+    assert r_ip_limited.status_code == 429
+
+
+def test_change_password_success_revokes_others_notifies_and_audits(env, monkeypatch):
+    from web.api import email as email_mod
+
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch, email="spoofed@example.com")
+    fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
+
+    sent = []
+    monkeypatch.setattr(auth_routes, "is_smtp_configured", lambda: True)
+    monkeypatch.setattr(email_mod, "is_smtp_configured", lambda: True)
+    monkeypatch.setattr(
+        email_mod, "send_email", lambda to, subject, html, text=None: sent.append((to, subject, html, text)) or True
+    )
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={
+            "current_password": "old-password",
+            "password": "new-password-1",
+            "email": "attacker@example.com",
+            "app_metadata": {"tier": "platform_admin"},
+        },
+    )
+    assert r.status_code == 200
+    assert r.json() == {"status": "updated", "other_sessions_revoked": True}
+    assert fake.calls == [
+        ("password_grant", "owner@example.com"),
+        ("set_password", "caller-token"),
+        ("logout", "caller-token", "others"),
+    ]
+    assert len(sent) == 1
+    assert sent[0][0] == "owner@example.com"
+    assert "http://" not in sent[0][2] and "https://" not in sent[0][2]
+    assert "http://" not in (sent[0][3] or "") and "https://" not in (sent[0][3] or "")
+    changed_events = [k for args, k in AUDIT if args[0] == "user.password_changed"]
+    assert len(changed_events) == 1
+    assert changed_events[0]["details"] == {"other_sessions_revoked": True}
+
+
+def test_change_password_uses_gotrue_email_when_no_local_record(env, monkeypatch):
+    client, fake, _store = env
+    fake.users[UID] = {"id": UID, "email": "real@example.com"}
+    fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
+    headers = _pw_auth(monkeypatch, email="spoofed@example.com")
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r.status_code == 200
+    assert fake.calls == [
+        ("get_user", UID),
+        ("password_grant", "real@example.com"),
+        ("set_password", "caller-token"),
+        ("logout", "caller-token", "others"),
+    ]
+
+
+def test_change_password_rotates_tokens_if_gotrue_invalidates_current_session(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    fake.grants = [
+        {"access_token": "temp-token", "user": {"id": UID}},
+        {"access_token": "fresh-at", "refresh_token": "fresh-rt", "user": {"id": UID, "app_metadata": {}}},
+    ]
+    fake.logout_exc = [GoTrueError(401, '{"msg":"session revoked"}'), None]
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "updated"
+    assert body["access_token"] == "fresh-at"
+    assert body["refresh_token"] == "fresh-rt"
+    assert fake.logout_calls == [("caller-token", "others"), ("fresh-at", "others")]
+
+
+def test_change_password_revokes_temp_session_when_update_fails(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
+    fake.password_exc = GoTrueError(422, '{"error_code":"weak_password","msg":"Password is too weak"}')
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r.status_code == 400
+    assert r.json()["code"] == "weak_password"
+    assert fake.logout_calls == [("temp-token", "local")]
+
+
+def test_change_password_rejects_banned_and_unconfirmed_users(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    store.ban_user(UID, "admin-1", "abuse")
+    headers = _pw_auth(monkeypatch)
+
+    r_banned = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r_banned.status_code == 403
+    assert r_banned.json()["code"] == "banned"
+    assert fake.calls == []
+
+    store.unban_user(UID)
+    _confirm_on(monkeypatch)
+    r_unconf = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r_unconf.status_code == 403
+    assert r_unconf.json()["code"] == "email_not_confirmed"
+    assert fake.calls == []
+
+
+def test_change_password_email_failure_does_not_fail_request(env, monkeypatch):
+    from web.api import email as email_mod
+
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    monkeypatch.setattr(auth_routes, "is_smtp_configured", lambda: True)
+
+    fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
+    monkeypatch.setattr(email_mod, "send_password_changed_email", lambda _to, **_kw: False)
+    r1 = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r1.status_code == 200 and r1.json()["status"] == "updated"
+
+    fake.grants = [{"access_token": "temp-token-2", "user": {"id": UID}}]
+
+    def boom(_to, **_kw):
+        raise RuntimeError("smtp down")
+
+    monkeypatch.setattr(email_mod, "send_password_changed_email", boom)
+    r2 = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "new-password-1", "password": "new-password-2"},
+    )
+    assert r2.status_code == 200 and r2.json()["status"] == "updated"
+
+
+def test_gotrue_set_password_and_logout_wire_shape(monkeypatch):
+    import io
+    import json as _json
+
+    seen = []
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        seen.append(
+            (
+                req.get_method(),
+                req.full_url,
+                _json.loads(req.data) if req.data else None,
+                req.get_header("Authorization"),
+            )
+        )
+        return Resp(b"")
+
+    monkeypatch.setattr(gotrue_admin, "_urlopen", fake_urlopen)
+    gotrue_admin.set_password("tok-1", "pw-123456")
+    gotrue_admin.logout("tok-1", scope="others")
+
+    assert seen[0][0] == "PUT"
+    assert seen[0][1].endswith("/user")
+    assert seen[0][2] == {"password": "pw-123456"}
+    assert seen[0][3] == "Bearer tok-1"
+
+    assert seen[1][0] == "POST"
+    assert seen[1][1].endswith("/logout?scope=others")
+    assert seen[1][2] is None
+    assert seen[1][3] == "Bearer tok-1"
+
+    with pytest.raises(ValueError):
+        gotrue_admin.logout("tok-1", scope="invalid")
+
+
+def test_change_password_retries_revocation_once_on_transient_failure(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
+    fake.logout_exc = [GoTrueError(503, "unavailable"), None]
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r.status_code == 200
+    assert r.json() == {"status": "updated", "other_sessions_revoked": True}
+    assert fake.logout_calls == [("caller-token", "others"), ("caller-token", "others")]
+
+
+def test_change_password_reports_partial_success_when_revocation_keeps_failing(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
+    fake.logout_exc = [GoTrueError(500, "boom"), TimeoutError("timed out")]
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r.status_code == 200
+    assert r.json() == {"status": "updated", "other_sessions_revoked": False}
+    assert len(fake.logout_calls) == 2
+    changed = [k for args, k in AUDIT if args[0] == "user.password_changed"]
+    assert changed[-1]["details"] == {"other_sessions_revoked": False}
+
+
+def test_change_password_user_limit_denial_does_not_use_ip_quota():
+    from web.api import rate_limit
+
+    counter = rate_limit._SlidingWindow()
+    keys = lambda user, ip: [f"user:{user}:pw_change", f"ip:{ip}:pw_change"]  # noqa: E731
+    for _ in range(2):
+        assert counter.check_and_record_all(keys("a", "1.1.1.1"), 2, 900)
+    # User "a" is now limited; further attempts from the shared IP are denied
+    # without recording against that IP.
+    for _ in range(5):
+        assert not counter.check_and_record_all(keys("a", "1.1.1.1"), 2, 900)
+    # IP has 2 recorded attempts and a limit of 2, so another user is limited too,
+    # but only because of the 2 allowed attempts, not the 5 denied ones.
+    assert not counter.check_and_record_all(keys("b", "1.1.1.1"), 2, 900)
+    assert counter.check_and_record_all(keys("b", "1.1.1.1"), 3, 900)
+
+
+def test_change_password_passes_whitespace_through_unchanged(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "  new password 1  "},
+    )
+    assert r.status_code == 200
+    assert fake.last_password == "  new password 1  "
+
+
+def test_password_changed_email_matches_revocation_outcome(monkeypatch):
+    from web.api import email as email_mod
+
+    sent = []
+    monkeypatch.setattr(email_mod, "send_email", lambda to, subject, html, text=None: sent.append((html, text)) or True)
+    email_mod.send_password_changed_email("owner@example.com", sessions_revoked=True)
+    email_mod.send_password_changed_email("owner@example.com", sessions_revoked=False)
+    assert "were signed out" in sent[0][0] and "were signed out" in sent[0][1]
+    assert "could not be signed out" in sent[1][0] and "could not be signed out" in sent[1][1]
+    assert "{" not in sent[0][0] and "{" not in sent[1][1]

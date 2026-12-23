@@ -44,12 +44,25 @@ DEFAULT_LIMIT = (120, 10)
 # for bulk probing.
 _AUTH_RATE_LIMIT = 10  # requests per minute per IP (override: CK_AUTH_RATE_LIMIT)
 
+# Password changes require re-authentication and get a tighter sliding window
+# keyed by both user_id and client IP to slow down password guessing with a
+# stolen session token.
+PASSWORD_CHANGE_RATE_LIMIT = 5  # override: CK_PASSWORD_CHANGE_RATE_LIMIT
+PASSWORD_CHANGE_WINDOW_SECONDS = 900  # 15 minutes
+
 
 def _auth_rate_limit() -> int:
     try:
         return max(1, int(os.environ.get("CK_AUTH_RATE_LIMIT", "")))
     except ValueError:
         return _AUTH_RATE_LIMIT
+
+
+def _password_change_rate_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("CK_PASSWORD_CHANGE_RATE_LIMIT", "")))
+    except ValueError:
+        return PASSWORD_CHANGE_RATE_LIMIT
 
 
 _AUTH_RATE_PREFIXES = (
@@ -130,6 +143,32 @@ class _SlidingWindow:
             entries.append(now)
             return True, limit - len(entries)
 
+    def check_and_record_all(self, keys: list[str], limit: int, window_seconds: float) -> bool:
+        """Allow only if every key is under the limit, and record on all of them.
+
+        A denial records nothing, so attempts blocked by one key (e.g. the
+        user) don't use up another key's quota (e.g. a shared IP).
+        """
+        if limit <= 0:
+            return True
+
+        now = time.time()
+        cutoff = now - window_seconds
+
+        with self._lock:
+            if now - self._last_cleanup > _CLEANUP_INTERVAL:
+                self._cleanup_locked(now)
+
+            pruned = {}
+            for key in keys:
+                pruned[key] = [t for t in self._windows[key] if t > cutoff]
+                self._windows[key] = pruned[key]
+            if any(len(entries) >= limit for entries in pruned.values()):
+                return False
+            for entries in pruned.values():
+                entries.append(now)
+            return True
+
     def _cleanup_locked(self, now: float) -> None:
         """Remove keys with no recent entries. Must be called under self._lock."""
         cutoff = now - _STALE_KEY_AGE
@@ -145,6 +184,16 @@ class _SlidingWindow:
 _request_counter = _SlidingWindow()
 _job_counter = _SlidingWindow()
 _auth_counter = _SlidingWindow()
+_password_change_counter = _SlidingWindow()
+
+
+def check_password_change_rate_limit(user_id: str, ip: str) -> bool:
+    """Enforce the per-user and per-IP password-change sliding window."""
+    limit = _password_change_rate_limit()
+    window = PASSWORD_CHANGE_WINDOW_SECONDS
+    return _password_change_counter.check_and_record_all(
+        [f"user:{user_id}:pw_change", f"ip:{ip}:pw_change"], limit, window
+    )
 
 
 def _get_rate_key(request: Request) -> tuple[str, str]:
