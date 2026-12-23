@@ -63,7 +63,8 @@ def test_banned_owner_gets_403(env, method, url, body):
 
 @pytest.mark.parametrize(("method", "url", "body"), CALLS)
 def test_unbanned_owner_passes_auth(env, method, url, body):
-    client, _, _ = env
+    client, _, record = env
+    record.node_id = "n1"  # registered: routes other than /register need a bound token
     assert _call(client, method, url, body).status_code != 403
 
 
@@ -76,7 +77,8 @@ def test_next_job_gives_no_job_when_banned(env):
 
 
 def test_unban_restores_same_token(env):
-    client, store, _ = env
+    client, store, record = env
+    record.node_id = "n1"
     store.ban_user("owner-1", "admin-0", "abuse")
     assert (
         client.post("/api/nodes/n1/heartbeat", headers=HEADERS, json={"vram_free_gb": 1, "status": "idle"}).status_code

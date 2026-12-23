@@ -119,7 +119,9 @@ class NodeAgent:
         self.shared_storage = config.SHARED_STORAGE or None
         self.poll_interval = config.POLL_INTERVAL
         self.heartbeat_interval = config.HEARTBEAT_INTERVAL
-        self.file_transfer = FileTransfer(self.main_url, self.node_id, auth_token=config.AUTH_TOKEN)
+        # One FileTransfer per job thread: each carries its own job_id, and jobs
+        # on different GPUs run concurrently (see the file_transfer property).
+        self._transfer_local = threading.local()
         self.tray = tray  # Optional TrayApp instance for status updates
 
         self._stop = threading.Event()
@@ -131,6 +133,23 @@ class NodeAgent:
 
         if self.tray:
             self.tray.set_server_url(self.main_url)
+
+    @property
+    def file_transfer(self) -> FileTransfer:
+        override = getattr(self, "_transfer_override", None)
+        if override is not None:
+            return override
+        local = self.__dict__.setdefault("_transfer_local", threading.local())
+        transfer = getattr(local, "transfer", None)
+        if transfer is None:
+            transfer = FileTransfer(self.main_url, self.node_id, auth_token=config.AUTH_TOKEN)
+            local.transfer = transfer
+        return transfer
+
+    @file_transfer.setter
+    def file_transfer(self, value) -> None:
+        # Used by tests to inject a fake shared by every thread.
+        self._transfer_override = value
 
     def _resolve_gpus(self) -> list[int]:
         """Determine which GPUs to use based on config."""

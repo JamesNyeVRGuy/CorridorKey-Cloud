@@ -275,17 +275,21 @@ class NodeInfo:
         )
 
     def to_safe_dict(self) -> dict:
-        """Redacted version for WebSocket broadcasts to non-admin org members."""
+        """Redacted view for WebSocket broadcasts and node-token listings.
+
+        Never includes the host address or job ids: broadcasts for shared nodes
+        reach every signed-in user, and job ids belong to the submitting org.
+        """
         return {
             "node_id": self.node_id,
             "name": self.name,
             "host": "***",
-            "gpus": [g.to_dict() for g in self.gpus],
+            "gpus": [{**g.to_dict(), "current_job_id": None} for g in self.gpus],
             "gpu_name": self.gpu_name,
             "vram_total_gb": round(self.vram_total_gb, 1),
             "vram_free_gb": round(self.vram_free_gb, 1),
             "status": self.status if self.is_alive else "offline",
-            "current_job_id": self.current_job_id,
+            "current_job_id": None,
             "last_heartbeat": self.last_heartbeat,
             "capabilities": [],
             "shared_storage": None,

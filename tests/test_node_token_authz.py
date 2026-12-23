@@ -1,0 +1,376 @@
+"""Node-token authorization: file access, unbound tokens, node takeover, and host redaction."""
+
+from __future__ import annotations
+
+import io
+import tarfile
+import threading
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from backend.job_queue import GPUJob, JobStatus, JobType
+from web.api.auth import UserContext
+from web.api.nodes import GPUSlot, NodeInfo
+from web.api.routes import nodes as nodes_routes
+from web.api.routes import nodes_mgmt as mgmt_routes
+
+TOKEN_A = "tok-a-0123456789"
+TOKEN_B = "tok-b-0123456789"
+
+
+class _Queue:
+    def __init__(self, jobs):
+        self.jobs = {j.id: j for j in jobs}
+
+    def find_job_by_id(self, job_id):
+        return self.jobs.get(job_id)
+
+
+class _NodeState:
+    def __init__(self, nodes=()):
+        self.nodes = {n.node_id: n for n in nodes}
+        self.registered = []
+
+    def get_node(self, node_id):
+        return self.nodes.get(node_id)
+
+    def list_nodes(self):
+        return list(self.nodes.values())
+
+    def register(self, info):
+        self.registered.append(info)
+        self.nodes[info.node_id] = info
+
+    def update_node(self, node_id, node):
+        self.nodes[node_id] = node
+
+
+def _clip(root, name):
+    return SimpleNamespace(name=name, root_path=str(root / name))
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    """Two orgs with one clip each; token A belongs to org-a, token B to org-b."""
+    from web.api import node_tokens
+
+    for org, clip in (("org-a", "shotA"), ("org-b", "shotB")):
+        frames = tmp_path / org / clip / "Frames"
+        frames.mkdir(parents=True)
+        for i in range(3):
+            (frames / f"{i:05d}.png").write_bytes(b"x")
+
+    tokens = {
+        TOKEN_A: SimpleNamespace(
+            token=TOKEN_A, org_id="org-a", created_by="user-a", node_id="node-a", revoked=False, label="a"
+        ),
+        TOKEN_B: SimpleNamespace(
+            token=TOKEN_B, org_id="org-b", created_by="user-b", node_id="node-b", revoked=False, label="b"
+        ),
+    }
+    store = SimpleNamespace(
+        validate=lambda t: tokens.get(t),
+        list_all=lambda: list(tokens.values()),
+        mark_used_by_node=lambda token, node_id: setattr(tokens[token], "node_id", node_id),
+    )
+    monkeypatch.setattr(node_tokens, "get_node_token_store", lambda: store)
+    monkeypatch.setattr(nodes_routes, "_AUTH_TOKEN", "")
+    monkeypatch.setattr(nodes_routes, "_is_user_banned", lambda _owner: False)
+    monkeypatch.setattr("web.api.auth.is_banned", lambda _owner: False)
+
+    job_a = GPUJob(JobType.INFERENCE, "shotA", claimed_by="node-a", org_id="org-a")
+    job_a.status = JobStatus.RUNNING
+    job_b = GPUJob(JobType.INFERENCE, "shotB", claimed_by="node-b", org_id="org-b")
+    job_b.status = JobStatus.RUNNING
+    queue = _Queue([job_a, job_b])
+    monkeypatch.setattr(nodes_routes, "get_queue", lambda: queue)
+
+    def scan(clips_dir):
+        from pathlib import Path
+
+        base = Path(clips_dir)
+        return [_clip(base, p.name) for p in base.iterdir()] if base.is_dir() else []
+
+    monkeypatch.setattr(nodes_routes, "get_service", lambda: SimpleNamespace(scan_clips=scan))
+    monkeypatch.setattr(nodes_routes, "resolve_node_clips_dir", lambda org_id: str(tmp_path / (org_id or "none")))
+
+    state = _NodeState(
+        [
+            NodeInfo(node_id="node-a", name="a", host="10.0.0.1", org_id="org-a", owner_user_id="user-a"),
+            NodeInfo(
+                node_id="node-b",
+                name="b",
+                host="10.0.0.2",
+                org_id="org-b",
+                owner_user_id="user-b",
+                visibility="shared",
+            ),
+        ]
+    )
+    monkeypatch.setattr(nodes_routes, "get_node_state", lambda: state)
+
+    app = FastAPI()
+    app.include_router(nodes_routes.router)
+    return SimpleNamespace(
+        client=TestClient(app), tokens=tokens, job_a=job_a, job_b=job_b, state=state, root=tmp_path, queue=queue
+    )
+
+
+def _h(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+# --- File access ---------------------------------------------------------------------------
+
+
+def test_own_claimed_job_can_list_download_and_upload(env):
+    c, job = env.client, env.job_a
+    r = c.get(f"/api/nodes/node-a/files/shotA/input?job_id={job.id}", headers=_h(TOKEN_A))
+    assert r.status_code == 200
+    assert r.json()["files"] == ["00000.png", "00001.png", "00002.png"]
+
+    r = c.get(f"/api/nodes/node-a/files/shotA/input/00001.png?job_id={job.id}", headers=_h(TOKEN_A))
+    assert r.status_code == 200
+
+    r = c.get(f"/api/nodes/node-a/files/shotA/input/bundle?job_id={job.id}", headers=_h(TOKEN_A))
+    assert r.status_code == 200
+
+    r = c.post(
+        f"/api/nodes/node-a/files/shotA/fg/00000.exr?job_id={job.id}",
+        headers=_h(TOKEN_A),
+        files={"file": ("00000.exr", b"data")},
+    )
+    assert r.status_code == 200
+    assert (env.root / "org-a" / "shotA" / "Output" / "FG" / "00000.exr").read_bytes() == b"data"
+
+
+def _tar_bytes():
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo("00000.exr")
+        info.size = 4
+        tar.addfile(info, io.BytesIO(b"evil"))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "kwargs"),
+    [
+        ("get", "/files/shotB/input", {}),
+        ("get", "/files/shotB/input/00000.png", {}),
+        ("get", "/files/shotB/input/bundle", {}),
+        ("post", "/files/shotB/fg/00000.exr", {"files": {"file": ("00000.exr", b"evil")}}),
+        ("post", "/files/shotB/fg/bundle", {"content": _tar_bytes()}),
+    ],
+)
+def test_other_orgs_job_id_is_rejected(env, method, path, kwargs):
+    """The reported bug: a node passing another org's job_id reached that org's clip."""
+    r = getattr(env.client, method)(f"/api/nodes/node-a{path}?job_id={env.job_b.id}", headers=_h(TOKEN_A), **kwargs)
+    assert r.status_code == 404
+    assert not (env.root / "org-b" / "shotB" / "Output").exists()
+
+
+def test_file_access_needs_a_job_id(env):
+    r = env.client.get("/api/nodes/node-a/files/shotA/input", headers=_h(TOKEN_A))
+    assert r.status_code == 404
+
+
+def test_file_access_rejects_a_different_clip_than_the_job(env):
+    (env.root / "org-a" / "other" / "Frames").mkdir(parents=True)
+    r = env.client.get(f"/api/nodes/node-a/files/other/input?job_id={env.job_a.id}", headers=_h(TOKEN_A))
+    assert r.status_code == 404
+
+
+def test_file_access_rejects_jobs_that_are_not_running(env):
+    env.job_a.status = JobStatus.COMPLETED
+    r = env.client.get(f"/api/nodes/node-a/files/shotA/input?job_id={env.job_a.id}", headers=_h(TOKEN_A))
+    assert r.status_code == 404
+
+
+def test_file_access_rejects_jobs_claimed_by_another_node(env):
+    env.job_a.claimed_by = "node-z"
+    r = env.client.get(f"/api/nodes/node-a/files/shotA/input?job_id={env.job_a.id}", headers=_h(TOKEN_A))
+    assert r.status_code == 404
+
+
+# --- Unbound tokens ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("get", "/api/nodes/node-b/logs"),
+        ("get", "/api/nodes/node-b/health"),
+        ("get", "/api/nodes/probe/files/shotB/input"),
+        ("post", "/api/nodes/node-b/heartbeat"),
+    ],
+)
+def test_unbound_token_can_only_register(env, method, path):
+    env.tokens[TOKEN_A].node_id = None
+    kwargs = {"json": {"vram_free_gb": 1, "status": "idle"}} if method == "post" else {}
+    r = getattr(env.client, method)(path, headers=_h(TOKEN_A), **kwargs)
+    assert r.status_code == 403
+    assert r.json()["detail"] == "Register this node before using its token"
+
+
+# --- Registration takeover -----------------------------------------------------------------
+
+REGISTER = {"name": "n", "host": "h", "gpu_name": "g", "vram_total_gb": 24, "vram_free_gb": 24}
+
+
+def test_cannot_register_as_a_node_bound_to_another_token(env):
+    env.tokens[TOKEN_A].node_id = None
+    r = env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "node-b"})
+    assert r.status_code == 403
+    assert env.state.nodes["node-b"].org_id == "org-b"
+    assert env.state.registered == []
+
+
+def test_cannot_register_as_another_orgs_node_after_its_token_is_revoked(env):
+    env.tokens[TOKEN_B].revoked = True
+    env.tokens[TOKEN_A].node_id = None
+    r = env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "node-b"})
+    assert r.status_code == 403
+    assert r.json()["detail"] == "This node id belongs to another owner"
+
+
+def test_cannot_take_over_an_online_legacy_node(env):
+    legacy = NodeInfo(node_id="legacy-1", name="l", host="10.0.0.9")
+    env.state.nodes["legacy-1"] = legacy
+    env.tokens[TOKEN_A].node_id = None
+    r = env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "legacy-1"})
+    assert r.status_code == 403
+    assert r.json()["detail"] == "This node id is in use by another node"
+
+
+def test_offline_legacy_node_can_move_to_a_token(env):
+    legacy = NodeInfo(node_id="legacy-1", name="l", host="10.0.0.9", last_heartbeat=0)
+    env.state.nodes["legacy-1"] = legacy
+    env.tokens[TOKEN_A].node_id = None
+    r = env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "legacy-1"})
+    assert r.status_code == 200
+
+
+def test_owner_can_re_register_its_own_node(env):
+    r = env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "node-a"})
+    assert r.status_code == 200
+
+
+def test_fresh_token_registers_a_new_node_id(env):
+    env.tokens[TOKEN_A].node_id = None
+    r = env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "brand-new"})
+    assert r.status_code == 200
+    assert env.tokens[TOKEN_A].node_id == "brand-new"
+
+
+# --- Redaction -----------------------------------------------------------------------------
+
+
+def test_safe_dict_hides_host_and_job_ids():
+    node = NodeInfo(
+        node_id="n",
+        name="n",
+        host="203.0.113.7",
+        current_job_id="job-1",
+        gpus=[GPUSlot(index=0, name="g", status="busy", current_job_id="job-1")],
+    )
+    data = node.to_safe_dict()
+    assert data["host"] == "***"
+    assert data["current_job_id"] is None
+    assert data["gpus"][0]["current_job_id"] is None
+    assert data["gpus"][0]["status"] == "busy"
+
+
+def test_node_token_listing_is_redacted(env):
+    env.state.nodes["node-b"].current_job_id = env.job_b.id
+    r = env.client.get("/api/nodes", headers=_h(TOKEN_A))
+    assert r.status_code == 200
+    rows = {n["node_id"]: n for n in r.json()}
+    assert set(rows) == {"node-a", "node-b"}  # own node + shared node
+    assert all(n["host"] == "***" for n in rows.values())
+    assert rows["node-b"]["current_job_id"] is None
+
+
+def test_node_broadcasts_are_redacted(env, monkeypatch):
+    sent = []
+    monkeypatch.setattr(nodes_routes.manager, "send_node_update", lambda data, org_id=None: sent.append(data))
+    env.client.post("/api/nodes/node-a/pause", headers=_h(TOKEN_A))
+    env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "node-a"})
+    assert sent, "expected node:update broadcasts"
+    assert all(d["host"] == "***" and d["current_job_id"] is None for d in sent)
+
+
+def _farm(monkeypatch, viewer, *, org_admin):
+    node = NodeInfo(node_id="n1", name="n1", host="198.51.100.4", org_id="org-1", visibility="private")
+
+    class FakeOrgStore:
+        def get_org(self, org_id):
+            return SimpleNamespace(name="Org")
+
+        def is_member(self, _org_id, _user_id):
+            return True
+
+        def is_org_admin(self, _org_id, _user_id):
+            return org_admin
+
+        def list_user_orgs(self, _user_id):
+            return [SimpleNamespace(org_id="org-1")]
+
+    app = FastAPI()
+    app.include_router(mgmt_routes.router)
+    app.dependency_overrides[mgmt_routes.require_member] = lambda: viewer
+    monkeypatch.setattr(mgmt_routes, "AUTH_ENABLED", True)
+    monkeypatch.setattr(mgmt_routes, "get_current_user", lambda _req: viewer)
+    monkeypatch.setattr(mgmt_routes, "get_node_state", lambda: SimpleNamespace(list_nodes=lambda: [node]))
+    monkeypatch.setattr(mgmt_routes, "get_org_store", lambda: FakeOrgStore())
+    monkeypatch.setattr("web.api.deps.get_queue", lambda: SimpleNamespace(running_jobs=[]))
+    monkeypatch.setattr("web.api.node_reputation.get_all_reputations", lambda: [])
+    return TestClient(app).get("/api/farm").json()[0]
+
+
+def test_org_admin_does_not_see_node_host(monkeypatch):
+    viewer = UserContext(user_id="u-1", email="a@example.com", tier="member")
+    entry = _farm(monkeypatch, viewer, org_admin=True)
+    assert entry["can_manage"] is True
+    assert entry["host"] == "***"
+
+
+def test_member_does_not_see_node_host(monkeypatch):
+    viewer = UserContext(user_id="u-1", email="m@example.com", tier="member")
+    entry = _farm(monkeypatch, viewer, org_admin=False)
+    assert entry["host"] == "***"
+
+
+def test_platform_admin_sees_node_host(monkeypatch):
+    viewer = UserContext(user_id="u-0", email="p@example.com", tier="platform_admin")
+    entry = _farm(monkeypatch, viewer, org_admin=False)
+    assert entry["host"] == "198.51.100.4"
+
+
+# --- Node agent ----------------------------------------------------------------------------
+
+
+def test_agent_uses_one_file_transfer_per_job_thread():
+    from web.node.agent import NodeAgent
+
+    agent = NodeAgent.__new__(NodeAgent)
+    agent.main_url = "http://server"
+    agent.node_id = "n1"
+    seen = {}
+
+    def grab(name):
+        t = agent.file_transfer
+        t.set_job_id(f"job-{name}")
+        seen[name] = t
+
+    threads = [threading.Thread(target=grab, args=(n,)) for n in ("a", "b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert seen["a"] is not seen["b"]
+    assert seen["a"]._job_id == "job-a" and seen["b"]._job_id == "job-b"
+    assert agent.file_transfer is agent.file_transfer  # stable within one thread

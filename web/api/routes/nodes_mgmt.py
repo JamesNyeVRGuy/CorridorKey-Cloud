@@ -132,8 +132,9 @@ def _running_jobs_index() -> tuple[dict[str, object], dict[str, object]]:
 def list_managed_nodes(request: Request):
     """List nodes visible to the current user, filtered by org membership.
 
-    Sensitive fields (host IP) are redacted for members who can't manage
-    the node. Only org admins/owners and platform admins see full details.
+    Host addresses are shown only to platform admins. Other operational fields
+    are redacted for members who can't manage the node (org admins/owners and
+    platform admins can).
     """
     user = _get_user(request)
     all_nodes = get_node_state().list_nodes()
@@ -216,6 +217,9 @@ def list_managed_nodes(request: Request):
         else:
             data["version_match"] = True
         data["server_version"] = server_version
+        if AUTH_ENABLED and user is not None and not user.is_admin:
+            # Node addresses are for platform admins only, even for org admins.
+            data["host"] = "***"
         if not can_manage:
             # Redact infrastructure/operational details for read-only members.
             # Members see: name, status, GPU names, busy state — enough to
