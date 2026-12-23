@@ -117,13 +117,9 @@ class FakeGoTrue:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    from web.api import database as db_mod
-    from web.api import persist
 
     auth_routes._resend_cooldowns.clear()
 
-    persist.init(str(tmp_path))
-    db_mod._backend = None
     store = UserStore()
     fake = FakeGoTrue()
     for name in (
@@ -160,7 +156,6 @@ def env(tmp_path, monkeypatch):
     AUDIT.clear()
     monkeypatch.delenv("CK_REQUIRE_EMAIL_CONFIRMATION", raising=False)
     yield TestClient(app), fake, store
-    db_mod._backend = None
 
 
 class _FakeOrgs:

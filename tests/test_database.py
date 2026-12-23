@@ -2,7 +2,8 @@
 
 import pytest
 
-from web.api.database import JSONBackend, StorageBackend, get_pg_conn
+from web.api import database
+from web.api.database import StorageBackend, get_pg_conn
 
 
 class TestStorageBackendInterface:
@@ -37,133 +38,95 @@ class TestStorageBackendInterface:
             StorageBackend().load_job_history()
 
 
-class TestJSONBackend:
-    """Test JSONBackend delegates correctly to persist module."""
+class TestGetStorage:
+    """The factory always uses Postgres and never falls back."""
 
     @pytest.fixture(autouse=True)
-    def setup_persist(self, tmp_path):
-        """Initialize persist with a temp directory."""
-        from web.api import persist
+    def no_backend(self, monkeypatch, memory_storage):
+        monkeypatch.setattr(database, "_backend", None)
 
-        persist.init(str(tmp_path))
-        yield
-        # Reset state path after test
-        persist._state_path = ""
+    def test_missing_database_url_raises(self, monkeypatch):
+        monkeypatch.setattr(database, "_PG_URL", "")
+        with pytest.raises(RuntimeError, match="CorridorKey needs Postgres: set CK_DATABASE_URL"):
+            database.get_storage()
+        assert database._backend is None
 
-    def test_get_set_setting(self):
-        backend = JSONBackend()
-        assert backend.get_setting("foo") is None
-        assert backend.get_setting("foo", 42) == 42
+    def test_unreachable_database_raises(self, monkeypatch):
+        def fail(url):
+            raise OSError("connection refused")
 
-        backend.set_setting("foo", "bar")
-        assert backend.get_setting("foo") == "bar"
+        monkeypatch.setattr(database, "_PG_URL", "postgresql://db.invalid/ck")
+        monkeypatch.setattr(database, "PostgresBackend", fail)
+        with pytest.raises(RuntimeError, match="CorridorKey needs Postgres"):
+            database.get_storage()
+        assert database._backend is None
 
-    def test_get_all_settings(self):
-        backend = JSONBackend()
-        backend.set_setting("a", 1)
-        backend.set_setting("b", 2)
-        all_settings = backend.get_all_settings()
-        assert all_settings["a"] == 1
-        assert all_settings["b"] == 2
+    @pytest.mark.parametrize(
+        ("url", "leak"),
+        [
+            ("postgresql://ck:s3cr%40t@db.invalid:6543/ck", "s3cr@t"),
+            ("postgresql://ck:s3cr%40t@db.invalid:6543/ck", "s3cr%40t"),
+            ("postgresql://ck:pa@ss@db.invalid/ck", "ss@db.invalid"),
+            ("postgresql://ck:12/34@db.invalid/ck", "34"),
+            ("host=db.invalid password=s3cret", "s3cret"),
+        ],
+    )
+    def test_connection_error_never_shows_password(self, monkeypatch, url, leak):
+        def fail(dsn):
+            raise OSError(f"could not connect: {leak}")
 
-    def test_invite_tokens(self):
-        backend = JSONBackend()
-        assert backend.get_invite_tokens() == {}
+        monkeypatch.setattr(database, "_PG_URL", url)
+        monkeypatch.setattr(database, "PostgresBackend", fail)
+        with pytest.raises(RuntimeError, match="CorridorKey needs Postgres") as caught:
+            database.get_storage()
+        assert leak not in str(caught.value)
+        assert caught.value.__suppress_context__
 
-        backend.save_invite_token("tok1", {"created_at": 123, "used": False})
-        tokens = backend.get_invite_tokens()
-        assert "tok1" in tokens
-        assert tokens["tok1"]["created_at"] == 123
-        assert tokens["tok1"]["used"] is False
+    def test_connection_error_names_user_host_and_cause(self, monkeypatch):
+        def fail(dsn):
+            raise OSError('password authentication failed for user "postgres"')
 
-    def test_invite_token_update(self):
-        backend = JSONBackend()
-        backend.save_invite_token("tok1", {"used": False})
-        backend.save_invite_token("tok1", {"used": True, "used_by": "user@test.com"})
-        tokens = backend.get_invite_tokens()
-        assert tokens["tok1"]["used"] is True
-        assert tokens["tok1"]["used_by"] == "user@test.com"
+        monkeypatch.setattr(database, "_PG_URL", "postgresql://postgres:hunter2@supabase-db:5432/ck")
+        monkeypatch.setattr(database, "PostgresBackend", fail)
+        with pytest.raises(RuntimeError) as caught:
+            database.get_storage()
+        message = str(caught.value)
+        assert "user=postgres host=supabase-db port=5432" in message
+        assert "password authentication failed" in message
+        assert "hunter2" not in message
 
-    def test_job_history(self):
-        backend = JSONBackend()
-        assert backend.load_job_history() == []
+    @pytest.mark.parametrize("auth_enabled", ["false", "true"])
+    def test_uses_postgres_regardless_of_auth(self, monkeypatch, auth_enabled):
+        created = []
 
-        history = [{"id": "j1", "status": "completed"}, {"id": "j2", "status": "failed"}]
-        backend.save_job_history(history)
-        loaded = backend.load_job_history()
-        assert len(loaded) == 2
-        assert loaded[0]["id"] == "j1"
+        class FakeBackend:
+            def __init__(self, url):
+                created.append(url)
 
-    def test_overwrite_setting(self):
-        backend = JSONBackend()
-        backend.set_setting("key", "old")
-        backend.set_setting("key", "new")
-        assert backend.get_setting("key") == "new"
+        monkeypatch.setenv("CK_AUTH_ENABLED", auth_enabled)
+        monkeypatch.setattr(database, "_PG_URL", "postgresql://db.invalid/ck")
+        monkeypatch.setattr(database, "PostgresBackend", FakeBackend)
 
+        first = database.get_storage()
+        assert isinstance(first, FakeBackend)
+        assert database.get_storage() is first
+        assert created == ["postgresql://db.invalid/ck"]
 
-class TestGetStorage:
-    """Test the singleton factory."""
+    def test_api_startup_fails_without_database(self, monkeypatch, tmp_path):
+        from fastapi.testclient import TestClient
 
-    def test_returns_json_backend_when_postgres_disabled(self, monkeypatch):
-        """When CK_AUTH_ENABLED=false, should use JSONBackend."""
-        import web.api.database as db_mod
+        from web.api import app as app_mod
 
-        # Reset singleton
-        db_mod._backend = None
-
-        monkeypatch.setattr(db_mod, "_USE_POSTGRES", False)
-        monkeypatch.setattr(db_mod, "_PG_URL", "")
-
-        # Need persist initialized for JSONBackend
-        from web.api import persist
-
-        persist.init("/tmp")
-
-        backend = db_mod.get_storage()
-        assert isinstance(backend, JSONBackend)
-
-        # Clean up singleton
-        db_mod._backend = None
-
-    def test_returns_json_backend_when_no_pg_url(self, monkeypatch):
-        """When auth enabled but no PG URL, should fall back to JSON."""
-        import web.api.database as db_mod
-
-        db_mod._backend = None
-        monkeypatch.setattr(db_mod, "_USE_POSTGRES", True)
-        monkeypatch.setattr(db_mod, "_PG_URL", "")
-
-        from web.api import persist
-
-        persist.init("/tmp")
-
-        backend = db_mod.get_storage()
-        assert isinstance(backend, JSONBackend)
-
-        db_mod._backend = None
-
-    def test_singleton_returns_same_instance(self, monkeypatch):
-        """get_storage() should return the same instance on repeated calls."""
-        import web.api.database as db_mod
-
-        db_mod._backend = None
-        monkeypatch.setattr(db_mod, "_USE_POSTGRES", False)
-        monkeypatch.setattr(db_mod, "_PG_URL", "")
-
-        from web.api import persist
-
-        persist.init("/tmp")
-
-        a = db_mod.get_storage()
-        b = db_mod.get_storage()
-        assert a is b
-
-        db_mod._backend = None
+        monkeypatch.setattr(database, "_PG_URL", "")
+        monkeypatch.setattr(app_mod, "CLIPS_DIR", str(tmp_path))
+        monkeypatch.delenv("CK_DATABASE_URL", raising=False)
+        monkeypatch.delenv("CK_MIGRATION_URL", raising=False)
+        with pytest.raises(RuntimeError, match="CorridorKey needs Postgres"):
+            with TestClient(app_mod.create_app()):
+                pass
 
 
 def test_get_pg_conn_rolls_back_before_returning_failed_connection(monkeypatch):
-    import web.api.database as database
-
     events = []
 
     class Connection:

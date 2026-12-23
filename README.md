@@ -48,16 +48,17 @@ Run your own CorridorKey Cloud instance on your local network or studio infrastr
 git clone https://github.com/JamesNyeVRGuy/CorridorKey.git
 cd CorridorKey/deploy
 cp .env.example .env
-# Edit .env — set your domain, auth settings, etc.
-docker compose -f docker-compose.web.yml up -d
+# Edit .env — set database password, secrets, domain, auth settings, etc.
+docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env up -d
 # Open http://localhost:3000
 ```
 
-**From source:**
+**From source** (needs a running Postgres; the API does not start without one):
 ```bash
 git clone https://github.com/JamesNyeVRGuy/CorridorKey.git
 cd CorridorKey
 uv sync --group dev --extra web --extra cuda
+export CK_DATABASE_URL=postgresql://user:password@localhost:5432/corridorkey
 uv run uvicorn web.api.app:create_app --factory --port 3000
 ```
 

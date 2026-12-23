@@ -46,6 +46,8 @@ services:
       - CK_SUPABASE_URL=${CK_SUPABASE_URL:-}
       - CK_SUPABASE_SERVICE_KEY=${CK_SUPABASE_SERVICE_KEY:-}
       - CK_GOTRUE_INTERNAL_URL=${CK_GOTRUE_INTERNAL_URL:-http://supabase-auth:9999}
+      # Required: the API does not start without it. This file has no Postgres
+      # service; prod-up.sh adds docker-compose.supabase.yml for that.
       - CK_DATABASE_URL=${CK_DATABASE_URL:-}
       - CK_MIGRATION_URL=${CK_MIGRATION_URL:-}
       - CK_METRICS_ENABLED=${CK_METRICS_ENABLED:-false}

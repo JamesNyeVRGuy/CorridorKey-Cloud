@@ -10,11 +10,6 @@ from web.api.auth import UserContext
 @pytest.fixture
 def credit_env(tmp_path, monkeypatch):
     """Set up credit enforcement environment."""
-    from web.api import database as db_mod
-    from web.api import persist
-
-    persist.init(str(tmp_path))
-    db_mod._backend = None
 
     # Reset org store singleton
     import web.api.orgs as orgs_mod
@@ -23,7 +18,6 @@ def credit_env(tmp_path, monkeypatch):
 
     yield
 
-    db_mod._backend = None
     orgs_mod._org_store = None
 
 

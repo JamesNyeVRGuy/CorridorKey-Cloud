@@ -40,6 +40,8 @@ Everything lives in a single `.env` file. Key rules:
   Fix with: `dos2unix .env` or `sed -i 's/\r$//' .env`
 - **Three secrets must match**: `JWT_SECRET`, `CK_JWT_SECRET`, and `GOTRUE_JWT_SECRET` must all be the same value. GoTrue signs JWTs with it, CorridorKey validates with it.
 
+Postgres is required in every mode. Without a working `CK_DATABASE_URL` the API does not start.
+
 ### Required Variables (for auth mode)
 
 | Variable                 | Description                                                     |
@@ -64,7 +66,7 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_WEIGHTS_DIR`     | `./weights` | Host directory for CorridorKey 2.0 model weights |
 | `CK_VMS_DIR`         | `./vfms` | Host directory for C-RADIO, MoGe, and RVM foundation models |
 | `CK_PREVIEW_CACHE_TTL_DAYS` | `7` | Evict unused preview caches after N days (`<=0` disables) |
-| `CK_PREVIEW_CACHE_MAX_GB` | `20` | Cap preview cache + MP4 size in GiB (`<=0` disables). Platform admins can override this and the TTL at runtime via `PUT /api/admin/preview-cache/settings`. Sweep run history is kept in Postgres only (`ck.cache_runs`); without it the jobs still run but are not recorded |
+| `CK_PREVIEW_CACHE_MAX_GB` | `20` | Cap preview cache + MP4 size in GiB (`<=0` disables). Platform admins can override this and the TTL at runtime via `PUT /api/admin/preview-cache/settings`. Sweep run history is kept in Postgres (`ck.cache_runs`); if the database is unreachable the jobs still run but are not recorded |
 
 `caddy-edge` streams requests directly to `corridorkey-api` without buffering
 request bodies (`flush_interval -1`). Transport timeouts are controlled by Caddy
@@ -322,6 +324,19 @@ docker compose -f docker-compose.dev.yml -f docker-compose.monitoring.yml --env-
 docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml \
   -f docker-compose.caddy.yml --env-file .env up -d
 ```
+
+## Upgrading to Postgres-only storage
+
+The API now needs Postgres even with `CK_AUTH_ENABLED=false`, and refuses to start without a working `CK_DATABASE_URL`. There is no JSON file fallback any more.
+
+**Dev and reload stacks with an existing database volume:** the `postgres` role that `CK_DATABASE_URL` connects as was never given a password, so the API had been falling back to the JSON file without saying so. Init scripts do not rerun on an existing volume, so set it once (add your `-f` compose file and `--env-file`):
+
+```bash
+docker compose exec supabase-db psql -U supabase_admin -d corridorkey \
+  -c "ALTER USER postgres WITH PASSWORD '<POSTGRES_PASSWORD>'"
+```
+
+**Existing JSON state:** on first start, `corridorkey_server_state.json` in the Projects directory is imported into Postgres and renamed to `corridorkey_server_state.json.imported`. Data already in Postgres is never overwritten. The renamed file still contains node tokens and webhook URLs; delete it once you have checked the import.
 
 ## Upgrading from the `server.js` layout
 
@@ -654,6 +669,7 @@ docker exec $(docker ps -q -f name=supabase-db) \
   psql -U supabase_admin -d corridorkey -c "
     ALTER ROLE supabase_auth_admin WITH PASSWORD 'YOUR_POSTGRES_PASSWORD';
     ALTER ROLE authenticator WITH PASSWORD 'YOUR_POSTGRES_PASSWORD';
+    ALTER ROLE postgres WITH PASSWORD 'YOUR_POSTGRES_PASSWORD';
   "
 ```
 

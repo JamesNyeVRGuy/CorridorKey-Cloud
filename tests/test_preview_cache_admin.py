@@ -56,14 +56,9 @@ class _FakePostgres:
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import web.api.tier_guard as tg_mod
-    from web.api import database as db_mod
-    from web.api import persist
 
     base = tmp_path / "base"
     base.mkdir()
-    persist.init(str(tmp_path))
-    monkeypatch.setattr(db_mod, "_backend", None)
-    monkeypatch.setattr(db_mod, "_USE_POSTGRES", False)
     monkeypatch.setattr(cache_runs, "is_redis_configured", lambda: False)
     monkeypatch.setattr(cache_runs, "_cooldown_until", 0.0)
     monkeypatch.setattr(cache_runs, "_history_down", False)
