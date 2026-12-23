@@ -42,6 +42,7 @@ export default function OutputSection({
   return (
     <InspectorSection
       value="output"
+      tour="clip-output-config"
       title="Output"
       summary={`${enabledCount} of ${PASSES.length} passes`}
     >

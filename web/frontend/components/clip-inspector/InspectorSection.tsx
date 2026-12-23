@@ -12,16 +12,19 @@ export default function InspectorSection({
   value,
   title,
   summary,
+  tour,
   children,
 }: {
   value: string;
+  /** Guided tour anchor id for this section. */
+  tour?: string;
   title: string;
   /** Short state shown on the right of the header, e.g. "Auto" or "All frames". */
   summary?: ReactNode;
   children: ReactNode;
 }) {
   return (
-    <AccordionItem value={value}>
+    <AccordionItem value={value} data-tour={tour}>
       <AccordionTrigger>
         <span className="flex min-w-0 flex-1 items-center justify-between gap-3">
           <span>{title}</span>
