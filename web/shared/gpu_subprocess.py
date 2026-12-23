@@ -85,10 +85,55 @@ def gpu_worker_main(gpu_index: int, task_queue: Queue, result_queue: Queue) -> N
             job.id = job_id  # preserve original ID
 
             _jid = job_id  # bind for closures (B023)
+            _phase_state: dict[str, Any] = {"phase": None, "phase_current": None, "phase_total": None}
+            _frame_state = {"current": 0, "total": 0}
 
-            def on_progress(cn: str, current: int, total: int, _id: str = _jid) -> None:
+            def on_progress(
+                cn: str,
+                current: int,
+                total: int,
+                _id: str = _jid,
+                _fs: dict[str, int] = _frame_state,
+                _ps: dict[str, Any] = _phase_state,
+            ) -> None:
+                _fs["current"] = current
+                _fs["total"] = total
+                msg_out: dict[str, Any] = {
+                    "status": "progress",
+                    "job_id": _id,
+                    "clip_name": cn,
+                    "current": current,
+                    "total": total,
+                }
+                if _ps["phase"] is not None:
+                    msg_out.update(_ps)
+                result_queue.put(msg_out)
+
+            def on_phase_progress(
+                cn: str,
+                phase: str,
+                current: int,
+                total: int,
+                _id: str = _jid,
+                _fs: dict[str, int] = _frame_state,
+                _ps: dict[str, Any] = _phase_state,
+            ) -> None:
+                _ps["phase"] = phase
+                _ps["phase_current"] = current
+                _ps["phase_total"] = total
+                if phase == "keying":
+                    return
                 result_queue.put(
-                    {"status": "progress", "job_id": _id, "clip_name": cn, "current": current, "total": total}
+                    {
+                        "status": "progress",
+                        "job_id": _id,
+                        "clip_name": cn,
+                        "current": _fs["current"],
+                        "total": _fs["total"],
+                        "phase": phase,
+                        "phase_current": current,
+                        "phase_total": total,
+                    }
                 )
 
             def on_warning(message: str, _id: str = _jid) -> None:
@@ -96,6 +141,8 @@ def gpu_worker_main(gpu_index: int, task_queue: Queue, result_queue: Queue) -> N
 
             if job_type == JobType.INFERENCE:
                 inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_dict.get("engine"):
+                    inf_params.engine = job_dict["engine"]
                 output_config = OutputConfig.from_dict(params.get("output_config", {}))
                 frame_range = params.get("frame_range")
                 service.run_inference(
@@ -103,16 +150,36 @@ def gpu_worker_main(gpu_index: int, task_queue: Queue, result_queue: Queue) -> N
                     inf_params,
                     job=job,
                     on_progress=on_progress,
+                    on_phase_progress=on_phase_progress,
                     on_warning=on_warning,
                     output_config=output_config,
                     frame_range=tuple(frame_range) if frame_range else None,
                 )
             elif job_type == JobType.GVM_ALPHA:
-                service.run_gvm(clip, job=job, on_progress=on_progress, on_warning=on_warning)
+                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_dict.get("engine"):
+                    inf_params.engine = job_dict["engine"]
+                service.run_gvm(
+                    clip,
+                    job=job,
+                    on_progress=on_progress,
+                    on_warning=on_warning,
+                    params=inf_params,
+                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
+                )
             elif job_type == JobType.VIDEOMAMA_ALPHA:
                 chunk_size = params.get("chunk_size", 50)
+                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_dict.get("engine"):
+                    inf_params.engine = job_dict["engine"]
                 service.run_videomama(
-                    clip, job=job, on_progress=on_progress, on_warning=on_warning, chunk_size=chunk_size
+                    clip,
+                    job=job,
+                    on_progress=on_progress,
+                    on_warning=on_warning,
+                    chunk_size=chunk_size,
+                    params=inf_params,
+                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
                 )
             else:
                 err = f"Unsupported job type: {job_type.value}"

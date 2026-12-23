@@ -1,0 +1,199 @@
+.page {
+	padding: var(--sp-5) var(--sp-6);
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-4);
+}
+
+.page-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+}
+
+.page-title {
+	font-family: var(--font-sans);
+	font-size: 22px;
+	font-weight: 700;
+	letter-spacing: -0.02em;
+}
+
+.create-bar {
+	display: flex;
+	gap: var(--sp-2);
+	align-items: center;
+}
+
+.input {
+	flex: 1;
+	padding: 8px 12px;
+	background: var(--surface-2);
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	color: var(--text-primary);
+	font-size: 13px;
+}
+
+.input:focus {
+	border-color: var(--accent);
+}
+
+.input::placeholder {
+	color: var(--text-tertiary);
+}
+
+.btn-primary {
+	padding: 8px 16px;
+	font-size: 12px;
+	font-weight: 600;
+	letter-spacing: 0.04em;
+	background: var(--accent);
+	color: #000;
+	border: none;
+	border-radius: var(--radius-sm);
+	cursor: pointer;
+	transition: all 0.15s;
+	white-space: nowrap;
+}
+
+.btn-primary:hover {
+	background: #fff;
+}
+
+.btn-primary:disabled {
+	opacity: 0.4;
+	cursor: not-allowed;
+}
+
+.error-text {
+	font-size: 12px;
+	color: var(--state-error);
+}
+
+.empty-state {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: var(--sp-2);
+	padding: var(--sp-8);
+}
+
+.empty-text {
+	font-size: 15px;
+	color: var(--text-secondary);
+}
+
+.empty-hint {
+	font-size: 12px;
+	color: var(--text-tertiary);
+}
+
+.org-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+	gap: var(--sp-3);
+}
+
+.org-card {
+	background: var(--surface-2);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
+	padding: var(--sp-4);
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-3);
+	text-decoration: none;
+	color: inherit;
+	transition: all 0.15s;
+	cursor: pointer;
+}
+
+.org-card:hover {
+	border-color: var(--accent);
+	background: var(--surface-3);
+}
+
+.card-top {
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-1);
+}
+
+.org-name {
+	font-size: 16px;
+	font-weight: 600;
+	color: var(--text-primary);
+}
+
+.card-badges {
+	display: flex;
+	gap: var(--sp-1);
+}
+
+.badge {
+	font-size: 12px;
+	letter-spacing: 0.06em;
+	padding: 2px 6px;
+	border-radius: 3px;
+}
+
+.badge.personal {
+	background: rgba(255, 242, 3, 0.1);
+	color: var(--accent);
+}
+
+.badge.team {
+	background: rgba(0, 154, 218, 0.1);
+	color: var(--secondary);
+}
+
+.badge.owner {
+	background: rgba(255, 242, 3, 0.06);
+	color: var(--text-tertiary);
+}
+
+.card-stats {
+	display: flex;
+	gap: var(--sp-3);
+}
+
+.card-stat {
+	font-size: 12px;
+	color: var(--text-tertiary);
+}
+
+.card-stat.positive {
+	color: var(--state-complete);
+}
+
+.card-stat.negative {
+	color: var(--state-error);
+}
+
+.card-storage {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.storage-bar {
+	height: 4px;
+	background: var(--surface-4);
+	border-radius: 2px;
+	overflow: hidden;
+}
+
+.storage-fill {
+	height: 100%;
+	background: var(--accent);
+	border-radius: 2px;
+	transition: width 0.3s;
+}
+
+.storage-text {
+	font-size: 12px;
+	color: var(--text-tertiary);
+}
+
+.page :global(button), .page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea), .page :global([role="tab"]) { min-height: var(--control-h); }
+.page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea) { border-color: var(--border-control); }

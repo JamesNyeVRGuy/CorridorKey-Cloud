@@ -8,8 +8,12 @@ Usage:
 from __future__ import annotations
 
 import logging
+import os
 import signal
 import sys
+
+if getattr(sys, "frozen", False):
+    os.environ.setdefault("CK_WEIGHTS_DIR", os.path.dirname(sys.executable))
 
 from . import config
 from .agent import NodeAgent

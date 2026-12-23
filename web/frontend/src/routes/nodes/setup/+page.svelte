@@ -110,16 +110,14 @@
       - CK_NODE_NAME=${name}
       - CK_NODE_GPUS=auto
     volumes:
-      - ck-weights:/app/CorridorKeyModule/checkpoints
-      - ck-weights-gvm:/app/gvm_core/weights
-      - ck-weights-vm:/app/VideoMaMaInferenceModule/checkpoints
+      - ck-weights-v2:/app/weights
+      - ck-vfms:/app/vfms
       - ck-compile-cache:/app/.cache/corridorkey
 ${watchtower}
 
 volumes:
-  ck-weights:
-  ck-weights-gvm:
-  ck-weights-vm:
+  ck-weights-v2:
+  ck-vfms:
   ck-compile-cache:`;
 		} else {
 			return `services:
@@ -141,16 +139,14 @@ volumes:
       - CK_NODE_NAME=${name}
       - CK_NODE_GPUS=auto
     volumes:
-      - ck-weights:/app/CorridorKeyModule/checkpoints
-      - ck-weights-gvm:/app/gvm_core/weights
-      - ck-weights-vm:/app/VideoMaMaInferenceModule/checkpoints
+      - ck-weights-v2:/app/weights
+      - ck-vfms:/app/vfms
       - ck-compile-cache:/app/.cache/corridorkey
 ${watchtower}
 
 volumes:
-  ck-weights:
-  ck-weights-gvm:
-  ck-weights-vm:
+  ck-weights-v2:
+  ck-vfms:
   ck-compile-cache:`;
 		}
 	});

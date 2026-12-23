@@ -13,11 +13,13 @@ sh scripts/generate-keys.sh --update-env
 
 # 3. Set CK_AUTH_ENABLED=true in .env
 
-# 4. Start the stack
-docker compose -f docker-compose.dev.yml --env-file .env up -d --build
+# 4. Start the stack (creates Projects/ and weights/ as you, then builds and starts)
+./dev-up.sh
+#    or manually: mkdir -p Projects weights/corridorkey weights/gvm weights/videomama && \
+#    docker compose -f docker-compose.dev.yml --env-file .env up -d --build
 
 # 5. Create the first admin user
-./create-admin.sh
+./create-admin.sh admin@example.com
 ```
 
 ## Environment Configuration
@@ -52,36 +54,138 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_LOG_FORMAT`      | `text`  | `json` for Loki/structured logging         |
 | `CK_DOCS_PUBLIC`     | auto    | `true`/`false` to override API docs access |
 | `CK_STORAGE_BACKEND` | `local` | `s3` for S3-compatible storage             |
+| `CK_WEIGHTS_DIR`     | `./weights` | Host directory for CorridorKey 2.0 model weights |
+| `CK_VMS_DIR`         | `./vfms` | Host directory for C-RADIO, MoGe, and RVM foundation models |
+| `CK_PREVIEW_CACHE_TTL_DAYS` | `7` | Evict unused preview caches after N days (`<=0` disables) |
+| `CK_PREVIEW_CACHE_MAX_GB` | `20` | Cap preview cache + MP4 size in GiB (`<=0` disables) |
+
+The web proxy uses `CK_API_PROXY_TIMEOUT_MS` and `CK_PROXY_TIMEOUT_MS` as
+upstream inactivity limits. `CK_REQUEST_TIMEOUT_MS` controls Node's incoming
+request body deadline and defaults to `0` (disabled) so slow large uploads can
+finish; set a positive millisecond value to enforce a total body deadline.
+`CK_HEADERS_TIMEOUT_MS` defaults to `60000` milliseconds and limits receipt of
+request headers. These options are passed to Node's HTTP server. Both timeout
+variables must be non-negative integers; an invalid value logs a warning and
+falls back to the default instead of stopping the server. `CK_HEADERS_TIMEOUT_MS`
+must not exceed a positive `CK_REQUEST_TIMEOUT_MS` (Node requires
+`headersTimeout <= requestTimeout`); if it does, the server logs a warning and
+clamps `headersTimeout` down to `CK_REQUEST_TIMEOUT_MS`.
+
+## Model Weights (CorridorKey 2.0)
+
+Cloud inference processes each clip as one whole sequence. The v2 engine
+ignores `frame_range`, so inference and pipeline jobs using v2 are unsharded
+and use one GPU per clip. A batch of different clips can still use multiple
+GPUs or nodes; a single v2 clip cannot be split across them safely.
+
+CorridorKey 2.0 weights are stored in two directories:
+
+```
+weights/
+  corridorkey_v2.safetensors      main keying model
+  foundation_stats.safetensors    C-RADIO/MoGe normalization stats
+vfms/
+  rvm/pretrain_rvm_small16_256_204031069.npz
+  moge/model.pt                   MoGe-2 depth/normal features
+  cradio/C-RADIOv4-SO400M         C-RADIO foundation features
+```
+
+Populate them from the repo root:
+
+```bash
+python scripts/download_weights.py
+```
+
+Downloads come from HuggingFace (`nikopueringer/CorridorKey2.0`,
+`nvidia/C-RADIOv4-SO400M`, `Ruicheng/moge-2-vitb-normal`) and the
+representations4d checkpoint storage. Point `CK_WEIGHTS_DIR` / `CK_VMS_DIR`
+at these directories (compose defaults: `./weights` and `./vfms`, relative
+to `deploy/`).
+
+After the node image/code update rolls out, upgraded nodes sync these v2
+weights automatically on first start and then run every inference and pipeline
+job with CorridorKey 2.0. Keep the `weights/` and `vfms/` mounts or named
+volumes persistent. Once every node has completed rollout and verified its v2
+weights, the old v1 checkpoint and GVM/VideoMaMa volumes can be deleted.
+
+- **Nodes do not bundle the download script.** The node image intentionally
+  omits `scripts/download_weights.py`; the node agent fetches weights at
+  startup — HuggingFace first, falling back to the main server over the LAN
+  (`web/node/weight_sync.py`). Nodes therefore need outbound internet access
+  or LAN reachability to the main server.
+- **Loading is offline-first.** The bundled snapshot loader is the primary
+  path, with an offline HuggingFace fallback that reads the HF cache
+  (`HF_HOME=/app/.cache/huggingface` in the container).
+- **Read-only nodes.** The hardened node image runs with `read_only: true`,
+  so the HF cache must be a volume — the compose files already mount one.
+- **First run.** The first clip after startup pays for loading the model and
+  foundation checkpoints; the model then stays resident, so later clips skip
+  the load.
+
+## GPU Memory Planning
+
+The cloud worker picks the largest Hann window that fits the free VRAM per
+clip (`select_vram_profile`, margin ×1.1 + 0.3 GB), preferring larger
+low-VRAM windows over smaller normal ones. Measured peaks (GiB), inputs
+padded to multiples of 128:
+
+Normal mode, by Hann chunk size:
+
+| Resolution          | 8 frames | 24 frames | 48 frames | 80 frames |
+| ------------------- | -------- | --------- | --------- | --------- |
+| 1280×720 (0.98 MP)  | 6.19     | 7.52      | 9.77      | 12.89     |
+| 1920×1080 (2.21 MP) | 7.50     | 11.33     | 18.66     | 24.89     |
+| 2560×1440 (3.93 MP) | 9.06     | 14.78     | 23.92     | 33.19     |
+| 3840×2160 (8.36 MP) | 13.94    | 25.96     | 45.15     | 70.45     |
+
+Low-VRAM mode (exact), by Hann chunk size:
+
+| Resolution          | 1 frame | 2 frames | 4 frames | 8 frames | 24 frames | 48 frames | 80 frames |
+| ------------------- | ------- | -------- | -------- | -------- | --------- | --------- | --------- |
+| 1280×720 (0.98 MP)  | 2.71    | 2.78     | 2.94     | 3.25     | 4.54      | 6.57      | 9.50      |
+| 1920×1080 (2.21 MP) | 2.80    | 2.97     | 3.35     | 4.12     | 7.69      | 13.20     | 20.56     |
+| 2560×1440 (3.93 MP) | 2.92    | 3.23     | 3.85     | 5.09     | 10.09     | 17.57     | 27.75     |
+| 3840×2160 (8.36 MP) | 3.25    | 3.92     | 5.28     | 8.38     | 20.78     | 39.66     | 64.65     |
+
+The budget is the GPU's free memory at clip start plus what the process
+already holds (the loaded model counts). A 16 GB card can run 4K at a Hann
+chunk of 8 frames in normal mode (13.94 × 1.1 + 0.3 ≈ 15.6 GB); larger
+windows fall back to smaller chunks or low-VRAM mode. The selection is
+logged per clip ("Auto VRAM: ...") — no operator action is required.
+
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────┐
-│  Docker Network                                      │
-│                                                       │
-│  ┌─────────────┐  ┌──────────────┐  ┌─────────────┐ │
-│  │  supabase-db │  │ supabase-auth│  │ corridorkey │ │
-│  │  (Postgres)  │←─│   (GoTrue)   │  │    -web     │ │
-│  │  :5432       │  │  :9999       │←─│  :3000      │ │
-│  └──────────────┘  └──────────────┘  └──────┬──────┘ │
-│                                              │        │
-└──────────────────────────────────────────────┼────────┘
-                                               │
-                                          Port 3000
+┌─────────────────────────────────────────────────────────────────┐
+│ Docker Network                                                   │
+│                                                                   │
+│ ┌─────────────┐  ┌──────────────┐  ┌────────────┐  ┌──────────┐ │
+│ │ supabase-db │  │ supabase-auth│  │corridorkey │  │corridorkey│ │
+│ │ (Postgres)  │←─│   (GoTrue)   │←─│    -api    │←─│    -web   │ │
+│ │   :5432     │  │    :9999     │  │  FastAPI   │  │  Next.js  │ │
+│ │             │  │              │  │   :3000    │  │   :5173   │ │
+│ └─────────────┘  └──────────────┘  └────────────┘  └─────┬────┘ │
+└──────────────────────────────────────────────────────────┼───────┘
+                                                           │
+                                          Host port 3000
                                           (or via Caddy)
 ```
 
 - **supabase-db**: Postgres 15 with Supabase extensions. Stores auth users and CK app state.
 - **supabase-auth**: GoTrue — handles login, signup, JWT issuance.
-- **corridorkey-web**: FastAPI server + Svelte SPA. All browser traffic goes here.
+- **corridorkey-web**: Next.js server on port 5173, published as host port 3000 by default. It serves the UI and proxies `/api` and `/ws` to the API service.
+- **corridorkey-api**: FastAPI + uvicorn on the private Docker network at port 3000. This service owns GPU access, Projects and model-weight mounts, and API environment settings.
+
+The split keeps the existing browser and render-node URLs on port 3000. The Next.js container does not request a GPU; only the API container does. `web/Dockerfile.web` builds the Next.js production server and `web/Dockerfile.api` builds FastAPI.
 
 ## Docker Compose Files
 
 | File                               | Purpose                                        |
 | ---------------------------------- | ---------------------------------------------- |
 | `docker-compose.dev.yml`           | Full stack: CK + Supabase (builds from source) |
-| `docker-compose.web.yml`           | CK web server only (uses pre-built image)      |
-| `docker-compose.node.yml`          | Render farm node agent                         |
+| `docker-compose.web.yml`           | Split Next.js web and FastAPI API services; API mounts v2 `weights/`, `vfms/`, and HF cache |
+| `docker-compose.node.yml`          | Render farm node agent with persistent v2 weights, foundation models, and HF cache |
 | `docker-compose.node-hardened.yml` | Hardened node (read-only, dropped caps)        |
 | `docker-compose.monitoring.yml`    | Prometheus + Grafana + Loki                    |
 | `docker-compose.caddy.yml`         | TLS/HTTPS via Caddy                            |
@@ -156,9 +260,10 @@ same-origin.
    ```
    Use the hostname only, with no scheme and no trailing slash. The
    frontend defaults to `https://` if no scheme is present.
-3. Rebuild the web image. The value is a Vite build-arg and gets baked
-   into `import.meta.env.CKWEB_FILE_BASE` at `npm run build` time, so the
-   container image must be rebuilt whenever you change `CKWEB_FILE_BASE`.
+3. Rebuild the web image. Compose passes `CKWEB_FILE_BASE` as the
+   `NEXT_PUBLIC_CKWEB_FILE_BASE` build argument, which Next.js bakes into the
+   frontend at `npm run build` time. Rebuild whenever you change
+   `CKWEB_FILE_BASE`.
    Pulling `ghcr.io/jamesnyevrguy/corridorkey-web:latest` gets an image
    that was built with the CI default (`files.corridorkey.cloud`); any
    other hostname requires a local build.
@@ -168,7 +273,7 @@ same-origin.
 
 ### Behavior after enabling
 
-- The SPA issues uploads and preview/download requests directly to the
+- The Next.js frontend issues uploads and preview/download requests directly to the
   file host (cross-origin). The main page still loads from the primary
   host.
 - CORS is handled automatically at startup: the file origin is appended
@@ -193,7 +298,7 @@ Two env vars control upload behavior on the backend:
 - `CK_CHUNK_SIZE_MB` — streaming read chunk size. Default 10. Larger
   values use more memory per in-flight request.
 
-Both are forwarded into the `corridorkey-web` container by
+Both are forwarded into the `corridorkey-api` container by
 `docker-compose.web.yml` and read at import time by
 `web/api/routes/upload.py`.
 
@@ -213,6 +318,14 @@ comma-separated list; it overrides the derived default. The
 `CKWEB_FILE_BASE` value is always appended if set.
 
 ## Docker Swarm Deployment
+
+The examples in this legacy section describe the former single-container
+layout and are not valid for the split web/API images. The supported split
+Compose deployment is `docker-compose.web.yml`; Swarm deployments must define
+separate `corridorkey-web` and `corridorkey-api` services, use the published
+`corridorkey-web:cloud` and `corridorkey-api:cloud` images, and route port 3000
+to web port 5173. Rework of the complete Swarm example is deferred.
+For v2, the API service also needs persistent mounts for `/app/weights` and `/app/vfms`, plus a writable HF cache volume mounted at `/app/.cache/huggingface` with `HF_HOME=/app/.cache/huggingface`. See **Model Weights (CorridorKey 2.0)** above for required files and startup behavior.
 
 The `prod-up.sh` and `prod-down.sh` scripts use `docker compose`, not Swarm.
 Swarm uses `docker stack deploy` which handles env vars, volumes, and
@@ -473,3 +586,5 @@ Import dashboards from `deploy/monitoring/grafana/dashboards/` into your Grafana
 | GoTrue: `role does not exist`            | Not using `supabase/postgres` image      | Must use `supabase/postgres:15.6.1.143`, not `postgres:15` |
 | `Skipping initialization`                | Volume already exists                    | `docker volume rm <volume>`                                |
 | `no such image` after prune              | Swarm doesn't auto-pull                  | `docker pull <image>` before deploy                        |
+| `missing runtime asset(s)` at inference  | v2 weights or foundation models are missing | Populate `weights/` and `vfms/` with `python scripts/download_weights.py`; check `CK_WEIGHTS_DIR` and `CK_VMS_DIR` |
+| Node stuck fetching weights at startup   | No HuggingFace access or LAN route to main server | Allow outbound access or point `CK_MAIN_URL` at the main server |

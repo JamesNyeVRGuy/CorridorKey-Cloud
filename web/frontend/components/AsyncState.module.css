@@ -1,0 +1,118 @@
+.visually-hidden {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	margin: -1px;
+	padding: 0;
+	overflow: hidden;
+	clip: rect(0 0 0 0);
+	clip-path: inset(50%);
+	white-space: nowrap;
+	border: 0;
+}
+
+.loading {
+	display: flex;
+	flex-direction: column;
+}
+
+.rows {
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-2);
+}
+
+.card {
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-3);
+	padding: var(--sp-4);
+	background: var(--surface-2);
+	border-radius: var(--radius-lg);
+}
+
+.skeleton {
+	height: 16px;
+	border-radius: var(--radius-sm);
+	background: linear-gradient(90deg, var(--surface-3) 25%, var(--surface-4) 50%, var(--surface-3) 75%);
+	background-size: 200% 100%;
+	animation: shimmer 1.6s linear infinite;
+}
+
+.card .skeleton {
+	height: 14px;
+}
+
+@keyframes shimmer {
+	from { background-position: 200% 0; }
+	to { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.skeleton {
+		animation: none;
+		background: var(--surface-3);
+	}
+}
+
+.error {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: var(--sp-2);
+	padding: var(--sp-4);
+	background: var(--surface-2);
+	border-radius: var(--radius-lg);
+}
+
+.error-title {
+	font-size: 14px;
+	font-weight: 600;
+	color: var(--text-primary);
+}
+
+.error-message {
+	font-size: 13px;
+	color: var(--text-secondary);
+}
+
+.error-retry {
+	margin-top: var(--sp-1);
+	padding: var(--sp-1) var(--sp-3);
+	font-family: inherit;
+	font-size: 13px;
+	color: var(--text-primary);
+	background: var(--surface-4);
+	border: none;
+	border-radius: var(--radius-sm);
+	cursor: pointer;
+}
+
+.error-retry:hover:not(:disabled) {
+	background: var(--surface-5);
+}
+
+.error-retry:disabled {
+	color: var(--text-tertiary);
+	cursor: default;
+}
+
+.empty {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: var(--sp-2);
+	padding: var(--sp-8) var(--sp-4);
+	text-align: center;
+}
+
+.empty-title {
+	font-size: 15px;
+	color: var(--text-secondary);
+}
+
+.empty-hint {
+	font-size: 13px;
+	color: var(--text-tertiary);
+}

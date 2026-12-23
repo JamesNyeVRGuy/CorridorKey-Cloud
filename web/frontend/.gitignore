@@ -7,6 +7,9 @@ node_modules
 .wrangler
 /.svelte-kit
 /build
+.next
+next-env.d.ts
+*.tsbuildinfo
 
 # OS
 .DS_Store

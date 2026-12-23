@@ -1,0 +1,16 @@
+{
+  "name": "ck-frontend-parity",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "scripts": {
+    "parity": "node parity.mjs",
+    "flows": "node flows.mjs",
+    "all": "node parity.mjs && node flows.mjs"
+  },
+  "dependencies": {
+    "pixelmatch": "^7.1.0",
+    "playwright": "^1.55.0",
+    "pngjs": "^7.0.0"
+  }
+}
