@@ -41,6 +41,7 @@ export default function ProfilePage() {
 	const [confirmPassword, setConfirmPassword] = useState('');
 	const [passwordError, setPasswordError] = useState('');
 	const [passwordSuccess, setPasswordSuccess] = useState('');
+	const [passwordWarning, setPasswordWarning] = useState('');
 	const [changingPassword, setChangingPassword] = useState(false);
 
 	// Leave org
@@ -86,6 +87,7 @@ export default function ProfilePage() {
 	async function changePassword() {
 		setPasswordError('');
 		setPasswordSuccess('');
+		setPasswordWarning('');
 
 		if (!currentPassword || !newPassword || !confirmPassword) {
 			setPasswordError('All fields are required');
@@ -128,6 +130,11 @@ export default function ProfilePage() {
 				storeTokens(data.access_token, data.refresh_token);
 			}
 			setPasswordSuccess('Password changed successfully');
+			if (data?.other_sessions_revoked === false) {
+				setPasswordWarning(
+					'Other devices may still be signed in. Sign out on those devices, or ask an administrator to end your sessions.',
+				);
+			}
 			setCurrentPassword('');
 			setNewPassword('');
 			setConfirmPassword('');
@@ -255,6 +262,7 @@ export default function ProfilePage() {
 							<div className={styles['password-form']}>
 								{passwordError && <div className={`${styles['form-error']} mono`}>{passwordError}</div>}
 								{passwordSuccess && <div className={`${styles['form-success']} mono`}>{passwordSuccess}</div>}
+								{passwordWarning && <div className={`${styles['form-error']} mono`} role="alert">{passwordWarning}</div>}
 								<label className={styles['form-field']}>
 									<span className={`${styles['field-label']} mono`}>CURRENT PASSWORD</span>
 									<input

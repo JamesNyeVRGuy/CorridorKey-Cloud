@@ -143,6 +143,32 @@ class _SlidingWindow:
             entries.append(now)
             return True, limit - len(entries)
 
+    def check_and_record_all(self, keys: list[str], limit: int, window_seconds: float) -> bool:
+        """Allow only if every key is under the limit, and record on all of them.
+
+        A denial records nothing, so attempts blocked by one key (e.g. the
+        user) don't use up another key's quota (e.g. a shared IP).
+        """
+        if limit <= 0:
+            return True
+
+        now = time.time()
+        cutoff = now - window_seconds
+
+        with self._lock:
+            if now - self._last_cleanup > _CLEANUP_INTERVAL:
+                self._cleanup_locked(now)
+
+            pruned = {}
+            for key in keys:
+                pruned[key] = [t for t in self._windows[key] if t > cutoff]
+                self._windows[key] = pruned[key]
+            if any(len(entries) >= limit for entries in pruned.values()):
+                return False
+            for entries in pruned.values():
+                entries.append(now)
+            return True
+
     def _cleanup_locked(self, now: float) -> None:
         """Remove keys with no recent entries. Must be called under self._lock."""
         cutoff = now - _STALE_KEY_AGE
@@ -165,9 +191,9 @@ def check_password_change_rate_limit(user_id: str, ip: str) -> bool:
     """Enforce the per-user and per-IP password-change sliding window."""
     limit = _password_change_rate_limit()
     window = PASSWORD_CHANGE_WINDOW_SECONDS
-    user_allowed, _ = _password_change_counter.check_and_record(f"user:{user_id}:pw_change", limit, window)
-    ip_allowed, _ = _password_change_counter.check_and_record(f"ip:{ip}:pw_change", limit, window)
-    return user_allowed and ip_allowed
+    return _password_change_counter.check_and_record_all(
+        [f"user:{user_id}:pw_change", f"ip:{ip}:pw_change"], limit, window
+    )
 
 
 def _get_rate_key(request: Request) -> tuple[str, str]:

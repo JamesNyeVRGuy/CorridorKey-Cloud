@@ -112,6 +112,7 @@ class FakeGoTrue:
 
     def set_password(self, token, pw):
         self.calls.append(("set_password", token))
+        self.last_password = pw
         if self.password_exc:
             raise self.password_exc
 
@@ -1033,7 +1034,7 @@ def test_change_password_success_revokes_others_notifies_and_audits(env, monkeyp
         },
     )
     assert r.status_code == 200
-    assert r.json() == {"status": "updated"}
+    assert r.json() == {"status": "updated", "other_sessions_revoked": True}
     assert fake.calls == [
         ("password_grant", "owner@example.com"),
         ("set_password", "caller-token"),
@@ -1206,3 +1207,71 @@ def test_gotrue_set_password_and_logout_wire_shape(monkeypatch):
 
     with pytest.raises(ValueError):
         gotrue_admin.logout("tok-1", scope="invalid")
+
+
+def test_change_password_retries_revocation_once_on_transient_failure(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
+    fake.logout_exc = [GoTrueError(503, "unavailable"), None]
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r.status_code == 200
+    assert r.json() == {"status": "updated", "other_sessions_revoked": True}
+    assert fake.logout_calls == [("caller-token", "others"), ("caller-token", "others")]
+
+
+def test_change_password_reports_partial_success_when_revocation_keeps_failing(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
+    fake.logout_exc = [GoTrueError(500, "boom"), TimeoutError("timed out")]
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r.status_code == 200
+    assert r.json() == {"status": "updated", "other_sessions_revoked": False}
+    assert len(fake.logout_calls) == 2
+    changed = [k for args, k in AUDIT if args[0] == "user.password_changed"]
+    assert changed[-1]["details"] == {"other_sessions_revoked": False}
+
+
+def test_change_password_user_limit_denial_does_not_use_ip_quota():
+    from web.api import rate_limit
+
+    counter = rate_limit._SlidingWindow()
+    keys = lambda user, ip: [f"user:{user}:pw_change", f"ip:{ip}:pw_change"]  # noqa: E731
+    for _ in range(2):
+        assert counter.check_and_record_all(keys("a", "1.1.1.1"), 2, 900)
+    # User "a" is now limited; further attempts from the shared IP are denied
+    # without recording against that IP.
+    for _ in range(5):
+        assert not counter.check_and_record_all(keys("a", "1.1.1.1"), 2, 900)
+    # IP has 2 recorded attempts and a limit of 2, so another user is limited too,
+    # but only because of the 2 allowed attempts, not the 5 denied ones.
+    assert not counter.check_and_record_all(keys("b", "1.1.1.1"), 2, 900)
+    assert counter.check_and_record_all(keys("b", "1.1.1.1"), 3, 900)
+
+
+def test_change_password_passes_whitespace_through_unchanged(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "  new password 1  "},
+    )
+    assert r.status_code == 200
+    assert fake.last_password == "  new password 1  "

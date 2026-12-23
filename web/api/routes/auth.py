@@ -631,36 +631,50 @@ def change_password(req: ChangePasswordRequest, request: Request):
         raise AuthError(502, "Could not update password. Try again later.", "gotrue_unavailable") from e
 
     # Revoke all other sessions (including the temporary verification session above).
+    # One retry on transient failures; the response says whether it worked so the
+    # user can be warned that other devices may still be signed in.
     other_sessions_revoked = False
+    session_invalidated = False
     fresh_tokens: dict | None = None
-    try:
-        gotrue_admin.logout(access_token, scope="others")
-        other_sessions_revoked = True
-    except GoTrueError as e:
-        if e.status in (401, 403):
-            # GoTrue invalidated the caller's session on password change; obtain a fresh
-            # session and revoke everything else so the caller stays signed in.
-            try:
-                fresh = gotrue_admin.password_grant(email, req.password)
-                fresh_tokens = _login_response(fresh)
-                fresh_at = fresh.get("access_token", "") if isinstance(fresh, dict) else ""
-                if fresh_at:
-                    gotrue_admin.logout(fresh_at, scope="others")
-                    other_sessions_revoked = True
-            except Exception as e2:
-                logger.warning(
-                    "change_password: session rotation/revocation failed for user_id=%s: %s",
-                    user_id,
-                    type(e2).__name__,
-                )
-        else:
+    for attempt in (1, 2):
+        try:
+            gotrue_admin.logout(access_token, scope="others")
+            other_sessions_revoked = True
+            break
+        except GoTrueError as e:
+            if e.status in (401, 403):
+                session_invalidated = True
+                break
             logger.warning(
-                "change_password: failed to revoke other sessions for user_id=%s status=%s", user_id, e.status
+                "change_password: revoking other sessions failed for user_id=%s attempt=%d status=%s",
+                user_id,
+                attempt,
+                e.status,
             )
-    except Exception as e:
-        logger.warning(
-            "change_password: failed to revoke other sessions for user_id=%s: %s", user_id, type(e).__name__
-        )
+        except Exception as e:
+            logger.warning(
+                "change_password: revoking other sessions failed for user_id=%s attempt=%d: %s",
+                user_id,
+                attempt,
+                type(e).__name__,
+            )
+
+    if session_invalidated:
+        # GoTrue invalidated the caller's session on password change; obtain a fresh
+        # session and revoke everything else so the caller stays signed in.
+        try:
+            fresh = gotrue_admin.password_grant(email, req.password)
+            fresh_tokens = _login_response(fresh)
+            fresh_at = fresh.get("access_token", "") if isinstance(fresh, dict) else ""
+            if fresh_at:
+                gotrue_admin.logout(fresh_at, scope="others")
+                other_sessions_revoked = True
+        except Exception as e2:
+            logger.warning(
+                "change_password: session rotation/revocation failed for user_id=%s: %s",
+                user_id,
+                type(e2).__name__,
+            )
 
     if is_smtp_configured():
         try:
@@ -678,7 +692,7 @@ def change_password(req: ChangePasswordRequest, request: Request):
         details={"other_sessions_revoked": other_sessions_revoked},
     )
 
-    result = {"status": "updated"}
+    result = {"status": "updated", "other_sessions_revoked": other_sessions_revoked}
     if fresh_tokens:
         result.update(fresh_tokens)
     return result
