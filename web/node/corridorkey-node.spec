@@ -123,6 +123,7 @@ a = Analysis(
         "web.node.log_buffer",
         "web.node.updater",
         "web.node.release_signing",
+        "web.node.token_state",
         "web.shared",
         "web.shared.gpu_subprocess",
         # Backend inference (lazy-loaded when processing jobs)

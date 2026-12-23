@@ -81,14 +81,27 @@ def _with_retry(fn, description: str = "request"):
     raise last_err  # shouldn't reach here
 
 
+class _NodeAuth(httpx.Auth):
+    """Sets the bearer token on every request, so a rotated token applies at once."""
+
+    def __init__(self, token: str | Callable[[], str]):
+        self._token = token
+
+    def auth_flow(self, request: httpx.Request):
+        token = self._token() if callable(self._token) else self._token
+        if token:
+            request.headers["Authorization"] = f"Bearer {token}"
+        yield request
+
+
 class FileTransfer:
     """Handles file downloads/uploads between node and main machine."""
 
-    def __init__(self, main_url: str, node_id: str, timeout: float = 300, auth_token: str = ""):
+    def __init__(self, main_url: str, node_id: str, timeout: float = 300, auth_token: str | Callable[[], str] = ""):
         self.main_url = main_url.rstrip("/")
         self.node_id = node_id
         self.timeout = timeout
-        self._headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+        self._auth = _NodeAuth(auth_token)
 
     def set_job_id(self, job_id: str | None, *, job_routes: bool = False) -> None:
         """Set the current job_id for org-scoped file resolution.
@@ -118,7 +131,7 @@ class FileTransfer:
         """
 
         def request():
-            with httpx.Client(timeout=30, headers=self._headers) as client:
+            with httpx.Client(timeout=30, auth=self._auth) as client:
                 r = client.get(self._url(clip_name, f"{pass_name}"))
                 r.raise_for_status()
                 return r.json()
@@ -188,7 +201,7 @@ class FileTransfer:
         # Merge into the URL: passing params= to httpx replaces the query string, dropping job_id.
         url = httpx.URL(self._url(clip_name, f"{pass_name}/bundle")).copy_merge_params(params)
         net_bytes = 0
-        with _transfer_semaphore, httpx.Client(timeout=self.timeout, headers=self._headers) as client:
+        with _transfer_semaphore, httpx.Client(timeout=self.timeout, auth=self._auth) as client:
             with client.stream("GET", url) as resp:
                 if resp.status_code != 200:
                     return 0, TransferStats()
@@ -293,7 +306,7 @@ class FileTransfer:
             def _do_download(u=url, tp=tmp_path, dp=dest_path, current_total=total_bytes):
                 nonlocal file_bytes, last_report, last_reported_bytes
                 file_bytes = 0
-                with _transfer_semaphore, httpx.Client(timeout=self.timeout, headers=self._headers) as client:
+                with _transfer_semaphore, httpx.Client(timeout=self.timeout, auth=self._auth) as client:
                     try:
                         with client.stream("GET", u) as resp:
                             resp.raise_for_status()
@@ -337,7 +350,7 @@ class FileTransfer:
         url = self._url(clip_name, f"{pass_name}/{fname}")
 
         def _do():
-            with _transfer_semaphore, httpx.Client(timeout=self.timeout, headers=self._headers) as client:
+            with _transfer_semaphore, httpx.Client(timeout=self.timeout, auth=self._auth) as client:
                 with open(file_path, "rb") as f:
                     r = client.post(url, files={"file": (fname, f)})
                     r.raise_for_status()
@@ -448,12 +461,11 @@ class FileTransfer:
             total_bytes += len(compressed)
 
             def _do_chunk(chunk=compressed):
-                with _transfer_semaphore, httpx.Client(timeout=self.timeout, headers=self._headers) as client:
+                with _transfer_semaphore, httpx.Client(timeout=self.timeout, auth=self._auth) as client:
                     r = client.post(
                         url,
                         content=chunk,
                         headers={
-                            **self._headers,
                             "Content-Type": "application/x-tar",
                             "Content-Encoding": "gzip",
                             "Content-Length": str(len(chunk)),

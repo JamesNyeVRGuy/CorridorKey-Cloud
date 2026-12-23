@@ -281,7 +281,7 @@ def farm(tmp_path, monkeypatch):
     requests: list[str] = []
 
     class Proxy:
-        def __init__(self, timeout=None, headers=None):
+        def __init__(self, timeout=None, headers=None, auth=None):
             self.headers = headers or {}
 
         def __enter__(self):

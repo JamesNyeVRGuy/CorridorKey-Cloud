@@ -161,3 +161,52 @@ def test_concurrent_new_addresses_give_one_alert_an_hour(upgraded, monkeypatch):
         cur.execute("UPDATE ck.node_tokens SET ip_reported_at = ip_reported_at - 3601")
     changed = store.validate(OLD_TOKEN, client_ip="192.0.2.7")
     assert changed.last_ip == "192.0.2.7" and len(events) == 2
+
+
+def test_rotation_reuse_audit_max_age_and_chain_revoke(upgraded, monkeypatch):
+    events = []
+    monkeypatch.setattr("web.api.audit.audit_log", lambda action, **kw: events.append(action))
+    store = node_tokens.NodeTokenStore()
+
+    lost = store.rotate(node_tokens.hash_token(OLD_TOKEN))
+    new = store.rotate(node_tokens.hash_token(OLD_TOKEN))  # the first reply never arrived
+    assert store.validate(lost.token) is None
+    assert store.validate(OLD_TOKEN).expires_at is not None
+    assert store.validate(new.token).node_id == "n1"
+    assert store.rotate(node_tokens.hash_token(OLD_TOKEN)) is None  # successor is in use
+
+    monkeypatch.setenv("CK_NODE_TOKEN_MAX_AGE_DAYS", "1")
+    stale = store.generate("o1", "stale", "u1")
+    with upgraded.cursor() as cur:
+        cur.execute("UPDATE ck.node_tokens SET created_at = 0 WHERE revoked = FALSE")
+    assert store.validate(stale.token) is None
+    assert store.validate(new.token) is not None
+    monkeypatch.delenv("CK_NODE_TOKEN_MAX_AGE_DAYS")
+
+    with upgraded.cursor() as cur:
+        cur.execute("UPDATE ck.node_tokens SET expires_at = 1 WHERE expires_at IS NOT NULL")
+    assert store.validate(OLD_TOKEN) is None
+    assert store.validate(OLD_TOKEN) is None
+    assert events == ["node_token.used_after_rotation"]
+
+    store.revoke_predecessors("n1")  # nothing left in grace
+    assert store.revoke(new.token_hash)
+    assert store.validate(new.token) is None
+    assert store.validate(stale.token) is not None
+    with upgraded.cursor() as cur:
+        cur.execute("SELECT count(*) FROM ck.node_tokens WHERE revoked = FALSE AND node_id = 'n1'")
+        assert cur.fetchone() == (0,)
+
+
+def test_rotation_migration_down_and_up_with_a_deleted_org(upgraded):
+    config = Config(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "alembic.ini"))
+    store = node_tokens.NodeTokenStore()
+    new = store.rotate(node_tokens.hash_token(OLD_TOKEN))
+
+    command.downgrade(config, "021")
+    command.upgrade(config, "head")
+
+    # The replaced token must not come back without its expiry.
+    assert store.validate(OLD_TOKEN) is None
+    assert store.validate(new.token).node_id == "n1"
+    assert store.validate(DELETED_ORG_TOKEN) is None

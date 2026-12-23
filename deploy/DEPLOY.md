@@ -412,6 +412,38 @@ Do these in order:
 
 **New-address alerts.** The server records the address each token was last used from. A change writes a `node_token.ip_changed` audit entry (at most one per hour per token) and shows a warning on the token in **Nodes → Add Node**. Nodes on dynamic addresses will trigger it occasionally. The address is only the node's real one when the API can see client addresses (the mTLS edge listener, or nodes connecting directly); behind any other proxy it is the proxy's address and copied tokens are not detected.
 
+## Node token rotation
+
+A node using a per-node token replaces it automatically every `CK_NODE_TOKEN_ROTATE_DAYS` days. The replaced token keeps working for `CK_NODE_TOKEN_ROTATION_GRACE_SECONDS`. Using it after that returns 401 and writes a `node_token.used_after_rotation` audit entry (at most one per hour per token): a strong sign that the token was copied, so revoke it. Revoking a token also revokes every token linked to it by rotation.
+
+| Variable (server) | Default | Description |
+| --- | --- | --- |
+| `CK_NODE_TOKEN_ROTATE_DAYS` | `30` | Token age at which a node rotates; `0` turns rotation off |
+| `CK_NODE_TOKEN_ROTATION_GRACE_SECONDS` | `600` | How long the replaced token keeps working |
+| `CK_NODE_TOKEN_MAX_AGE_DAYS` | `0` (off) | Refuse never-rotated tokens older than this |
+
+**Nodes need somewhere to keep the new token.** The agent saves it to `node-token` in `CK_NODE_STATE_DIR` (`/app/.state` in the Docker image, `~/.corridorkey` otherwise), mode 0600, and uses it instead of `CK_AUTH_TOKEN`. Setting a different `CK_AUTH_TOKEN` takes precedence again. In a container the agent only rotates when that directory is a mounted volume, so an existing Docker node needs one added:
+
+```yaml
+services:
+  corridorkey-node:
+    volumes:
+      - node-state:/app/.state
+volumes:
+  node-state:
+```
+
+Without it the node keeps its original token and logs why. If a node is left with an expired token (for example its state volume was deleted), generate a new token and set it as `CK_AUTH_TOKEN`.
+
+**Upgrading and rolling back.**
+
+- Stop all API replicas before upgrading to a version with rotation. A replica without it keeps accepting replaced tokens, does not revoke linked tokens, and can refuse a rotated node when it registers again.
+- Nodes on older agents keep working with their token; they just never rotate.
+- A node whose token is older than `CK_NODE_TOKEN_ROTATE_DAYS` rotates as soon as its agent is upgraded.
+- An older agent does not read `node-token`. If you roll back a node that has rotated, it sends the replaced token from `CK_AUTH_TOKEN`, is refused, and is logged as `node_token.used_after_rotation`. Generate a new token for it.
+
+**Maximum age is opt-in** because nodes on old agents, or without the volume, cannot rotate and will be refused once their token is too old. Before turning it on, upgrade every node and set it comfortably above `CK_NODE_TOKEN_ROTATE_DAYS`.
+
 ## Upgrading from the `server.js` layout
 
 `corridorkey-web` now runs Next.js standalone on internal port 3000 (pages only), and `corridorkey-edge` (`caddy-edge`) owns all public ports, static assets, and API/WebSocket proxying. Upgrade an existing split deployment like this:

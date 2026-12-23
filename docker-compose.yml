@@ -63,3 +63,8 @@ services:
       - ./CorridorKeyModule/checkpoints:/app/CorridorKeyModule/checkpoints
       - ./gvm_core/weights:/app/gvm_core/weights
       - ./VideoMaMaInferenceModule/checkpoints:/app/VideoMaMaInferenceModule/checkpoints
+      # Rotated node token. Without this volume the agent does not rotate.
+      - node-state:/app/.state
+
+volumes:
+  node-state:
