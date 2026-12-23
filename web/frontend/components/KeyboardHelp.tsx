@@ -6,10 +6,15 @@ import styles from './KeyboardHelp.module.css';
 
 const SHORTCUTS = [
 	{ keys: '?', desc: 'Toggle this help' },
-	{ keys: 'Space', desc: 'Play/pause (frame viewer)' },
 	{ keys: '← →', desc: 'Previous/next frame' },
 	{ keys: 'Home / End', desc: 'First/last frame' },
+	{ keys: 'I / O', desc: 'Mark in/out (sets the frame range)' },
+	{ keys: 'Shift+I / O', desc: 'Jump to in/out' },
+	{ keys: 'Alt+X', desc: 'Clear in/out' },
+	{ keys: '1 2 4', desc: 'Zoom fit / 200% / 400%' },
 	{ keys: 'F', desc: 'Toggle full-resolution frame' },
+	{ keys: 'B / H / N', desc: 'Background / histogram / onion skin' },
+	{ keys: 'W', desc: 'Wipe or side by side (A/B mode)' },
 	{ keys: 'Esc', desc: 'Close dialogs' },
 ];
 
