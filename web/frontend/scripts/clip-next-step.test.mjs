@@ -55,32 +55,32 @@ test('has_outputs -> Outputs ready / download', () => {
 	assert.deepEqual(s.estimateTypes, []);
 });
 
-test('EXTRACTING -> pipeline with GVM + inference', () => {
+test('EXTRACTING -> inference pipeline', () => {
 	const s = getNextStep(clip('EXTRACTING'), null);
 	assert.equal(s.kind, 'pipeline');
-	assert.equal(s.description, 'Extract frames, generate alpha hints (GVM) and key the footage.');
-	assert.deepEqual(s.estimateTypes, ['gvm_alpha', 'inference']);
+	assert.equal(s.description, 'Extract frames and key the footage with CorridorKey 2.0.');
+	assert.deepEqual(s.estimateTypes, ['inference']);
 });
 
 test('RAW -> pipeline with GVM + inference', () => {
 	const s = getNextStep(clip('RAW'), null);
 	assert.equal(s.kind, 'pipeline');
-	assert.equal(s.description, 'Generate alpha hints (GVM), then key the footage.');
-	assert.deepEqual(s.estimateTypes, ['gvm_alpha', 'inference']);
+	assert.equal(s.description, 'Key the footage with CorridorKey 2.0.');
+	assert.deepEqual(s.estimateTypes, ['inference']);
 });
 
 test('READY -> pipeline with inference only', () => {
 	const s = getNextStep(clip('READY'), null);
 	assert.equal(s.kind, 'pipeline');
-	assert.equal(s.description, 'Alpha hints are ready. Key the footage.');
+	assert.equal(s.description, 'Key the footage with CorridorKey 2.0.');
 	assert.deepEqual(s.estimateTypes, ['inference']);
 });
 
-test('MASKED -> VideoMaMa', () => {
+test('MASKED -> inference', () => {
 	const s = getNextStep(clip('MASKED'), null);
-	assert.equal(s.kind, 'videomama');
-	assert.equal(s.description, 'Generate alpha hints from your uploaded mask (VideoMaMa).');
-	assert.deepEqual(s.estimateTypes, ['videomama_alpha']);
+	assert.equal(s.kind, 'inference');
+	assert.equal(s.description, 'Key the footage with CorridorKey 2.0.');
+	assert.deepEqual(s.estimateTypes, ['inference']);
 });
 
 test('COMPLETE without outputs -> Run inference', () => {
@@ -93,30 +93,28 @@ test('COMPLETE without outputs -> Run inference', () => {
 const flags = (state, has_outputs = false) => ({
 	canExtract: state === 'EXTRACTING',
 	canRunInference: state === 'READY' || state === 'COMPLETE',
-	canRunGVM: ['RAW', 'READY', 'COMPLETE'].includes(state),
-	canRunVideoMaMa: state === 'MASKED',
 	canRunPipeline: ['EXTRACTING', 'RAW', 'READY'].includes(state),
 	hasOutputs: has_outputs,
 });
 
-test('advancedSteps READY keeps inference and GVM (pipeline is primary)', () => {
-	assert.deepEqual(advancedSteps(flags('READY'), 'pipeline'), ['inference', 'gvm']);
+test('advancedSteps READY keeps inference (pipeline is primary)', () => {
+	assert.deepEqual(advancedSteps(flags('READY'), 'pipeline'), ['inference']);
 });
 
 test('advancedSteps COMPLETE with outputs', () => {
-	assert.deepEqual(advancedSteps(flags('COMPLETE', true), 'download'), ['inference', 'gvm']);
+	assert.deepEqual(advancedSteps(flags('COMPLETE', true), 'download'), ['inference']);
 });
 
 test('advancedSteps READY with outputs includes Re-run pipeline', () => {
-	assert.deepEqual(advancedSteps(flags('READY', true), 'download'), ['inference', 'gvm', 'pipeline']);
+	assert.deepEqual(advancedSteps(flags('READY', true), 'download'), ['inference', 'pipeline']);
 });
 
-test('advancedSteps MASKED drops VideoMaMa', () => {
-	assert.deepEqual(advancedSteps(flags('MASKED'), 'videomama'), []);
+test('advancedSteps MASKED includes inference', () => {
+	assert.deepEqual(advancedSteps(flags('MASKED'), 'inference'), []);
 });
 
 test('advancedSteps COMPLETE without outputs drops inference', () => {
-	assert.deepEqual(advancedSteps(flags('COMPLETE'), 'inference'), ['gvm']);
+	assert.deepEqual(advancedSteps(flags('COMPLETE'), 'inference'), []);
 });
 
 test('advancedSteps EXTRACTING keeps extract', () => {

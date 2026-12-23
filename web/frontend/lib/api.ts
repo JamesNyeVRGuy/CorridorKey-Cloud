@@ -170,7 +170,16 @@ export interface Clip {
 	error_message: string | null;
 	folder_name: string | null;
 	project_name: string | null;
+	alpha_hint: AlphaHintInfo;
+	/** Input is an all-EXR frame sequence (the only source the linear controls accept). */
+	linear_capable?: boolean;
+	width: number | null;
+	height: number | null;
+	fps: number | null;
 }
+
+export interface AlphaHintInfo { present: boolean; kind: 'image' | 'sequence' | null; frames: number; width: number; height: number; filename: string | null; uploaded_at: number | null }
+export interface AlphaHintParams { enabled: boolean; strength: number; internal_strength: number; carry: boolean; reference_frame: number }
 
 export interface ClipListResponse {
 	clips: Clip[];
@@ -210,9 +219,14 @@ export interface JobListResponse {
 export interface InferenceParams {
 	input_is_linear: boolean;
 	despill_strength: number;
-	auto_despeckle: boolean;
-	despeckle_size: number;
-	refiner_scale: number;
+	time_awareness: 'auto' | 'short' | 'medium' | 'long';
+	frame_start: number | null;
+	frame_end: number | null;
+	linear_brightness: number;
+	linear_contrast: number;
+	linear_contrast_pivot: number;
+	exr_depth: 'half' | 'float';
+	alpha_hint?: AlphaHintParams | null;
 }
 
 export interface OutputConfig {
@@ -405,6 +419,22 @@ export const api = {
 			const form = new FormData();
 			form.append('file', file);
 			return uploadRequest(`/api/upload/alpha/${encodeURIComponent(clipName)}`, form);
+		},
+		alphaHint: async (clipName: string, file: File, onProgress?: UploadProgressFn): Promise<AlphaHintInfo> => {
+			const form = new FormData(); form.append('file', file);
+			return uploadRequest(`/api/clips/${encodeURIComponent(clipName)}/alpha-hint`, form, onProgress);
+		}
+	},
+	alphaHints: {
+		get: (name: string) => request<AlphaHintInfo>('GET', `/api/clips/${encodeURIComponent(name)}/alpha-hint`),
+		remove: (name: string) => request<void>('DELETE', `/api/clips/${encodeURIComponent(name)}/alpha-hint`, undefined, true),
+		/** `rev` (e.g. uploaded_at) changes the URL after a replace so the browser cache can't serve the old hint. */
+		previewUrl: (name: string, frame = 0, rev?: string | number | null) => {
+			const query = new URLSearchParams({ frame: String(frame) });
+			const orgId = getActiveOrgId();
+			if (orgId) query.set('org', orgId);
+			if (rev != null) query.set('rev', String(rev));
+			return `${getFileTransferBase()}/api/preview/${encodeURIComponent(name)}/alpha-hint?${query}`;
 		}
 	},
 	preview: {

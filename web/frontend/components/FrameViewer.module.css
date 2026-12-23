@@ -14,10 +14,53 @@
 	height: auto;
 	aspect-ratio: var(--frame-aspect-ratio, 16 / 9);
 	max-width: var(--frame-max-width, 100%);
-	max-height: 70vh;
+	max-height: 70svh;
 	margin-inline: auto;
 	background: var(--bg, repeating-conic-gradient(var(--surface-3) 0% 25%, var(--surface-2) 0% 50%) 0 0 / 16px 16px);
 	overflow: hidden;
+}
+
+/*
+ * Fill mode: the viewer takes the parent's remaining height. The stage is a
+ * size container, so the viewport can be the largest box with the media's
+ * aspect ratio that fits (zoom, wipe and split stay aligned to the media).
+ */
+.viewer.fill {
+	flex: 1;
+	min-height: 0;
+}
+
+.stage {
+	display: flex;
+	flex: 1;
+	align-items: center;
+	justify-content: center;
+	min-height: 0;
+	container-type: size;
+	background: var(--surface-0);
+}
+
+.fill .viewer-viewport {
+	width: min(100cqw, calc(100cqh * var(--frame-aspect-ratio, 1.7778)));
+	max-width: none;
+	max-height: none;
+	margin: 0;
+}
+
+/* Phones scroll the page, so there is no height to fill: size by width. */
+@media (max-width: 767px) {
+	.viewer.fill {
+		flex: none;
+	}
+
+	.stage {
+		container-type: normal;
+	}
+
+	.fill .viewer-viewport {
+		width: 100%;
+		max-height: 70svh;
+	}
 }
 
 .viewer-viewport img {
@@ -278,9 +321,10 @@
 
 .controls-row {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
-	gap: var(--sp-3);
+	gap: var(--sp-2) var(--sp-3);
 }
 
 .pass-tabs {
@@ -307,9 +351,10 @@
 
 .mode-actions {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	gap: var(--sp-2);
-	flex-shrink: 0;
+	min-width: 0;
 }
 
 .mode-toggle {

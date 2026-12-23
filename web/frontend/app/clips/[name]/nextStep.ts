@@ -2,7 +2,7 @@ import type { Clip, Job } from '@/lib/api';
 
 export type EstimateType = 'inference';
 
-export type NextStepKind = 'active' | 'error' | 'download' | 'pipeline' | 'videomama' | 'inference';
+export type NextStepKind = 'active' | 'error' | 'download' | 'pipeline' | 'inference';
 
 export type NextStep = {
 	kind: NextStepKind;
@@ -14,13 +14,11 @@ export type NextStep = {
 export type ActionFlags = {
 	canExtract: boolean;
 	canRunInference: boolean;
-	canRunGVM: boolean;
-	canRunVideoMaMa: boolean;
 	canRunPipeline: boolean;
 	hasOutputs: boolean;
 };
 
-export type StepId = 'extract' | 'inference' | 'gvm' | 'videomama' | 'pipeline';
+export type StepId = 'extract' | 'inference' | 'pipeline';
 
 const JOB_LABELS: Record<string, string> = {
 	inference: 'Inference',
@@ -96,8 +94,6 @@ function primaryStepId(kind: NextStepKind): StepId | null {
 	switch (kind) {
 		case 'pipeline':
 			return 'pipeline';
-		case 'videomama':
-			return 'videomama';
 		case 'inference':
 			return 'inference';
 		default:
@@ -110,8 +106,6 @@ export function advancedSteps(flags: ActionFlags, primaryKind: NextStepKind): St
 	const steps: StepId[] = [];
 	if (flags.canExtract) steps.push('extract');
 	if (flags.canRunInference) steps.push('inference');
-	if (flags.canRunGVM) steps.push('gvm');
-	if (flags.canRunVideoMaMa) steps.push('videomama');
 	// Pipeline is only offered here as "Re-run Pipeline" when outputs exist.
 	if (flags.hasOutputs && flags.canRunPipeline) steps.push('pipeline');
 	const primary = primaryStepId(primaryKind);

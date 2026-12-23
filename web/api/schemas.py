@@ -42,6 +42,9 @@ class ClipSchema(BaseModel):
     project_name: str | None = None
     preview_rev: str = ""
     alpha_hint: AlphaHintInfo = Field(default_factory=AlphaHintInfo)
+    # True when the input is an all-EXR frame sequence, the only source the
+    # linear controls accept (see jobs._validate_linear_source).
+    linear_capable: bool = False
     width: int | None = None
     height: int | None = None
     fps: float | None = None
