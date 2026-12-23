@@ -3,6 +3,16 @@
 export type NodeVisualStatus = 'online' | 'busy' | 'paused' | 'outdated' | 'offline';
 export type NodePhase = 'downloading' | 'processing' | 'uploading' | null;
 export type FlowDirection = 'out' | 'in' | 'none';
+export type GraphStyle = 'orbit' | 'network' | 'hex' | 'wire' | 'blocks';
+
+export interface GraphStyleConfig {
+	showStarfield: boolean;
+	showOrbitRings: boolean;
+	showIdleEdges: boolean;
+	showNodeLabels: boolean;
+	idleEdgeOpacity: number;
+	billboarded: boolean;
+}
 
 export interface GraphGpuSlot {
 	index: number;
@@ -80,6 +90,39 @@ export const RING_BASE_RADIUS = 5.2;
 export const RING_SPACING = 2.9;
 export const RING_CAPACITY_BASE = 8;
 export const CENTER_COLOR = '#009ADA';
+
+export const GRAPH_STYLES: readonly GraphStyle[] = ['orbit', 'network', 'hex', 'wire', 'blocks'] as const;
+export const DEFAULT_GRAPH_STYLE: GraphStyle = 'orbit';
+
+export function parseGraphStyle(raw: string | null | undefined): GraphStyle {
+	if (!raw) return DEFAULT_GRAPH_STYLE;
+	const normalized = raw.trim().toLowerCase();
+	if ((GRAPH_STYLES as readonly string[]).includes(normalized)) {
+		return normalized as GraphStyle;
+	}
+	return DEFAULT_GRAPH_STYLE;
+}
+
+export function getGraphStyleConfig(style: GraphStyle): GraphStyleConfig {
+	if (style === 'orbit') {
+		return {
+			showStarfield: true,
+			showOrbitRings: true,
+			showIdleEdges: false,
+			showNodeLabels: false,
+			idleEdgeOpacity: 0,
+			billboarded: false,
+		};
+	}
+	return {
+		showStarfield: false,
+		showOrbitRings: false,
+		showIdleEdges: true,
+		showNodeLabels: true,
+		idleEdgeOpacity: style === 'network' ? 0.18 : 0.16,
+		billboarded: style === 'network' || style === 'hex',
+	};
+}
 
 export const STATUS_COLOR_VAR: Record<NodeVisualStatus, string> = {
 	online: '--state-complete',
@@ -236,6 +279,39 @@ export function getNodeSphereRadius(gpuCount: number): number {
 	return Number((0.44 + extra * 0.09).toFixed(3));
 }
 
+/** Wider GPU-count radius scaling for flat graph nodes (1 GPU small, 4+ clearly larger). */
+export function getNetworkNodeRadius(gpuCount: number): number {
+	const clamped = Math.min(4, Math.max(1, gpuCount || 1));
+	return Number((0.36 + (clamped - 1) * 0.18).toFixed(3));
+}
+
+/** Total-VRAM radius scaling for hex nodes (8 GB small to 96+ GB large, clamped). */
+export function getHexNodeRadius(totalVramGb: number): number {
+	const minVram = 8;
+	const maxVram = 96;
+	const clamped = Math.min(maxVram, Math.max(minVram, totalVramGb || 0));
+	const t = (clamped - minVram) / (maxVram - minVram);
+	return Number((0.34 + t * 0.54).toFixed(3));
+}
+
+/** Slab count for server-block nodes (one slab per GPU, max 4 shown). */
+export function getBlockSlabCount(gpuCount: number): number {
+	return Math.min(4, Math.max(1, Math.round(gpuCount || 1)));
+}
+
+export function getNodeRadiusForStyle(style: GraphStyle, gpuCount: number, totalVramGb: number): number {
+	switch (style) {
+		case 'network':
+		case 'wire':
+			return getNetworkNodeRadius(gpuCount);
+		case 'hex':
+			return getHexNodeRadius(totalVramGb);
+		case 'blocks':
+		case 'orbit':
+			return getNodeSphereRadius(gpuCount);
+	}
+}
+
 function ringCapacity(ringIndex: number): number {
 	return RING_CAPACITY_BASE + ringIndex * 4;
 }
@@ -255,7 +331,10 @@ export function getRingTilt(ringIndex: number): { tiltX: number; tiltZ: number }
  * Compute deterministic, non-overlapping orbital layouts for orbiting nodes.
  * Excludes any local server GPU entry (`node_id === "local"`).
  */
-export function computeOrbitLayouts(nodes: GraphNodeInput[]): Map<string, NodeOrbitLayout> {
+export function computeOrbitLayouts(
+	nodes: GraphNodeInput[],
+	style: GraphStyle = DEFAULT_GRAPH_STYLE,
+): Map<string, NodeOrbitLayout> {
 	const remoteNodes = nodes.filter((n) => !isLocalGpuNode(n));
 	const ordered = [...remoteNodes].sort((a, b) => {
 		const ha = hashNodeId(a.node_id);
@@ -283,6 +362,7 @@ export function computeOrbitLayouts(nodes: GraphNodeInput[]): Map<string, NodeOr
 			const bobPhase = ((h >>> 8) & 0xff) / 255 * Math.PI * 2;
 			const angle = phaseOffset + (slotIndex / slice.length) * Math.PI * 2;
 			const gpuCount = getNodeGpuCount(node);
+			const vram = getNodeVramSummary(node);
 			layouts.set(node.node_id, {
 				nodeId: node.node_id,
 				ringIndex,
@@ -291,7 +371,7 @@ export function computeOrbitLayouts(nodes: GraphNodeInput[]): Map<string, NodeOr
 				tiltX,
 				tiltZ,
 				orbitSpeed: baseSpeed,
-				radius: getNodeSphereRadius(gpuCount),
+				radius: getNodeRadiusForStyle(style, gpuCount, vram.totalGb),
 				bobPhase,
 			});
 		});

@@ -11,6 +11,7 @@ import { useJobs } from '@/lib/stores/jobs';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
 import { buildDemoFleet, type DemoScenario } from '@/lib/nodeGraphDemo';
+import { DEFAULT_GRAPH_STYLE, parseGraphStyle, type GraphStyle } from '@/lib/nodeGraph';
 import styles from './page.module.css';
 
 const NodeGraph = dynamic(() => import('@/components/nodes/NodeGraph'), {
@@ -102,6 +103,7 @@ export default function NodesPage() {
 	const isAdmin = useSyncExternalStore(noopSubscribe, getIsAdmin, getIsAdminServer);
 
 	const [demoScenario, setDemoScenario] = useState<DemoScenario | null>(null);
+	const [graphStyle, setGraphStyle] = useState<GraphStyle>(DEFAULT_GRAPH_STYLE);
 	const [viewMode, setViewMode] = useState<ViewMode>('graph');
 	const [webglUnavailable, setWebglUnavailable] = useState(false);
 	const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -140,12 +142,11 @@ export default function NodesPage() {
 		} catch {
 			/* ignore storage errors */
 		}
-		if (DEMO_ALLOWED) {
-			const params = new URLSearchParams(window.location.search);
-			if (params.get('demo') === '1') {
-				const raw = params.get('demoMode') as DemoScenario | null;
-				setDemoScenario(raw && VALID_DEMO_SCENARIOS.has(raw) ? raw : 'mixed');
-			}
+		const params = new URLSearchParams(window.location.search);
+		setGraphStyle(parseGraphStyle(params.get('graphStyle')));
+		if (DEMO_ALLOWED && params.get('demo') === '1') {
+			const raw = params.get('demoMode') as DemoScenario | null;
+			setDemoScenario(raw && VALID_DEMO_SCENARIOS.has(raw) ? raw : 'mixed');
 		}
 	}, []);
 
@@ -718,6 +719,7 @@ export default function NodesPage() {
 						runningJobs={runningJobs}
 						localGpuCount={isAdmin ? localGpus.length : 0}
 						selectedNodeId={selectedNodeId}
+						graphStyle={graphStyle}
 						onSelectNode={handleSelectNodeFromGraph}
 						onWebGLUnavailable={() => setWebglUnavailable(true)}
 					/>

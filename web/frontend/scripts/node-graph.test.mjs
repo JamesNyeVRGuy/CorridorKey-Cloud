@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+	DEFAULT_GRAPH_STYLE,
+	GRAPH_STYLES,
 	RING_BASE_RADIUS,
 	RING_SPACING,
 	buildGraphAriaLabel,
 	computeOrbitLayouts,
+	getBlockSlabCount,
+	getGraphStyleConfig,
+	getHexNodeRadius,
+	getNetworkNodeRadius,
 	getNodeGpuCount,
 	getNodePositionAtTime,
+	getNodeRadiusForStyle,
 	getNodeSphereRadius,
 	getNodeStatus,
 	getNodeVramSummary,
@@ -14,6 +21,7 @@ import {
 	hashNodeId,
 	isLocalGpuNode,
 	normalizeJobPhase,
+	parseGraphStyle,
 	resolveNodePhase,
 } from '../lib/nodeGraph.ts';
 
@@ -211,4 +219,81 @@ test('buildGraphAriaLabel summarizes online and busy remote nodes', () => {
 		NOW,
 	);
 	assert.equal(label, 'Render farm 3D graph: 2 nodes online, 1 busy, 3 total');
+});
+
+test('parseGraphStyle accepts known styles case-insensitively and falls back to orbit', () => {
+	assert.equal(DEFAULT_GRAPH_STYLE, 'orbit');
+	for (const style of GRAPH_STYLES) {
+		assert.equal(parseGraphStyle(style), style);
+		assert.equal(parseGraphStyle(` ${style.toUpperCase()} `), style);
+	}
+	assert.equal(parseGraphStyle(''), 'orbit');
+	assert.equal(parseGraphStyle(null), 'orbit');
+	assert.equal(parseGraphStyle(undefined), 'orbit');
+	assert.equal(parseGraphStyle('planets'), 'orbit');
+});
+
+test('style-specific sizing scales network by GPU count, hex by VRAM, and blocks by clamped slabs', () => {
+	const net1 = getNetworkNodeRadius(1);
+	const net4 = getNetworkNodeRadius(4);
+	assert.ok(net4 > net1 * 2);
+	assert.equal(getNetworkNodeRadius(8), net4);
+
+	const hexSmall = getHexNodeRadius(4);
+	const hexMin = getHexNodeRadius(8);
+	const hexMid = getHexNodeRadius(48);
+	const hex96 = getHexNodeRadius(96);
+	const hexHuge = getHexNodeRadius(192);
+	assert.equal(hexSmall, hexMin);
+	assert.ok(hexMid > hexMin);
+	assert.ok(hex96 > hexMid);
+	assert.equal(hexHuge, hex96);
+
+	assert.equal(getBlockSlabCount(0), 1);
+	assert.equal(getBlockSlabCount(1), 1);
+	assert.equal(getBlockSlabCount(3), 3);
+	assert.equal(getBlockSlabCount(4), 4);
+	assert.equal(getBlockSlabCount(9), 4);
+
+	assert.equal(getNodeRadiusForStyle('orbit', 2, 48), getNodeSphereRadius(2));
+	assert.equal(getNodeRadiusForStyle('network', 3, 24), getNetworkNodeRadius(3));
+	assert.equal(getNodeRadiusForStyle('hex', 1, 96), getHexNodeRadius(96));
+	assert.equal(getNodeRadiusForStyle('wire', 4, 24), getNetworkNodeRadius(4));
+	assert.equal(getNodeRadiusForStyle('blocks', 2, 48), getNodeSphereRadius(2));
+
+	const smallVram = makeNode({
+		node_id: 'small',
+		gpus: [{ index: 0, name: 'RTX 3070', vram_total_gb: 8, vram_free_gb: 6 }],
+	});
+	const bigVram = makeNode({
+		node_id: 'big',
+		gpus: [
+			{ index: 0, name: 'A6000', vram_total_gb: 48, vram_free_gb: 24 },
+			{ index: 1, name: 'A6000', vram_total_gb: 48, vram_free_gb: 24 },
+		],
+	});
+	const hexLayouts = computeOrbitLayouts([smallVram, bigVram], 'hex');
+	assert.ok((hexLayouts.get('big')?.radius ?? 0) > (hexLayouts.get('small')?.radius ?? 0) * 2);
+});
+
+test('getGraphStyleConfig distinguishes orbit from graph styles', () => {
+	const orbitCfg = getGraphStyleConfig('orbit');
+	assert.equal(orbitCfg.showStarfield, true);
+	assert.equal(orbitCfg.showOrbitRings, true);
+	assert.equal(orbitCfg.showIdleEdges, false);
+	assert.equal(orbitCfg.showNodeLabels, false);
+
+	const netCfg = getGraphStyleConfig('network');
+	assert.equal(netCfg.showStarfield, false);
+	assert.equal(netCfg.showOrbitRings, false);
+	assert.equal(netCfg.showIdleEdges, true);
+	assert.equal(netCfg.showNodeLabels, true);
+	assert.equal(netCfg.billboarded, true);
+	assert.ok(netCfg.idleEdgeOpacity >= 0.15 && netCfg.idleEdgeOpacity <= 0.22);
+
+	const wireCfg = getGraphStyleConfig('wire');
+	assert.equal(wireCfg.showStarfield, false);
+	assert.equal(wireCfg.showIdleEdges, true);
+	assert.equal(wireCfg.showNodeLabels, true);
+	assert.equal(wireCfg.billboarded, false);
 });
