@@ -106,11 +106,44 @@ def _check_node_identity(request: Request, node_id: str) -> None:
     subsequent requests (heartbeat, job dispatch, file transfer, etc.).
     """
     bound_node_id = getattr(request.state, "node_token_node_id", None)
+    if getattr(request.state, "node_token", None) is not None and bound_node_id is None:
+        # A per-node token is only bound by /register; until then it can't act as any node.
+        raise HTTPException(status_code=403, detail="Register this node before using its token")
     if bound_node_id is not None and bound_node_id != node_id:
         raise HTTPException(status_code=403, detail="Token not authorized for this node")
     owner_id = _get_node_owner_id(request, node_id)
     if owner_id and _is_user_banned(owner_id):
         raise HTTPException(status_code=403, detail="Node token owner is suspended")
+
+
+def _reject_node_takeover(request: Request, node_id: str) -> None:
+    """Stop a per-node token from registering as a node that belongs to someone else.
+
+    Registration overwrites the node's org and owner, so without this any user
+    with a fresh token could claim another org's node id and receive its jobs.
+    """
+    node_token = getattr(request.state, "node_token", None)
+    if node_token is None:
+        return  # legacy shared secret / no-auth mode: operator-controlled
+    from ..node_tokens import get_node_token_store
+
+    if any(t.node_id == node_id and t.token != node_token and not t.revoked for t in get_node_token_store().list_all()):
+        raise HTTPException(
+            status_code=403,
+            detail="This node id is registered with another token. Revoke that token first.",
+        )
+    existing = get_node_state().get_node(node_id)
+    if existing is None:
+        return
+    token_org = getattr(request.state, "node_org_id", None)
+    token_owner = getattr(request.state, "node_token_owner_id", None)
+    if (existing.org_id and existing.org_id != token_org) or (
+        existing.owner_user_id and token_owner and existing.owner_user_id != token_owner
+    ):
+        raise HTTPException(status_code=403, detail="This node id belongs to another owner")
+    if not existing.org_id and not existing.owner_user_id and existing.is_alive:
+        # An online node on the legacy shared secret; it can move to a token once offline.
+        raise HTTPException(status_code=403, detail="This node id is in use by another node")
 
 
 def _is_user_banned(owner_id: str) -> bool:
@@ -143,13 +176,8 @@ def _get_node_owner_id(request: Request, node_id: str) -> str | None:
 router = APIRouter(prefix="/api/nodes", tags=["nodes"], dependencies=[Depends(_check_node_auth)])
 
 
-def _node_clips_dir(node_id: str, org_id: str | None = None, job_id: str | None = None) -> str:
-    """Resolve org-scoped clips dir. Tries: explicit org_id > job_id lookup > node's current job > node's org."""
-    if not org_id and job_id:
-        queue = get_queue()
-        job = queue.find_job_by_id(job_id)
-        if job and job.org_id:
-            return resolve_node_clips_dir(job.org_id)
+def _node_clips_dir(node_id: str, org_id: str | None = None) -> str:
+    """Resolve org-scoped clips dir. Tries: explicit org_id > node's current job > node's org."""
     if not org_id:
         node = get_node_state().get_node(node_id)
         if node and node.current_job_id:
@@ -159,6 +187,28 @@ def _node_clips_dir(node_id: str, org_id: str | None = None, job_id: str | None 
                 return resolve_node_clips_dir(job.org_id)
         org_id = node.org_id if node else None
     return resolve_node_clips_dir(org_id)
+
+
+def _claimed_job_clip(node_id: str, clip_name: str, job_id: str | None):
+    """Return the clip for a job this node is running, or 404.
+
+    File transfer is only allowed for a job the scheduler dispatched to this
+    node: it must be running, claimed by this node, and for this clip. The
+    clips dir comes from the job's own org, never from caller input.
+    """
+    from backend.job_queue import JobStatus
+
+    not_found = HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
+    if not job_id:
+        raise not_found
+    job = get_queue().find_job_by_id(job_id)
+    if job is None or job.claimed_by != node_id or job.clip_name != clip_name or job.status != JobStatus.RUNNING:
+        raise not_found
+    clips = get_service().scan_clips(resolve_node_clips_dir(job.org_id))
+    clip = next((c for c in clips if c.name == clip_name), None)
+    if not clip:
+        raise not_found
+    return clip
 
 
 def _save_node_config(node_id: str, node: NodeInfo) -> None:
@@ -315,6 +365,7 @@ def register_node(req: NodeRegisterRequest, request: Request):
         )
 
     # --- Registration ---
+    _reject_node_takeover(request, req.node_id)
     owner_id = _get_node_owner_id(request, req.node_id)
     if owner_id and _is_user_banned(owner_id):
         raise HTTPException(status_code=403, detail="Node token owner is suspended")
@@ -365,7 +416,7 @@ def register_node(req: NodeRegisterRequest, request: Request):
         # get_node() returns a deserialized copy and mutations don't round-trip
         # automatically (CRKY-197). In-memory state is a no-op here.
         get_node_state().update_node(req.node_id, node)
-        manager.send_node_update(node.to_dict(), org_id=node.org_id)
+        manager.send_node_update(node.to_safe_dict(), org_id=node.org_id)
     # Version comparison — use build_number for proper ordering
     from ..version import BUILD_NUMBER, MIN_NODE_BUILD, VERSION_STRING
 
@@ -422,7 +473,7 @@ def node_heartbeat(node_id: str, req: NodeHeartbeatRequest, request: Request):
         # Note: GPU credit contribution is tracked on job COMPLETION,
         # not heartbeat. See report_job_result below. This prevents
         # nodes from faking "busy" status to earn credits.
-        manager.send_node_update(node.to_dict(), org_id=node.org_id)
+        manager.send_node_update(node.to_safe_dict(), org_id=node.org_id)
     return {"status": "ok"}
 
 
@@ -442,7 +493,7 @@ def list_nodes(request: Request):
     nodes = get_node_state().list_nodes()
     if caller_org:
         nodes = [n for n in nodes if n.org_id == caller_org or n.visibility == "shared"]
-    return [n.to_dict() for n in nodes]
+    return [n.to_safe_dict() for n in nodes]
 
 
 @router.get("/{node_id}/health")
@@ -483,7 +534,7 @@ def pause_node(node_id: str, request: Request):
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found")
     node.paused = True
     _save_node_config(node_id, node)
-    manager.send_node_update(node.to_dict(), org_id=node.org_id)
+    manager.send_node_update(node.to_safe_dict(), org_id=node.org_id)
     return {"status": "paused"}
 
 
@@ -496,7 +547,7 @@ def resume_node(node_id: str, request: Request):
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found")
     node.paused = False
     _save_node_config(node_id, node)
-    manager.send_node_update(node.to_dict(), org_id=node.org_id)
+    manager.send_node_update(node.to_safe_dict(), org_id=node.org_id)
     return {"status": "resumed"}
 
 
@@ -519,7 +570,7 @@ def set_node_schedule(node_id: str, req: NodeScheduleRequest, request: Request):
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found")
     node.schedule = NodeSchedule(enabled=req.enabled, start=req.start, end=req.end)
     _save_node_config(node_id, node)
-    manager.send_node_update(node.to_dict(), org_id=node.org_id)
+    manager.send_node_update(node.to_safe_dict(), org_id=node.org_id)
     return node.schedule.to_dict()
 
 
@@ -536,7 +587,7 @@ def set_accepted_types(node_id: str, req: AcceptedTypesRequest, request: Request
         raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found")
     node.accepted_types = req.accepted_types
     _save_node_config(node_id, node)
-    manager.send_node_update(node.to_dict(), org_id=node.org_id)
+    manager.send_node_update(node.to_safe_dict(), org_id=node.org_id)
     return {"accepted_types": node.accepted_types}
 
 
@@ -827,11 +878,7 @@ def list_clip_files(node_id: str, clip_name: str, pass_name: str, request: Reque
     if not dirs:
         raise HTTPException(status_code=400, detail=f"Unknown pass: {pass_name}")
 
-    service = get_service()
-    clips = service.scan_clips(_node_clips_dir(node_id, job_id=job_id))
-    clip = next((c for c in clips if c.name == clip_name), None)
-    if not clip:
-        raise HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
+    clip = _claimed_job_clip(node_id, clip_name, job_id)
 
     for d in dirs:
         target = os.path.join(clip.root_path, d)
@@ -865,11 +912,7 @@ def download_clip_bundle(
     if not dirs:
         raise HTTPException(status_code=400, detail=f"Unknown pass: {pass_name}")
 
-    service = get_service()
-    clips = service.scan_clips(_node_clips_dir(node_id, job_id=job_id))
-    clip = next((c for c in clips if c.name == clip_name), None)
-    if not clip:
-        raise HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
+    clip = _claimed_job_clip(node_id, clip_name, job_id)
 
     target_dir = None
     directory = None
@@ -928,11 +971,7 @@ def download_clip_file(
     if not dirs:
         raise HTTPException(status_code=400, detail=f"Unknown pass: {pass_name}")
 
-    service = get_service()
-    clips = service.scan_clips(_node_clips_dir(node_id, job_id=job_id))
-    clip = next((c for c in clips if c.name == clip_name), None)
-    if not clip:
-        raise HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
+    clip = _claimed_job_clip(node_id, clip_name, job_id)
 
     for d in dirs:
         fpath = safe_join(clip.root_path, d, filename)
@@ -960,11 +999,7 @@ async def upload_result_bundle(
     if not subdir:
         raise HTTPException(status_code=400, detail=f"Unknown output pass: {pass_name}")
 
-    service = get_service()
-    clips = service.scan_clips(_node_clips_dir(node_id, job_id=job_id))
-    clip = next((c for c in clips if c.name == clip_name), None)
-    if not clip:
-        raise HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
+    clip = _claimed_job_clip(node_id, clip_name, job_id)
 
     target_dir = os.path.join(clip.root_path, subdir)
     os.makedirs(target_dir, exist_ok=True)
@@ -1052,11 +1087,7 @@ async def upload_result_file(
     if not subdir:
         raise HTTPException(status_code=400, detail=f"Unknown output pass: {pass_name}")
 
-    service = get_service()
-    clips = service.scan_clips(_node_clips_dir(node_id, job_id=job_id))
-    clip = next((c for c in clips if c.name == clip_name), None)
-    if not clip:
-        raise HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
+    clip = _claimed_job_clip(node_id, clip_name, job_id)
 
     target_dir = os.path.join(clip.root_path, subdir)
     os.makedirs(target_dir, exist_ok=True)
