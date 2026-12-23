@@ -4,7 +4,8 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { connect, disconnect, onMessage, isConnected, type WSMessage } from '@/lib/ws';
+import { liveSocket, type WSMessage } from '@/lib/ws';
+import { useLiveStatus } from '@/lib/useLiveUpdates';
 import { refreshClips } from '@/lib/stores/clips';
 import { refreshJobs, updateJobFromWS, useJobs } from '@/lib/stores/jobs';
 import { formatUploadPassLabel } from '@/lib/uploadProgress';
@@ -122,7 +123,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const [authEnabled, setAuthEnabled] = useState(false);
 	const [creditBalance, setCreditBalance] = useState<{ hours: string; positive: boolean } | null>(null);
 	const [banner, setBanner] = useState<{ message: string; level: string } | null>(null);
-	const [connected, setConnected] = useState(false);
+	const { active: live, connected } = useLiveStatus();
 	const {
 		open: navOpen,
 		close: closeNav,
@@ -272,10 +273,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	);
 
 	const initAppStores = useCallback(() => {
-		// connect() is idempotent (doConnect() early-returns while OPEN/CONNECTING)
-		// and lives outside the flag guard so the socket is re-established after a
-		// StrictMode remount, whose cleanup called disconnect().
-		connect();
 		if (storesInitialized.current) return;
 		storesInitialized.current = true;
 		refreshDevice();
@@ -285,6 +282,25 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		loadUserOrgs();
 		refreshCredits();
 	}, [refreshCredits]);
+
+	// Listening is free; pages that show live state open the socket (useLiveUpdates).
+	useEffect(() => {
+		const unsubscribeMessage = liveSocket.onMessage(handleMessage);
+		const unsubscribeReady = liveSocket.onReady(() => {
+			refreshJobs();
+			refreshClips();
+			refreshNodes();
+			refreshCredits();
+		});
+		return () => {
+			unsubscribeMessage();
+			unsubscribeReady();
+		};
+	}, [handleMessage, refreshCredits]);
+
+	useEffect(() => {
+		useSystem.setState({ wsConnected: connected });
+	}, [connected]);
 
 	// Re-check when navigating from public page (login/signup) to app page
 	useEffect(() => {
@@ -297,8 +313,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 	useEffect(() => {
 		let cancelled = false;
-		let unsubWs: (() => void) | null = null;
-		let connectionCheck: ReturnType<typeof setInterval> | null = null;
 
 		const currentPath = window.location.pathname;
 		const token = !!window.localStorage.getItem('ck:auth_token');
@@ -349,29 +363,17 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 			setAuthChecked(true);
 
-			// Only connect and refresh stores on app pages, not login/signup/pending
+			// Only load stores on app pages, not login/signup/pending
 			if (isPublic) return;
 
 			initAppStores();
-
-			unsubWs = onMessage(handleMessage);
-
-			connectionCheck = setInterval(() => {
-				const c = isConnected();
-				setConnected(c);
-				useSystem.setState({ wsConnected: c });
-			}, 1000);
-
 		})();
 
 		return () => {
 			cancelled = true;
 			bannerController.abort();
-			unsubWs?.();
-			if (connectionCheck) clearInterval(connectionCheck);
-			disconnect();
 		};
-	}, [router, initAppStores, fetchBanner, handleMessage]);
+	}, [router, initAppStores, fetchBanner]);
 
 	async function handleLogout() {
 		await logout();
@@ -501,17 +503,21 @@ export default function AppShell({ children }: { children: ReactNode }) {
 								{!authEnabled || user?.tier === 'platform_admin' ? (
 									<>
 										<div className={styles['device-row']}>
-											<span
-												className={cx(styles['device-dot'], connected && styles.online)}
-												title={connected ? 'LIVE' : 'OFFLINE'}
-												aria-label={connected ? 'LIVE' : 'OFFLINE'}
-											/>
+											{live && (
+												<span
+													className={cx(styles['device-dot'], connected && styles.online)}
+													title={connected ? 'LIVE' : 'OFFLINE'}
+													aria-label={connected ? 'LIVE' : 'OFFLINE'}
+												/>
+											)}
 											<span className={`${styles['device-label']} mono`}>{device}</span>
-											<span
-												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
-											>
-												{connected ? 'LIVE' : 'OFFLINE'}
-											</span>
+											{live && (
+												<span
+													className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+												>
+													{connected ? 'LIVE' : 'OFFLINE'}
+												</span>
+											)}
 										</div>
 									</>
 								) : (
@@ -534,18 +540,20 @@ export default function AppShell({ children }: { children: ReactNode }) {
 												</span>
 											</div>
 										)}
-										<div className={styles['device-row']}>
-											<span
-												className={cx(styles['device-dot'], connected && styles.online)}
-												title={connected ? 'CONNECTED' : 'OFFLINE'}
-												aria-label={connected ? 'CONNECTED' : 'OFFLINE'}
-											/>
-											<span
-												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
-											>
-												{connected ? 'CONNECTED' : 'OFFLINE'}
-											</span>
-										</div>
+										{live && (
+											<div className={styles['device-row']}>
+												<span
+													className={cx(styles['device-dot'], connected && styles.online)}
+													title={connected ? 'CONNECTED' : 'OFFLINE'}
+													aria-label={connected ? 'CONNECTED' : 'OFFLINE'}
+												/>
+												<span
+													className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+												>
+													{connected ? 'CONNECTED' : 'OFFLINE'}
+												</span>
+											</div>
+										)}
 									</>
 								)}
 								<div className={styles['external-links']}>
@@ -614,7 +622,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 						</nav>
 
 						<main inert={navOpen} className={styles.content}>
-							{runningJobs.map((rJob) => {
+							{live && runningJobs.map((rJob) => {
 								const isFirstPass = rJob.phase === 'first_pass';
 								const isKeying = rJob.phase === 'keying';
 								const isUploading = rJob.phase === 'uploading';

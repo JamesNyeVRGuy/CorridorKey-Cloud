@@ -7,6 +7,7 @@ import { api } from '@/lib/api';
 import { toast } from '@/lib/stores/toasts';
 import { getStoredUser } from '@/lib/auth';
 import { useJobs } from '@/lib/stores/jobs';
+import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
 import styles from './page.module.css';
@@ -81,6 +82,7 @@ function vramPct(total: number, free: number): number {
 }
 
 export default function NodesPage() {
+	useLiveUpdates();
 	const nodes = useNodes((s) => s.nodes);
 	const loaded = useNodes((s) => s.loaded);
 	const loadError = useNodes((s) => s.error);

@@ -411,16 +411,14 @@ make that explicit and to protect the API.
   requests the same path, including users in other orgs. Never enable
   **Cache Everything** on `/api/preview/*`, and never strip cookies or ignore
   the query string on any `/api` rule.
-- WebSocket handshakes (`/ws`) still carry the session token in the `token`
-  query parameter, because browsers cannot set headers on a WebSocket
-  upgrade. WebSockets are never cached, but the URL appears in logs (below).
+- WebSocket connections (`/ws`) send the session token as their first message,
+  so it is not part of the URL.
 
 ### Redact `token` from logs
 
-The `/ws` handshake carries the session token in the `token` query parameter,
-so Cloudflare edge logs, Caddy access logs and backend logs can contain
-credentials. Preview and download URLs no longer do (they use the `ck_media`
-cookie), but older log files from before the cookie change may. When
+Current releases do not put session tokens in URLs: `/ws` authenticates with
+its first message, and preview and download URLs use the `ck_media` cookie.
+Log files written by older releases may still contain credentials. When
 reviewing, sharing or archiving logs:
 
 - Scrub `token=` values (replace with `***`) before pasting logs anywhere

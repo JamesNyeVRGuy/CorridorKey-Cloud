@@ -1,88 +1,35 @@
-/** WebSocket client with auto-reconnect and JWT auth (CRKY-13). */
+/** Browser wiring for the tab's live-updates socket (CRKY-13). */
 
-export interface WSMessage {
-	type: string;
-	data: Record<string, unknown>;
-}
+import { getToken, hasSession, logout, refreshToken } from './auth';
+import { createLiveSocket, type LiveStatus, type SocketLike } from './liveSocket';
 
-type MessageHandler = (msg: WSMessage) => void;
+export type { LiveStatus, WSMessage } from './liveSocket';
 
-let socket: WebSocket | null = null;
-let handlers: MessageHandler[] = [];
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let intentionallyClosed = false;
-
-function getWsUrl(): string {
-	const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-	let url = `${proto}//${window.location.host}/ws`;
-
-	// Append JWT token if available (required when auth is enabled)
-	const token = localStorage.getItem('ck:auth_token');
-	if (token) {
-		url += `?token=${encodeURIComponent(token)}`;
-	}
-	return url;
-}
-
-function doConnect() {
-	if (socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING) {
-		return;
-	}
-
-	socket = new WebSocket(getWsUrl());
-
-	socket.onopen = () => {
-		if (reconnectTimer) {
-			clearTimeout(reconnectTimer);
-			reconnectTimer = null;
-		}
-	};
-
-	socket.onmessage = (event) => {
-		try {
-			const msg: WSMessage = JSON.parse(event.data);
-			for (const handler of handlers) {
-				handler(msg);
+export const liveSocket = createLiveSocket({
+	createSocket() {
+		const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+		// No token in the URL: it would end up in proxy and access logs.
+		return new WebSocket(`${proto}//${window.location.host}/ws`) as unknown as SocketLike;
+	},
+	getToken,
+	// Same as a 401 from the API: try one refresh. A refresh that failed
+	// without clearing the session (network error) is worth another attempt.
+	recoverAuth: async () => !!(await refreshToken()) || hasSession(),
+	expireSession() {
+		void logout().then(() => {
+			if (!window.location.pathname.startsWith('/login')) {
+				// eslint-disable-next-line @next/next/no-location-assign-relative-destination -- hard redirect clears all client state, as in lib/api.ts
+				window.location.href = '/login';
 			}
-		} catch {
-			// ignore malformed messages
-		}
-	};
+		});
+	},
+	isHidden: () => document.visibilityState === 'hidden',
+	onVisibilityChange(listener) {
+		document.addEventListener('visibilitychange', listener);
+		return () => document.removeEventListener('visibilitychange', listener);
+	},
+});
 
-	socket.onclose = () => {
-		socket = null;
-		if (!intentionallyClosed) {
-			reconnectTimer = setTimeout(doConnect, 2000);
-		}
-	};
+const SERVER_STATUS: LiveStatus = { active: false, connected: false };
 
-	socket.onerror = () => {
-		socket?.close();
-	};
-}
-
-export function connect() {
-	intentionallyClosed = false;
-	doConnect();
-}
-
-export function disconnect() {
-	intentionallyClosed = true;
-	if (reconnectTimer) {
-		clearTimeout(reconnectTimer);
-		reconnectTimer = null;
-	}
-	socket?.close();
-	socket = null;
-}
-
-export function onMessage(handler: MessageHandler): () => void {
-	handlers.push(handler);
-	return () => {
-		handlers = handlers.filter((h) => h !== handler);
-	};
-}
-
-export function isConnected(): boolean {
-	return socket?.readyState === WebSocket.OPEN;
-}
+export const getServerLiveStatus = () => SERVER_STATUS;

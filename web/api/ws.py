@@ -1,9 +1,12 @@
 """WebSocket endpoint and connection manager for real-time updates.
 
-Supports JWT authentication (CRKY-13): when auth is enabled, clients
-must pass a valid JWT as a query parameter (?token=...). Connections
-without a valid token are rejected. When auth is disabled, all
-connections are accepted (backward compatible).
+Supports JWT authentication (CRKY-13): when auth is enabled, the client's
+first message must be {"type": "auth", "token": "<JWT>"}. The token is never
+read from the URL, which ends up in proxy and access logs. Connections
+without a valid token are closed. When auth is disabled, all connections
+are accepted (backward compatible).
+
+The server sends {"type": "ready"} once a connection is registered.
 """
 
 from __future__ import annotations
@@ -29,6 +32,9 @@ _PROGRESS_DEBOUNCE_INTERVAL = 0.5
 
 # Global connection cap (prevents resource exhaustion via many accounts or unauthenticated mode)
 MAX_TOTAL_CONNECTIONS = int(os.environ.get("CK_MAX_WS_CONNECTIONS", "500").strip())
+
+# How long an accepted socket may wait before sending its auth message
+AUTH_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass
@@ -63,8 +69,9 @@ class ConnectionManager:
         org_ids: list[str] | None = None,
         is_admin: bool = False,
         expires_at: float = 0,
+        accepted: bool = False,
     ) -> bool:
-        """Accept a WebSocket connection. Returns False if rejected."""
+        """Register a WebSocket, accepting it unless already accepted. Returns False if rejected."""
         # Global connection limit
         if MAX_TOTAL_CONNECTIONS > 0 and len(self._connections) >= MAX_TOTAL_CONNECTIONS:
             await ws.close(code=4029, reason="Server connection limit reached")
@@ -75,7 +82,8 @@ class ConnectionManager:
             if user_conns >= self.MAX_CONNECTIONS_PER_USER:
                 await ws.close(code=4029, reason="Too many connections")
                 return False
-        await ws.accept()
+        if not accepted:
+            await ws.accept()
         conn = AuthenticatedConnection(
             ws=ws, user_id=user_id, org_ids=org_ids or [], is_admin=is_admin, expires_at=expires_at
         )
@@ -314,11 +322,28 @@ def _validate_ws_token(token: str) -> dict[str, Any] | None:
         return None
 
 
+# Sockets accepted but not yet authenticated. Bounded separately so they
+# cannot take slots from registered connections.
+_pending_auth = 0
+
+
+async def _receive_auth_token(ws: WebSocket) -> str:
+    """Read the first message. Returns "" if it is not a usable auth message."""
+    try:
+        message = json.loads(await asyncio.wait_for(ws.receive_text(), AUTH_TIMEOUT_SECONDS))
+    except (TimeoutError, ValueError, KeyError):  # KeyError: binary frame
+        return ""
+    if not isinstance(message, dict) or message.get("type") != "auth":
+        return ""
+    token = message.get("token")
+    return token if isinstance(token, str) else ""
+
+
 async def websocket_endpoint(ws: WebSocket) -> None:
     """WebSocket endpoint with optional JWT authentication.
 
-    When CK_AUTH_ENABLED=true, requires ?token=<JWT> query parameter.
-    When disabled, accepts all connections.
+    When CK_AUTH_ENABLED=true, requires an auth message carrying a JWT
+    within AUTH_TIMEOUT_SECONDS. When disabled, accepts all connections.
     """
     from .auth import AUTH_ENABLED, account_state
 
@@ -328,28 +353,35 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     expires_at: float = 0
 
     if AUTH_ENABLED:
-        token = ws.query_params.get("token", "")
-        if not token:
-            logger.debug("WebSocket rejected: no token in query params")
+        global _pending_auth
+        if MAX_TOTAL_CONNECTIONS > 0 and _pending_auth >= MAX_TOTAL_CONNECTIONS:
+            await ws.close(code=4029, reason="Server connection limit reached")
+            return
+        _pending_auth += 1
+        try:
             await ws.accept()
+            token = await _receive_auth_token(ws)
+        except WebSocketDisconnect:
+            return
+        finally:
+            _pending_auth -= 1
+        if not token:
+            logger.debug("WebSocket rejected: no auth message")
             await ws.close(code=4001, reason="Missing token")
             return
         claims = _validate_ws_token(token)
         if claims is None:
             logger.debug("WebSocket rejected: JWT validation failed")
-            await ws.accept()
             await ws.close(code=4001, reason="Invalid token")
             return
         user_id = claims.get("sub", "")
         if not user_id:
-            await ws.accept()
             await ws.close(code=4001, reason="Invalid token")
             return
         expires_at = claims.get("exp", 0)
         app_metadata = claims.get("app_metadata", {})
         tier, banned = account_state(user_id, claims)
         if banned:
-            await ws.accept()
             await ws.close(code=4003, reason="Account suspended")
             return
 
@@ -362,7 +394,14 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             org_ids = app_metadata.get("org_ids", [])
 
     is_admin = (tier == "platform_admin") if AUTH_ENABLED else True
-    if not await manager.connect(ws, user_id=user_id, org_ids=org_ids, is_admin=is_admin, expires_at=expires_at):
+    if not await manager.connect(
+        ws,
+        user_id=user_id,
+        org_ids=org_ids,
+        is_admin=is_admin,
+        expires_at=expires_at,
+        accepted=AUTH_ENABLED,
+    ):
         return  # Connection was rejected (limit reached)
 
     # A ban can land after the first account-state check and before connect()
@@ -394,6 +433,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
     watchdog = asyncio.create_task(_expiry_watchdog()) if expires_at > 0 else None
     try:
+        await ws.send_text(json.dumps({"type": "ready", "data": {}}))
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
