@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { getStoredUser, type AuthUser } from '@/lib/auth';
+import { getStoredUser, storeTokens, type AuthUser } from '@/lib/auth';
 import styles from './page.module.css';
 
 interface OrgInfo {
@@ -36,6 +36,7 @@ export default function ProfilePage() {
 	const [savingName, setSavingName] = useState(false);
 
 	// Password change
+	const [currentPassword, setCurrentPassword] = useState('');
 	const [newPassword, setNewPassword] = useState('');
 	const [confirmPassword, setConfirmPassword] = useState('');
 	const [passwordError, setPasswordError] = useState('');
@@ -86,7 +87,7 @@ export default function ProfilePage() {
 		setPasswordError('');
 		setPasswordSuccess('');
 
-		if (!newPassword || !confirmPassword) {
+		if (!currentPassword || !newPassword || !confirmPassword) {
 			setPasswordError('All fields are required');
 			return;
 		}
@@ -94,8 +95,12 @@ export default function ProfilePage() {
 			setPasswordError('Passwords do not match');
 			return;
 		}
-		if (newPassword.length < 6) {
-			setPasswordError('Password must be at least 6 characters');
+		if (newPassword.length < 8) {
+			setPasswordError('Password must be at least 8 characters');
+			return;
+		}
+		if (newPassword === currentPassword) {
+			setPasswordError('New password must be different from your current password');
 			return;
 		}
 
@@ -109,13 +114,21 @@ export default function ProfilePage() {
 					'Content-Type': 'application/json',
 					Authorization: `Bearer ${token}`,
 				},
-				body: JSON.stringify({ password: newPassword }),
+				body: JSON.stringify({
+					current_password: currentPassword,
+					password: newPassword,
+				}),
 			});
 			if (!res.ok) {
 				const err = await res.json().catch(() => ({}));
-				throw new Error(err.error_description || err.msg || 'Failed to change password');
+				throw new Error(err.detail || err.error_description || err.msg || 'Failed to change password');
+			}
+			const data = await res.json().catch(() => ({}));
+			if (data?.access_token && data?.refresh_token) {
+				storeTokens(data.access_token, data.refresh_token);
 			}
 			setPasswordSuccess('Password changed successfully');
+			setCurrentPassword('');
 			setNewPassword('');
 			setConfirmPassword('');
 		} catch (e) {
@@ -243,9 +256,20 @@ export default function ProfilePage() {
 								{passwordError && <div className={`${styles['form-error']} mono`}>{passwordError}</div>}
 								{passwordSuccess && <div className={`${styles['form-success']} mono`}>{passwordSuccess}</div>}
 								<label className={styles['form-field']}>
+									<span className={`${styles['field-label']} mono`}>CURRENT PASSWORD</span>
+									<input
+										type="password"
+										autoComplete="current-password"
+										value={currentPassword}
+										onChange={(e) => setCurrentPassword(e.target.value)}
+										placeholder="••••••••"
+									/>
+								</label>
+								<label className={styles['form-field']}>
 									<span className={`${styles['field-label']} mono`}>NEW PASSWORD</span>
 									<input
 										type="password"
+										autoComplete="new-password"
 										value={newPassword}
 										onChange={(e) => setNewPassword(e.target.value)}
 										placeholder="••••••••"
@@ -255,6 +279,7 @@ export default function ProfilePage() {
 									<span className={`${styles['field-label']} mono`}>CONFIRM PASSWORD</span>
 									<input
 										type="password"
+										autoComplete="new-password"
 										value={confirmPassword}
 										onChange={(e) => setConfirmPassword(e.target.value)}
 										placeholder="••••••••"

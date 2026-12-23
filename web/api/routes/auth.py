@@ -517,46 +517,171 @@ def refresh_proxy(request: Request):
 
 
 class ChangePasswordRequest(BaseModel):
+    current_password: str
     password: str
 
 
+def _resolve_account_email(user_id: str, rec) -> str:
+    """Look up the authoritative account email from the local store or GoTrue."""
+    if rec is not None and getattr(rec, "email", ""):
+        return rec.email.strip().lower()
+    try:
+        gt_user = gotrue_admin.get_user(user_id)
+    except GoTrueError as e:
+        logger.error("change_password: GoTrue user lookup failed for user_id=%s status=%s", user_id, e.status)
+        raise AuthError(502, "Could not verify account details. Try again later.", "gotrue_unavailable") from e
+    email = str(gt_user.get("email") or "").strip().lower() if isinstance(gt_user, dict) else ""
+    if not email:
+        raise AuthError(400, "Account email not found.", "email_not_found")
+    return email
+
+
+def _safe_audit(action: str, *, user_id: str, ip: str, details: dict) -> None:
+    try:
+        from ..audit import audit_log
+
+        audit_log(action, actor=user_id, target_type="user", target_id=user_id, details=details, ip_address=ip)
+    except Exception:
+        logger.warning("change_password: audit log failed for action=%s user_id=%s", action, user_id, exc_info=True)
+
+
+def _revoke_temp_session(temp_token: str, current_token: str) -> None:
+    if not temp_token or temp_token == current_token:
+        return
+    try:
+        gotrue_admin.logout(temp_token, scope="local")
+    except Exception:
+        logger.debug("change_password: failed to revoke temporary verification session", exc_info=True)
+
+
 @router.put("/password")
+@_auth_errors
 def change_password(req: ChangePasswordRequest, request: Request):
-    """Proxy password change to GoTrue. Requires valid JWT.
+    """Change the caller's password after re-authenticating with the current password.
 
-    Only forwards the password field — GoTrue's PUT /user also accepts
-    email/phone/metadata, which we don't allow changing through this endpoint.
+    Only forwards the password field to GoTrue's PUT /user — never email/metadata.
+    Revokes other sessions on success and sends a best-effort notification email.
     """
-    import urllib.request
+    from ..rate_limit import PASSWORD_CHANGE_WINDOW_SECONDS, _client_ip, check_password_change_rate_limit
 
-    from ..auth import _decode_jwt
+    claims = _bearer_claims(request)
+    user_id = claims.get("sub", "")
+    if not user_id:
+        raise AuthError(401, "Invalid token", "unauthenticated")
+    access_token = request.headers.get("Authorization", "")[7:]
+    client_ip = _client_ip(request)
 
-    gotrue_url = os.environ.get(
-        "CK_GOTRUE_INTERNAL_URL", os.environ.get("CK_GOTRUE_URL", "http://localhost:54324")
-    ).strip()
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header or not auth_header.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Authorization required")
+    rec = get_user_store().get_user(user_id)
+    if is_banned(rec):
+        raise AuthError(403, "This account has been suspended.", "banned")
+    if rec is not None and rec.tier == "pending" and email_confirmation_required():
+        raise AuthError(403, "Please confirm your email address.", "email_not_confirmed")
 
-    # Validate the JWT before forwarding to GoTrue
-    _decode_jwt(auth_header[7:])
+    if not req.current_password:
+        raise AuthError(400, "Current password is required.", "missing_current_password")
+    if len(req.password) < MIN_PASSWORD_LENGTH:
+        raise AuthError(400, f"Password must be at least {MIN_PASSWORD_LENGTH} characters.", "weak_password")
+    if req.password == req.current_password:
+        raise AuthError(400, "New password must be different from your current password.", "same_password")
 
-    # Only forward the password field — prevent email/metadata injection
-    safe_body = json.dumps({"password": req.password}).encode()
+    if not check_password_change_rate_limit(user_id, client_ip):
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Too many password change attempts. Try again later.", "code": "rate_limited"},
+            headers={"Retry-After": str(PASSWORD_CHANGE_WINDOW_SECONDS), "X-RateLimit-Remaining": "0"},
+        )
+
+    email = _resolve_account_email(user_id, rec)
 
     try:
-        gotrue_req = urllib.request.Request(
-            f"{gotrue_url}/user",
-            data=safe_body,
-            headers={"Content-Type": "application/json", "Authorization": auth_header},
-            method="PUT",
+        verify_data = gotrue_admin.password_grant(email, req.current_password)
+    except GoTrueError as e:
+        if "email not confirmed" in e.description:
+            raise AuthError(403, "Please confirm your email address.", "email_not_confirmed") from e
+        if e.status == 0 or e.status >= 500:
+            logger.error("change_password: GoTrue verify error for user_id=%s status=%s", user_id, e.status)
+            raise AuthError(502, "Could not verify current password. Try again later.", "gotrue_unavailable") from e
+        _safe_audit(
+            "user.password_change_failed",
+            user_id=user_id,
+            ip=client_ip,
+            details={"reason": "invalid_current_password"},
         )
-        with urllib.request.urlopen(gotrue_req, timeout=10) as resp:
-            resp.read()  # consume response but don't return GoTrue internals
-        return {"status": "updated"}
+        raise AuthError(403, "Current password is incorrect.", "invalid_current_password") from e
+
+    temp_token = verify_data.get("access_token", "") if isinstance(verify_data, dict) else ""
+
+    # Only forward the password field — prevent email/metadata injection
+    try:
+        gotrue_admin.set_password(access_token, req.password)
+    except GoTrueError as e:
+        _revoke_temp_session(temp_token, access_token)
+        if e.status in (401, 403):
+            raise AuthError(401, "Session is invalid or has expired.", "unauthenticated") from e
+        if _is_weak_password(e):
+            raise AuthError(400, "Password is too weak.", "weak_password") from e
+        if e.status == 0 or e.status >= 500:
+            logger.error("change_password: GoTrue update error for user_id=%s status=%s", user_id, e.status)
+            raise AuthError(502, "Could not update password. Try again later.", "gotrue_unavailable") from e
+        logger.error("change_password: GoTrue update rejected for user_id=%s status=%s", user_id, e.status)
+        raise AuthError(400, "Password change failed.", "password_change_failed") from e
     except Exception as e:
-        logger.error(f"GoTrue password change error: {e}")
-        raise HTTPException(status_code=400, detail="Password change failed") from e
+        _revoke_temp_session(temp_token, access_token)
+        logger.error("change_password: unexpected update error for user_id=%s: %s", user_id, type(e).__name__)
+        raise AuthError(502, "Could not update password. Try again later.", "gotrue_unavailable") from e
+
+    # Revoke all other sessions (including the temporary verification session above).
+    other_sessions_revoked = False
+    fresh_tokens: dict | None = None
+    try:
+        gotrue_admin.logout(access_token, scope="others")
+        other_sessions_revoked = True
+    except GoTrueError as e:
+        if e.status in (401, 403):
+            # GoTrue invalidated the caller's session on password change; obtain a fresh
+            # session and revoke everything else so the caller stays signed in.
+            try:
+                fresh = gotrue_admin.password_grant(email, req.password)
+                fresh_tokens = _login_response(fresh)
+                fresh_at = fresh.get("access_token", "") if isinstance(fresh, dict) else ""
+                if fresh_at:
+                    gotrue_admin.logout(fresh_at, scope="others")
+                    other_sessions_revoked = True
+            except Exception as e2:
+                logger.warning(
+                    "change_password: session rotation/revocation failed for user_id=%s: %s",
+                    user_id,
+                    type(e2).__name__,
+                )
+        else:
+            logger.warning(
+                "change_password: failed to revoke other sessions for user_id=%s status=%s", user_id, e.status
+            )
+    except Exception as e:
+        logger.warning(
+            "change_password: failed to revoke other sessions for user_id=%s: %s", user_id, type(e).__name__
+        )
+
+    if is_smtp_configured():
+        try:
+            from ..email import send_password_changed_email
+
+            if not send_password_changed_email(email):
+                logger.warning("change_password: notification email failed for user_id=%s", user_id)
+        except Exception:
+            logger.warning("change_password: notification email error for user_id=%s", user_id, exc_info=True)
+
+    _safe_audit(
+        "user.password_changed",
+        user_id=user_id,
+        ip=client_ip,
+        details={"other_sessions_revoked": other_sessions_revoked},
+    )
+
+    result = {"status": "updated"}
+    if fresh_tokens:
+        result.update(fresh_tokens)
+    return result
 
 
 class ForgotPasswordRequest(BaseModel):

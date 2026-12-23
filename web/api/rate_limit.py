@@ -44,12 +44,25 @@ DEFAULT_LIMIT = (120, 10)
 # for bulk probing.
 _AUTH_RATE_LIMIT = 10  # requests per minute per IP (override: CK_AUTH_RATE_LIMIT)
 
+# Password changes require re-authentication and get a tighter sliding window
+# keyed by both user_id and client IP to slow down password guessing with a
+# stolen session token.
+PASSWORD_CHANGE_RATE_LIMIT = 5  # override: CK_PASSWORD_CHANGE_RATE_LIMIT
+PASSWORD_CHANGE_WINDOW_SECONDS = 900  # 15 minutes
+
 
 def _auth_rate_limit() -> int:
     try:
         return max(1, int(os.environ.get("CK_AUTH_RATE_LIMIT", "")))
     except ValueError:
         return _AUTH_RATE_LIMIT
+
+
+def _password_change_rate_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("CK_PASSWORD_CHANGE_RATE_LIMIT", "")))
+    except ValueError:
+        return PASSWORD_CHANGE_RATE_LIMIT
 
 
 _AUTH_RATE_PREFIXES = (
@@ -145,6 +158,16 @@ class _SlidingWindow:
 _request_counter = _SlidingWindow()
 _job_counter = _SlidingWindow()
 _auth_counter = _SlidingWindow()
+_password_change_counter = _SlidingWindow()
+
+
+def check_password_change_rate_limit(user_id: str, ip: str) -> bool:
+    """Enforce the per-user and per-IP password-change sliding window."""
+    limit = _password_change_rate_limit()
+    window = PASSWORD_CHANGE_WINDOW_SECONDS
+    user_allowed, _ = _password_change_counter.check_and_record(f"user:{user_id}:pw_change", limit, window)
+    ip_allowed, _ = _password_change_counter.check_and_record(f"ip:{ip}:pw_change", limit, window)
+    return user_allowed and ip_allowed
 
 
 def _get_rate_key(request: Request) -> tuple[str, str]:
