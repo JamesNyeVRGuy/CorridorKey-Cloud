@@ -92,7 +92,7 @@ PUBLIC_PREFIXES = (
     "/_app/",  # SvelteKit static assets
     "/ws",  # WebSocket (has its own auth, CRKY-13)
     "/api/auth/invite/validate",  # Invite validation (pre-signup, unauthenticated)
-    "/api/nodes/",  # Nodes use CK_AUTH_TOKEN, not JWT
+    "/api/nodes/",  # Nodes use per-node tokens, not JWT
     "/api/system/weights/",  # Weight sync for nodes
 )
 

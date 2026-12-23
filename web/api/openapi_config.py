@@ -293,8 +293,8 @@ TAG_METADATA = [
     {
         "name": "nodes",
         "description": "Node agent endpoints — registration, heartbeat, job dispatch, file transfer. "
-        "Used by remote worker nodes (not the frontend). Authenticated via per-node tokens "
-        "or legacy `CK_AUTH_TOKEN`.",
+        "Used by remote worker nodes (not the frontend). Authenticated via per-node tokens. "
+        "The shared `CK_AUTH_TOKEN` secret is accepted only when `CK_AUTH_ENABLED` is off.",
     },
     {
         "name": "admin",

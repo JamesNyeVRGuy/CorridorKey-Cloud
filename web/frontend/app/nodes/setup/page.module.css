@@ -131,6 +131,8 @@
 .tokenPreview { font-size: 12px; color: var(--text-tertiary); min-width: 80px; }
 .tokenName { flex: 1; color: var(--text-primary); }
 .tokenOrg { font-size: 12px; color: var(--secondary); }
+.tokenWarning { font-size: 12px; color: var(--state-error); }
+.tokenIp { font-size: 12px; color: var(--text-tertiary); }
 .tokenStatus { font-size: 12px; letter-spacing: 0.06em; }
 .tokenStatus.connected { color: var(--state-complete); }
 .tokenStatus.unused { color: var(--text-tertiary); }

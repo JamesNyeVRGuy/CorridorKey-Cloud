@@ -84,6 +84,7 @@ services:
       - CK_SUPABASE_SERVICE_KEY=${SERVICE_ROLE_KEY:-}
       - CK_GOTRUE_URL=http://localhost:${GOTRUE_PORT:-54324}
       - CK_GOTRUE_INTERNAL_URL=http://supabase-auth:9999
+      # Shared node secret: dev/single-user only, ignored when CK_AUTH_ENABLED=true.
       - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
       # Container-internal port is always 5432 (the host-side port is the mapping).
       - CK_DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-corridorkey}

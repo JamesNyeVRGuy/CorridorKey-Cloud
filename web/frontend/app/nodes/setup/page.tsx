@@ -9,6 +9,8 @@ type GpuVendor = 'nvidia' | 'amd';
 
 interface NodeToken {
 	token_preview: string;
+	ip_changed_recently?: boolean;
+	last_ip?: string | null; // platform admins only
 	label: string;
 	org_id: string;
 	node_id: string | null;
@@ -488,6 +490,12 @@ ${common}`;
 								<div className={styles.tokenRow} key={t.token_preview}>
 									<span className={`${styles.tokenPreview} mono`}>{t.token_preview}</span>
 									<span className={styles.tokenName}>{t.label}</span>
+									{t.ip_changed_recently && (
+										<span className={`${styles.tokenWarning} mono`} title="If you did not move this node, revoke the token and create a new one.">
+											Used from a new address recently
+										</span>
+									)}
+									{t.last_ip && <span className={`${styles.tokenIp} mono`}>{t.last_ip}</span>}
 									<span className={`${styles.tokenOrg} mono`}>{orgMap[t.org_id] || 'Unknown'}</span>
 									{t.node_id ? (
 										<span className={`${styles.tokenStatus} ${styles.connected} mono`}>CONNECTED</span>

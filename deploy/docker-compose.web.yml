@@ -63,6 +63,7 @@ services:
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
       - CK_CLIPS_DIR=/app/Projects
       - CK_AUTH_ENABLED=${CK_AUTH_ENABLED:-false}
+      # Shared node secret: dev/single-user only, ignored when CK_AUTH_ENABLED=true.
       - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
       - CK_AUTH_RATE_LIMIT=${CK_AUTH_RATE_LIMIT:-10}
       - CK_JWT_SECRET=${JWT_SECRET:-}
