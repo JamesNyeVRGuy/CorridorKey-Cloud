@@ -647,7 +647,7 @@ async def get_next_job(node_id: str, request: Request):
     }
 
 
-_VALID_JOB_PHASES = {"", "first_pass", "keying", "uploading"}
+_VALID_JOB_PHASES = {"", "downloading", "first_pass", "keying", "uploading"}
 
 
 @router.post("/{node_id}/job-progress")
@@ -669,7 +669,7 @@ def report_job_progress(
         raise HTTPException(status_code=422, detail="phase_current must be non-negative")
     if phase_total is not None and phase_total < 0:
         raise HTTPException(status_code=422, detail="phase_total must be non-negative")
-    if phase_current is not None and phase_total is not None and phase_current > phase_total:
+    if phase_current is not None and phase_total is not None and phase_total > 0 and phase_current > phase_total:
         raise HTTPException(status_code=422, detail="phase_current cannot exceed phase_total")
     queue = get_queue()
     job = queue.find_job_by_id(job_id)

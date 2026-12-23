@@ -6,7 +6,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import cv2
 import numpy as np
@@ -333,7 +333,7 @@ def test_cleanup_loop_sweeps_even_when_retention_disabled(tmp_path: Path):
     stop_event = threading.Event()
     disabled = clip_retention.RetentionPolicy(enabled=False, check_interval=0)
 
-    def _stop_after_sweep(_base: str):
+    def _stop_after_sweep(_base: str, **_kwargs):
         stop_event.set()
         return preview_cache.SweepResult()
 
@@ -345,5 +345,5 @@ def test_cleanup_loop_sweeps_even_when_retention_disabled(tmp_path: Path):
     ):
         clip_retention.cleanup_loop(str(tmp_path), stop_event)
 
-    mock_sweep.assert_called_once_with(str(tmp_path))
+    mock_sweep.assert_called_once_with(str(tmp_path), should_stop=ANY)
     mock_release.assert_called_once_with("tok")
