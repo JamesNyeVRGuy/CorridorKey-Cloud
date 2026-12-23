@@ -22,7 +22,7 @@ import logging
 import os
 from contextlib import contextmanager
 from typing import Any, Generator
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, quote_plus, unquote, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +51,10 @@ def _describe_failure(url: str, error: Exception) -> str:
         return "CK_DATABASE_URL is not a plain postgresql://user:password@host/db URL; details withheld"
     detail = str(error).strip()
     if parts.password:
-        for secret in (parts.password, unquote(parts.password)):
+        password = unquote(parts.password)
+        forms = {parts.password, password, quote(password, safe=""), quote_plus(password)}
+        # Longest first, so a shorter form cannot leave part of a longer one.
+        for secret in sorted(forms, key=len, reverse=True):
             detail = detail.replace(secret, "***")
     where = f"user={parts.username or '-'} host={parts.hostname or '-'} port={port or 5432}"
     return f"could not connect or initialize as {where}: {detail}"
@@ -83,9 +86,6 @@ class StorageBackend:
 
     # Used by the one-time legacy state import. Unlike the methods above these
     # raise on database errors, so a failed import is never mistaken for done.
-
-    def has_setting(self, key: str) -> bool:
-        raise NotImplementedError
 
     def add_setting(self, key: str, value: Any) -> bool:
         """Store a setting only if the key is unset. Returns True if stored."""
@@ -376,9 +376,6 @@ class PostgresBackend(StorageBackend):
                 return cur.rowcount
             finally:
                 cur.close()
-
-    def has_setting(self, key: str) -> bool:
-        return self._execute("SELECT 1 FROM settings WHERE key = %s", (key,)) > 0
 
     def add_setting(self, key: str, value: Any) -> bool:
         sql = "INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING"

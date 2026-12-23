@@ -37,9 +37,6 @@ class MemoryStorage(StorageBackend):
     def load_job_history(self) -> list[dict]:
         return copy.deepcopy(self.job_history)
 
-    def has_setting(self, key: str) -> bool:
-        return key in self.settings
-
     def add_setting(self, key: str, value: Any) -> bool:
         if key in self.settings:
             return False

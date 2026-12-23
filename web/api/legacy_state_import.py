@@ -12,15 +12,22 @@ the same copy here or the application would never see that data.
 
 from __future__ import annotations
 
+import glob
 import json
 import logging
 import os
+import uuid
+
+import psycopg2
+
+from backend.job_queue import JobStatus, JobType
 
 from .database import StorageBackend, get_pg_conn
 
 logger = logging.getLogger(__name__)
 
 STATE_FILE = "corridorkey_server_state.json"
+_MALFORMED = object()
 
 # Settings key -> statement copying its blob (passed as JSON text) into the
 # table the application reads. Order matters: orgs before org_members.
@@ -125,13 +132,56 @@ _TABLE_COPIES: dict[str, str] = {
 }
 
 
-def _copy_into_table(key: str, value: object) -> None:
+def _copy_into_table(key: str, value: object) -> bool:
+    """Merge a blob into its table. Returns True if rows were inserted."""
     with get_pg_conn() as conn:
         if conn is None:  # in-memory test storage has no tables
-            return
+            return False
         cur = conn.cursor()
         cur.execute(_TABLE_COPIES[key], (json.dumps(value),))
+        inserted = cur.rowcount > 0
         cur.close()
+        return inserted
+
+
+def _is_job_record(entry: object) -> bool:
+    """Whether startup can restore this job history entry."""
+    return (
+        isinstance(entry, dict)
+        and all(isinstance(entry.get(field), str) for field in ("id", "clip_name"))
+        and entry.get("job_type") in [t.value for t in JobType]
+        and entry.get("status") in [s.value for s in JobStatus]
+    )
+
+
+def _clean(key: str, value: object) -> object:
+    """Drop data the application cannot read.
+
+    Returns _MALFORMED if the whole value has the wrong shape. Keys without a
+    known shape are returned unchanged.
+    """
+    if key in ("org_members", "job_history"):
+        expected: type = list
+    elif key == "invite_tokens" or key in _TABLE_COPIES:
+        expected = dict
+    else:
+        return value
+    if not isinstance(value, expected):
+        logger.warning(f"Skipping malformed legacy key {key!r}: expected {expected.__name__}")
+        return _MALFORMED
+
+    if key == "job_history":
+        cleaned: object = [entry for entry in value if _is_job_record(entry)]
+    elif key == "org_members":
+        cleaned = [entry for entry in value if isinstance(entry, dict)]
+    elif key == "clip_retention_policy":  # one record, not a mapping of records
+        cleaned = value
+    else:
+        entry_type = list if key == "ip_allowlists" else dict
+        cleaned = {name: entry for name, entry in value.items() if isinstance(entry, entry_type)}
+    if len(cleaned) != len(value):
+        logger.warning(f"Skipping {len(value) - len(cleaned)} malformed entries in legacy key {key!r}")
+    return cleaned
 
 
 def _import_key(storage: StorageBackend, key: str, value: object) -> bool:
@@ -140,49 +190,79 @@ def _import_key(storage: StorageBackend, key: str, value: object) -> bool:
         return any([storage.add_invite_token(token, data) for token, data in value.items()])
     if key == "job_history":
         return bool(value) and storage.add_job_history(value)
-    if storage.has_setting(key):
-        return False
-    # Table first: if this is interrupted the key is still unset, so the next
-    # start repeats the copy (which skips rows that already exist).
-    if key in _TABLE_COPIES and value:
-        _copy_into_table(key, value)
-    return storage.add_setting(key, value)
+    # The table merge runs even when the setting exists: the table may have been
+    # filled from an older copy of the blob. Existing rows are never changed.
+    # It runs first so an interrupted import is completed on the next start.
+    copied = key in _TABLE_COPIES and bool(value) and _copy_into_table(key, value)
+    added = storage.add_setting(key, value)
+    return copied or added
 
 
-def _rename(path: str) -> None:
+def _finish(claimed: str, path: str) -> None:
+    """Keep the imported file as ``*.imported`` without replacing earlier ones."""
     target = f"{path}.imported"
     number = 1
     while os.path.exists(target):
         number += 1
         target = f"{path}.imported.{number}"
+    os.rename(claimed, target)
+
+
+def _release(claimed: str, path: str) -> None:
+    """Give a claimed file its original name back so a later start retries it."""
+    if not os.path.exists(path):
+        os.rename(claimed, path)
+
+
+def _import_file(claimed: str, path: str, storage: StorageBackend) -> list[str]:
     try:
-        os.rename(path, target)
-    except FileNotFoundError:
-        pass  # another API instance sharing the clips dir renamed it first
-
-
-def import_legacy_state(clips_dir: str, storage: StorageBackend) -> list[str]:
-    """Import the legacy state file, if present. Returns the key names imported.
-
-    A database error propagates and leaves the file in place for the next
-    start. An unreadable file is also left in place, but does not stop startup.
-    """
-    path = os.path.join(clips_dir, STATE_FILE)
-    if not os.path.isfile(path):
-        return []
-    try:
-        with open(path, encoding="utf-8") as f:
+        with open(claimed, encoding="utf-8") as f:
             state = json.load(f)
         if not isinstance(state, dict):
             raise ValueError("top level is not an object")
     except (OSError, ValueError) as e:
         logger.error(f"Cannot read legacy state file {path}, leaving it in place: {type(e).__name__}")
+        _release(claimed, path)
         return []
 
     order = list(_TABLE_COPIES)
     keys = sorted(state, key=lambda k: order.index(k) if k in order else len(order))
-    imported = [key for key in keys if _import_key(storage, key, state[key])]
-    skipped = [key for key in keys if key not in imported]
-    _rename(path)
-    logger.info(f"Imported legacy state file into Postgres: imported={imported}, already set or empty={skipped}")
+    imported: list[str] = []
+    skipped: list[str] = []
+    for key in keys:
+        value = _clean(key, state[key])
+        if value is _MALFORMED:
+            skipped.append(key)
+            continue
+        try:
+            (imported if _import_key(storage, key, value) else skipped).append(key)
+        except (psycopg2.DataError, psycopg2.IntegrityError) as e:
+            # Bad values in the file. The message can quote them, so log the type only.
+            logger.warning(f"Skipping legacy key {key!r}, Postgres rejected its data: {type(e).__name__}")
+            skipped.append(key)
+
+    _finish(claimed, path)
+    logger.info(f"Imported legacy state file into Postgres: imported={imported}, not imported={skipped}")
     return imported
+
+
+def import_legacy_state(clips_dir: str, storage: StorageBackend) -> list[str]:
+    """Import the legacy state file, if present. Returns the key names imported.
+
+    The file is renamed before it is read so only one API instance imports it.
+    A database error propagates and restores the name for the next start. An
+    unreadable file also keeps its name, but does not stop startup.
+    """
+    path = os.path.join(clips_dir, STATE_FILE)
+    claimed = f"{path}.importing.{uuid.uuid4().hex}"
+    try:
+        os.rename(path, claimed)
+    except FileNotFoundError:
+        for orphan in glob.glob(f"{glob.escape(path)}.importing.*"):
+            logger.warning(f"{orphan} is being imported, or an import was interrupted; see deploy/DEPLOY.md")
+        return []
+    try:
+        return _import_file(claimed, path, storage)
+    except BaseException:
+        _release(claimed, path)
+        raise

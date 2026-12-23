@@ -1,5 +1,7 @@
 """Tests for the database abstraction layer (CRKY-9)."""
 
+from urllib.parse import quote, quote_plus
+
 import pytest
 
 from web.api import database
@@ -81,6 +83,23 @@ class TestGetStorage:
             database.get_storage()
         assert leak not in str(caught.value)
         assert caught.value.__suppress_context__
+
+    def test_connection_error_redacts_every_password_form(self, monkeypatch):
+        password = "p@s:w/r%d x"
+        forms = [password, quote(password, safe=""), quote_plus(password)]
+        url = f"postgresql://ck:{quote(password, safe='')}@db.invalid/ck"
+
+        def fail(dsn):
+            raise OSError(" | ".join(forms))
+
+        monkeypatch.setattr(database, "_PG_URL", url)
+        monkeypatch.setattr(database, "PostgresBackend", fail)
+        with pytest.raises(RuntimeError) as caught:
+            database.get_storage()
+        message = str(caught.value)
+        assert "host=db.invalid" in message
+        for form in (password, quote(password, safe=""), quote_plus(password), url):
+            assert form not in message
 
     def test_connection_error_names_user_host_and_cause(self, monkeypatch):
         def fail(dsn):
