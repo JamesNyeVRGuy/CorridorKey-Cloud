@@ -59,8 +59,12 @@ export default function JobRow({
 	const isQueued = job.status === 'queued';
 	const isRunning = job.status === 'running';
 	const isFailed = job.status === 'failed';
+	const isFirstPass = isRunning && job.phase === 'first_pass';
+	const isKeying = isRunning && job.phase === 'keying';
 	const label = typeLabels[job.job_type] ?? job.job_type;
-	const statusColor = statusColors[job.status] ?? 'var(--text-tertiary)';
+	const statusColor = isFirstPass
+		? 'var(--progress-prepass)'
+		: (statusColors[job.status] ?? 'var(--text-tertiary)');
 
 	async function handleCancel() {
 		try {
@@ -134,6 +138,7 @@ export default function JobRow({
 
 	const rowClasses = [styles['job-row']];
 	if (isRunning) rowClasses.push(styles.running);
+	if (isFirstPass) rowClasses.push(styles.prepass);
 	if (isFailed) rowClasses.push(styles.failed);
 
 	return (
@@ -166,15 +171,48 @@ export default function JobRow({
 							total={job.total_frames}
 							startedAt={job.started_at > 0 ? job.started_at * 1000 : null}
 							uploadPass={job.upload_pass}
+							phase={job.phase}
+							phaseCurrent={job.phase_current}
+							phaseTotal={job.phase_total}
 						/>
 						<div className={`${styles['job-stats']} mono`}>
-							<span>
-								{job.current_frame}/{job.total_frames} frames
-							</span>
-							<span className={styles['stat-sep']}>&bull;</span>
-							<span>{job.fps} fps</span>
-							<span className={styles['stat-sep']}>&bull;</span>
-							<span>{formatDuration(job.duration_seconds)}</span>
+							{isFirstPass ? (
+								<>
+									<span className={styles['prepass-text']}>
+										{(job.phase_total ?? 0) > 0
+											? `First pass · window ${job.phase_current ?? 0} of ${job.phase_total}`
+											: 'First pass'}
+									</span>
+									{job.total_frames > 0 && (
+										<>
+											<span className={styles['stat-sep']}>&bull;</span>
+											<span>{job.total_frames} frames</span>
+										</>
+									)}
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{formatDuration(job.duration_seconds)}</span>
+								</>
+							) : isKeying ? (
+								<>
+									<span>
+										Keying · {job.current_frame} of {job.total_frames} frames
+									</span>
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{job.fps} fps</span>
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{formatDuration(job.duration_seconds)}</span>
+								</>
+							) : (
+								<>
+									<span>
+										{job.current_frame}/{job.total_frames} frames
+									</span>
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{job.fps} fps</span>
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{formatDuration(job.duration_seconds)}</span>
+								</>
+							)}
 						</div>
 					</>
 				) : job.status === 'completed' ? (

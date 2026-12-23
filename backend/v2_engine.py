@@ -472,6 +472,7 @@ def run_clip_inference(
     output_config,
     clip_name: str,
     on_progress: Callable[[int], None] | None = None,
+    on_window: Callable[[int, int], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     frame_range=None,
     on_warning: Callable[[str], None] | None = None,
@@ -481,7 +482,8 @@ def run_clip_inference(
     """Run CorridorKey v2 on one clip into ``scratch_dir``.
 
     ``on_progress`` receives the absolute frame index v2 has finished
-    (monotonic across the whole clip). ``should_cancel`` is checked *before*
+    (monotonic across the whole clip). ``on_window`` receives ``(done, total)``
+    as stage-1 temporal windows finish. ``should_cancel`` is checked *before*
     each progress callback so a cancelled job reports no progress; raising
     JobCancelledError from inside the callback propagates through v2's own
     try/finally, which releases writers and removes temp files.
@@ -492,6 +494,12 @@ def run_clip_inference(
             raise JobCancelledError(clip_name, frames_done)
         if on_progress is not None:
             on_progress(frames_done)
+
+    def _window(done: int, total_windows: int) -> None:
+        if should_cancel is not None and should_cancel():
+            raise JobCancelledError(clip_name, 0)
+        if on_window is not None:
+            on_window(done, total_windows)
 
     cfg = build_inference_config(params, output_config, scratch_dir)
     source = Path(input_path)
@@ -568,6 +576,7 @@ def run_clip_inference(
         initial_hint_path=initial_hint,
         hint_video_path=hint_video,
         on_progress=_progress,
+        on_window=_window,
     )
     if adjust_linear:
         _invert_linear_outputs(scratch_dir, params)
@@ -737,6 +746,7 @@ class V2InferenceEngine:
         gpu_lock,
         job=None,
         on_progress=None,
+        on_phase_progress=None,
         on_warning=None,
         skip_stems=None,
         frame_range=None,
@@ -761,13 +771,26 @@ class V2InferenceEngine:
         is_downloaded_subset = bool(job and job.params.get("_frame_range_subset"))
         start = requested_range[0] if requested_range else 0
         end = start + total - 1 if is_downloaded_subset else (requested_range[1] if requested_range else total - 1)
+        selected_count = max(0, end - start + 1)
+        keying_started = False
         # Each shard/job builds its own Hann windows. Overlaps therefore provide
         # context only inside that range; no Hann window crosses a shard edge.
 
-        def _progress(frames_done: int) -> None:
+        def _window(done: int, total_windows: int) -> None:
+            if keying_started:
+                return
+            if on_phase_progress is not None:
+                on_phase_progress(clip.name, "first_pass", done, total_windows)
+
+        def _progress(last_frame_index: int) -> None:
+            nonlocal keying_started
+            keying_started = True
+            # runtime.py reports the 0-based index of the last frame written.
+            frames_done = min(max(0, last_frame_index + 1), selected_count)
+            if on_phase_progress is not None:
+                on_phase_progress(clip.name, "keying", frames_done, selected_count)
             if on_progress is not None:
-                selected_count = end - start + 1
-                on_progress(clip.name, min(frames_done, selected_count), selected_count)
+                on_progress(clip.name, frames_done, selected_count)
 
         t_start = time.monotonic()
         if getattr(params, "alpha_hint", None):
@@ -776,6 +799,10 @@ class V2InferenceEngine:
         scratch = make_scratch_dir(getattr(job, "id", None) or f"{clip.name}_{time.time_ns()}", requested_range)
         try:
             with gpu_lock:
+                if on_phase_progress is not None:
+                    on_phase_progress(clip.name, "first_pass", 0, 0)
+                if on_progress is not None and selected_count > 0:
+                    on_progress(clip.name, 0, selected_count)
                 frame_numbers = run_clip_inference(
                     model,
                     clip.input_asset.path,
@@ -784,6 +811,7 @@ class V2InferenceEngine:
                     output_config=output_config,
                     clip_name=clip.name,
                     on_progress=_progress,
+                    on_window=_window,
                     should_cancel=lambda: bool(job and job.is_cancelled),
                     frame_range=None if is_downloaded_subset else requested_range,
                     on_warning=on_warning,

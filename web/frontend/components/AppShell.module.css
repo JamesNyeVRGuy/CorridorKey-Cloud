@@ -305,6 +305,58 @@
 	box-shadow: 0 0 6px rgba(255, 242, 3, 0.2);
 }
 
+.activity-prepass {
+	color: var(--progress-prepass);
+}
+
+.activity-fill-prepass {
+	background: var(--progress-prepass);
+	box-shadow: 0 0 6px rgba(255, 157, 46, 0.25);
+}
+
+.activity-fill-indeterminate {
+	animation: activity-indeterminate 1.5s ease-in-out infinite;
+}
+
+@keyframes activity-indeterminate {
+	0% {
+		transform: translateX(-100%);
+	}
+	100% {
+		transform: translateX(400%);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.activity-fill {
+		transition: none;
+	}
+	.activity-fill-indeterminate,
+	.activity-pct.uploading {
+		animation: none;
+	}
+}
+
+@media (max-width: 640px) {
+	.activity-bar {
+		flex-direction: column;
+		align-items: stretch;
+		gap: 4px;
+		padding: 6px var(--sp-3);
+	}
+
+	.activity-info {
+		white-space: normal;
+		flex-wrap: wrap;
+		gap: 4px var(--sp-2);
+	}
+
+	.activity-track {
+		flex: none;
+		width: 100%;
+	}
+}
+
 .credit-indicator {
 	display: flex;
 	align-items: center;

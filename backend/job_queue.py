@@ -77,6 +77,9 @@ class GPUJob:
     # Progress tracking
     current_frame: int = 0
     total_frames: int = 0
+    phase: str = ""  # "", "first_pass", "keying"
+    phase_current: int = 0
+    phase_total: int = 0
     last_progress_at: float = 0  # timestamp of last progress update (stall detection)
 
     def request_cancel(self) -> None:
@@ -113,6 +116,9 @@ class GPUJob:
             "shard_total": self.shard_total,
             "current_frame": self.current_frame,
             "total_frames": self.total_frames,
+            "phase": self.phase,
+            "phase_current": self.phase_current,
+            "phase_total": self.phase_total,
             "last_progress_at": self.last_progress_at,
         }
 
@@ -139,6 +145,9 @@ class GPUJob:
         job.shard_total = d.get("shard_total", 1)
         job.current_frame = d.get("current_frame", 0)
         job.total_frames = d.get("total_frames", 0)
+        job.phase = d.get("phase", "")
+        job.phase_current = d.get("phase_current", 0)
+        job.phase_total = d.get("phase_total", 0)
         job.last_progress_at = d.get("last_progress_at", 0)
         return job
 
@@ -358,6 +367,9 @@ class GPUJobQueue:
             job.claimed_by = None
             job.current_frame = 0
             job.total_frames = 0
+            job.phase = ""
+            job.phase_current = 0
+            job.phase_total = 0
             job.last_progress_at = 0
             if job in self._running_jobs:
                 self._running_jobs.remove(job)

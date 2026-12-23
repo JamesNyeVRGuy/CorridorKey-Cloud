@@ -512,6 +512,9 @@ class RedisJobState:
         job.claimed_by = None
         job.current_frame = 0
         job.total_frames = 0
+        job.phase = ""
+        job.phase_current = 0
+        job.phase_total = 0
         # Score puts it at front (lowest possible)
         score = -(job.priority * 1_000_000_000_000 + time.time_ns() + 1_000_000_000_000)
         pipe = r.pipeline()

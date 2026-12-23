@@ -34,11 +34,32 @@ export const ERROR_FALLBACK_MESSAGE = 'Processing failed. No error details were 
 
 export function getNextStep(
 	clip: Pick<Clip, 'state' | 'has_outputs' | 'error_message'>,
-	activeJob: Pick<Job, 'status' | 'job_type' | 'current_frame' | 'total_frames' | 'queue_position'> | null
+	activeJob: Pick<
+		Job,
+		'status' | 'job_type' | 'current_frame' | 'total_frames' | 'queue_position' | 'phase' | 'phase_current' | 'phase_total' | 'fps'
+	> | null
 ): NextStep {
 	if (activeJob) {
 		const label = jobLabel(activeJob.job_type);
 		if (activeJob.status === 'running') {
+			if (activeJob.phase === 'first_pass') {
+				const pTot = activeJob.phase_total ?? 0;
+				const pCur = activeJob.phase_current ?? 0;
+				const description = pTot > 0 ? `First pass · window ${pCur} of ${pTot}` : 'First pass';
+				return { kind: 'active', title: 'Processing', description, estimateTypes: [] };
+			}
+			if (activeJob.phase === 'keying') {
+				if (activeJob.total_frames > 0) {
+					const fpsPart = activeJob.fps > 0 ? ` · ${activeJob.fps.toFixed(1)} fps` : '';
+					return {
+						kind: 'active',
+						title: 'Processing',
+						description: `Keying · ${activeJob.current_frame} of ${activeJob.total_frames} frames${fpsPart}`,
+						estimateTypes: [],
+					};
+				}
+				return { kind: 'active', title: 'Processing', description: 'Keying', estimateTypes: [] };
+			}
 			const progress =
 				activeJob.total_frames > 0 ? ` (${activeJob.current_frame}/${activeJob.total_frames} frames)` : '';
 			return { kind: 'active', title: 'Processing', description: `${label}${progress}`, estimateTypes: [] };

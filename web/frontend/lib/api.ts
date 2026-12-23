@@ -186,6 +186,8 @@ export interface ClipListResponse {
 	clips_dir: string;
 }
 
+export type JobPhase = '' | 'first_pass' | 'keying';
+
 export interface Job {
 	id: string;
 	job_type: string;
@@ -193,6 +195,9 @@ export interface Job {
 	status: string;
 	current_frame: number;
 	total_frames: number;
+	phase?: JobPhase;
+	phase_current?: number;
+	phase_total?: number;
 	error_message: string | null;
 	claimed_by: string | null;
 	started_at: number;

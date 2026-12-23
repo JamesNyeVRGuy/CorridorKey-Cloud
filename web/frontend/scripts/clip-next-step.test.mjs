@@ -21,6 +21,42 @@ test('running job -> Processing, no estimate', () => {
 	assert.deepEqual(s.estimateTypes, []);
 });
 
+test('running job in first_pass shows window counts and hides fps', () => {
+	const s = getNextStep(
+		clip('READY'),
+		job({ phase: 'first_pass', phase_current: 19, phase_total: 34, current_frame: 0, total_frames: 140, fps: 0 })
+	);
+	assert.equal(s.kind, 'active');
+	assert.equal(s.title, 'Processing');
+	assert.equal(s.description, 'First pass · window 19 of 34');
+	assert.doesNotMatch(s.description, /fps/i);
+});
+
+test('running job in first_pass without window total shows First pass', () => {
+	const s = getNextStep(
+		clip('READY'),
+		job({ phase: 'first_pass', phase_current: 0, phase_total: 0, current_frame: 0, total_frames: 140, fps: 0 })
+	);
+	assert.equal(s.description, 'First pass');
+	assert.doesNotMatch(s.description, /fps/i);
+});
+
+test('running job in keying shows frame counts and fps', () => {
+	const s = getNextStep(
+		clip('READY'),
+		job({ phase: 'keying', phase_current: 42, phase_total: 140, current_frame: 42, total_frames: 140, fps: 3.1 })
+	);
+	assert.equal(s.description, 'Keying · 42 of 140 frames · 3.1 fps');
+});
+
+test('running job in keying without fps omits fps', () => {
+	const s = getNextStep(
+		clip('READY'),
+		job({ phase: 'keying', phase_current: 42, phase_total: 140, current_frame: 42, total_frames: 140, fps: 0 })
+	);
+	assert.equal(s.description, 'Keying · 42 of 140 frames');
+});
+
 test('queued job -> Queued #N', () => {
 	const s = getNextStep(clip('READY'), job({ status: 'queued', queue_position: 3 }));
 	assert.equal(s.kind, 'active');
