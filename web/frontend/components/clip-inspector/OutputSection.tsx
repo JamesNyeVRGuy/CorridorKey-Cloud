@@ -12,6 +12,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { OutputConfig } from "@/lib/api";
+import { FieldRow } from "./fields";
 import InspectorSection from "./InspectorSection";
 import type { OutputSectionProps } from "./types";
 
@@ -46,19 +47,15 @@ export default function OutputSection({
       title="Output"
       summary={`${enabledCount} of ${PASSES.length} passes`}
     >
-      <div className="grid gap-2">
+      <div className="grid gap-0.5">
         {PASSES.map((pass) => {
           const switchId = `output-${pass.key}`;
           return (
-            <div key={pass.key} className="flex h-9 items-center gap-3">
-              <Switch
-                id={switchId}
-                checked={enabled(pass.key)}
-                onCheckedChange={(checked) =>
-                  set({ [`${pass.key}_enabled`]: checked })
-                }
-              />
-              <Label htmlFor={switchId} className="flex-1 text-foreground">
+            <div key={pass.key} className="flex h-8 items-center gap-2">
+              <Label
+                htmlFor={switchId}
+                className="flex-1 truncate text-xs text-foreground"
+              >
                 {pass.label}
               </Label>
               <Select
@@ -70,7 +67,7 @@ export default function OutputSection({
               >
                 <SelectTrigger
                   size="sm"
-                  className="w-[84px]"
+                  className="h-7 w-[80px] px-2.5 text-xs"
                   aria-label={`${pass.label} format`}
                 >
                   <SelectValue />
@@ -80,25 +77,36 @@ export default function OutputSection({
                   <SelectItem value="png">PNG</SelectItem>
                 </SelectContent>
               </Select>
+              <Switch
+                id={switchId}
+                checked={enabled(pass.key)}
+                onCheckedChange={(checked) =>
+                  set({ [`${pass.key}_enabled`]: checked })
+                }
+              />
             </div>
           );
         })}
       </div>
       {usesExr && (
-        <div className="grid gap-2">
-          <Label id={depthId}>EXR depth</Label>
+        <FieldRow
+          label="EXR depth"
+          labelId={depthId}
+          info="Half (16-bit float) is plenty for mattes and comps; Float (32-bit) keeps full precision at twice the size."
+        >
           <ToggleGroup
             type="single"
+            className="flex-1"
             aria-labelledby={depthId}
             value={params.exr_depth}
             onValueChange={(value) => {
               if (value) onChange({ exr_depth: value as "half" | "float" });
             }}
           >
-            <ToggleGroupItem value="half">Half (16-bit)</ToggleGroupItem>
-            <ToggleGroupItem value="float">Float (32-bit)</ToggleGroupItem>
+            <ToggleGroupItem value="half">Half</ToggleGroupItem>
+            <ToggleGroupItem value="float">Float</ToggleGroupItem>
           </ToggleGroup>
-        </div>
+        </FieldRow>
       )}
     </InspectorSection>
   );

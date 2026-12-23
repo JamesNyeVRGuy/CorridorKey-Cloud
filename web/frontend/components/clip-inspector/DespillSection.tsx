@@ -15,7 +15,9 @@ export default function DespillSection({
       summary={params.despill_strength.toFixed(2)}
     >
       <SliderField
-        label="Despill strength"
+        label="Strength"
+        defaultValue={1}
+        info="How much green spill is removed from the foreground. 1 removes it fully; lower keeps more of the original colour."
         value={params.despill_strength}
         min={0}
         max={1}
