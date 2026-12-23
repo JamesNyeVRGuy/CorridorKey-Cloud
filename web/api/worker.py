@@ -14,6 +14,8 @@ from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import is_video_file
 from backend.service import CorridorKeyService, InferenceParams, OutputConfig
 
+from .distributed import api_replicas
+from .shutdown import is_draining
 from .state import JobState
 from .ws import manager
 
@@ -66,8 +68,13 @@ def set_local_gpu_enabled(enabled: bool) -> None:
     get_storage().set_setting("local_gpu_enabled", enabled)
 
 
+def local_gpu_allowed() -> bool:
+    """With several replicas the API must not run GPU jobs itself; nodes do."""
+    return api_replicas() == 1
+
+
 def get_local_gpu_enabled() -> bool:
-    return _local_gpu_enabled
+    return _local_gpu_enabled and local_gpu_allowed()
 
 
 def set_local_claim_delay(seconds: float) -> None:
@@ -501,7 +508,15 @@ def worker_loop(
     """
     global _running_gpu_count
 
-    if max_gpu_workers <= 0:
+    gpu_allowed = local_gpu_allowed()
+    if not gpu_allowed:
+        logger.warning(
+            "Local GPU worker not started: CK_API_REPLICAS=%d. Every replica would compete for the "
+            "same GPU, so GPU jobs are left for remote nodes. CPU jobs still run here.",
+            api_replicas(),
+        )
+        max_gpu_workers = 0
+    elif max_gpu_workers <= 0:
         max_gpu_workers = _detect_local_gpu_count()
 
     cpu_pool = ThreadPoolExecutor(max_workers=max_cpu_workers, thread_name_prefix="cpu-worker")
@@ -593,9 +608,11 @@ def worker_loop(
         logger.info(
             f"Worker pool started (GPU subprocesses: {gpu_subprocess_pool.gpu_count}, CPU workers: {max_cpu_workers})"
         )
-    else:
+    elif gpu_allowed:
         gpu_thread_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-worker")
         logger.info(f"Worker pool started (GPU workers: 1, CPU workers: {max_cpu_workers})")
+    else:
+        logger.info(f"Worker pool started (GPU workers: 0, CPU workers: {max_cpu_workers})")
 
     def _on_gpu_done(future, job=None):
         global _running_gpu_count
@@ -606,6 +623,10 @@ def worker_loop(
     _gpu_types = [t.value for t in JobType if t not in _CPU_JOB_TYPES]
 
     while not stop_event.is_set():
+        if is_draining():  # a job claimed now would die with the process
+            stop_event.wait(0.5)
+            continue
+
         # Always try CPU jobs first — they never block on GPU availability
         cpu_job = queue.claim_job("local", accepted_types=_cpu_types)
         if cpu_job:
@@ -623,7 +644,7 @@ def worker_loop(
             stop_event.wait(0.5)
             continue
 
-        if not _local_gpu_enabled:
+        if not (gpu_allowed and _local_gpu_enabled):
             stop_event.wait(1.0)
             continue
 

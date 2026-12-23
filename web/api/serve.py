@@ -20,17 +20,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import os
 import signal
 import ssl
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import uvicorn
 
+from . import shutdown
 from .proxy_headers import (
     DEFAULT_EDGE_CLIENT_CN,
     DEFAULT_INTERNAL_PORT,
@@ -38,6 +40,7 @@ from .proxy_headers import (
     is_mtls_enabled,
     parse_port,
 )
+from .ws import manager
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +50,8 @@ DEFAULT_TLS_CERT = "/certs/api-server.crt"
 DEFAULT_TLS_KEY = "/certs/api-server.key"
 DEFAULT_TLS_CA = "/certs/ca.crt"
 DEFAULT_KEEP_ALIVE = 300
-_GRACEFUL_SHUTDOWN_SECONDS = 10
+# Time on top of the request drain for the lifespan shutdown to join its threads.
+_LIFESPAN_GRACE_SECONDS = 12
 
 
 @dataclass(frozen=True)
@@ -165,8 +169,10 @@ def _wrap_protocol_with_cn_check(protocol_cls: type[Any], allowed_cns: frozenset
 class _ManagedServer(uvicorn.Server):
     """uvicorn.Server whose signal handlers are coordinated by the caller."""
 
-    def install_signal_handlers(self) -> None:
-        return
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        # uvicorn would otherwise exit on SIGTERM before WebSockets are closed.
+        yield
 
 
 def _build_servers(
@@ -182,6 +188,7 @@ def _build_servers(
         proxy_headers=False,
         timeout_keep_alive=settings.timeout_keep_alive,
         lifespan="on",
+        timeout_graceful_shutdown=shutdown.drain_seconds(),
     )
     edge_config.load()
     if ssl_context is not None:
@@ -198,6 +205,7 @@ def _build_servers(
         proxy_headers=False,
         timeout_keep_alive=settings.timeout_keep_alive,
         lifespan="off",
+        timeout_graceful_shutdown=shutdown.drain_seconds(),
     )
     return _ManagedServer(edge_config), _ManagedServer(internal_config)
 
@@ -210,16 +218,38 @@ async def run_dual_servers(
     """Run the edge and internal uvicorn servers together until shutdown."""
     edge_server, internal_server = _build_servers(app, settings, ssl_context)
     loop = asyncio.get_running_loop()
+    drain_task: asyncio.Task | None = None
 
     def _request_shutdown() -> None:
         edge_server.should_exit = True
         internal_server.should_exit = True
 
+    async def _drain_then_shutdown() -> None:
+        try:
+            await manager.close_all()
+        finally:
+            _request_shutdown()
+
+    def _on_signal() -> None:
+        nonlocal drain_task
+        if drain_task is not None:
+            # Second signal: stop waiting for in-flight requests.
+            edge_server.force_exit = internal_server.force_exit = True
+            _request_shutdown()
+            return
+        logger.info("Shutting down: draining for up to %ss", shutdown.drain_seconds())
+        shutdown.start_draining()
+        drain_task = loop.create_task(_drain_then_shutdown(), name="ck-api-drain")
+
+    previous_handlers = {}
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, _request_shutdown)
+            loop.add_signal_handler(sig, _on_signal)
         except (NotImplementedError, RuntimeError):
-            pass
+            try:
+                previous_handlers[sig] = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(_on_signal))
+            except ValueError:  # not the main thread
+                pass
 
     edge_task = asyncio.create_task(edge_server.serve(), name="ck-api-edge")
     internal_task = asyncio.create_task(internal_server.serve(), name="ck-api-internal")
@@ -240,10 +270,13 @@ async def run_dual_servers(
     except asyncio.CancelledError:
         # Ask both servers to stop gracefully (finishing lifespan shutdown) and
         # only hard-cancel them if that does not complete in time.
+        shutdown.start_draining()
+        await manager.close_all()
         _request_shutdown()
         pending_tasks = [t for t in tasks if not t.done()]
         if pending_tasks:
-            _, still_running = await asyncio.wait(pending_tasks, timeout=_GRACEFUL_SHUTDOWN_SECONDS)
+            timeout = shutdown.drain_seconds() + _LIFESPAN_GRACE_SECONDS
+            _, still_running = await asyncio.wait(pending_tasks, timeout=timeout)
             for t in still_running:
                 t.cancel()
             await asyncio.gather(*still_running, return_exceptions=True)
@@ -254,6 +287,9 @@ async def run_dual_servers(
                 loop.remove_signal_handler(sig)
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+        shutdown.reset()
 
 
 def _serve_once(sockets: list[Any] | None = None) -> None:

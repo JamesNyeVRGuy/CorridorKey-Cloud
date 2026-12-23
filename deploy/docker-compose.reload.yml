@@ -142,6 +142,8 @@ services:
     build:
       context: ..
       dockerfile: web/Dockerfile.api
+    # Must exceed CK_SHUTDOWN_DRAIN_SECONDS plus about 15s for thread joins.
+    stop_grace_period: ${CK_STOP_GRACE_PERIOD:-45s}
     restart: unless-stopped
     depends_on:
       supabase-db:
@@ -194,6 +196,7 @@ services:
       - CK_S3_SECRET_ACCESS_KEY=${CK_S3_SECRET_ACCESS_KEY:-}
       - CK_REDIS_URL=${CK_REDIS_URL:-redis://redis:6379/0}
       - CK_API_REPLICAS=${CK_API_REPLICAS:-1}
+      - CK_SHUTDOWN_DRAIN_SECONDS=${CK_SHUTDOWN_DRAIN_SECONDS:-25}
       - CK_SMTP_HOST=${SMTP_HOST:-}
       - CK_SMTP_PORT=${SMTP_PORT:-587}
       - CK_SMTP_USER=${SMTP_USER:-}

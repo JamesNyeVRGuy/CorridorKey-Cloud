@@ -339,11 +339,8 @@ def test_cleanup_loop_sweeps_even_when_retention_disabled(tmp_path: Path):
 
     with (
         patch.object(clip_retention, "get_retention_policy", return_value=disabled),
-        patch.object(clip_retention, "_acquire_lock", return_value="tok"),
-        patch.object(clip_retention, "_release_lock") as mock_release,
         patch("web.api.preview_cache.sweep_preview_cache_configured", side_effect=_stop_after_sweep) as mock_sweep,
     ):
         clip_retention.cleanup_loop(str(tmp_path), stop_event)
 
     mock_sweep.assert_called_once_with(str(tmp_path))
-    mock_release.assert_called_once_with("tok")

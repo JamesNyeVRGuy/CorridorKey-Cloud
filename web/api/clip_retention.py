@@ -1,8 +1,8 @@
 """Automatic clip cleanup based on tier-based retention policy (CRKY-115).
 
 Runs as a background daemon thread. Scans org directories periodically,
-deletes expired clips based on the org owner's tier. Uses a distributed
-Redis lock for multi-instance safety.
+deletes expired clips based on the org owner's tier. With Redis, one replica
+per interval runs it.
 
 Configurable via admin API:
     GET /api/admin/retention   — read current policy
@@ -26,9 +26,10 @@ from datetime import datetime
 
 from backend.project import read_project_json
 
+from .distributed import run_once_per_interval
+
 logger = logging.getLogger(__name__)
 
-_LOCK_KEY = "ck:lock:cleanup"
 _SETTINGS_KEY = "clip_retention_policy"
 
 _DEFAULT_RETENTION = {
@@ -354,36 +355,18 @@ def cleanup_once(base_clips_dir: str) -> dict[str, list[str]]:
     return result
 
 
-def _acquire_lock(ttl_ms: int = 55000) -> str | None:
-    """Acquire distributed cleanup lock. Returns token or None."""
-    from .redis_client import get_redis, is_redis_configured
-
-    if not is_redis_configured():
-        return "local"
-    r = get_redis()
-    if r is None:
-        return "local"
-    token = uuid.uuid4().hex
-    if r.set(_LOCK_KEY, token, nx=True, px=ttl_ms):
-        return token
-    return None
-
-
-def _release_lock(token: str) -> None:
-    """Release the distributed cleanup lock."""
-    from .redis_client import get_redis, is_redis_configured
-
-    if not is_redis_configured() or token == "local":
-        return
-    r = get_redis()
-    if r is None:
-        return
-    # Safe release: only delete if we still own it
-    lua = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
+def _run_cleanup(base_clips_dir: str) -> None:
+    """One cleanup cycle: expired clips, then the preview cache."""
     try:
-        r.eval(lua, 1, _LOCK_KEY, token)
+        cleanup_once(base_clips_dir)
     except Exception:
-        logger.debug("Failed to release cleanup lock", exc_info=True)
+        logger.exception("Clip cleanup error")
+    try:
+        from .preview_cache import sweep_preview_cache_configured
+
+        sweep_preview_cache_configured(base_clips_dir)
+    except Exception:
+        logger.exception("Preview cache sweep error")
 
 
 def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
@@ -395,22 +378,10 @@ def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
         if stop_event.is_set():
             break
 
-        token = _acquire_lock()
-        if token is None:
-            logger.debug("Cleanup lock held by another instance, skipping")
-            continue
         try:
-            cleanup_once(base_clips_dir)
+            run_once_per_interval("cleanup", policy.check_interval, lambda: _run_cleanup(base_clips_dir))
         except Exception:
             logger.exception("Clip cleanup error")
-        try:
-            from .preview_cache import sweep_preview_cache_configured
-
-            sweep_preview_cache_configured(base_clips_dir)
-        except Exception:
-            logger.exception("Preview cache sweep error")
-        finally:
-            _release_lock(token)
 
 
 def start_cleanup(base_clips_dir: str, stop_event: threading.Event) -> threading.Thread:
