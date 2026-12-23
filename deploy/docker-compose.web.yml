@@ -70,8 +70,10 @@ services:
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
       - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1,::1,172.16.0.0/12}
-      # Set true once the Next.js frontend ships its /auth/confirm route.
-      - CK_REQUIRE_EMAIL_CONFIRMATION=${CK_REQUIRE_EMAIL_CONFIRMATION:-false}
+      # Production default: new accounts must confirm their email before logging in.
+      # Needs SMTP_HOST and SMTP_ADMIN_EMAIL; the API refuses to start without them.
+      # Set CK_REQUIRE_EMAIL_CONFIRMATION=false in .env to skip confirmation.
+      - CK_REQUIRE_EMAIL_CONFIRMATION=${CK_REQUIRE_EMAIL_CONFIRMATION:-true}
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
       - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
