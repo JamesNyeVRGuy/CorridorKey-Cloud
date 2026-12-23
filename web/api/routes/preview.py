@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -27,6 +28,7 @@ from backend.natural_sort import natsorted
 from backend.project import compute_pass_preview_rev, is_image_file
 
 from ..deps import get_service
+from ..distributed import SharedLock, SharedSemaphore, shared_client
 from ..org_isolation import resolve_clips_dir
 from ..preview_cache import PREVIEW_CACHE_DIRNAME, THUMBS_DIRNAME, touch_cache_file
 from ..tier_guard import require_member
@@ -86,6 +88,8 @@ _REV_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 # Track video encode progress: key -> {status, current, total, error}
 _MAX_ENCODE_PROGRESS_ENTRIES = 128
 _ENCODE_PROGRESS_ERROR_TTL = 300.0
+_ENCODE_PROGRESS_ACTIVE_TTL = 3600.0
+_ENCODE_WAIT_TIMEOUT = 900.0
 _encode_progress: dict[str, dict] = {}
 _encode_progress_ts: dict[str, float] = {}
 _encode_progress_lock = threading.Lock()
@@ -108,7 +112,16 @@ def _prune_encode_progress_locked(now: float) -> None:
         _encode_progress_ts.pop(oldest, None)
 
 
+def _progress_key(key: str) -> str:
+    return f"ck:encode:progress:{key}"
+
+
 def _set_encode_progress(key: str, value: dict) -> None:
+    client = shared_client()
+    if client is not None:
+        ttl = _ENCODE_PROGRESS_ERROR_TTL if value.get("status") == "error" else _ENCODE_PROGRESS_ACTIVE_TTL
+        client.set(_progress_key(key), json.dumps(value), px=int(ttl * 1000))
+        return
     now = time.monotonic()
     with _encode_progress_lock:
         _prune_encode_progress_locked(now)
@@ -116,7 +129,27 @@ def _set_encode_progress(key: str, value: dict) -> None:
         _encode_progress_ts[key] = now
 
 
+def _get_encode_progress(key: str) -> dict | None:
+    client = shared_client()
+    if client is not None:
+        raw = client.get(_progress_key(key))
+        if raw is None:
+            return None
+        progress = json.loads(raw)
+        # An active status with no lock holder was left behind by a dead replica.
+        if progress.get("status") != "error" and not _encode_lock(key).locked():
+            return None
+        return progress
+    with _encode_progress_lock:
+        _prune_encode_progress_locked(time.monotonic())
+        return _encode_progress.get(key)
+
+
 def _pop_encode_progress(key: str) -> None:
+    client = shared_client()
+    if client is not None:
+        client.delete(_progress_key(key))
+        return
     with _encode_progress_lock:
         _encode_progress.pop(key, None)
         _encode_progress_ts.pop(key, None)
@@ -555,16 +588,10 @@ def get_preview_frame(
 
 # --- Video preview (stitched MP4) ---
 
-# Lock to prevent concurrent ffmpeg encodes for the same cache key
-_encode_locks: dict[str, threading.Lock] = {}
-_encode_locks_lock = threading.Lock()
 
-
-def _get_encode_lock(key: str) -> threading.Lock:
-    with _encode_locks_lock:
-        if key not in _encode_locks:
-            _encode_locks[key] = threading.Lock()
-        return _encode_locks[key]
+def _encode_lock(key: str) -> SharedLock:
+    """Lock preventing concurrent ffmpeg encodes of one cache key on any replica."""
+    return SharedLock(f"encode:{key}", timeout=_ENCODE_WAIT_TIMEOUT)
 
 
 def _ffmpeg_available() -> bool:
@@ -598,10 +625,7 @@ def get_video_progress(clip_name: str, pass_name: str, request: Request, fps: in
     if os.path.isfile(cache_path):
         return {"status": "ready"}
 
-    with _encode_progress_lock:
-        _prune_encode_progress_locked(time.monotonic())
-        progress = _encode_progress.get(key)
-
+    progress = _get_encode_progress(key)
     if progress is None:
         return {"status": "idle"}
     return progress
@@ -652,19 +676,26 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
         return _serve_video_file(request, cache_path, clip_name, pass_name, key)
 
     # Serialize encodes per cache key to prevent duplicate ffmpeg processes
-    encode_lock = _get_encode_lock(key)
+    encode_lock = _encode_lock(key)
     if not encode_lock.acquire(timeout=0.1):
-        # Another thread is encoding this exact video — wait for it
-        encode_lock.acquire()
-        encode_lock.release()
+        # Another request is encoding this exact video — wait for it
+        if encode_lock.acquire():
+            encode_lock.release()
         if os.path.isfile(cache_path):
             return _serve_video_file(request, cache_path, clip_name, pass_name, key)
         raise HTTPException(status_code=500, detail="Concurrent encode failed")
+
+    if os.path.isfile(cache_path):
+        # Finished by another request between the cache check and the lock
+        encode_lock.release()
+        return _serve_video_file(request, cache_path, clip_name, pass_name, key)
 
     total_frames = len(files)
     _set_encode_progress(key, {"status": "encoding", "current": 0, "total": total_frames})
 
     concat_path = os.path.join(_cache_dir, f"{key}_concat.txt")
+    # Encode beside the target so nobody is served a half-written file
+    part_path = f"{cache_path[: -len('.mp4')]}.{uuid.uuid4().hex}.part.mp4"
     try:
         with open(concat_path, "w") as f:
             for fname in files:
@@ -704,7 +735,7 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
                     "23",
                     "-movflags",
                     "+faststart",
-                    cache_path,
+                    part_path,
                 ]
                 result = subprocess.run(cmd, capture_output=True, timeout=300)
                 if result.returncode != 0:
@@ -728,11 +759,14 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
                 "23",
                 "-movflags",
                 "+faststart",
-                cache_path,
+                part_path,
             ]
             result = subprocess.run(cmd, capture_output=True, timeout=300)
             if result.returncode != 0:
                 raise RuntimeError(result.stderr.decode()[-300:])
+
+        os.replace(part_path, cache_path)
+        _pop_encode_progress(key)
 
     except Exception as e:
         logger.error(f"Video stitch failed: {e}")
@@ -740,10 +774,9 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
         raise HTTPException(status_code=500, detail="Failed to create preview video") from e
     finally:
         encode_lock.release()
+        _remove_file_quiet(part_path)
         if os.path.isfile(concat_path):
             os.unlink(concat_path)
-
-    _pop_encode_progress(key)
 
     return _serve_video_file(request, cache_path, clip_name, pass_name, key)
 
@@ -752,37 +785,25 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
 
 _MAX_CONCURRENT_DOWNLOADS = int(os.environ.get("CK_MAX_CONCURRENT_DOWNLOADS", "2"))
 _DOWNLOAD_RATE_BYTES = int(os.environ.get("CK_DOWNLOAD_RATE_BYTES", str(10 * 1024 * 1024)))  # 10 MB/s default
-_download_slots: dict[str, dict[str, float]] = {}  # {user_id: {slot_id: start_timestamp}}
-_download_lock = threading.Lock()
-_DOWNLOAD_SLOT_TIMEOUT = 600  # auto-release after 10 minutes
+_DOWNLOAD_SLOT_TIMEOUT = 600  # without Redis: auto-release after 10 minutes
+_download_semaphore = SharedSemaphore("download", local_timeout=_DOWNLOAD_SLOT_TIMEOUT)
 
 
 def _acquire_download_slot(user_id: str) -> str:
     """Acquire a download slot and return its token. Raises 429 if limit exceeded."""
-    now = time.time()
-    slot_id = uuid.uuid4().hex
-    with _download_lock:
-        slots = {k: t for k, t in _download_slots.get(user_id, {}).items() if now - t < _DOWNLOAD_SLOT_TIMEOUT}
-        _download_slots[user_id] = slots
-        if len(slots) >= _MAX_CONCURRENT_DOWNLOADS:
-            raise HTTPException(
-                status_code=429,
-                detail=f"Too many concurrent downloads (max {_MAX_CONCURRENT_DOWNLOADS}). "
-                "Wait for current downloads to finish.",
-            )
-        slots[slot_id] = now
+    slot_id = _download_semaphore.acquire(user_id, _MAX_CONCURRENT_DOWNLOADS)
+    if slot_id is None:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many concurrent downloads (max {_MAX_CONCURRENT_DOWNLOADS}). "
+            "Wait for current downloads to finish.",
+        )
     return slot_id
 
 
 def _release_download_slot(user_id: str, slot_id: str) -> None:
     """Release the specific download slot identified by *slot_id*."""
-    with _download_lock:
-        slots = _download_slots.get(user_id)
-        if slots is None:
-            return
-        slots.pop(slot_id, None)
-        if not slots:
-            _download_slots.pop(user_id, None)
+    _download_semaphore.release(user_id, slot_id)
 
 
 def _remove_file_quiet(path: str) -> None:
@@ -875,6 +896,8 @@ def download_pass(clip_name: str, pass_name: str, request: Request):
 
     async def stream_and_release():
         try:
+            # Renew only once streaming starts, so an unstarted response expires
+            _download_semaphore.keep_alive(user_id, slot_id)
             async for chunk in _throttled_file_stream(zip_path):
                 yield chunk
         finally:

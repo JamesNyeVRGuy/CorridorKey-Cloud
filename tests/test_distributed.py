@@ -1,0 +1,212 @@
+"""Shared locks and limits across API replicas."""
+
+from __future__ import annotations
+
+import time
+
+import fakeredis
+import pytest
+
+from web.api import distributed, redis_client
+from web.api.app import _check_replica_config
+from web.api.distributed import LockTimeout, SharedLock, SharedSemaphore
+
+
+@pytest.fixture
+def replicas():
+    """Two Redis clients, as two API replicas would have, over one server."""
+    server = fakeredis.FakeServer()
+    return [fakeredis.FakeRedis(server=server, decode_responses=True) for _ in range(2)]
+
+
+def _wait_for(predicate, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class TestSharedLock:
+    def test_only_one_replica_holds_it(self, replicas):
+        a, b = (SharedLock("clip:x", client=c) for c in replicas)
+        assert a.acquire(blocking=False)
+        assert not b.acquire(blocking=False)
+        assert not b.acquire(timeout=0.1)
+        a.release()
+        assert b.acquire(blocking=False)
+        b.release()
+
+    def test_context_manager_times_out(self, replicas):
+        a, b = (SharedLock("clip:x", timeout=0.1, client=c) for c in replicas)
+        with a, pytest.raises(LockTimeout):
+            with b:
+                pass
+        with b:
+            assert a.locked()
+        assert not a.locked()
+
+    def test_renewed_while_held(self, replicas):
+        a, b = (SharedLock("clip:x", ttl=0.3, client=c) for c in replicas)
+        with a:
+            time.sleep(0.8)
+            assert not b.acquire(blocking=False)
+
+    def test_dead_holder_expires(self, replicas):
+        a, b = (SharedLock("clip:x", ttl=0.3, client=c) for c in replicas)
+        assert a.acquire()
+        distributed._renewer.remove(f"{a.key}:{a._token}")  # replica died
+        assert b.acquire(timeout=2)
+        a.release()  # stale token must not free the new holder
+        assert b.locked()
+        b.release()
+
+    def test_local_fallback(self):
+        a, b = SharedLock("local-test"), SharedLock("local-test")
+        with a:
+            assert a.acquire(blocking=False)  # re-entrant like the old RLock
+            a.release()
+        assert b.acquire(blocking=False)
+        b.release()
+
+
+class TestSharedSemaphore:
+    def _pair(self, replicas, **kwargs):
+        return [SharedSemaphore("t", local_timeout=10, client=c, **kwargs) for c in replicas]
+
+    def test_limit_is_shared(self, replicas):
+        a, b = self._pair(replicas)
+        first = a.acquire("u1", 2)
+        assert first and b.acquire("u1", 2)
+        assert a.acquire("u1", 2) is None
+        assert b.acquire("u1", 2) is None
+        assert b.acquire("u2", 2)
+        b.release("u1", first)
+        assert a.acquire("u1", 2)
+
+    def test_dead_holder_is_pruned(self, replicas):
+        a, b = self._pair(replicas, ttl=0.3)
+        assert a.acquire("u1", 1)
+        assert b.acquire("u1", 1) is None
+        time.sleep(0.4)
+        assert b.acquire("u1", 1)
+
+    def test_keep_alive_until_release(self, replicas):
+        a, b = self._pair(replicas, ttl=0.3)
+        holder = a.acquire("u1", 1)
+        a.keep_alive("u1", holder)
+        time.sleep(0.8)
+        assert b.acquire("u1", 1) is None
+        a.release("u1", holder)
+        assert b.acquire("u1", 1)
+
+    def test_renewal_stops_after_max_hold(self, replicas, monkeypatch):
+        monkeypatch.setattr(distributed, "MAX_HOLD_SECONDS", 0.2)
+        a, b = self._pair(replicas, ttl=0.3)
+        a.keep_alive("u1", a.acquire("u1", 1))
+        assert _wait_for(lambda: b.acquire("u1", 1) is not None)
+
+    def test_local_fallback_limit_and_expiry(self):
+        sem = SharedSemaphore("t", local_timeout=0.2)
+        holder = sem.acquire("u1", 1)
+        assert holder and sem.acquire("u1", 1) is None
+        time.sleep(0.3)
+        assert sem.acquire("u1", 1)
+        assert sem.acquire("u2", 0) is None
+
+
+class TestRoutesAcrossReplicas:
+    """The route helpers, pointed at a Redis another replica is also using."""
+
+    @pytest.fixture
+    def other(self, replicas, monkeypatch):
+        mine, theirs = replicas
+        monkeypatch.setattr(distributed, "shared_client", lambda: mine)
+        from web.api.routes import preview
+
+        monkeypatch.setattr(preview, "shared_client", lambda: mine)
+        return theirs
+
+    def test_clip_lock(self, other, tmp_path):
+        from web.api.routes.clips import _clip_lock
+
+        mine = _clip_lock(str(tmp_path))
+        theirs = SharedLock(mine.name, client=other)
+        with mine:
+            assert not theirs.acquire(blocking=False)
+
+    def test_encode_lock_and_progress(self, other):
+        from web.api.routes import preview
+
+        theirs = SharedLock("encode:abc", client=other)
+        assert theirs.acquire()
+        assert not preview._encode_lock("abc").acquire(blocking=False)
+        progress = {"status": "encoding", "current": 1, "total": 4}
+        preview._set_encode_progress("abc", progress)
+        assert preview._get_encode_progress("abc") == progress
+        theirs.release()
+        assert preview._get_encode_progress("abc") is None  # no encoder left
+
+        preview._set_encode_progress("abc", {"status": "error", "detail": "boom"})
+        assert preview._get_encode_progress("abc")["status"] == "error"
+        assert 0 < other.pttl("ck:encode:progress:abc") <= preview._ENCODE_PROGRESS_ERROR_TTL * 1000
+        preview._pop_encode_progress("abc")
+        assert preview._get_encode_progress("abc") is None
+
+    def test_download_limit(self, other):
+        from web.api.routes import preview
+
+        theirs = SharedSemaphore("download", local_timeout=10, client=other)
+        for _ in range(preview._MAX_CONCURRENT_DOWNLOADS):
+            assert theirs.acquire("u1", preview._MAX_CONCURRENT_DOWNLOADS)
+        with pytest.raises(Exception) as exc:
+            preview._acquire_download_slot("u1")
+        assert exc.value.status_code == 429
+
+    def test_upload_limit_and_release(self, other, monkeypatch):
+        from types import SimpleNamespace
+
+        from web.api import storage_quota
+
+        user = SimpleNamespace(user_id="u1", is_admin=False)
+        orgs = SimpleNamespace(list_user_orgs=lambda _: [SimpleNamespace(org_id="o1")])
+        monkeypatch.setattr(storage_quota, "AUTH_ENABLED", True)
+        monkeypatch.setattr(storage_quota, "get_current_user", lambda _: user)
+        monkeypatch.setattr(storage_quota, "get_org_store", lambda: orgs)
+        monkeypatch.setattr(storage_quota, "get_org_disk_usage", lambda _: 0)
+        monkeypatch.setattr(storage_quota, "get_org_quota", lambda _: 100)
+
+        def request():
+            return SimpleNamespace(state=SimpleNamespace())
+
+        limit = storage_quota._MAX_CONCURRENT_UPLOADS
+        theirs = SharedSemaphore("upload", local_timeout=10, client=other)
+        held = [theirs.acquire("u1", limit) for _ in range(limit - 1)]
+
+        first = request()
+        storage_quota.check_storage_quota(first)
+        with pytest.raises(Exception) as exc:
+            storage_quota.check_storage_quota(request())
+        assert exc.value.status_code == 429
+        storage_quota.finish_upload(first)
+
+        with pytest.raises(Exception) as exc:  # over quota frees the slot again
+            storage_quota.check_storage_quota(request(), additional_bytes=101)
+        assert exc.value.status_code == 413
+        assert all(held) and theirs.acquire("u1", limit)
+
+
+class TestReplicaConfig:
+    @pytest.mark.parametrize("value", ["", "1"])
+    def test_single_replica_needs_no_redis(self, value, monkeypatch):
+        monkeypatch.setenv("CK_API_REPLICAS", value)
+        monkeypatch.setattr(redis_client, "_REDIS_URL", "")
+        _check_replica_config()
+
+    @pytest.mark.parametrize("value", ["2", "0", "two"])
+    def test_refuses_to_start(self, value, monkeypatch):
+        monkeypatch.setenv("CK_API_REPLICAS", value)
+        monkeypatch.setattr(redis_client, "_REDIS_URL", "")
+        with pytest.raises(RuntimeError, match="CK_API_REPLICAS"):
+            _check_replica_config()
