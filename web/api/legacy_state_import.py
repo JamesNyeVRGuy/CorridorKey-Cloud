@@ -35,7 +35,6 @@ logger = logging.getLogger(__name__)
 
 STATE_FILE = "corridorkey_server_state.json"
 _MALFORMED = object()
-_BAD_DATA = (psycopg2.DataError, psycopg2.IntegrityError)
 
 # Settings key -> statement copying its blob (passed as JSON text) into the
 # table the application reads. Order matters: orgs before org_members.
@@ -64,14 +63,14 @@ _TABLE_COPIES: dict[str, str] = {
                COALESCE((value->>'personal')::boolean, FALSE), COALESCE((value->>'created_at')::float8, 0)
         FROM jsonb_each(%s::jsonb)
         ORDER BY COALESCE((value->>'created_at')::float8, 0)
-        ON CONFLICT DO NOTHING""",
+        ON CONFLICT (org_id) DO NOTHING""",
     "org_members": """
         INSERT INTO ck.org_members (org_id, user_id, role, joined_at)
         SELECT m->>'org_id', m->>'user_id', COALESCE(m->>'role', 'member'),
                COALESCE((m->>'joined_at')::float8, 0)
         FROM jsonb_array_elements(%s::jsonb) AS m
         WHERE EXISTS (SELECT 1 FROM ck.orgs o WHERE o.org_id = m->>'org_id')
-        ON CONFLICT DO NOTHING""",
+        ON CONFLICT (org_id, user_id) DO NOTHING""",
     "node_tokens": """
         INSERT INTO ck.node_tokens
             (token, org_id, label, created_by, created_at, last_used_at, node_id, revoked)
@@ -112,7 +111,7 @@ _TABLE_COPIES: dict[str, str] = {
         INSERT INTO ck.ip_allowlist (org_id, cidr)
         SELECT key, jsonb_array_elements_text(value)
         FROM jsonb_each(%s::jsonb)
-        ON CONFLICT DO NOTHING""",
+        ON CONFLICT (org_id, cidr) DO NOTHING""",
     "org_preferences": """
         INSERT INTO ck.org_preferences (org_id, preferences)
         SELECT key, value FROM jsonb_each(%s::jsonb)
@@ -136,20 +135,58 @@ _TABLE_COPIES: dict[str, str] = {
         SELECT value->>'org_id', value->>'grant_type', value->>'period',
                COALESCE((value->>'seconds')::float8, 0)
         FROM jsonb_each(%s::jsonb)
-        ON CONFLICT DO NOTHING""",
+        ON CONFLICT (org_id, grant_type, period) DO NOTHING""",
 }
 
 
+class MigrationConflict(RuntimeError):
+    """Rows in the file clash with a database constraint. Carries names only, never row values."""
+
+    def __init__(self, key: str, error: psycopg2.IntegrityError):
+        diag = error.diag
+        table = f"ck.{diag.table_name}" if diag.table_name else "unknown"
+        constraint = diag.constraint_name or (f"not-null on {diag.column_name}" if diag.column_name else "unknown")
+        super().__init__(f"Legacy key {key!r} conflicts with table {table}, constraint {constraint}")
+
+
+def _log_counts(key: str, table: str, total: int, inserted: int, orphaned: int = 0) -> None:
+    logger.info(
+        f"{key} -> {table}: {total} in file, {inserted} inserted, {total - inserted - orphaned} already existed"
+    )
+    if orphaned:
+        logger.warning(f"{key} -> {table}: {orphaned} not inserted because their org does not exist")
+
+
+# Memberships the org_members copy leaves out.
+_ORPHAN_COUNT = """SELECT count(*) FROM jsonb_array_elements(%s::jsonb) AS m
+    WHERE NOT EXISTS (SELECT 1 FROM ck.orgs o WHERE o.org_id = m->>'org_id')"""
+
+
 def _copy_into_table(key: str, value: object) -> bool:
-    """Merge a blob into its table. Returns True if rows were inserted."""
+    """Merge a blob into its table. Returns True if rows were inserted.
+
+    The single statement is atomic: a constraint violation inserts nothing.
+    """
     with get_pg_conn() as conn:
         if conn is None:  # in-memory test storage has no tables
             return False
+        payload = json.dumps(value)
         cur = conn.cursor()
-        cur.execute(_TABLE_COPIES[key], (json.dumps(value),))
-        inserted = cur.rowcount > 0
+        orphaned = 0
+        if key == "org_members":
+            cur.execute(_ORPHAN_COUNT, (payload,))
+            (orphaned,) = cur.fetchone()
+        cur.execute(_TABLE_COPIES[key], (payload,))
+        inserted = cur.rowcount
         cur.close()
-        return inserted
+    if key == "clip_retention_policy":
+        total = 1
+    elif key == "ip_allowlists":
+        total = sum(len(cidrs) for cidrs in value.values())
+    else:
+        total = len(value)
+    _log_counts(key, _TABLE_COPIES[key].split()[2], total, inserted, orphaned)
+    return inserted > 0
 
 
 def _is_job_record(entry: object) -> bool:
@@ -222,7 +259,10 @@ def _merge_tables(values: dict) -> tuple[set[str], set[str]]:
         try:
             if _copy_into_table(key, value):
                 merged.add(key)
-        except _BAD_DATA as e:
+        except psycopg2.IntegrityError as e:
+            # "from None": the database message quotes row values.
+            raise MigrationConflict(key, e) from None
+        except psycopg2.DataError as e:
             _log_rejected(key, e)
             rejected.add(key)
     return merged, rejected
@@ -231,9 +271,13 @@ def _merge_tables(values: dict) -> tuple[set[str], set[str]]:
 def _store(storage: StorageBackend, key: str, value: object) -> bool:
     """Add one key where Postgres has nothing for it. Returns True if stored."""
     if key == "invite_tokens":
-        return any([storage.add_invite_token(token, data) for token, data in value.items()])
+        inserted = sum(storage.add_invite_token(token, data) for token, data in value.items())
+        _log_counts(key, "ck.invite_tokens", len(value), inserted)
+        return inserted > 0
     if key == "job_history":
-        return bool(value) and storage.add_job_history(value)
+        added = bool(value) and storage.add_job_history(value)
+        _log_counts(key, "ck.job_history", len(value), len(value) if added else 0)
+        return added
     return storage.add_setting(key, value)
 
 
@@ -297,7 +341,9 @@ def _import_file(claimed: str, path: str, storage: StorageBackend) -> list[str]:
         try:
             if _store(storage, key, value) or key in merged:
                 imported.append(key)
-        except _BAD_DATA as e:
+        except psycopg2.IntegrityError as e:
+            raise MigrationConflict(key, e) from None
+        except psycopg2.DataError as e:
             _log_rejected(key, e)
     skipped = [key for key in keys if key not in imported]
 
@@ -372,7 +418,14 @@ def main(argv: list[str] | None = None) -> int:
     if not run_migrations():
         logger.error("Database migrations failed; fix CK_MIGRATION_URL / CK_DATABASE_URL and rerun")
         return 1
-    imported = import_legacy_state(args.clips_dir, get_storage())
+    try:
+        imported = import_legacy_state(args.clips_dir, get_storage())
+    except MigrationConflict as e:
+        logger.error(
+            f"{e}. Nothing from that key was imported and {path} is unchanged. Resolve the conflict and run "
+            f"`{MIGRATE_COMMAND}` again (see 'Breaking change: Postgres-only storage' in deploy/DEPLOY.md)."
+        )
+        return 1
     if os.path.isfile(path):
         logger.error(f"{path} could not be read; it was left in place")
         return 1

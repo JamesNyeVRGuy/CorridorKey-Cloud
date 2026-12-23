@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 
@@ -11,7 +12,7 @@ import pytest
 
 from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import database
-from web.api.legacy_state_import import STATE_FILE, import_legacy_state
+from web.api.legacy_state_import import STATE_FILE, MigrationConflict, import_legacy_state, main
 from web.api.migrate import run_migrations
 
 
@@ -94,7 +95,6 @@ def test_existing_setting_still_merges_missing_rows(tmp_path, backend):
 def test_rejected_values_do_not_stop_the_import(tmp_path, backend):
     state = {
         "node_reputations": {"n1": {"completed_jobs": "many"}},
-        "credit_grants": {"g": {"seconds": 1}},
         "presets": {"name": "nul \u0000 byte"},
         "vram_limit_gb": 12,
     }
@@ -137,3 +137,61 @@ def test_stale_file_does_not_restore_a_token_when_no_settings_blob_exists(tmp_pa
     assert _rows("SELECT token FROM ck.node_tokens") == [("current",)]
     assert _rows("SELECT token FROM ck.invite_tokens") == [("current",)]
     assert not backend.has_setting("node_tokens")
+
+
+def test_cli_stops_on_a_personal_org_conflict_and_keeps_the_file(tmp_path, backend, caplog):
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO ck.orgs (org_id, name, owner_id, personal) VALUES ('auto', 'auto', 'u1', TRUE)")
+    state = {
+        "users": {"u1": {"email": "secret@example.test"}},
+        "orgs": {"mine": {"name": "Secret name", "owner_id": "u1", "personal": True}},
+        "org_members": [{"org_id": "mine", "user_id": "u1", "role": "owner"}],
+        "vram_limit_gb": 12,
+    }
+    path = tmp_path / STATE_FILE
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+    with caplog.at_level(logging.INFO, logger="web.api.legacy_state_import"):
+        assert main(["--clips-dir", str(tmp_path)]) == 1
+
+    assert [p.name for p in tmp_path.glob(f"{STATE_FILE}*")] == [STATE_FILE]
+    assert _rows("SELECT org_id FROM ck.orgs") == [("auto",)]
+    assert _rows("SELECT count(*) FROM ck.org_members") == [(0,)]
+    assert not backend.has_setting("orgs") and not backend.has_setting("vram_limit_gb")
+    assert "users -> ck.users: 1 in file, 1 inserted, 0 already existed" in caplog.text
+    assert "'orgs' conflicts with table ck.orgs, constraint orgs_one_personal_per_owner" in caplog.text
+    for value in ("secret@example.test", "Secret name", "u1"):
+        assert value not in caplog.text
+
+    # Once the operator removes the clashing org, the rerun completes.
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM ck.orgs WHERE org_id = 'auto'")
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="web.api.legacy_state_import"):
+        assert main(["--clips-dir", str(tmp_path)]) == 0
+
+    assert "users -> ck.users: 1 in file, 0 inserted, 1 already existed" in caplog.text
+    assert "orgs -> ck.orgs: 1 in file, 1 inserted, 0 already existed" in caplog.text
+    assert "org_members -> ck.org_members: 1 in file, 1 inserted, 0 already existed" in caplog.text
+    assert _rows("SELECT org_id, user_id FROM ck.org_members") == [("mine", "u1")]
+
+
+def test_missing_required_value_stops_the_import(tmp_path, backend):
+    with pytest.raises(MigrationConflict, match="table ck.credit_grants, constraint not-null on org_id"):
+        _run_import(tmp_path, backend, {"credit_grants": {"g": {"seconds": 1}}})
+    assert [p.name for p in tmp_path.glob(f"{STATE_FILE}*")] == [STATE_FILE]
+
+
+def test_counts_orphaned_memberships_and_allowlist_entries(tmp_path, backend, caplog):
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO ck.ip_allowlist (org_id, cidr) VALUES ('o1', '10.0.0.0/8')")
+    state = {
+        "ip_allowlists": {"o1": ["10.0.0.0/8", "192.168.0.0/16"]},
+        "org_members": [{"org_id": "gone", "user_id": "u1"}],
+    }
+    with caplog.at_level(logging.INFO, logger="web.api.legacy_state_import"):
+        _run_import(tmp_path, backend, state)
+
+    assert "ip_allowlists -> ck.ip_allowlist: 2 in file, 1 inserted, 1 already existed" in caplog.text
+    assert "org_members -> ck.org_members: 1 in file, 0 inserted, 0 already existed" in caplog.text
+    assert "1 not inserted because their org does not exist" in caplog.text

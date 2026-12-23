@@ -33,6 +33,9 @@ def _fake_tables(monkeypatch, rowcount: int = 1, error: Exception | None = None,
 
     class Cursor:
         def execute(self, sql, params=None):
+            if sql.startswith("SELECT count(*)"):
+                self.row = (0,)
+                return
             if sql.startswith("SELECT 1 FROM"):
                 self.row = (1,) if sql.split()[3] in filled else None
                 return
