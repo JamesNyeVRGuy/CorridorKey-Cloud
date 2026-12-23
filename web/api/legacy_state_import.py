@@ -286,7 +286,7 @@ def _log_rejected(key: str, error: Exception) -> None:
     logger.warning(f"Skipping legacy key {key!r}, Postgres rejected its data: {type(error).__name__}")
 
 
-def _finish(claimed: str, path: str) -> None:
+def _finish(claimed: str, path: str) -> str:
     """Keep the imported file as ``*.imported`` without replacing earlier ones."""
     target = f"{path}.imported"
     number = 1
@@ -294,6 +294,7 @@ def _finish(claimed: str, path: str) -> None:
         number += 1
         target = f"{path}.imported.{number}"
     os.rename(claimed, target)
+    return target
 
 
 def _release(claimed: str, path: str) -> None:
@@ -302,7 +303,7 @@ def _release(claimed: str, path: str) -> None:
         os.rename(claimed, path)
 
 
-def _import_file(claimed: str, path: str, storage: StorageBackend) -> list[str]:
+def _import_file(claimed: str, path: str, storage: StorageBackend, report: dict) -> list[str]:
     try:
         with open(claimed, encoding="utf-8") as f:
             state = json.load(f)
@@ -330,6 +331,7 @@ def _import_file(claimed: str, path: str, storage: StorageBackend) -> list[str]:
                 f"Legacy state file is older than the database's last write; not importing keys with data: {held}"
             )
             values = {key: value for key, value in values.items() if key not in held}
+            report["held"] = held
 
     # All table copies come before any setting is written. A setting write makes
     # the file look stale to a retry, which must not lose a pending merge.
@@ -347,17 +349,18 @@ def _import_file(claimed: str, path: str, storage: StorageBackend) -> list[str]:
             _log_rejected(key, e)
     skipped = [key for key in keys if key not in imported]
 
-    _finish(claimed, path)
+    report["backup"] = _finish(claimed, path)
     logger.info(f"Imported legacy state file into Postgres: imported={imported}, not imported={skipped}")
     return imported
 
 
-def import_legacy_state(clips_dir: str, storage: StorageBackend) -> list[str]:
+def import_legacy_state(clips_dir: str, storage: StorageBackend, report: dict | None = None) -> list[str]:
     """Import the legacy state file, if present. Returns the key names imported.
 
     The file is renamed before it is read so two concurrent runs cannot both
     import it. A database error propagates and restores the name for a retry.
-    An unreadable file also keeps its name.
+    An unreadable file also keeps its name. ``report``, if given, receives the
+    renamed file (``backup``) and the keys a stale file left alone (``held``).
     """
     path = os.path.join(clips_dir, STATE_FILE)
     claimed = f"{path}.importing.{uuid.uuid4().hex}"
@@ -368,7 +371,7 @@ def import_legacy_state(clips_dir: str, storage: StorageBackend) -> list[str]:
             logger.warning(f"{orphan} is being imported, or an import was interrupted; see deploy/DEPLOY.md")
         return []
     try:
-        return _import_file(claimed, path, storage)
+        return _import_file(claimed, path, storage, {} if report is None else report)
     except BaseException:
         _release(claimed, path)
         raise
@@ -418,8 +421,9 @@ def main(argv: list[str] | None = None) -> int:
     if not run_migrations():
         logger.error("Database migrations failed; fix CK_MIGRATION_URL / CK_DATABASE_URL and rerun")
         return 1
+    report: dict = {}
     try:
-        imported = import_legacy_state(args.clips_dir, get_storage())
+        imported = import_legacy_state(args.clips_dir, get_storage(), report)
     except MigrationConflict as e:
         logger.error(
             f"{e}. Nothing from that key was imported and {path} is unchanged. Resolve the conflict and run "
@@ -430,6 +434,13 @@ def main(argv: list[str] | None = None) -> int:
         logger.error(f"{path} could not be read; it was left in place")
         return 1
     logger.info(f"Done: {len(imported)} key(s) imported. Delete the .imported file once you have checked the data.")
+    if held := report.get("held"):
+        logger.warning(
+            f"NOT imported, because the file is older than the database's last write and Postgres already has "
+            f"data for them: {', '.join(held)}. The database's version was kept. Only if you know the file is "
+            f"newer: rename {report['backup']} back to {STATE_FILE}, `touch` it and run `{MIGRATE_COMMAND}` "
+            "again. That also restores entries deleted from Postgres since the file was written."
+        )
     return 0
 
 

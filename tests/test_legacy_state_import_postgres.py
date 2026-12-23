@@ -195,3 +195,31 @@ def test_counts_orphaned_memberships_and_allowlist_entries(tmp_path, backend, ca
     assert "ip_allowlists -> ck.ip_allowlist: 2 in file, 1 inserted, 1 already existed" in caplog.text
     assert "org_members -> ck.org_members: 1 in file, 0 inserted, 0 already existed" in caplog.text
     assert "1 not inserted because their org does not exist" in caplog.text
+
+
+def test_cli_summarizes_held_keys_and_a_touched_file_merges(tmp_path, backend, caplog):
+    backend.set_setting("vram_limit_gb", 24)
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO ck.node_tokens (token, org_id) VALUES ('current', 'o1')")
+    path = tmp_path / STATE_FILE
+    path.write_text(json.dumps({"node_tokens": {"older": {"org_id": "o1"}}, "vram_limit_gb": 12}), encoding="utf-8")
+    os.utime(path, (time.time() - 3600,) * 2)
+
+    with caplog.at_level(logging.INFO, logger="web.api.legacy_state_import"):
+        assert main(["--clips-dir", str(tmp_path)]) == 0
+
+    summary = caplog.records[-1].getMessage()
+    assert "NOT imported" in summary and "node_tokens, vram_limit_gb" in summary
+    assert f"{STATE_FILE}.imported back to {STATE_FILE}, `touch` it" in summary
+    assert _rows("SELECT token FROM ck.node_tokens") == [("current",)]
+
+    # Following the instructions treats the file as live.
+    (tmp_path / f"{STATE_FILE}.imported").rename(path)
+    os.utime(path, (time.time() + 60,) * 2)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="web.api.legacy_state_import"):
+        assert main(["--clips-dir", str(tmp_path)]) == 0
+
+    assert "NOT imported" not in caplog.text
+    assert _rows("SELECT token FROM ck.node_tokens ORDER BY token") == [("current",), ("older",)]
+    assert backend.get_setting("vram_limit_gb") == 24
