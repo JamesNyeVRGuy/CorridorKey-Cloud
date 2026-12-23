@@ -535,9 +535,19 @@ class NodeAgent:
 
         max_input_bytes = int(os.environ.get("CK_MAX_NODE_INPUT_BYTES", str(10 * 1024**3)))
         total_bytes = 0
+        last_report = time.monotonic()
         t0 = time.monotonic()
+        if job_id:
+            self._report_progress(
+                job_id,
+                0,
+                0,
+                phase="downloading",
+                phase_current=0,
+                phase_total=0,
+            )
         try:
-            for pass_name, pass_fr in passes:
+            for i, (pass_name, pass_fr) in enumerate(passes):
                 remaining = max_input_bytes - total_bytes
                 if remaining < 0:
                     raise RuntimeError(
@@ -556,6 +566,18 @@ class NodeAgent:
                     raise RuntimeError(
                         f"Job input transfer including alpha hints exceeds limit ({max_input_bytes} bytes)"
                     )
+                if job_id and total_bytes > 0:
+                    now = time.monotonic()
+                    if now - last_report >= 0.5 or i == len(passes) - 1:
+                        self._report_progress(
+                            job_id,
+                            0,
+                            0,
+                            phase="downloading",
+                            phase_current=total_bytes,
+                            phase_total=0,
+                        )
+                        last_report = now
         except Exception:
             shutil.rmtree(base_dir, ignore_errors=True)
             raise
