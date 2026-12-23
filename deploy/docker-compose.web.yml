@@ -43,6 +43,7 @@ services:
       - CK_CLIPS_DIR=/app/Projects
       - CK_AUTH_ENABLED=${CK_AUTH_ENABLED:-false}
       - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
+      - CK_AUTH_RATE_LIMIT=${CK_AUTH_RATE_LIMIT:-10}
       - CK_JWT_SECRET=${JWT_SECRET:-}
       - CK_SUPABASE_URL=${CK_SUPABASE_URL:-}
       - CK_SUPABASE_SERVICE_KEY=${CK_SUPABASE_SERVICE_KEY:-}
@@ -75,7 +76,10 @@ services:
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
       - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-${CK_API_WEB_IP:-10.213.249.2}}
       - CK_PUBLIC_URL=${CK_PUBLIC_URL:-${SITE_URL:-http://localhost:3000}}
-      # CKC-8 / PR-3 handles enabling CK_REQUIRE_EMAIL_CONFIRMATION after auth v2 and SMTP are live.
+      # Production default: new accounts must confirm their email before logging in.
+      # Needs SMTP_HOST and SMTP_ADMIN_EMAIL; the API refuses to start without them.
+      # Set CK_REQUIRE_EMAIL_CONFIRMATION=false in .env to skip confirmation.
+      - CK_REQUIRE_EMAIL_CONFIRMATION=${CK_REQUIRE_EMAIL_CONFIRMATION:-true}
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
       - ${CK_WEIGHTS_DIR:-./weights}:/app/weights

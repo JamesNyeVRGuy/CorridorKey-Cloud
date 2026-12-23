@@ -2,7 +2,7 @@
 
 import pytest
 
-from web.api.database import JSONBackend, StorageBackend
+from web.api.database import JSONBackend, StorageBackend, get_pg_conn
 
 
 class TestStorageBackendInterface:
@@ -110,6 +110,7 @@ class TestGetStorage:
 
         # Reset singleton
         db_mod._backend = None
+
         monkeypatch.setattr(db_mod, "_USE_POSTGRES", False)
         monkeypatch.setattr(db_mod, "_PG_URL", "")
 
@@ -158,3 +159,35 @@ class TestGetStorage:
         assert a is b
 
         db_mod._backend = None
+
+
+def test_get_pg_conn_rolls_back_before_returning_failed_connection(monkeypatch):
+    import web.api.database as database
+
+    events = []
+
+    class Connection:
+        autocommit = False
+
+        def rollback(self):
+            events.append(("rollback", self.autocommit))
+
+    connection = Connection()
+
+    class Pool:
+        def getconn(self):
+            return connection
+
+        def putconn(self, conn, close=False):
+            events.append(("putconn", conn is connection, close, conn.autocommit))
+
+    backend = object.__new__(database.PostgresBackend)
+    backend._pool = Pool()
+    monkeypatch.setattr(database, "get_storage", lambda: backend)
+
+    with pytest.raises(RuntimeError, match="migration failed"):
+        with get_pg_conn() as conn:
+            assert conn.autocommit is True
+            raise RuntimeError("migration failed")
+
+    assert events == [("rollback", True), ("putconn", True, False, True)]
