@@ -29,10 +29,10 @@ OUTPUTS = OutputConfig(
 PROFILE = {"chunk": 8, "stride": 4}
 
 
-def _make_clip(root: Path, frames=range(20)) -> Path:
+def _make_clip(root: Path, frames=None) -> Path:
     frame_dir = root / "plate" / "Frames"
     frame_dir.mkdir(parents=True)
-    for number in frames:
+    for number in range(20) if frames is None else frames:
         cv2.imwrite(str(frame_dir / f"frame_{number:06d}.png"), np.full((8, 8, 3), number % 255, np.uint8))
     return root / "plate"
 
