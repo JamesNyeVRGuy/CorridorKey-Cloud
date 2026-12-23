@@ -9,6 +9,7 @@ type GpuVendor = 'nvidia' | 'amd';
 
 interface NodeToken {
 	token_preview: string;
+	expires_at?: number | null; // set while a rotated token is in its grace period
 	ip_changed_recently?: boolean;
 	last_ip?: string | null; // platform admins only
 	label: string;
@@ -173,6 +174,9 @@ export default function NodeSetupPage() {
 		if (!response.ok) throw new Error(`Token revocation failed (${response.status})`);
 		setNodeTokens((prev) => prev.map((t) => (t.token_preview === revokingToken.token_preview ? { ...t, revoked: true } : t)));
 		setRevokingToken(null);
+		// Revoking also revokes the tokens linked to this one by rotation.
+		const tokensRes = await authFetch('/api/farm/tokens');
+		if (tokensRes?.tokens) setNodeTokens(tokensRes.tokens);
 	}
 
 	const composeText = useMemo(() => {
@@ -188,12 +192,14 @@ export default function NodeSetupPage() {
       - ck-weights-v2:/app/weights
       - ck-vfms:/app/vfms
       - ck-compile-cache:/app/.cache/corridorkey
+      - ck-node-state:/app/.state
 ${WATCHTOWER}
 
 volumes:
   ck-weights-v2:
   ck-vfms:
-  ck-compile-cache:`;
+  ck-compile-cache:
+  ck-node-state:`;
 		const head = `services:
   corridorkey-node:
     image: ${nodeImage}
@@ -497,7 +503,9 @@ ${common}`;
 									)}
 									{t.last_ip && <span className={`${styles.tokenIp} mono`}>{t.last_ip}</span>}
 									<span className={`${styles.tokenOrg} mono`}>{orgMap[t.org_id] || 'Unknown'}</span>
-									{t.node_id ? (
+									{t.expires_at ? (
+										<span className={`${styles.tokenStatus} ${styles.unused} mono`}>REPLACED</span>
+									) : t.node_id ? (
 										<span className={`${styles.tokenStatus} ${styles.connected} mono`}>CONNECTED</span>
 									) : (
 										<span className={`${styles.tokenStatus} ${styles.unused} mono`}>UNUSED</span>

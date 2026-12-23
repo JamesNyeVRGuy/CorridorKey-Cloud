@@ -43,6 +43,7 @@ def _set_node_identity(request: Request, record=None) -> None:
     request.state.node_token_hash = record.token_hash if record else None
     request.state.node_token_owner_id = record.created_by if record else None
     request.state.node_token_node_id = record.node_id if record else None  # None before registration
+    request.state.node_token_created_at = getattr(record, "created_at", None)
 
 
 def _check_node_auth(request: Request) -> None:
@@ -142,8 +143,13 @@ def _reject_node_takeover(request: Request, node_id: str) -> None:
         return  # legacy shared secret / no-auth mode: operator-controlled
     from ..node_tokens import get_node_token_store
 
+    # Replaced tokens, and an unused successor of this one, belong to the same node.
     if any(
-        t.node_id == node_id and not t.revoked and not hmac.compare_digest(t.token_hash, token_hash)
+        t.node_id == node_id
+        and not t.revoked
+        and not t.rotated_at
+        and t.rotated_from != token_hash
+        and not hmac.compare_digest(t.token_hash, token_hash)
         for t in get_node_token_store().list_all()
     ):
         raise HTTPException(
@@ -460,13 +466,37 @@ def register_node(req: NodeRegisterRequest, request: Request):
             f"(node: {req.security.agent_version}, server: {VERSION_STRING})"
         )
 
+    token_created_at = getattr(request.state, "node_token_created_at", None)
+    token_rotate_after = None
+    if token_hash and token_created_at is not None:
+        from ..node_tokens import rotate_after
+
+        token_rotate_after = rotate_after(token_created_at)
+
     return {
         "status": "registered",
+        "token_rotate_after": token_rotate_after,
         "node_id": req.node_id,
         "security_warnings": security_warnings,
         "server_version": server_version,
         "version_match": version_ok,
     }
+
+
+@router.post("/{node_id}/rotate-token")
+def rotate_node_token(node_id: str, request: Request):
+    """Replace this node's token. The old one keeps working for a short grace period."""
+    _check_node_identity(request, node_id)
+    token_hash = getattr(request.state, "node_token_hash", None)
+    if token_hash is None:
+        raise HTTPException(status_code=403, detail="Only a per-node token can be rotated")
+    from ..node_tokens import get_node_token_store, rotate_after
+
+    successor = get_node_token_store().rotate(token_hash)
+    if successor is None:
+        raise HTTPException(status_code=409, detail="This token has already been replaced")
+    logger.info(f"Rotated the token of node {node_id}; new token {successor.token_preview}...")
+    return {"token": successor.token, "rotate_after": rotate_after(successor.created_at)}
 
 
 @router.post("/{node_id}/heartbeat")

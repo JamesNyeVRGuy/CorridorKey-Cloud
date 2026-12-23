@@ -393,6 +393,7 @@ def unregister_node(node_id: str, request: Request):
     node = _require_node_access(request, node_id, manage=True)
     oid = node.org_id
     get_node_state().unregister(node_id, dismiss=True)
+    get_node_token_store().revoke_predecessors(node_id)
     manager.send_node_offline(node_id, org_id=oid)
     return {"status": "unregistered"}
 
@@ -447,7 +448,8 @@ def list_node_tokens(request: Request, org_id: str | None = None):
         for o in user_orgs:
             if org_store.is_org_admin(o.org_id, user.user_id) or (o.personal and o.owner_id == user.user_id):
                 tokens.extend(token_store.list_for_org(o.org_id))
-    return {"tokens": [t.to_safe_dict(include_ips=user.is_admin) for t in tokens]}
+    # Tokens that expired through rotation are history, not something to manage.
+    return {"tokens": [t.to_safe_dict(include_ips=user.is_admin) for t in tokens if t.revoked or not t.is_expired()]}
 
 
 @router.delete("/tokens/{token_preview}")

@@ -46,6 +46,9 @@ services:
       - node-weights-v2:/app/weights
       - node-weights-foundation:/app/vfms
       - node-hf-cache:/app/.cache/huggingface
+      # Rotated node token (/app/.state/node-token). Must stay a writable volume:
+      # without it the agent does not rotate. It overrides CK_AUTH_TOKEN until that changes.
+      - node-state:/app/.state
       # Source mounts when building the node image from this checkout.
       - ../backend:/app/backend
       - ../corridorkey:/app/corridorkey
@@ -56,3 +59,4 @@ volumes:
   node-weights-v2:
   node-weights-foundation:
   node-hf-cache:
+  node-state:

@@ -86,6 +86,9 @@ services:
       - CK_GOTRUE_INTERNAL_URL=http://supabase-auth:9999
       # Shared node secret: dev/single-user only, ignored when CK_AUTH_ENABLED=true.
       - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
+      - CK_NODE_TOKEN_ROTATE_DAYS=${CK_NODE_TOKEN_ROTATE_DAYS:-30}
+      - CK_NODE_TOKEN_ROTATION_GRACE_SECONDS=${CK_NODE_TOKEN_ROTATION_GRACE_SECONDS:-600}
+      - CK_NODE_TOKEN_MAX_AGE_DAYS=${CK_NODE_TOKEN_MAX_AGE_DAYS:-0}
       # Container-internal port is always 5432 (the host-side port is the mapping).
       - CK_DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-corridorkey}
       - CK_MIGRATION_URL=postgresql://supabase_admin:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-corridorkey}

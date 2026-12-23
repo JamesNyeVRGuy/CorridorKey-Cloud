@@ -23,6 +23,7 @@ from device_utils import check_gpu_available, check_gpu_torch_compat, enumerate_
 from . import config
 from .file_transfer import FileTransfer
 from .log_buffer import buffer as log_buffer
+from .token_state import TokenState
 from .weight_sync import sync_weights
 
 # Use 'spawn' start method to avoid CUDA re-initialization errors on Linux/Docker.
@@ -30,6 +31,12 @@ from .weight_sync import sync_weights
 _mp = multiprocessing.get_context("spawn")
 
 logger = logging.getLogger(__name__)
+
+_ROTATION_CHECK_SECONDS = 24 * 3600
+# A lost or unsaved reply leaves the old token valid only for the server's grace
+# period (10 minutes by default), so these failures are retried quickly first.
+_ROTATION_RETRY_SECONDS = 60
+_ROTATION_QUICK_RETRIES = 5
 
 
 def _load_embedded_version() -> dict[str, str]:
@@ -135,6 +142,14 @@ class NodeAgent:
             self.tray.set_server_url(self.main_url)
 
     @property
+    def token_state(self) -> TokenState:
+        """The one holder of the current node token, shared by every thread."""
+        state = self.__dict__.get("_token_state")
+        if state is None:
+            state = self.__dict__.setdefault("_token_state", TokenState(config.AUTH_TOKEN, config.STATE_DIR))
+        return state
+
+    @property
     def file_transfer(self) -> FileTransfer:
         override = getattr(self, "_transfer_override", None)
         if override is not None:
@@ -142,7 +157,7 @@ class NodeAgent:
         local = self.__dict__.setdefault("_transfer_local", threading.local())
         transfer = getattr(local, "transfer", None)
         if transfer is None:
-            transfer = FileTransfer(self.main_url, self.node_id, auth_token=config.AUTH_TOKEN)
+            transfer = FileTransfer(self.main_url, self.node_id, auth_token=self.token_state.get)
             local.transfer = transfer
         return transfer
 
@@ -192,8 +207,9 @@ class NodeAgent:
 
     def _api(self, method: str, path: str, **kwargs) -> httpx.Response:
         headers = kwargs.pop("headers", {})
-        if config.AUTH_TOKEN:
-            headers["Authorization"] = f"Bearer {config.AUTH_TOKEN}"
+        token = self.token_state.get()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         with httpx.Client(timeout=30, headers=headers) as client:
             return getattr(client, method)(f"{self.main_url}{path}", **kwargs)
 
@@ -241,6 +257,7 @@ class NodeAgent:
             r = self._api("post", "/api/nodes/register", json=payload)
             r.raise_for_status()
             data = r.json()
+            self.token_state.rotate_after = data.get("token_rotate_after")
             logger.info(f"Registered as '{self.name}' ({self.node_id}) with {len(gpu_slots)} GPU(s)")
             if self.tray:
                 self.tray.set_status("idle")
@@ -269,6 +286,40 @@ class NodeAgent:
         except Exception as e:
             logger.error(f"Registration failed: {e}")
             return False
+
+    def _rotate_token_if_due(self) -> None:
+        """Replace the node token when the server says it is old enough. Never raises."""
+        now = time.time()
+        if now < getattr(self, "_next_rotation_check", 0.0):
+            return
+        self._next_rotation_check = now + _ROTATION_CHECK_SECONDS
+        try:
+            if not self.token_state.due(now):
+                return
+            retry = self._rotate_token()
+        except Exception as e:
+            logger.info(f"Token rotation failed, keeping the current token: {type(e).__name__}")
+            retry = True
+        failures = getattr(self, "_rotation_failures", 0) + 1 if retry else 0
+        self._rotation_failures = failures
+        if retry and failures <= _ROTATION_QUICK_RETRIES:
+            self._next_rotation_check = now + _ROTATION_RETRY_SECONDS
+
+    def _rotate_token(self) -> bool:
+        """Ask for a new token and save it. Returns True if worth retrying soon."""
+        problem = self.token_state.persistence_problem()
+        if problem:
+            # Rotating without somewhere to keep the result would strand the node on restart.
+            logger.info(f"Not rotating the node token: {problem}")
+            return False
+        r = self._api("post", f"/api/nodes/{self.node_id}/rotate-token")
+        if r.status_code != 200:
+            logger.info(f"Token rotation not available ({r.status_code}), keeping the current token")
+            return r.status_code >= 500
+        data = r.json()
+        self.token_state.replace(data["token"], data.get("rotate_after"))
+        logger.info(f"Node token rotated; now using {data['token'][:8]}...")
+        return False
 
     def _check_gpu_ready(self, gpu_index: int | None = None) -> bool:
         """Check if a specific GPU is available (not in use by other processes)."""
@@ -945,6 +996,9 @@ class NodeAgent:
             logger.info(f"Retrying registration in {self.heartbeat_interval}s...")
             self._stop.wait(self.heartbeat_interval)
 
+        if not self._stop.is_set():
+            self._rotate_token_if_due()
+
         # Start heartbeat thread
         hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True, name="heartbeat")
         hb_thread.start()
@@ -997,6 +1051,7 @@ class NodeAgent:
             self._stop.wait(self.heartbeat_interval)
             if not self._stop.is_set() and not self._dismissed:
                 self._heartbeat()
+                self._rotate_token_if_due()
 
     def stop(self) -> None:
         self._stop.set()

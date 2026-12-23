@@ -121,6 +121,7 @@ a = Analysis(
         "web.node.weight_sync",
         "web.node.file_transfer",
         "web.node.log_buffer",
+        "web.node.token_state",
         "web.shared",
         "web.shared.gpu_subprocess",
         # Backend inference (lazy-loaded when processing jobs)

@@ -65,10 +65,24 @@ def env(tmp_path, monkeypatch):
 
     tokens = {
         TOKEN_A: SimpleNamespace(
-            token_hash=TOKEN_A, org_id="org-a", created_by="user-a", node_id="node-a", revoked=False, label="a"
+            token_hash=TOKEN_A,
+            rotated_at=None,
+            rotated_from=None,
+            org_id="org-a",
+            created_by="user-a",
+            node_id="node-a",
+            revoked=False,
+            label="a",
         ),
         TOKEN_B: SimpleNamespace(
-            token_hash=TOKEN_B, org_id="org-b", created_by="user-b", node_id="node-b", revoked=False, label="b"
+            token_hash=TOKEN_B,
+            rotated_at=None,
+            rotated_from=None,
+            org_id="org-b",
+            created_by="user-b",
+            node_id="node-b",
+            revoked=False,
+            label="b",
         ),
     }
     store = SimpleNamespace(

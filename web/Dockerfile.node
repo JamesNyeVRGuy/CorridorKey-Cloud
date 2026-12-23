@@ -116,6 +116,7 @@ RUN mkdir -p /app/weights \
     /app/.cache/corridorkey \
     /app/.cache/huggingface \
     /app/.cache/matplotlib \
+    /app/.state \
     /tmp/ck-work && \
     chown -R nodeuser:nodeuser \
     /app/weights \
@@ -123,7 +124,8 @@ RUN mkdir -p /app/weights \
     /tmp/ck-work \
     /app/.cache/corridorkey \
     /app/.cache/huggingface \
-    /app/.cache/matplotlib && \
+    /app/.cache/matplotlib \
+    /app/.state && \
     # No hardcoded python version
     find .venv/lib -maxdepth 4 -name "corridorkey*.dist-info" \
         -exec chown -R nodeuser:nodeuser {} +
@@ -142,6 +144,7 @@ ENV TORCHINDUCTOR_CACHE_DIR=/app/.cache/corridorkey/inductor
 ENV MPLCONFIGDIR=/app/.cache/matplotlib
 ENV HF_HOME=/app/.cache/huggingface
 ENV CK_TEMP_DIR=/tmp/ck-work
+ENV CK_NODE_STATE_DIR=/app/.state
 ENV CK_GPU_VENDOR=${GPU_VENDOR}
 
 CMD ["/app/.venv/bin/python", "-m", "web.node"]

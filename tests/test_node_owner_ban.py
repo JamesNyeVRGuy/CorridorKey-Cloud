@@ -20,7 +20,15 @@ def env(tmp_path, monkeypatch):
     store.record_signup("owner-1", "o@example.com", name="o")
     store.set_tier("owner-1", "member", approved_by="admin-0")
     monkeypatch.setattr("web.api.users.get_user_store", lambda: store)
-    record = SimpleNamespace(token_hash=TOKEN, org_id="org-1", created_by="owner-1", node_id=None, revoked=False)
+    record = SimpleNamespace(
+        token_hash=TOKEN,
+        org_id="org-1",
+        created_by="owner-1",
+        node_id=None,
+        revoked=False,
+        rotated_at=None,
+        rotated_from=None,
+    )
     fake_tokens = SimpleNamespace(
         validate=lambda t, client_ip=None: record if t == TOKEN else None,
         list_all=lambda: [record],

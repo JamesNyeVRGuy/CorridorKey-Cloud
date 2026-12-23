@@ -240,6 +240,16 @@ def sandbox_clip_manager(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def node_state_dir(tmp_path, monkeypatch):
+    """Keep node-agent tests away from a rotated token in the developer's home directory."""
+    from web.node import config
+
+    path = str(tmp_path / "node-state")
+    monkeypatch.setattr(config, "STATE_DIR", path)
+    return path
+
+
+@pytest.fixture(autouse=True)
 def memory_storage(monkeypatch):
     """Give every test a fresh in-memory storage backend instead of Postgres."""
     from web.api import database

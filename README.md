@@ -95,6 +95,7 @@ services:
       - ck-weights-v2:/app/weights
       - ck-vfms:/app/vfms
       - ck-compile-cache:/app/.cache/corridorkey
+      - ck-node-state:/app/.state
 
   # Auto-updater — checks for new node images every hour
   watchtower:
@@ -111,6 +112,7 @@ volumes:
   ck-weights-v2:
   ck-vfms:
   ck-compile-cache:
+  ck-node-state:
 ```
 
 ```bash

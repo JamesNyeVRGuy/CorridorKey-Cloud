@@ -76,6 +76,9 @@ services:
       - node-weights-foundation:/app/vfms
       # HuggingFace cache volume (writable on first run, then optionally :ro)
       - node-hf-cache:/app/.cache/huggingface
+      # Rotated node token (/app/.state/node-token). Must stay a writable volume:
+      # without it the agent does not rotate. It overrides CK_AUTH_TOKEN until that changes.
+      - node-state:/app/.state
 
     # Network restriction: only allow connections to the main server.
     # In production, combine with a Docker network policy or iptables rules
@@ -90,3 +93,4 @@ volumes:
   node-weights-v2:
   node-weights-foundation:
   node-hf-cache:
+  node-state:
