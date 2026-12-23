@@ -356,7 +356,7 @@ async def lifespan(app: FastAPI):
     logger.info("Worker and reaper threads joined")
 
 
-def create_app() -> FastAPI:
+def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None) -> FastAPI:
     """Application factory — call with uvicorn --factory."""
     # Structured logging (CRKY-50): JSON or text based on CK_LOG_FORMAT
     from .logging_config import configure_logging
@@ -392,12 +392,12 @@ def create_app() -> FastAPI:
         )
 
     # Middleware order (Starlette is LIFO: last added runs first on inbound).
-    # Inbound request:  APIVersion -> CORS -> GZip -> Auth -> RateLimit -> Route
+    # Inbound request:  TrustedEdgeHeaders -> APIVersion -> CORS -> GZip -> Auth -> RateLimit -> Route
     # Outbound response: reverse of the above.
     #
     # RateLimit reads user context injected by Auth, so Auth must run before
     # RateLimit on the inbound path. Add RateLimit first (innermost), then
-    # Auth. GZip, CORS, and APIVersion are added afterwards.
+    # Auth. GZip, CORS, APIVersion, and TrustedEdgeHeaders are added afterwards.
     from fastapi.middleware.cors import CORSMiddleware
 
     from .rate_limit import RateLimitMiddleware
@@ -423,6 +423,11 @@ def create_app() -> FastAPI:
     from .api_version import APIVersionMiddleware
 
     app.add_middleware(APIVersionMiddleware)
+
+    # Outermost: apply X-Forwarded-* only on the mTLS edge listener and strip them always.
+    from .proxy_headers import TrustedEdgeHeadersMiddleware
+
+    app.add_middleware(TrustedEdgeHeadersMiddleware, mtls_enabled=mtls_enabled, tls_port=tls_port)
 
     # Protected API docs — when DOCS_PUBLIC=false, serve docs behind JWT auth (CRKY-32)
     if not DOCS_PUBLIC:

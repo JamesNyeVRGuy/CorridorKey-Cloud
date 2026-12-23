@@ -23,9 +23,10 @@ ENV OPENCV_IO_ENABLE_OPENEXR=1 \
     CK_CLIPS_DIR=/app/Projects \
     CK_BUILD_COMMIT=${BUILD_COMMIT} \
     CK_BUILD_NUMBER=${BUILD_NUMBER} \
-    FORWARDED_ALLOW_IPS=127.0.0.1,::1
+    CK_API_TLS_PORT=3443 \
+    CK_API_INTERNAL_PORT=3001
 
-EXPOSE 3000
+EXPOSE 3443 3001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD ["/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/api/health', timeout=4)"]
-CMD ["/bin/sh", "-c", "exec /app/.venv/bin/uvicorn web.api.app:create_app --factory --host 0.0.0.0 --port 3000 --timeout-keep-alive 300 --proxy-headers --forwarded-allow-ips \"$FORWARDED_ALLOW_IPS\""]
+    CMD ["/app/.venv/bin/python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"CK_API_INTERNAL_PORT\", \"3001\")}/api/health', timeout=4)"]
+CMD ["/app/.venv/bin/python", "-m", "web.api.serve"]
