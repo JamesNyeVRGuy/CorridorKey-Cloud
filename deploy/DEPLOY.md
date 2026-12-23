@@ -13,11 +13,13 @@ sh scripts/generate-keys.sh --update-env
 
 # 3. Set CK_AUTH_ENABLED=true in .env
 
-# 4. Start the stack
-docker compose -f docker-compose.dev.yml --env-file .env up -d --build
+# 4. Start the stack (creates Projects/ and weights/ as you, then builds and starts)
+./dev-up.sh
+#    or manually: mkdir -p Projects weights/corridorkey weights/gvm weights/videomama && \
+#    docker compose -f docker-compose.dev.yml --env-file .env up -d --build
 
 # 5. Create the first admin user
-./create-admin.sh
+./create-admin.sh admin@example.com
 ```
 
 ## Environment Configuration
@@ -54,6 +56,8 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_STORAGE_BACKEND` | `local` | `s3` for S3-compatible storage             |
 | `CK_WEIGHTS_DIR`     | `./weights` | Host directory for CorridorKey 2.0 model weights |
 | `CK_VMS_DIR`         | `./vfms` | Host directory for C-RADIO, MoGe, and RVM foundation models |
+| `CK_PREVIEW_CACHE_TTL_DAYS` | `7` | Evict unused preview caches after N days (`<=0` disables) |
+| `CK_PREVIEW_CACHE_MAX_GB` | `20` | Cap preview cache + MP4 size in GiB (`<=0` disables) |
 
 The web proxy uses `CK_API_PROXY_TIMEOUT_MS` and `CK_PROXY_TIMEOUT_MS` as
 upstream inactivity limits. `CK_REQUEST_TIMEOUT_MS` controls Node's incoming
