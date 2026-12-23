@@ -11,7 +11,7 @@ import { refreshDevice, useSystem } from '@/lib/stores/system';
 import { refreshNodes, useNodes } from '@/lib/stores/nodes';
 import { useOrgs, switchOrg, loadUserOrgs } from '@/lib/stores/orgs';
 import { toast } from '@/lib/stores/toasts';
-import { logout, getStoredUser, initAuth, getActiveOrgId } from '@/lib/auth';
+import { logout, getStoredUser, initAuth, getActiveOrgId, syncMediaCookie } from '@/lib/auth';
 import GuidedTour from '@/components/GuidedTour';
 import VramMeter from '@/components/VramMeter';
 import ToastContainer from '@/components/ToastContainer';
@@ -153,6 +153,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 	const isPublicPage =
 		(pathname === '/' && !tokenPresent) || publicPaths.some((p) => pathname.startsWith(p));
+
+	useEffect(() => {
+		if (!mounted || isPublicPage || !tokenPresent) return;
+		void syncMediaCookie();
+		const timer = window.setInterval(() => { void syncMediaCookie(); }, 10 * 60 * 1000);
+		return () => window.clearInterval(timer);
+	}, [mounted, isPublicPage, tokenPresent]);
 
 	const navItems: NavItem[] = [
 		{ href: '/clips', label: 'Clips', icon: 'film' },
@@ -349,8 +356,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		};
 	}, [router, initAppStores, fetchBanner, handleMessage]);
 
-	function handleLogout() {
-		logout();
+	async function handleLogout() {
+		await logout();
 		// Full reload on purpose: it drops every in-memory store (jobs, clips, orgs) and the websocket.
 		// eslint-disable-next-line @next/next/no-location-assign-relative-destination
 		window.location.href = '/login';
