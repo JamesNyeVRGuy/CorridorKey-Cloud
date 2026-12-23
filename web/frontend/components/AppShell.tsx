@@ -171,6 +171,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	if (authEnabled && user?.tier === 'platform_admin')
 		navItems.push({ href: '/admin', label: 'Admin', icon: 'shield' });
 
+	// Clip detail needs every pixel for the viewer: the desktop sidebar shrinks
+	// to an icon rail there and expands over the page on hover or focus.
+	const railNav = /^\/clips\/[^/]+/.test(pathname);
+
 	function isActive(href: string): boolean {
 		return pathname === href || pathname.startsWith(href + '/');
 	}
@@ -414,13 +418,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
 							<span className={styles['banner-text']}>{banner.message}</span>
 						</div>
 					)}
-					<div className={styles.shell}>
+					<div className={cx(styles.shell, railNav && styles['has-rail'])}>
 						{navOpen && <div className={styles['nav-backdrop']} onClick={closeNav} aria-hidden="true" />}
 						<nav
 							id="app-nav"
 							ref={navRef}
 							aria-label="Primary"
-							className={cx(styles.sidebar, navOpen && styles.open)}
+							className={cx(styles.sidebar, navOpen && styles.open, railNav && styles.rail)}
 						>
 							<div className={styles['sidebar-top']}>
 								<Link href="/clips" className={styles.logo} onClick={closeNav}>

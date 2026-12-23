@@ -527,8 +527,105 @@
 	}
 }
 
+/*
+ * Icon rail (clip detail, desktop pointers only): the sidebar collapses to its
+ * icons and expands over the page on hover or keyboard focus (not mouse clicks, which would pin it open), so the viewer
+ * keeps the width. .has-rail reserves the rail's width in the layout.
+ */
+@media (min-width: 768px) and (hover: hover) {
+	.shell.has-rail {
+		--rail-w: 56px;
+		position: relative;
+		padding-left: var(--rail-w);
+	}
+
+	.sidebar.rail {
+		position: absolute;
+		inset: 0 auto 0 0;
+		/* Above viewer overlays (z 1-5), below popovers (50) and dialogs (100+). */
+		z-index: 40;
+		width: var(--rail-w);
+		min-width: var(--rail-w);
+		white-space: nowrap;
+		/* Collapse after a short grace period so brushing past doesn't flicker. */
+		transition:
+			width 0.18s ease 0.2s,
+			min-width 0.18s ease 0.2s,
+			box-shadow 0.18s ease 0.2s;
+	}
+
+	.sidebar.rail:hover,
+	.sidebar.rail:has(:focus-visible) {
+		width: var(--sidebar-w);
+		min-width: var(--sidebar-w);
+		box-shadow: 8px 0 32px rgba(0, 0, 0, 0.55);
+		transition-delay: 0.08s;
+	}
+
+	/* Collapsed: keep the logo mark and nav icons, fade everything else. */
+	.sidebar.rail .logo {
+		padding-left: 4px;
+		transition: padding 0.18s ease 0.2s, background 0.2s;
+	}
+
+	/* At 125px the emblem is ~50px wide, so it fits the collapsed rail. */
+	.sidebar.rail .logo-img {
+		width: 125px;
+		transition: width 0.18s ease 0.2s;
+	}
+
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .logo-img {
+		width: 150px;
+		transition-delay: 0.08s;
+	}
+
+	/* Thin scrollbar so a short viewport doesn't eat the rail's icon room. */
+	.sidebar.rail .sidebar-top {
+		scrollbar-width: thin;
+	}
+
+	.sidebar.rail :is(.logo-product, .beta-badge, .org-switcher, .org-label, .sidebar-bottom),
+	.sidebar.rail .nav-link :global(.nav-label) {
+		opacity: 0;
+		visibility: hidden;
+		transition: opacity 0.12s ease 0.2s, visibility 0s linear 0.32s;
+	}
+
+	.sidebar.rail .nav-badge {
+		position: absolute;
+		top: 7px;
+		left: 26px;
+		min-width: 8px;
+		height: 8px;
+		padding: 0;
+		font-size: 0;
+	}
+
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .logo {
+		padding-left: var(--sp-4);
+		transition-delay: 0.08s;
+	}
+
+	.sidebar.rail:is(:hover, :has(:focus-visible)) :is(.logo-product, .beta-badge, .org-switcher, .org-label, .sidebar-bottom),
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .nav-link :global(.nav-label) {
+		opacity: 1;
+		visibility: visible;
+		transition: opacity 0.12s ease 0.12s, visibility 0s;
+	}
+
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .nav-badge {
+		position: static;
+		min-width: 20px;
+		height: 18px;
+		padding: 0 4px;
+		font-size: 11px;
+	}
+}
+
 @media (prefers-reduced-motion: reduce) {
-	.sidebar {
-		transition: none;
+	.sidebar,
+	.sidebar.rail,
+	.sidebar.rail * {
+		transition: none !important;
 	}
 }
