@@ -99,7 +99,7 @@ export default function ClipsPage() {
 	}, []);
 
 	// Project cards are page state. Refetch without the loading placeholder.
-	useLiveUpdates(() => {
+	useLiveUpdates(['jobs', 'uploads'], () => {
 		api.projects.list().then(setProjects).catch(() => {});
 	});
 

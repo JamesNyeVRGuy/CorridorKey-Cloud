@@ -216,14 +216,19 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		}
 	}, []);
 
-	// Everything that socket events keep current, refetched over REST.
-	const refreshLiveStores = useCallback(() => {
-		storesFetchedAt.current = Date.now();
-		refreshJobs();
-		refreshClips();
-		refreshNodes();
-		refreshCredits();
-	}, [refreshCredits]);
+	// Everything that socket events keep current, refetched over REST. The
+	// `jobs` topic covers jobs, clips and credits; `nodes` covers nodes.
+	const refreshLiveStores = useCallback(
+		(jobs: boolean, nodes: boolean) => {
+			if (jobs) {
+				refreshJobs();
+				refreshClips();
+				refreshCredits();
+			}
+			if (nodes) refreshNodes();
+		},
+		[refreshCredits],
+	);
 
 	const handleMessage = useCallback(
 		(msg: WSMessage) => {
@@ -286,26 +291,34 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		storesInitialized.current = true;
 		refreshDevice();
 		loadUserOrgs();
-		refreshLiveStores();
+		storesFetchedAt.current = Date.now();
+		refreshLiveStores(true, true);
 	}, [refreshLiveStores]);
 
 	// Listening is free; pages that show live state open the socket (useLiveUpdates).
 	useEffect(() => {
 		const unsubscribeMessage = liveSocket.onMessage(handleMessage);
-		const unsubscribeReady = liveSocket.onReady((first) => {
-			if (!skipResync(first, storesFetchedAt.current)) refreshLiveStores();
+		const unsubscribeSync = liveSocket.onSync((gained, first) => {
+			if (!skipResync(first, storesFetchedAt.current)) {
+				refreshLiveStores(gained.has('jobs'), gained.has('nodes'));
+			}
 		});
 		return () => {
 			unsubscribeMessage();
-			unsubscribeReady();
+			unsubscribeSync();
 		};
 	}, [handleMessage, refreshLiveStores]);
 
-	// Pages without the socket keep the sidebar, activity bar and toasts current by polling.
+	// What the page's socket topics do not cover (everything, on pages without the
+	// socket) is polled, to keep the sidebar, activity bar and toasts current.
 	useEffect(() => {
-		if (live || !authChecked || isPublicPage) return;
-		return startPolling({ poll: refreshLiveStores, ...pageVisibility });
-	}, [live, authChecked, isPublicPage, refreshLiveStores]);
+		if (!authChecked || isPublicPage) return;
+		const poll = () => {
+			const topics = liveSocket.getTopics();
+			refreshLiveStores(!topics.has('jobs'), !topics.has('nodes'));
+		};
+		return startPolling({ poll, ...pageVisibility });
+	}, [authChecked, isPublicPage, refreshLiveStores]);
 
 	useEffect(() => {
 		useSystem.setState({ wsConnected: connected });

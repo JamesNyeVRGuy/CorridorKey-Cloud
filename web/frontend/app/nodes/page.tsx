@@ -82,7 +82,7 @@ function vramPct(total: number, free: number): number {
 }
 
 export default function NodesPage() {
-	useLiveUpdates();
+	useLiveUpdates(['nodes']);
 	const nodes = useNodes((s) => s.nodes);
 	const loaded = useNodes((s) => s.loaded);
 	const loadError = useNodes((s) => s.error);
