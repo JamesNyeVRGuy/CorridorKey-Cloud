@@ -13,6 +13,8 @@ export interface WSMessage {
 
 export const BACKOFF_BASE_MS = 1_000;
 export const BACKOFF_CAP_MS = 30_000;
+/** Spread of the first reconnect after the API says it is restarting. */
+export const RESTART_SPREAD_MS = 5_000;
 export const STABLE_AFTER_MS = 10_000;
 export const HIDDEN_CLOSE_MS = 45_000;
 /** Keeps the socket across a navigation from one live page to another. */
@@ -20,6 +22,7 @@ export const RELEASE_GRACE_MS = 1_000;
 /** Data fetched this recently is not refetched when the first connection opens. */
 export const FRESH_FETCH_MS = 5_000;
 
+export const CLOSE_RESTART = 1012;
 export const CLOSE_AUTH = 4001;
 export const CLOSE_BANNED = 4003;
 
@@ -134,9 +137,13 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 		current?.close();
 	}
 
-	function scheduleReconnect() {
+	function scheduleReconnect(restarting = false) {
 		if (!unsubscribeVisibility || suspended || halted || reconnectTimer !== null) return;
-		const delay = backoffDelay(attempts++, deps.random);
+		// A restart drops every client at once: spread them out.
+		const delay = restarting
+			? (deps.random ?? Math.random)() * RESTART_SPREAD_MS
+			: backoffDelay(attempts, deps.random);
+		attempts++;
 		reconnectTimer = setTimeout(() => {
 			reconnectTimer = null;
 			open();
@@ -231,7 +238,7 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 			forgetSocket();
 			if (event.code === CLOSE_AUTH) void handleAuthClose();
 			else if (event.code === CLOSE_BANNED) halted = true;
-			else scheduleReconnect();
+			else scheduleReconnect(event.code === CLOSE_RESTART);
 		};
 		current.onerror = () => current.close();
 	}

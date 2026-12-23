@@ -302,7 +302,8 @@ class ConnectionManager:
 
         # Debounce high-frequency progress events
         if message.get("type") == "job:progress":
-            job_id = message.get("data", {}).get("job_id", "")
+            data = message.get("data")
+            job_id = data.get("job_id", "") if isinstance(data, dict) else ""
             now = time.monotonic()
             if now - self._progress_tracker.get(job_id, 0.0) < _PROGRESS_DEBOUNCE_INTERVAL:
                 return

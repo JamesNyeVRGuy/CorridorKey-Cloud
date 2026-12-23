@@ -5,6 +5,7 @@ import {
   FRESH_FETCH_MS,
   HIDDEN_CLOSE_MS,
   RELEASE_GRACE_MS,
+  RESTART_SPREAD_MS,
   STABLE_AFTER_MS,
   backoffDelay,
   createLiveSocket,
@@ -414,4 +415,46 @@ test("sync reports the topics the server started sending", async (t) => {
     [["nodes"], true],
     [["jobs"], false],
   ]);
+});
+
+test("a service restart spreads the first reconnect over 5s, then backs off", (t) => {
+  const env = setup(t);
+  env.client.acquire();
+  env.last().ready();
+  env.last().drop(1012);
+  env.tick(RESTART_SPREAD_MS - 1);
+  assert.equal(env.sockets.length, 1);
+  env.tick(1);
+  assert.equal(env.sockets.length, 2);
+  // Still restarting: the second step of the usual backoff.
+  env.last().drop();
+  env.tick(1999);
+  assert.equal(env.sockets.length, 2);
+  env.tick(1);
+  assert.equal(env.sockets.length, 3);
+});
+
+test("the restart spread is uniform from zero", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [roll, delay] of [
+    [0, 0],
+    [0.5, RESTART_SPREAD_MS / 2],
+  ]) {
+    const sockets = [];
+    const client = createLiveSocket({
+      createSocket: () => sockets[sockets.push(new FakeSocket()) - 1],
+      getToken: async () => null,
+      recoverAuth: async () => false,
+      expireSession() {},
+      isHidden: () => false,
+      onVisibilityChange: () => () => {},
+      random: () => roll,
+    });
+    client.acquire();
+    sockets[0].drop(1012);
+    if (delay) t.mock.timers.tick(delay - 1);
+    assert.equal(sockets.length, 1);
+    t.mock.timers.tick(delay ? 1 : 0);
+    assert.equal(sockets.length, 2);
+  }
 });

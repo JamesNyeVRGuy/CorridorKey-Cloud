@@ -3,12 +3,14 @@
 import ast
 import asyncio
 import json
+import logging
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.project import sanitize_stem
 from web.api import auth, redis_client, redis_pubsub, ws, ws_topics
 
 API_DIR = Path(ws.__file__).parent
@@ -113,7 +115,8 @@ def test_subscribe_replaces_and_unsubscribe_removes(manager):
 
 @pytest.mark.parametrize(
     "topic",
-    ["", "admin", "org:o1", "*", "clip:", "clip:" + "x" * 256, "JOBS", 5, None, ["jobs"]],
+    ["", "admin", "org:o1", "*", "clip:", "clip:" + "x" * 101, "JOBS", 5, None, ["jobs"]]
+    + [f"clip:{name}" for name in ("a b", "a/b", "a\\b", "..", "a.mp4", "a:b", "a*", "a\n", "a\x00", "a\u202eb")],
 )
 def test_invalid_topics_are_dropped(manager, topic):
     sock = _connect(manager)
@@ -127,9 +130,57 @@ def test_topics_must_be_a_list(manager, requested):
 
 def test_limits(manager):
     sock = _connect(manager)
-    assert manager.subscribe(sock, ["clip:" + "x" * 255]) == ["clip:" + "x" * 255]
+    assert manager.subscribe(sock, ["clip:" + "x" * 100]) == ["clip:" + "x" * 100]
     many = [f"clip:{i}" for i in range(200)]
     assert len(manager.subscribe(sock, many + many)) == ws_topics.MAX_TOPICS_PER_CONNECTION
+
+
+@pytest.mark.parametrize(
+    "filename",
+    ["My Shot (final).v2.mov", "Étude-été 01.mp4", "撮影_テスト.mov", "x" * 200 + ".mp4"],
+)
+def test_names_the_app_creates_are_accepted(filename):
+    stem = sanitize_stem(filename)
+    for name in (stem, f"{stem}_12", f"261223_120000_abc123_{stem}"):
+        assert ws_topics.is_valid_topic(f"clip:{name}"), name
+
+
+@pytest.mark.parametrize(
+    "data",
+    [None, "a", ["a"], 7, {"clip_name": 7}, {"clip_name": ["a"]}, {"clip_name": {"a": 1}}],
+)
+def test_malformed_data_keeps_the_other_topics(data):
+    assert ws_topics.topics_for({"type": "job:status", "data": data}) == ["jobs"]
+
+
+@pytest.mark.parametrize("message", [{}, {"type": None}, {"type": ["job:status"]}, {"type": {}}])
+def test_malformed_type_has_no_topics(message):
+    assert ws_topics.topics_for(message) == []
+
+
+def test_malformed_data_is_logged_once_at_debug(monkeypatch, caplog):
+    monkeypatch.setattr(ws_topics, "_logged_malformed", False)
+    with caplog.at_level(logging.DEBUG, logger=ws_topics.__name__):
+        ws_topics.topics_for({"type": "job:status", "data": {"clip_name": None}})
+        assert caplog.records == []
+        for data in (None, {"clip_name": 7}):
+            ws_topics.topics_for({"type": "job:status", "data": data})
+    assert [r.levelno for r in caplog.records] == [logging.DEBUG]
+
+
+def test_malformed_events_are_still_delivered(manager, monkeypatch):
+    published: list[dict] = []
+
+    class FakeRedis:
+        def publish(self, _channel, payload):
+            published.append(json.loads(payload))
+
+    monkeypatch.setattr(redis_client, "is_redis_configured", lambda: True)
+    monkeypatch.setattr(redis_client, "get_redis", FakeRedis)
+    sock = _connect(manager, "jobs")
+    _emit(manager, lambda: manager.broadcast_sync({"type": "job:progress", "data": None}))
+    assert sock.types() == ["job:progress"]
+    assert [p["topics"] for p in published] == [["jobs"]]
 
 
 def test_protocol(manager, monkeypatch):
