@@ -4,7 +4,10 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { liveSocket, type WSMessage } from '@/lib/ws';
+import { liveSocket, pageVisibility, type WSMessage } from '@/lib/ws';
+import { skipResync } from '@/lib/liveSocket';
+import { startPolling } from '@/lib/poller';
+import { announceJobFinish } from '@/lib/stores/jobToasts';
 import { useLiveStatus } from '@/lib/useLiveUpdates';
 import { refreshClips } from '@/lib/stores/clips';
 import { refreshJobs, updateJobFromWS, useJobs } from '@/lib/stores/jobs';
@@ -133,6 +136,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	} = useNavDrawer(pathname);
 
 	const storesInitialized = useRef(false);
+	const storesFetchedAt = useRef(0);
 
 	const userOrgs = useOrgs((s) => s.userOrgs);
 	const userOrgIds = new Set(userOrgs.map((org) => org.org_id));
@@ -201,7 +205,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			// Use active org (from store or localStorage), not hardcoded first org
 			const orgId = getActiveOrgId();
 			if (orgId) {
-				const credits = await fetch(`/api/orgs/${orgId}/credits`, { headers }).then((r) => r.json());
+				const res = await fetch(`/api/orgs/${orgId}/credits`, { headers });
+				if (!res.ok) return;
+				const credits = await res.json();
 				const hrs = (credits.balance_seconds / 3600).toFixed(1);
 				setCreditBalance({ hours: hrs, positive: credits.balance_seconds >= 0 });
 			}
@@ -209,6 +215,15 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			/* ignore */
 		}
 	}, []);
+
+	// Everything that socket events keep current, refetched over REST.
+	const refreshLiveStores = useCallback(() => {
+		storesFetchedAt.current = Date.now();
+		refreshJobs();
+		refreshClips();
+		refreshNodes();
+		refreshCredits();
+	}, [refreshCredits]);
 
 	const handleMessage = useCallback(
 		(msg: WSMessage) => {
@@ -236,13 +251,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			} else if (msg.type === 'job:status') {
 				const d = msg.data as { job_id: string; status: string; error?: string };
 				updateJobFromWS(d.job_id, { status: d.status, error_message: d.error ?? null });
-				if (d.status === 'completed') {
-					toast.success(`Job completed: ${d.job_id}`);
-				} else if (d.status === 'failed') {
-					toast.error(`Job failed: ${d.error ?? d.job_id}`);
-				} else if (d.status === 'cancelled') {
-					toast.warning(`Job cancelled: ${d.job_id}`);
-				}
+				announceJobFinish(d.job_id, d.status, d.error);
 				refreshJobs();
 				refreshClips();
 				if (d.status === 'completed' || d.status === 'failed') refreshCredits();
@@ -276,27 +285,27 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		if (storesInitialized.current) return;
 		storesInitialized.current = true;
 		refreshDevice();
-		refreshClips();
-		refreshJobs();
-		refreshNodes();
 		loadUserOrgs();
-		refreshCredits();
-	}, [refreshCredits]);
+		refreshLiveStores();
+	}, [refreshLiveStores]);
 
 	// Listening is free; pages that show live state open the socket (useLiveUpdates).
 	useEffect(() => {
 		const unsubscribeMessage = liveSocket.onMessage(handleMessage);
-		const unsubscribeReady = liveSocket.onReady(() => {
-			refreshJobs();
-			refreshClips();
-			refreshNodes();
-			refreshCredits();
+		const unsubscribeReady = liveSocket.onReady((first) => {
+			if (!skipResync(first, storesFetchedAt.current)) refreshLiveStores();
 		});
 		return () => {
 			unsubscribeMessage();
 			unsubscribeReady();
 		};
-	}, [handleMessage, refreshCredits]);
+	}, [handleMessage, refreshLiveStores]);
+
+	// Pages without the socket keep the sidebar, activity bar and toasts current by polling.
+	useEffect(() => {
+		if (live || !authChecked || isPublicPage) return;
+		return startPolling({ poll: refreshLiveStores, ...pageVisibility });
+	}, [live, authChecked, isPublicPage, refreshLiveStores]);
 
 	useEffect(() => {
 		useSystem.setState({ wsConnected: connected });
@@ -622,7 +631,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 						</nav>
 
 						<main inert={navOpen} className={styles.content}>
-							{live && runningJobs.map((rJob) => {
+							{runningJobs.map((rJob) => {
 								const isFirstPass = rJob.phase === 'first_pass';
 								const isKeying = rJob.phase === 'keying';
 								const isUploading = rJob.phase === 'uploading';

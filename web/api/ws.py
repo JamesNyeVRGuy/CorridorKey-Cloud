@@ -323,7 +323,8 @@ def _validate_ws_token(token: str) -> dict[str, Any] | None:
 
 
 # Sockets accepted but not yet authenticated. Bounded separately so they
-# cannot take slots from registered connections.
+# cannot take slots from registered connections. The count is per process, which
+# is the whole API container: each one runs a single process.
 _pending_auth = 0
 
 

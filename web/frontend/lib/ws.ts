@@ -5,6 +5,14 @@ import { createLiveSocket, type LiveStatus, type SocketLike } from './liveSocket
 
 export type { LiveStatus, WSMessage } from './liveSocket';
 
+export const pageVisibility = {
+	isHidden: () => document.visibilityState === 'hidden',
+	onVisibilityChange(listener: () => void) {
+		document.addEventListener('visibilitychange', listener);
+		return () => document.removeEventListener('visibilitychange', listener);
+	},
+};
+
 export const liveSocket = createLiveSocket({
 	createSocket() {
 		const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -23,11 +31,7 @@ export const liveSocket = createLiveSocket({
 			}
 		});
 	},
-	isHidden: () => document.visibilityState === 'hidden',
-	onVisibilityChange(listener) {
-		document.addEventListener('visibilitychange', listener);
-		return () => document.removeEventListener('visibilitychange', listener);
-	},
+	...pageVisibility,
 });
 
 const SERVER_STATUS: LiveStatus = { active: false, connected: false };

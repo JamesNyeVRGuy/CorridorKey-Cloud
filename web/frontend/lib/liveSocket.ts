@@ -16,6 +16,8 @@ export const STABLE_AFTER_MS = 10_000;
 export const HIDDEN_CLOSE_MS = 45_000;
 /** Keeps the socket across a navigation from one live page to another. */
 export const RELEASE_GRACE_MS = 1_000;
+/** Data fetched this recently is not refetched when the first connection opens. */
+export const FRESH_FETCH_MS = 5_000;
 
 export const CLOSE_AUTH = 4001;
 export const CLOSE_BANNED = 4003;
@@ -25,6 +27,14 @@ const OPEN = 1;
 /** Full jitter: anywhere between 0 and the capped exponential ceiling. */
 export function backoffDelay(attempt: number, random: () => number = Math.random): number {
 	return random() * Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** attempt);
+}
+
+/**
+ * Whether an accepted connection needs no refetch: it is the first one, and
+ * the data was only just loaded. A reconnect always refetches.
+ */
+export function skipResync(first: boolean, fetchedAt: number, now: number = Date.now()): boolean {
+	return first && now - fetchedAt < FRESH_FETCH_MS;
 }
 
 export interface SocketLike {
@@ -61,7 +71,7 @@ type Timer = ReturnType<typeof setTimeout> | null;
 
 export function createLiveSocket(deps: LiveSocketDeps) {
 	const messageListeners = new Set<(msg: WSMessage) => void>();
-	const readyListeners = new Set<() => void>();
+	const readyListeners = new Set<(first: boolean) => void>();
 	const statusListeners = new Set<() => void>();
 
 	let status: LiveStatus = { active: false, connected: false };
@@ -73,6 +83,7 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 	/** The server refused us for good; no retries until restarted. */
 	let halted = false;
 	let authRetried = false;
+	let everConnected = false;
 	/** Bumped on stop so late async results are ignored. */
 	let generation = 0;
 	let unsubscribeVisibility: (() => void) | null = null;
@@ -130,12 +141,18 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 	}
 
 	function handleReady() {
+		// Only the transition counts: a repeated frame must not restart the
+		// stability timer, refetch, or renew the auth retry budget.
+		if (status.connected) return;
 		authRetried = false;
+		stableTimer = cancel(stableTimer);
 		stableTimer = setTimeout(() => {
 			attempts = 0;
 		}, STABLE_AFTER_MS);
+		const first = !everConnected;
+		everConnected = true;
 		setStatus({ connected: true });
-		for (const listener of readyListeners) listener();
+		for (const listener of readyListeners) listener(first);
 	}
 
 	function open() {
@@ -200,6 +217,7 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 		suspended = false;
 		halted = false;
 		authRetried = false;
+		everConnected = false;
 		setStatus({ active: false });
 	}
 
@@ -230,7 +248,7 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 		},
 		onMessage: (listener: (msg: WSMessage) => void) => subscribe(messageListeners, listener),
 		/** Runs on every accepted (re)connection: refetch anything that may have been missed. */
-		onReady: (listener: () => void) => subscribe(readyListeners, listener),
+		onReady: (listener: (first: boolean) => void) => subscribe(readyListeners, listener),
 		onStatus: (listener: () => void) => subscribe(statusListeners, listener),
 		getStatus: (): LiveStatus => status,
 	};

@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   BACKOFF_CAP_MS,
+  FRESH_FETCH_MS,
   HIDDEN_CLOSE_MS,
   RELEASE_GRACE_MS,
   STABLE_AFTER_MS,
   backoffDelay,
   createLiveSocket,
+  skipResync,
 } from "../lib/liveSocket.ts";
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -126,7 +128,11 @@ test("ready marks the connection and fires on every reconnect", (t) => {
   const env = setup(t);
   let ready = 0;
   const messages = [];
-  env.client.onReady(() => ready++);
+  const firsts = [];
+  env.client.onReady((first) => {
+    ready++;
+    firsts.push(first);
+  });
   env.client.onMessage((msg) => messages.push(msg.type));
   env.client.acquire();
   env.last().open();
@@ -138,6 +144,7 @@ test("ready marks the connection and fires on every reconnect", (t) => {
   env.tick(1000);
   env.last().ready();
   assert.equal(ready, 2);
+  assert.deepEqual(firsts, [true, false]);
   assert.deepEqual(messages, ["job:status"]);
 });
 
@@ -259,4 +266,57 @@ test("a ban close does not retry", (t) => {
   env.last().drop(4003);
   env.tick(BACKOFF_CAP_MS);
   assert.equal(env.sockets.length, 1);
+});
+
+test("only a first connection over freshly loaded data skips the refetch", () => {
+  assert.equal(skipResync(true, 1000, 1000 + FRESH_FETCH_MS - 1), true);
+  assert.equal(skipResync(true, 1000, 1000 + FRESH_FETCH_MS), false);
+  assert.equal(skipResync(false, 1000, 1001), false);
+});
+
+test("a socket reopened after its last release counts as a first connection", (t) => {
+  const env = setup(t);
+  const firsts = [];
+  env.client.onReady((first) => firsts.push(first));
+  const release = env.client.acquire();
+  env.last().ready();
+  release();
+  env.tick(RELEASE_GRACE_MS);
+  env.client.acquire();
+  env.last().ready();
+  assert.deepEqual(firsts, [true, true]);
+});
+
+test("a repeated ready frame changes nothing", async (t) => {
+  const env = setup(t);
+  let ready = 0;
+  env.client.onReady(() => ready++);
+  env.client.acquire();
+  env.last().drop();
+  env.tick(1000);
+  env.last().ready();
+  env.tick(STABLE_AFTER_MS - 1);
+  env.last().message({ type: "ready", data: {} });
+  assert.equal(ready, 1);
+  // The first stability timer still stands, so the backoff resets on schedule.
+  env.tick(1);
+  env.last().drop();
+  env.tick(1000);
+  assert.equal(env.sockets.length, 3);
+});
+
+test("a repeated ready frame does not renew the auth retry budget", async (t) => {
+  const env = setup(t);
+  env.client.acquire();
+  env.last().ready();
+  env.last().message({ type: "ready", data: {} });
+  env.last().drop(4001);
+  await flush();
+  env.tick(BACKOFF_CAP_MS);
+  // Refused before ready: a stray ready from the old socket must not help.
+  env.sockets[0].message({ type: "ready", data: {} });
+  env.last().drop(4001);
+  await flush();
+  assert.equal(env.recoveries, 1);
+  assert.equal(env.expired, 1);
 });
