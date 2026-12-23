@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -400,7 +401,16 @@ def measure_preview_cache(base_clips_dir: str) -> SweepResult:
     )
 
 
-def clear_preview_cache(base_clips_dir: str, *, include_thumbnails: bool = False) -> SweepResult:
+def _never_stop() -> bool:
+    return False
+
+
+def clear_preview_cache(
+    base_clips_dir: str,
+    *,
+    include_thumbnails: bool = False,
+    should_stop: Callable[[], bool] = _never_stop,
+) -> SweepResult:
     """Delete all frame previews and MP4s, and thumbnails too when requested.
 
     Same path rules as the sweep: only ``.preview_cache/`` and
@@ -415,7 +425,9 @@ def clear_preview_cache(base_clips_dir: str, *, include_thumbnails: bool = False
     left: set[str] = set()
     for entries in targets:
         for path, _mtime, size in entries:
-            if _remove_file(path):
+            if should_stop():
+                left.add(path)
+            elif _remove_file(path):
                 removed += 1
                 freed += size
             elif os.path.lexists(path):
@@ -424,6 +436,8 @@ def clear_preview_cache(base_clips_dir: str, *, include_thumbnails: bool = False
 
     empty_dirs_removed = 0
     for cache_dir in scan.cache_dirs:
+        if should_stop():
+            break
         empty_dirs_removed += _prune_empty_cache_dirs(cache_dir)
         thumbs_dir = os.path.join(cache_dir, THUMBS_DIRNAME)
         if include_thumbnails and not os.path.islink(thumbs_dir) and os.path.isdir(thumbs_dir):
@@ -452,6 +466,7 @@ def sweep_preview_cache(
     now: float | None = None,
     ttl_seconds: float | None = None,
     max_bytes: int | None = None,
+    should_stop: Callable[[], bool] = _never_stop,
 ) -> SweepResult:
     """Expire stale frame previews/MP4s, drop orphan MP4s, and enforce LRU size cap.
 
@@ -478,7 +493,12 @@ def sweep_preview_cache(
         video_paths.add(path)
         # Preview MP4s are regenerable caches, so a false orphan only costs a re-encode.
         match = _VIDEO_CACHE_RE.match(os.path.basename(path))
-        if match and match.group(1) not in scan.known_clips and ts - mtime > _ORPHAN_GRACE_SECONDS:
+        if (
+            match
+            and match.group(1) not in scan.known_clips
+            and ts - mtime > _ORPHAN_GRACE_SECONDS
+            and not should_stop()
+        ):
             if _remove_file(path):
                 orphan_videos_removed += 1
                 bytes_freed += size
@@ -489,7 +509,7 @@ def sweep_preview_cache(
     expired_removed = 0
     survivors: list[tuple[str, float, int]] = []
     for path, mtime, size in candidates:
-        if ttl_active and ts - mtime > ttl_seconds:
+        if ttl_active and ts - mtime > ttl_seconds and not should_stop():
             if _remove_file(path):
                 expired_removed += 1
                 bytes_freed += size
@@ -506,7 +526,7 @@ def sweep_preview_cache(
         target = int(max_bytes * _CAP_TARGET_RATIO)
         survivors.sort(key=lambda item: (item[1], item[0]))
         for path, _mtime, size in survivors:
-            if remaining_bytes <= target:
+            if remaining_bytes <= target or should_stop():
                 break
             if _remove_file(path):
                 lru_removed += 1
@@ -518,6 +538,8 @@ def sweep_preview_cache(
 
     empty_dirs_removed = 0
     for cache_dir in scan.cache_dirs:
+        if should_stop():
+            break
         empty_dirs_removed += _prune_empty_cache_dirs(cache_dir)
 
     kept = [e for e in survivors if e[0] not in evicted]
@@ -569,11 +591,16 @@ def get_policy_cap_bytes(cap_gb: float) -> int | None:
     return None if cap_gb <= 0 else int(cap_gb * _GIB)
 
 
-def sweep_preview_cache_configured(base_clips_dir: str) -> SweepResult:
+def sweep_preview_cache_configured(
+    base_clips_dir: str,
+    *,
+    should_stop: Callable[[], bool] = _never_stop,
+) -> SweepResult:
     """Run preview cache sweep using persisted settings with environment defaults."""
     cap_gb, ttl_days = get_preview_cache_policy()
     return sweep_preview_cache(
         base_clips_dir,
         ttl_seconds=None if ttl_days <= 0 else ttl_days * 86400,
         max_bytes=get_policy_cap_bytes(cap_gb),
+        should_stop=should_stop,
     )

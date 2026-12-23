@@ -57,7 +57,7 @@ groups:
 
       # Preview cache keeps hitting its size cap
       - alert: PreviewCacheOverflow
-        expr: changes(ck_preview_cache_evictions_total{reason="cap"}[24h]) >= 6
+        expr: sum(changes(ck_preview_cache_evictions_total{reason="cap"}[24h])) >= 6
         labels:
           severity: warning
         annotations:
