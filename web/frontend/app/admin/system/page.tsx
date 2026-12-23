@@ -9,7 +9,7 @@ import styles from './page.module.css';
 type BannerLevel = 'info' | 'warning' | 'critical';
 
 export default function AdminSystemPage() {
-	useLiveUpdates();
+	useLiveUpdates(['system']);
 	const [bannerMessage, setBannerMessage] = useState('');
 	const [bannerLevel, setBannerLevel] = useState<BannerLevel>('info');
 	const [bannerExpiry, setBannerExpiry] = useState('');

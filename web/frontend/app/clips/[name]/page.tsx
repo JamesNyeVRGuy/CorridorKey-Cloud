@@ -228,7 +228,7 @@ export default function ClipDetailPage() {
   }, [fetchClip, applyClip]);
 
   // Catch up after a (re)connect; a failure keeps what is on screen.
-  useLiveUpdates(() => {
+  useLiveUpdates(["jobs", `clip:${clipName}`], () => {
     fetchClip()
       .then((res) => applyClip(res.clip, res.estimates))
       .catch(() => {});

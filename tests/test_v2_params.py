@@ -399,10 +399,10 @@ def test_node_warning_is_forwarded_to_job(monkeypatch):
     monkeypatch.setattr(
         node_routes.manager,
         "send_job_warning",
-        lambda job_id, message, org_id=None: sent.append((job_id, message, org_id)),
+        lambda job_id, message, org_id=None, clip_name=None: sent.append((job_id, message, org_id, clip_name)),
     )
     response = node_routes.report_job_warning(
         "node-a", node_routes.JobWarningRequest(job_id=job.id, message="using auto"), object()
     )
     assert response == {"status": "ok"}
-    assert sent == [(job.id, "using auto", "org")]
+    assert sent == [(job.id, "using auto", "org", "clip")]

@@ -1,7 +1,8 @@
 /**
  * Lifecycle of the tab's single live-updates socket: ref-counted, suspended
  * while the tab is hidden, reconnected with jittered exponential backoff and
- * authenticated by its first message. Browser access is injected so the timing
+ * authenticated by its first message. It subscribes to the union of the topics
+ * its consumers ask for (see web/api/ws_topics.py). Browser access is injected so the timing
  * rules can be tested under node.
  */
 
@@ -12,6 +13,8 @@ export interface WSMessage {
 
 export const BACKOFF_BASE_MS = 1_000;
 export const BACKOFF_CAP_MS = 30_000;
+/** Spread of the first reconnect after the API says it is restarting. */
+export const RESTART_SPREAD_MS = 5_000;
 export const STABLE_AFTER_MS = 10_000;
 export const HIDDEN_CLOSE_MS = 45_000;
 /** Keeps the socket across a navigation from one live page to another. */
@@ -19,6 +22,7 @@ export const RELEASE_GRACE_MS = 1_000;
 /** Data fetched this recently is not refetched when the first connection opens. */
 export const FRESH_FETCH_MS = 5_000;
 
+export const CLOSE_RESTART = 1012;
 export const CLOSE_AUTH = 4001;
 export const CLOSE_BANNED = 4003;
 
@@ -69,13 +73,27 @@ export interface LiveStatus {
 
 type Timer = ReturnType<typeof setTimeout> | null;
 
+/**
+ * Runs when the server confirms topics it was not already sending on this
+ * connection: all of them after a (re)connect, the added ones otherwise. Events
+ * on those topics may have been missed. `first` is true on the first connection.
+ */
+export type SyncListener = (gained: ReadonlySet<string>, first: boolean) => void;
+
 export function createLiveSocket(deps: LiveSocketDeps) {
 	const messageListeners = new Set<(msg: WSMessage) => void>();
-	const readyListeners = new Set<(first: boolean) => void>();
+	const syncListeners = new Set<SyncListener>();
 	const statusListeners = new Set<() => void>();
 
 	let status: LiveStatus = { active: false, connected: false };
 	let refs = 0;
+	/** How many consumers want each topic. */
+	const wanted = new Map<string, number>();
+	/** The topics last sent on this connection, and last confirmed by the server. */
+	let sent = '[]';
+	let confirmed: ReadonlySet<string> = new Set();
+	let syncQueued = false;
+	let firstConnection = true;
 	let socket: SocketLike | null = null;
 	let attempts = 0;
 	/** Closed because the tab stayed hidden. */
@@ -106,6 +124,8 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 
 	function forgetSocket() {
 		socket = null;
+		sent = '[]';
+		confirmed = new Set();
 		stableTimer = cancel(stableTimer);
 		setStatus({ connected: false });
 	}
@@ -117,9 +137,13 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 		current?.close();
 	}
 
-	function scheduleReconnect() {
+	function scheduleReconnect(restarting = false) {
 		if (!unsubscribeVisibility || suspended || halted || reconnectTimer !== null) return;
-		const delay = backoffDelay(attempts++, deps.random);
+		// A restart drops every client at once: spread them out.
+		const delay = restarting
+			? (deps.random ?? Math.random)() * RESTART_SPREAD_MS
+			: backoffDelay(attempts, deps.random);
+		attempts++;
 		reconnectTimer = setTimeout(() => {
 			reconnectTimer = null;
 			open();
@@ -149,10 +173,39 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 		stableTimer = setTimeout(() => {
 			attempts = 0;
 		}, STABLE_AFTER_MS);
-		const first = !everConnected;
+		firstConnection = !everConnected;
 		everConnected = true;
 		setStatus({ connected: true });
-		for (const listener of readyListeners) listener(first);
+		sendTopics();
+	}
+
+	/** Tell the server the current union, if it differs from what it was told. */
+	function sendTopics() {
+		if (!socket || !status.connected) return;
+		const topics = [...wanted.keys()].sort();
+		const next = JSON.stringify(topics);
+		if (next === sent) return;
+		sent = next;
+		socket.send(JSON.stringify({ type: 'subscribe', topics }));
+	}
+
+	/** Deferred, so one page releasing as the next acquires sends nothing in between. */
+	function queueTopics() {
+		if (syncQueued) return;
+		syncQueued = true;
+		queueMicrotask(() => {
+			syncQueued = false;
+			sendTopics();
+		});
+	}
+
+	function handleSubscribed(topics: unknown) {
+		if (!Array.isArray(topics)) return;
+		const next = new Set<string>(topics);
+		const gained = new Set([...next].filter((topic) => !confirmed.has(topic)));
+		confirmed = next;
+		if (!gained.size) return;
+		for (const listener of syncListeners) listener(gained, firstConnection);
 	}
 
 	function open() {
@@ -174,6 +227,7 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 			try {
 				const msg: WSMessage = JSON.parse(event.data);
 				if (msg.type === 'ready') handleReady();
+				else if (msg.type === 'subscribed') handleSubscribed(msg.data.topics);
 				else for (const listener of messageListeners) listener(msg);
 			} catch {
 				// ignore malformed messages
@@ -184,7 +238,7 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 			forgetSocket();
 			if (event.code === CLOSE_AUTH) void handleAuthClose();
 			else if (event.code === CLOSE_BANNED) halted = true;
-			else scheduleReconnect();
+			else scheduleReconnect(event.code === CLOSE_RESTART);
 		};
 		current.onerror = () => current.close();
 	}
@@ -229,9 +283,11 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 	}
 
 	return {
-		/** Ask for live updates. Returns the matching release. */
-		acquire(): () => void {
+		/** Ask for live updates on some topics. Returns the matching release. */
+		acquire(topics: readonly string[] = []): () => void {
 			refs++;
+			for (const topic of topics) wanted.set(topic, (wanted.get(topic) ?? 0) + 1);
+			queueTopics();
 			releaseTimer = cancel(releaseTimer);
 			if (!unsubscribeVisibility) {
 				unsubscribeVisibility = deps.onVisibilityChange(handleVisibility);
@@ -243,12 +299,20 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 			return () => {
 				if (released) return;
 				released = true;
+				for (const topic of topics) {
+					const count = wanted.get(topic)! - 1;
+					if (count) wanted.set(topic, count);
+					else wanted.delete(topic);
+				}
+				queueTopics();
 				if (--refs === 0) releaseTimer = setTimeout(stop, RELEASE_GRACE_MS);
 			};
 		},
 		onMessage: (listener: (msg: WSMessage) => void) => subscribe(messageListeners, listener),
-		/** Runs on every accepted (re)connection: refetch anything that may have been missed. */
-		onReady: (listener: (first: boolean) => void) => subscribe(readyListeners, listener),
+		/** Refetch anything that may have been missed. */
+		onSync: (listener: SyncListener) => subscribe(syncListeners, listener),
+		/** The union of what consumers currently ask for. */
+		getTopics: (): ReadonlySet<string> => new Set(wanted.keys()),
 		onStatus: (listener: () => void) => subscribe(statusListeners, listener),
 		getStatus: (): LiveStatus => status,
 	};

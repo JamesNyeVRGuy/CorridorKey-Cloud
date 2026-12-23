@@ -5,6 +5,7 @@ import {
   FRESH_FETCH_MS,
   HIDDEN_CLOSE_MS,
   RELEASE_GRACE_MS,
+  RESTART_SPREAD_MS,
   STABLE_AFTER_MS,
   backoffDelay,
   createLiveSocket,
@@ -23,6 +24,14 @@ class FakeSocket {
   send(data) {
     this.sent.push(JSON.parse(data));
   }
+  subscriptions() {
+    return this.sent.filter((msg) => msg.type === "subscribe").map((msg) => msg.topics);
+  }
+  /** Confirm the latest subscription, as the server does. */
+  ack() {
+    const topics = this.subscriptions().at(-1);
+    this.message({ type: "subscribed", data: { topics } });
+  }
   close() {
     this.readyState = 3;
   }
@@ -36,6 +45,7 @@ class FakeSocket {
   ready() {
     this.open();
     this.message({ type: "ready", data: {} });
+    if (this.subscriptions().length) this.ack();
   }
   drop(code = 1006) {
     this.readyState = 3;
@@ -129,15 +139,16 @@ test("ready marks the connection and fires on every reconnect", (t) => {
   let ready = 0;
   const messages = [];
   const firsts = [];
-  env.client.onReady((first) => {
+  env.client.onSync((_gained, first) => {
     ready++;
     firsts.push(first);
   });
   env.client.onMessage((msg) => messages.push(msg.type));
-  env.client.acquire();
+  env.client.acquire(["jobs"]);
   env.last().open();
   assert.equal(env.client.getStatus().connected, false);
   env.last().message({ type: "ready", data: {} });
+  env.last().ack();
   env.last().message({ type: "job:status", data: {} });
   env.last().drop();
   assert.equal(env.client.getStatus().connected, false);
@@ -277,12 +288,12 @@ test("only a first connection over freshly loaded data skips the refetch", () =>
 test("a socket reopened after its last release counts as a first connection", (t) => {
   const env = setup(t);
   const firsts = [];
-  env.client.onReady((first) => firsts.push(first));
-  const release = env.client.acquire();
+  env.client.onSync((_gained, first) => firsts.push(first));
+  const release = env.client.acquire(["jobs"]);
   env.last().ready();
   release();
   env.tick(RELEASE_GRACE_MS);
-  env.client.acquire();
+  env.client.acquire(["jobs"]);
   env.last().ready();
   assert.deepEqual(firsts, [true, true]);
 });
@@ -290,8 +301,8 @@ test("a socket reopened after its last release counts as a first connection", (t
 test("a repeated ready frame changes nothing", async (t) => {
   const env = setup(t);
   let ready = 0;
-  env.client.onReady(() => ready++);
-  env.client.acquire();
+  env.client.onSync(() => ready++);
+  env.client.acquire(["jobs"]);
   env.last().drop();
   env.tick(1000);
   env.last().ready();
@@ -319,4 +330,131 @@ test("a repeated ready frame does not renew the auth retry budget", async (t) =>
   await flush();
   assert.equal(env.recoveries, 1);
   assert.equal(env.expired, 1);
+});
+
+test("subscribes to the union of what consumers want", async (t) => {
+  const env = setup(t);
+  env.client.acquire(["jobs", "uploads"]);
+  const release = env.client.acquire(["jobs", "clip:a"]);
+  env.last().ready();
+  assert.deepEqual(env.last().subscriptions(), [["clip:a", "jobs", "uploads"]]);
+  release();
+  await flush();
+  assert.deepEqual(env.last().subscriptions().at(-1), ["jobs", "uploads"]);
+  assert.deepEqual([...env.client.getTopics()].sort(), ["jobs", "uploads"]);
+});
+
+test("resubscribes only when the union changes", async (t) => {
+  const env = setup(t);
+  env.client.acquire(["jobs"]);
+  env.last().ready();
+  const release = env.client.acquire(["jobs"]);
+  await flush();
+  release();
+  await flush();
+  assert.equal(env.last().subscriptions().length, 1);
+  env.client.acquire(["nodes"]);
+  await flush();
+  assert.deepEqual(env.last().subscriptions().at(-1), ["jobs", "nodes"]);
+});
+
+test("swapping one page for another sends only the new set", async (t) => {
+  const env = setup(t);
+  const release = env.client.acquire(["jobs", "clip:a"]);
+  env.last().ready();
+  release();
+  env.client.acquire(["jobs", "clip:b"]);
+  await flush();
+  assert.deepEqual(env.last().subscriptions(), [
+    ["clip:a", "jobs"],
+    ["clip:b", "jobs"],
+  ]);
+});
+
+test("nothing is subscribed before the server is ready", async (t) => {
+  const env = setup(t);
+  env.client.acquire(["jobs"]);
+  env.last().open();
+  env.client.acquire(["nodes"]);
+  await flush();
+  assert.deepEqual(env.last().subscriptions(), []);
+  env.last().message({ type: "ready", data: {} });
+  assert.deepEqual(env.last().subscriptions(), [["jobs", "nodes"]]);
+});
+
+test("a reconnect subscribes again with the current union", async (t) => {
+  const env = setup(t);
+  env.client.acquire(["jobs"]);
+  env.last().ready();
+  env.last().drop();
+  env.client.acquire(["nodes"]);
+  await flush();
+  env.tick(1000);
+  env.last().ready();
+  assert.deepEqual(env.last().subscriptions(), [["jobs", "nodes"]]);
+});
+
+test("sync reports the topics the server started sending", async (t) => {
+  const env = setup(t);
+  const syncs = [];
+  env.client.onSync((gained, first) => syncs.push([[...gained].sort(), first]));
+  env.client.acquire(["jobs"]);
+  env.last().ready();
+  const release = env.client.acquire(["nodes"]);
+  await flush();
+  assert.equal(syncs.length, 1); // not before the server confirms
+  env.last().ack();
+  release();
+  await flush();
+  env.last().ack();
+  env.last().drop();
+  env.tick(1000);
+  env.last().ready();
+  assert.deepEqual(syncs, [
+    [["jobs"], true],
+    [["nodes"], true],
+    [["jobs"], false],
+  ]);
+});
+
+test("a service restart spreads the first reconnect over 5s, then backs off", (t) => {
+  const env = setup(t);
+  env.client.acquire();
+  env.last().ready();
+  env.last().drop(1012);
+  env.tick(RESTART_SPREAD_MS - 1);
+  assert.equal(env.sockets.length, 1);
+  env.tick(1);
+  assert.equal(env.sockets.length, 2);
+  // Still restarting: the second step of the usual backoff.
+  env.last().drop();
+  env.tick(1999);
+  assert.equal(env.sockets.length, 2);
+  env.tick(1);
+  assert.equal(env.sockets.length, 3);
+});
+
+test("the restart spread is uniform from zero", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [roll, delay] of [
+    [0, 0],
+    [0.5, RESTART_SPREAD_MS / 2],
+  ]) {
+    const sockets = [];
+    const client = createLiveSocket({
+      createSocket: () => sockets[sockets.push(new FakeSocket()) - 1],
+      getToken: async () => null,
+      recoverAuth: async () => false,
+      expireSession() {},
+      isHidden: () => false,
+      onVisibilityChange: () => () => {},
+      random: () => roll,
+    });
+    client.acquire();
+    sockets[0].drop(1012);
+    if (delay) t.mock.timers.tick(delay - 1);
+    assert.equal(sockets.length, 1);
+    t.mock.timers.tick(delay ? 1 : 0);
+    assert.equal(sockets.length, 2);
+  }
 });

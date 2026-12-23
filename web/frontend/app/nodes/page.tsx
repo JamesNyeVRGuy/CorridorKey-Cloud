@@ -95,7 +95,7 @@ function vramPct(total: number, free: number): number {
 }
 
 export default function NodesPage() {
-	useLiveUpdates();
+	useLiveUpdates(['nodes', 'jobs']);
 	const storeNodes = useNodes((s) => s.nodes);
 	const storeLoaded = useNodes((s) => s.loaded);
 	const storeLoadError = useNodes((s) => s.error);

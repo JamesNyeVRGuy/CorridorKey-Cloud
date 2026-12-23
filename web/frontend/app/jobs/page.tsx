@@ -105,7 +105,7 @@ function isShardGroup(item: Job | ShardGroup): item is ShardGroup {
 }
 
 export default function JobsPage() {
-	useLiveUpdates();
+	useLiveUpdates(['jobs']);
 	const runningJobs = useJobs((s) => s.runningJobs);
 	const queuedJobs = useJobs((s) => s.queuedJobs);
 	const jobHistory = useJobs((s) => s.jobHistory);
