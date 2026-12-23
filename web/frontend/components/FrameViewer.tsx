@@ -4,14 +4,17 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ChangeEvent, CSSProperties, PointerEvent, SyntheticEvent } from 'react';
 import { api, getFileTransferBase } from '@/lib/api';
 import {
+	ArrowLeftRight,
 	ChevronDown,
 	ChevronFirst,
 	ChevronLast,
 	ChevronLeft,
 	ChevronRight,
+	Clapperboard,
 	Columns2,
 	Download,
 	SlidersHorizontal,
+	Square,
 	SquareSplitHorizontal,
 	X,
 } from 'lucide-react';
@@ -157,6 +160,14 @@ export default function FrameViewer({
 		marksRef.current = { currentFrame, inPoint, outPoint, onMarkIn, onMarkOut, onClearMarks };
 	});
 	const canMark = Boolean(onMarkIn && onMarkOut);
+	const canCompare = availablePasses.length > 1;
+	// selectLayout reads current state; the key listener calls the latest one.
+	const selectLayoutRef = useRef<(next: 'single' | CompareMode) => void>(() => {});
+	const availablePassesRef = useRef(availablePasses);
+	useEffect(() => {
+		selectLayoutRef.current = selectLayout;
+		availablePassesRef.current = availablePasses;
+	});
 	const hasMarks = inPoint != null || outPoint != null;
 	useEffect(() => { onCurrentFrameChange?.(currentFrame); }, [currentFrame, onCurrentFrameChange]);
 	const [frameAspectRatio, setFrameAspectRatio] = useState(16 / 9);
@@ -210,6 +221,31 @@ export default function FrameViewer({
 		setMode(next);
 		if (next === 'video') beginEncode();
 		else setEncodeStatus('idle');
+	}
+
+	/** Single view, or compare two passes as a wipe or side by side. */
+	function selectLayout(next: 'single' | CompareMode) {
+		if (next === 'single') {
+			selectMode('frame');
+			return;
+		}
+		setCompareMode(next);
+		if (mode !== 'compare') {
+			// Comparing a pass with itself shows nothing: default B to another pass.
+			if (comparePass === selectedPass) {
+				const other = selectedPass !== 'input' && availablePasses.includes('input')
+					? 'input'
+					: availablePasses.find((pass) => pass !== selectedPass);
+				if (other) setComparePass(other);
+			}
+			selectMode('compare');
+		}
+	}
+
+	function swapComparePasses() {
+		const a = selectedPass;
+		setSelectedPass(comparePass);
+		setComparePass(a);
 	}
 
 	function updateWipePos(e: PointerEvent<HTMLDivElement>) {
@@ -400,7 +436,7 @@ export default function FrameViewer({
 				case '0': case '1': e.preventDefault(); setView(RESET_VIEW); break;
 				case '2': e.preventDefault(); setView((v) => ({ ...v, zoom: 2 })); break;
 				case '4': e.preventDefault(); setView((v) => ({ ...v, zoom: 4 })); break;
-				case 'w': e.preventDefault(); if (mode === 'compare') setCompareMode((m) => (m === 'wipe' ? 'split' : 'wipe')); break;
+				case 'w': e.preventDefault(); if (mode === 'compare') setCompareMode((m) => (m === 'wipe' ? 'split' : 'wipe')); else if (availablePassesRef.current.length > 1) selectLayoutRef.current('wipe'); break;
 				case 'b': e.preventDefault(); setBgMode((m) => BG_MODES[(BG_MODES.indexOf(m) + 1) % BG_MODES.length]); break;
 				case 'h': e.preventDefault(); setShowHistogram((h) => !h); break;
 				case 'n': e.preventDefault(); setOnionSkin((o) => !o); break;
@@ -583,18 +619,6 @@ export default function FrameViewer({
 			{mode === 'compare' && compareMode === 'split' ? (
 				<>
 					<div className={styles['compare-side']}>
-						{compareNotReady ? (
-							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
-						) : compareUrl ? (
-							<>
-								<img src={compareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass}`} onLoad={onImgLoad} style={{ opacity: compareFullResLoaded ? 0 : undefined }} />
-								{fullRes && fullResCompareUrl && <img src={fullResCompareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass} full resolution`} onLoad={() => markFullResLoaded(fullResCompareUrl)} style={{ opacity: compareFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
-							</>
-						) : null}
-						<span className={cx(styles['compare-label'], 'mono')}>{PASS_LABELS[comparePass] ?? comparePass}</span>
-					</div>
-					<div className={styles['compare-divider']} />
-					<div className={styles['compare-side']}>
 						{frameNotReady ? (
 							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
 						) : imgUrl ? (
@@ -605,28 +629,40 @@ export default function FrameViewer({
 						) : null}
 						<span className={cx(styles['compare-label'], 'mono')}>{PASS_LABELS[selectedPass] ?? selectedPass}</span>
 					</div>
-				</>
-			) : mode === 'compare' && compareMode === 'wipe' ? (
-				<>
-					{/* Wipe: B layer (full) */}
-					<div className={cx(styles['wipe-layer'], styles['wipe-b'])}>
-						{frameNotReady ? (
-							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
-						) : imgUrl ? (
-							<>
-								<img src={imgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
-								{fullRes && fullResImgUrl && <img src={fullResImgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass} full resolution`} onLoad={() => markFullResLoaded(fullResImgUrl)} style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
-							</>
-						) : null}
-					</div>
-					{/* Wipe: A layer (clipped) */}
-					<div className={cx(styles['wipe-layer'], styles['wipe-a'])} style={{ clipPath: `inset(0 ${100 - wipePos}% 0 0)` }}>
+					<div className={styles['compare-divider']} />
+					<div className={styles['compare-side']}>
 						{compareNotReady ? (
 							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
 						) : compareUrl ? (
 							<>
 								<img src={compareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass}`} onLoad={onImgLoad} style={{ opacity: compareFullResLoaded ? 0 : undefined }} />
 								{fullRes && fullResCompareUrl && <img src={fullResCompareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass} full resolution`} onLoad={() => markFullResLoaded(fullResCompareUrl)} style={{ opacity: compareFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
+							</>
+						) : null}
+						<span className={cx(styles['compare-label'], 'mono')}>{PASS_LABELS[comparePass] ?? comparePass}</span>
+					</div>
+				</>
+			) : mode === 'compare' && compareMode === 'wipe' ? (
+				<>
+					{/* Wipe: B layer (full, right side) */}
+					<div className={cx(styles['wipe-layer'], styles['wipe-b'])}>
+						{compareNotReady ? (
+							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
+						) : compareUrl ? (
+							<>
+								<img src={compareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass}`} onLoad={onImgLoad} style={{ opacity: compareFullResLoaded ? 0 : undefined }} />
+								{fullRes && fullResCompareUrl && <img src={fullResCompareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass} full resolution`} onLoad={() => markFullResLoaded(fullResCompareUrl)} style={{ opacity: compareFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
+							</>
+						) : null}
+					</div>
+					{/* Wipe: A layer (clipped, left side) */}
+					<div className={cx(styles['wipe-layer'], styles['wipe-a'])} style={{ clipPath: `inset(0 ${100 - wipePos}% 0 0)` }}>
+						{frameNotReady ? (
+							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
+						) : imgUrl ? (
+							<>
+								<img src={imgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
+								{fullRes && fullResImgUrl && <img src={fullResImgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass} full resolution`} onLoad={() => markFullResLoaded(fullResImgUrl)} style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
 							</>
 						) : null}
 					</div>
@@ -643,8 +679,8 @@ export default function FrameViewer({
 							<svg width="8" height="16" viewBox="0 0 8 16" fill="none"><path d="M2 4v8M6 4v8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" /></svg>
 						</div>
 					</div>
-					<span className={cx(styles['compare-label'], 'mono', styles['wipe-label-a'])} style={{ left: '8px' }}>{PASS_LABELS[comparePass] ?? comparePass}</span>
-					<span className={cx(styles['compare-label'], 'mono', styles['wipe-label-b'])} style={{ right: '8px' }}>{PASS_LABELS[selectedPass] ?? selectedPass}</span>
+					<span className={cx(styles['compare-label'], 'mono', styles['wipe-label-a'])} style={{ left: '8px' }}>{PASS_LABELS[selectedPass] ?? selectedPass}</span>
+					<span className={cx(styles['compare-label'], 'mono', styles['wipe-label-b'])} style={{ right: '8px' }}>{PASS_LABELS[comparePass] ?? comparePass}</span>
 				</>
 			) : mode === 'video' && (encodeStatus === 'encoding' || encodeStatus === 'stitching') ? (
 				<div className={styles['encode-progress']}>
@@ -793,8 +829,20 @@ export default function FrameViewer({
 
 				<div className={styles.tools}>
 					<Select value={selectedPass} onValueChange={switchPass}>
-						<SelectTrigger size="sm" className="h-7 w-[118px] px-2 text-xs max-md:w-auto max-md:min-w-[96px] max-md:flex-1" aria-label="Pass to view" title="Pass to view">
-							<SelectValue />
+						<SelectTrigger
+							size="sm"
+							className={cx('h-7 w-[118px] px-2 text-xs max-md:w-auto max-md:min-w-[96px]', mode === 'compare' && 'max-md:flex-1')}
+							aria-label={mode === 'compare' ? 'Pass A' : 'Pass to view'}
+							title={mode === 'compare' ? 'Pass A (left)' : 'Pass to view'}
+						>
+							{mode === 'compare' ? (
+								<span className="flex min-w-0 items-center gap-1.5 *:data-[slot=select-value]:line-clamp-1">
+									<span className={cx(styles['bar-label'], 'mono')} aria-hidden="true">A</span>
+									<SelectValue />
+								</span>
+							) : (
+								<SelectValue />
+							)}
 						</SelectTrigger>
 						<SelectContent>
 							{availablePasses.map((pass) => (
@@ -804,10 +852,15 @@ export default function FrameViewer({
 					</Select>
 					{mode === 'compare' && (
 						<>
-							<span className={cx(styles['bar-label'], 'mono')}>vs</span>
+							<Button variant="ghost" size="icon-sm" className="size-7" onClick={swapComparePasses} title="Swap A and B" aria-label="Swap compared passes">
+								<ArrowLeftRight aria-hidden="true" />
+							</Button>
 							<Select value={comparePass} onValueChange={setComparePass}>
-								<SelectTrigger size="sm" className="h-7 w-[118px] px-2 text-xs" aria-label="Pass to compare against" title="Pass to compare against">
-									<SelectValue />
+								<SelectTrigger size="sm" className="h-7 w-[118px] px-2 text-xs max-md:w-auto max-md:min-w-[96px] max-md:flex-1" aria-label="Pass B" title="Pass B (right)">
+									<span className="flex min-w-0 items-center gap-1.5 *:data-[slot=select-value]:line-clamp-1">
+										<span className={cx(styles['bar-label'], 'mono')} aria-hidden="true">B</span>
+										<SelectValue />
+									</span>
 								</SelectTrigger>
 								<SelectContent>
 									{availablePasses.map((pass) => (
@@ -815,30 +868,37 @@ export default function FrameViewer({
 									))}
 								</SelectContent>
 							</Select>
-							<ToggleGroup
-								type="single"
-								className="w-auto"
-								value={compareMode}
-								onValueChange={(v) => { if (v) setCompareMode(v as CompareMode); }}
-								aria-label="Compare layout"
-							>
-								<ToggleGroupItem value="split" className="px-2" title="Side by side" aria-label="Side by side"><Columns2 className="size-3.5" aria-hidden="true" /></ToggleGroupItem>
-								<ToggleGroupItem value="wipe" className="px-2" title="Wipe (W)" aria-label="Wipe"><SquareSplitHorizontal className="size-3.5" aria-hidden="true" /></ToggleGroupItem>
-							</ToggleGroup>
 						</>
 					)}
-					{frameCount > 1 && (
+					{(frameCount > 1 || canCompare) && (
 						<ToggleGroup
 							type="single"
 							className="w-auto"
-							value={mode}
-							onValueChange={(v) => { if (v) selectMode(v as Mode); }}
-							aria-label="Viewer mode"
+							value={mode === 'video' ? '' : mode === 'compare' ? compareMode : 'single'}
+							onValueChange={(v) => { if (v) selectLayout(v as 'single' | CompareMode); }}
+							aria-label="Viewer layout"
 						>
-							<ToggleGroupItem value="frame" className="px-2.5 max-md:px-2" title="Step through frames">Frames</ToggleGroupItem>
-							<ToggleGroupItem value="video" className="px-2.5 max-md:px-2" title="Play an encoded preview video">Play</ToggleGroupItem>
-							<ToggleGroupItem value="compare" className="px-2.5 max-md:px-2" title="Compare two passes">A/B</ToggleGroupItem>
+							<ToggleGroupItem value="single" className="px-2" title="Single view" aria-label="Single view"><Square className="size-3.5" aria-hidden="true" /></ToggleGroupItem>
+							<span className="inline-flex" title={canCompare ? 'Wipe: drag to compare two passes (W)' : 'Compare needs a second pass: key the clip first'}>
+								<ToggleGroupItem value="wipe" className="px-2" disabled={!canCompare} aria-label="Wipe compare"><SquareSplitHorizontal className="size-3.5" aria-hidden="true" /></ToggleGroupItem>
+							</span>
+							<span className="inline-flex" title={canCompare ? 'Side by side: compare two passes' : 'Compare needs a second pass: key the clip first'}>
+								<ToggleGroupItem value="split" className="px-2" disabled={!canCompare} aria-label="Side by side compare"><Columns2 className="size-3.5" aria-hidden="true" /></ToggleGroupItem>
+							</span>
 						</ToggleGroup>
+					)}
+					{frameCount > 1 && (
+						<Button
+							variant="ghost"
+							size="icon-sm"
+							className={cx('size-7', mode === 'video' && 'bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground')}
+							aria-pressed={mode === 'video'}
+							onClick={() => selectMode(mode === 'video' ? 'frame' : 'video')}
+							title={mode === 'video' ? 'Back to frames' : 'Play an encoded preview video'}
+							aria-label="Preview video"
+						>
+							<Clapperboard aria-hidden="true" />
+						</Button>
 					)}
 					<DropdownMenu>
 						<DropdownMenuTrigger asChild>
