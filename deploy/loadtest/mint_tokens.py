@@ -47,6 +47,7 @@ def main() -> int:
         tokens.append(jwt.encode(claims, secret, algorithm="HS256"))
 
     args.out.touch(mode=0o600)
+    args.out.chmod(0o600)  # touch() keeps the mode of a file that already exists
     args.out.write_text(json.dumps(tokens))
     print(f"Wrote {len(tokens)} tokens to {args.out}")
     return 0
