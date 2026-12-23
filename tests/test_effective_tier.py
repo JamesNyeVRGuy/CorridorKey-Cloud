@@ -232,38 +232,13 @@ class TestRateLimit:
 
         return TestClient(app)
 
-    def test_auth_rate_key_trusts_forwarded_ip_only_from_proxy(self, monkeypatch):
+    def test_auth_rate_key_is_the_resolved_client_not_raw_xff(self, monkeypatch):
         from starlette.requests import Request
 
         from web.api.rate_limit import _client_ip
 
-        monkeypatch.setenv("CK_TRUSTED_PROXIES", "10.0.0.0/8")
-
-        def request(peer, forwarded):
-            headers = [(b"x-forwarded-for", forwarded.encode())]
-            scope = {
-                "type": "http",
-                "method": "POST",
-                "path": "/",
-                "headers": headers,
-                "client": (peer, 1234),
-                "server": ("test", 80),
-                "scheme": "http",
-                "query_string": b"",
-            }
-            return Request(scope)
-
-        assert _client_ip(request("10.1.2.3", "203.0.113.8, 10.2.3.4")) == "203.0.113.8"
-        assert _client_ip(request("10.1.2.3", "198.51.100.7, 203.0.113.8")) == "203.0.113.8"
-        assert _client_ip(request("10.1.2.3", "2001:db8::7, 10.2.3.4")) == "2001:db8::7"
-        assert _client_ip(request("192.0.2.5", "203.0.113.8")) == "192.0.2.5"
-
-    def test_default_proxy_trust_is_loopback_only_and_supports_ipv6(self, monkeypatch):
-        from starlette.requests import Request
-
-        from web.api.rate_limit import _client_ip
-
-        monkeypatch.delenv("CK_TRUSTED_PROXIES", raising=False)
+        # Even a value that used to configure proxy trust must not make the raw header count.
+        monkeypatch.setenv("CK_TRUSTED_PROXIES", "0.0.0.0/0,::/0")
 
         def request(peer, forwarded):
             return Request(
@@ -272,15 +247,16 @@ class TestRateLimit:
                     "method": "POST",
                     "path": "/",
                     "headers": [(b"x-forwarded-for", forwarded.encode())],
-                    "client": (peer, 1234),
+                    "client": (peer, 1234) if peer else None,
                     "server": ("test", 80),
                     "scheme": "http",
                     "query_string": b"",
                 }
             )
 
-        assert _client_ip(request("10.1.2.3", "198.51.100.9")) == "10.1.2.3"
-        assert _client_ip(request("::1", "2001:db8::9")) == "2001:db8::9"
+        assert _client_ip(request("10.1.2.3", "203.0.113.8")) == "10.1.2.3"
+        assert _client_ip(request("::1", "2001:db8::9")) == "::1"
+        assert _client_ip(request(None, "203.0.113.8")) == "unknown"
 
     @pytest.fixture(autouse=True)
     def _fresh(self, monkeypatch):

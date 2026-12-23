@@ -11,7 +11,6 @@ with Redis or a shared database.
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 import os
 import threading
@@ -68,21 +67,14 @@ _AUTH_RATE_PREFIXES = (
 
 
 def _client_ip(request: Request) -> str:
-    """Trust X-Forwarded-For only when the immediate peer is a configured proxy."""
-    peer = request.client.host if request.client else "unknown"
-    trusted = os.environ.get("CK_TRUSTED_PROXIES", "127.0.0.0/8,::1/128").split(",")
-    try:
-        peer_ip = ipaddress.ip_address(peer)
-        trusted_nets = [ipaddress.ip_network(value.strip(), strict=False) for value in trusted if value.strip()]
-        if any(peer_ip in network for network in trusted_nets):
-            chain = request.headers.get("x-forwarded-for", "").split(",")
-            for hop in reversed(chain):
-                candidate = ipaddress.ip_address(hop.strip())
-                if not any(candidate in network for network in trusted_nets):
-                    return str(candidate)
-    except ValueError:
-        pass
-    return peer
+    """The client address used as the rate-limit key.
+
+    Forwarded headers are resolved before this runs: ``TrustedEdgeHeadersMiddleware``
+    (web/api/proxy_headers.py) rewrites ``request.client`` from X-Forwarded-For only
+    on the mTLS listener and strips the header everywhere else. Reading the header
+    here again would let a client choose its own rate-limit key.
+    """
+    return request.client.host if request.client else "unknown"
 
 
 # Paths that are never rate-limited (high-frequency or critical)
