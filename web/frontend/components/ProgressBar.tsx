@@ -2,15 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import type { JobPhase } from '@/lib/api';
+import { formatBytes, formatUploadPassLabel } from '@/lib/uploadProgress';
 import styles from './ProgressBar.module.css';
-
-const PASS_LABELS: Record<string, string> = {
-	fg: 'FG',
-	matte: 'Matte',
-	comp: 'Comp',
-	processed: 'Processed',
-	alpha: 'Alpha',
-};
 
 interface ProgressBarProps {
 	current?: number;
@@ -35,8 +28,9 @@ export default function ProgressBar({
 }: ProgressBarProps) {
 	const isFirstPass = phase === 'first_pass';
 	const isKeying = phase === 'keying';
-	const effectiveCurrent = isFirstPass ? phaseCurrent : current;
-	const effectiveTotal = isFirstPass ? phaseTotal : total;
+	const isUploading = phase === 'uploading';
+	const effectiveCurrent = isFirstPass || isUploading ? phaseCurrent : current;
+	const effectiveTotal = isFirstPass || isUploading ? phaseTotal : total;
 	const pct = effectiveTotal > 0 ? Math.min(100, (effectiveCurrent / effectiveTotal) * 100) : 0;
 
 	// Track when first real progress arrives (excludes download/load time)
@@ -44,22 +38,22 @@ export default function ProgressBar({
 	const [firstProgressFrame, setFirstProgressFrame] = useState(0);
 
 	useEffect(() => {
-		if (!isFirstPass && current > 0 && !firstProgressAt) {
+		if (!isFirstPass && !isUploading && current > 0 && !firstProgressAt) {
 			setFirstProgressAt(Date.now());
 			setFirstProgressFrame(current);
 		}
-		// Reset if job restarts or is still in first pass
-		if (isFirstPass || current === 0) {
+		// Reset if job restarts or is not in keying
+		if (isFirstPass || isUploading || current === 0) {
 			setFirstProgressAt(null);
 			setFirstProgressFrame(0);
 		}
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [current, isFirstPass]);
+	}, [current, isFirstPass, isUploading]);
 
 	// Derived from the same inputs as the original $derived.by — recomputed on
 	// every render, mirroring Svelte's behaviour (no ticking timer).
 	let eta = '';
-	if (!isFirstPass && firstProgressAt && current > firstProgressFrame && total > 0) {
+	if (!isFirstPass && !isUploading && firstProgressAt && current > firstProgressFrame && total > 0) {
 		const elapsed = (Date.now() - firstProgressAt) / 1000;
 		const framesProcessed = current - firstProgressFrame;
 		if (framesProcessed > 0 && elapsed >= 1) {
@@ -78,7 +72,7 @@ export default function ProgressBar({
 	}
 
 	let fps = '';
-	if (!isFirstPass && firstProgressAt && current > firstProgressFrame) {
+	if (!isFirstPass && !isUploading && firstProgressAt && current > firstProgressFrame) {
 		const elapsed = (Date.now() - firstProgressAt) / 1000;
 		const framesProcessed = current - firstProgressFrame;
 		if (elapsed >= 1 && framesProcessed > 0) {
@@ -86,16 +80,18 @@ export default function ProgressBar({
 		}
 	}
 
+	const isIndeterminate = effectiveTotal === 0 || (isUploading && phaseCurrent === 0);
 	const fillClasses = [styles['progress-fill']];
 	if (isFirstPass) fillClasses.push(styles.prepass);
-	if (effectiveTotal === 0) fillClasses.push(styles.indeterminate);
+	if (isUploading) fillClasses.push(styles['uploading-fill']);
+	if (isIndeterminate) fillClasses.push(styles.indeterminate);
 
 	return (
 		<div className={styles['progress-wrap']}>
 			<div className={styles['progress-track']}>
 				<div className={fillClasses.join(' ')} style={{ width: `${pct}%` }} />
 			</div>
-			{showLabel && (effectiveTotal > 0 || isFirstPass) && (
+			{showLabel && (effectiveTotal > 0 || isFirstPass || isUploading) && (
 				<div className={`${styles['progress-stats']} mono`}>
 					{isFirstPass ? (
 						phaseTotal > 0 ? (
@@ -112,12 +108,23 @@ export default function ProgressBar({
 								First pass…
 							</span>
 						)
-					) : current >= total ? (
-						<span className={`${styles['progress-main']} ${styles.uploading}`}>
-							Uploading
-							{uploadPass ? ` ${PASS_LABELS[uploadPass] ?? uploadPass}` : ''}
-							...
-						</span>
+					) : isUploading ? (
+						phaseTotal > 0 ? (
+							<>
+								<span className={`${styles['progress-main']} ${styles['uploading-label']}`}>
+									{formatUploadPassLabel(uploadPass)} · {pct.toFixed(0)}%
+								</span>
+								<span className={styles['progress-detail']}>
+									{phaseCurrent === 0
+										? `Preparing upload (${formatBytes(phaseTotal)})…`
+										: `${formatBytes(phaseCurrent)} / ${formatBytes(phaseTotal)}`}
+								</span>
+							</>
+						) : (
+							<span className={`${styles['progress-main']} ${styles['uploading-label']}`}>
+								{formatUploadPassLabel(uploadPass)}…
+							</span>
+						)
 					) : (
 						<>
 							<span className={styles['progress-main']}>

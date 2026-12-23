@@ -314,6 +314,15 @@
 	box-shadow: 0 0 6px rgba(255, 157, 46, 0.25);
 }
 
+.activity-uploading {
+	color: var(--progress-uploading);
+}
+
+.activity-fill-uploading {
+	background: var(--progress-uploading);
+	box-shadow: 0 0 6px rgba(43, 184, 245, 0.28);
+}
+
 .activity-fill-indeterminate {
 	animation: activity-indeterminate 1.5s ease-in-out infinite;
 }

@@ -57,6 +57,50 @@ test('running job in keying without fps omits fps', () => {
 	assert.equal(s.description, 'Keying · 42 of 140 frames');
 });
 
+test('running job in uploading at 0 bytes shows preparing and hides fps', () => {
+	const s = getNextStep(
+		clip('READY'),
+		job({
+			phase: 'uploading',
+			phase_current: 0,
+			phase_total: 1024 * 1024 * 1000,
+			current_frame: 140,
+			total_frames: 140,
+			fps: 3.1,
+		})
+	);
+	assert.equal(s.kind, 'active');
+	assert.equal(s.title, 'Processing');
+	assert.equal(s.description, 'Uploading · preparing…');
+	assert.doesNotMatch(s.description, /fps/i);
+});
+
+test('running job in uploading mid-transfer shows pct and bytes and hides fps', () => {
+	const s = getNextStep(
+		clip('READY'),
+		job({
+			phase: 'uploading',
+			phase_current: 550 * 1024 * 1024,
+			phase_total: 1000 * 1024 * 1024,
+			current_frame: 140,
+			total_frames: 140,
+			fps: 3.1,
+		})
+	);
+	assert.equal(s.kind, 'active');
+	assert.equal(s.description, 'Uploading · 55% (550 MB of 1000 MB)');
+	assert.doesNotMatch(s.description, /fps/i);
+});
+
+test('running job in uploading without total shows Uploading', () => {
+	const s = getNextStep(
+		clip('READY'),
+		job({ phase: 'uploading', phase_current: 0, phase_total: 0, current_frame: 140, total_frames: 140, fps: 3.1 })
+	);
+	assert.equal(s.description, 'Uploading');
+	assert.doesNotMatch(s.description, /fps/i);
+});
+
 test('queued job -> Queued #N', () => {
 	const s = getNextStep(clip('READY'), job({ status: 'queued', queue_position: 3 }));
 	assert.equal(s.kind, 'active');

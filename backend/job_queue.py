@@ -77,7 +77,7 @@ class GPUJob:
     # Progress tracking
     current_frame: int = 0
     total_frames: int = 0
-    phase: str = ""  # "", "first_pass", "keying"
+    phase: str = ""  # "", "first_pass", "keying", "uploading"
     phase_current: int = 0
     phase_total: int = 0
     last_progress_at: float = 0  # timestamp of last progress update (stall detection)

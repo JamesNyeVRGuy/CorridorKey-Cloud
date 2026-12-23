@@ -20,6 +20,10 @@
 	--progress-prepass: #ff9d2e;
 	--progress-prepass-dim: #d97706;
 
+	/* Upload progress cyan/blue (>= 5:1 on --surface-3) */
+	--progress-uploading: #2bb8f5;
+	--progress-uploading-dim: #009ada;
+
 	/* Secondary: Corridor cyan blue */
 	--secondary: #009ADA;
 	--secondary-hover: #00B5FF;

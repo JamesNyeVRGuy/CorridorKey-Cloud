@@ -571,7 +571,7 @@ class NodeAgent:
         enabled_outputs: list[str] | None = None,
     ):
         """Upload output files back to the main machine. Checks cancellation between passes."""
-        from .file_transfer import TransferStats
+        from .file_transfer import TransferStats, list_upload_files
 
         clip_dir = os.path.join(clips_dir, clip_name)
 
@@ -596,12 +596,47 @@ class NodeAgent:
         # Only upload alpha hints for jobs that generate them (GVM/VideoMaMa)
         cancel_fn = (lambda: self._is_cancelled(job_id)) if job_id else None
 
+        total_raw_bytes = 0
+        for dir_path in output_map.values():
+            for fname in list_upload_files(dir_path):
+                total_raw_bytes += os.path.getsize(os.path.join(dir_path, fname))
+
+        uploaded_bytes = 0
+        on_upload_progress = None
+        if job_id and total_raw_bytes > 0:
+            self._report_progress(
+                job_id,
+                0,
+                0,
+                phase="uploading",
+                phase_current=0,
+                phase_total=total_raw_bytes,
+            )
+
+            def on_upload_progress(delta_bytes: int) -> None:
+                nonlocal uploaded_bytes
+                if delta_bytes <= 0:
+                    return
+                uploaded_bytes = min(total_raw_bytes, uploaded_bytes + delta_bytes)
+                self._report_progress(
+                    job_id,
+                    0,
+                    0,
+                    phase="uploading",
+                    phase_current=uploaded_bytes,
+                    phase_total=total_raw_bytes,
+                )
+
         total_bytes = 0
         total_elapsed = 0.0
         for pass_name, dir_path in output_map.items():
             if os.path.isdir(dir_path):
                 _count, stats = self.file_transfer.upload_directory(
-                    clip_name, pass_name, dir_path, is_cancelled=cancel_fn
+                    clip_name,
+                    pass_name,
+                    dir_path,
+                    is_cancelled=cancel_fn,
+                    on_progress=on_upload_progress,
                 )
                 total_bytes += stats.bytes_transferred
                 total_elapsed += stats.elapsed_seconds
