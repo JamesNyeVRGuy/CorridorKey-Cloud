@@ -36,6 +36,7 @@ class ClipSchema(BaseModel):
     frame_count: int = 0
     completed_frames: int = 0
     has_outputs: bool = False
+    available_outputs: list[str] = Field(default_factory=list)
     warnings: list[str] = []
     error_message: str | None = None
     folder_name: str | None = None

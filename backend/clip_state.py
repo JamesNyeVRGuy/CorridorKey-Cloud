@@ -41,6 +41,14 @@ from .project import is_video_file as _is_video_file
 logger = logging.getLogger(__name__)
 
 
+_OUTPUT_PASS_DIRS: tuple[tuple[str, str], ...] = (
+    ("fg", "FG"),
+    ("matte", "Matte"),
+    ("comp", "Comp"),
+    ("processed", "Processed"),
+)
+
+
 class ClipState(Enum):
     EXTRACTING = "EXTRACTING"
     RAW = "RAW"
@@ -190,6 +198,24 @@ class ClipEntry:
             if os.path.isdir(d) and os.listdir(d):
                 return True
         return False
+
+    def available_output_passes(self) -> list[str]:
+        """Return canonical output pass keys whose directories contain image files."""
+        out = self.output_dir
+        if not os.path.isdir(out):
+            return []
+        passes: list[str] = []
+        for key, subdir in _OUTPUT_PASS_DIRS:
+            d = os.path.join(out, subdir)
+            if not os.path.isdir(d):
+                continue
+            try:
+                entries = os.listdir(d)
+            except OSError:
+                continue
+            if any(not f.startswith(".") and _is_image_file(f) and os.path.isfile(os.path.join(d, f)) for f in entries):
+                passes.append(key)
+        return passes
 
     def completed_frame_count(self) -> int:
         """Count existing output frames for resume support.

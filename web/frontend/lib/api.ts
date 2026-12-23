@@ -165,6 +165,7 @@ export interface Clip {
 	frame_count: number;
 	completed_frames: number;
 	has_outputs: boolean;
+	available_outputs?: string[];
 	preview_rev?: string;
 	warnings: string[];
 	error_message: string | null;
