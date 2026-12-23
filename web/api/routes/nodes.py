@@ -191,6 +191,32 @@ def _get_node_owner_id(request: Request, node_id: str) -> str | None:
     )
 
 
+def _may_use_shared_storage(node: NodeInfo, owner_id: str | None, job) -> bool:
+    """True if the node can genuinely be on the server's own storage for this job.
+
+    ``shared_storage`` is self-reported and the clip path carries clip and
+    project names, so it is only trusted for the node's own org or for nodes
+    run by a platform admin.
+    """
+    if job.org_id == node.org_id:
+        return True
+    if not owner_id:
+        return False
+    try:
+        from ..users import get_user_store
+
+        owner = get_user_store().get_user(owner_id)
+    except Exception:
+        logger.warning("Could not look up the owner of node %s", node.node_id, exc_info=True)
+        return False
+    return owner is not None and owner.tier == "platform_admin"
+
+
+def _restore_clip_name(message: str, job) -> str:
+    """Put the clip name back into a node message that quotes the job id in its place."""
+    return message.replace(f"'{job.id}'", f"'{job.clip_name}'")
+
+
 router = APIRouter(prefix="/api/nodes", tags=["nodes"], dependencies=[Depends(_check_node_auth)])
 
 
@@ -717,8 +743,11 @@ async def get_next_job(node_id: str, request: Request):
             clip = c
             break
 
-    # Determine if node has shared storage (skip file transfer)
+    # Shared storage skips file transfer, but only for nodes allowed to see the path.
     use_shared = node.shared_storage is not None
+    if use_shared and not _may_use_shared_storage(node, owner_id, job):
+        use_shared = False
+        logger.info("Node %s: job %s uses file transfer, shared storage is not allowed for it", node_id, job.id)
 
     payload = {
         "id": job.id,
@@ -816,8 +845,9 @@ def report_job_warning(node_id: str, req: JobWarningRequest, request: Request):
         raise HTTPException(status_code=404, detail="Job not found")
     if job.claimed_by and job.claimed_by != node_id:
         raise HTTPException(status_code=403, detail="Job is assigned to a different node")
-    logger.warning("Job %s warning from node %s: %s", req.job_id, node_id, req.message)
-    manager.send_job_warning(req.job_id, req.message, org_id=job.org_id, clip_name=job.clip_name)
+    message = _restore_clip_name(req.message, job)
+    logger.warning("Job %s warning from node %s: %s", req.job_id, node_id, message)
+    manager.send_job_warning(req.job_id, message, org_id=job.org_id, clip_name=job.clip_name)
     return {"status": "ok"}
 
 
@@ -878,7 +908,7 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
             )
     else:
         # Failed — no credit charge (system fault)
-        error_detail = req.error_message or "Unknown error"
+        error_detail = _restore_clip_name(req.error_message or "Unknown error", job)
         queue.fail_job(job, error_detail)
         manager.send_job_status(
             job.id, JobStatus.FAILED.value, error="Remote processing error", org_id=oid, clip_name=job.clip_name

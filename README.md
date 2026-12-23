@@ -156,7 +156,8 @@ The standalone binary ships with CPU torch and downloads GPU acceleration (CUDA 
 A node may render jobs for other organizations, so it is given an opaque job ID instead of the clip name, and input files arrive under numbered aliases. Keep in mind:
 
 - **Older agents still receive clip and file names** until they are updated.
-- **Shared storage** nodes can read the mounted projects directly, names included. Only mount it on machines you trust with every project on it. Their logs still use the job ID.
+- **Shared storage** is only used when the job belongs to the node's own organization, or a platform admin runs the node. For any other job the node gets no path and transfers files like a remote node, even with `CK_SHARED_STORAGE` set.
+- A machine with the storage mounted can still read it directly, names included. Only mount it on machines you trust with every project on it. Agent logs use the job ID.
 
 ### Render Farm Features
 

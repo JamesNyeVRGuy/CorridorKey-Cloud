@@ -53,13 +53,13 @@ def test_aliases_keep_order_and_frame_numbers_and_drop_hidden_files():
 # --- Job payload ------------------------------------------------------------------------------
 
 
-def _next_job(env, monkeypatch, capabilities, shared_storage=None):  # noqa: F811
+def _next_job(env, monkeypatch, capabilities, shared_storage=None, job_org="org-a"):  # noqa: F811
     node = env.state.nodes["node-a"]
     node.capabilities = capabilities
     node.shared_storage = shared_storage
     env.state.set_busy = lambda *_args: None
-    clip = scan_clips_dir(str(env.root / "org-a"))[0]
-    env.job_a.clip_name = clip.name
+    env.job_a.org_id = job_org
+    env.job_a.clip_name = scan_clips_dir(str(env.root / job_org))[0].name
     monkeypatch.setattr(env.queue, "claim_job", lambda *_a, **_k: env.job_a, raising=False)
     monkeypatch.setattr(nodes_routes, "get_service", lambda: SimpleNamespace(scan_clips=scan_clips_dir))
     r = env.client.get("/api/nodes/node-a/next-job", headers=_h(TOKEN_A))
@@ -85,6 +85,50 @@ def test_capable_shared_storage_node_still_gets_the_path(env, monkeypatch):  # n
     job = _next_job(env, monkeypatch, ["cuda", CAPABILITY], shared_storage="/mnt/clips")
     assert "clip_name" not in job and "clip" not in job
     assert job["shared_clip_root"] == str(env.root / "org-a" / "shotA")
+
+
+def _owner_tier(monkeypatch, tier):
+    store = SimpleNamespace(get_user=lambda _user_id: SimpleNamespace(tier=tier))
+    monkeypatch.setattr("web.api.users.get_user_store", lambda: store)
+
+
+@pytest.mark.parametrize("capabilities", [["cuda", CAPABILITY], ["cuda"]], ids=["new-agent", "old-agent"])
+def test_another_orgs_job_never_gets_a_shared_path(env, monkeypatch, caplog, capabilities):  # noqa: F811
+    _owner_tier(monkeypatch, "org_admin")
+    with caplog.at_level(logging.INFO, logger=nodes_routes.__name__):
+        job = _next_job(env, monkeypatch, capabilities, shared_storage="/mnt/clips", job_org="org-b")
+
+    assert job["use_shared_storage"] is False
+    assert job["shared_clip_root"] is None
+    downgrade = [r.getMessage() for r in caplog.records if "uses file transfer" in r.getMessage()]
+    assert downgrade and "shotB" not in downgrade[0]
+
+
+def test_platform_admins_node_keeps_the_shared_path_for_another_org(env, monkeypatch):  # noqa: F811
+    _owner_tier(monkeypatch, "platform_admin")
+    job = _next_job(env, monkeypatch, ["cuda", CAPABILITY], shared_storage="/mnt/clips", job_org="org-b")
+    assert job["use_shared_storage"] is True
+    assert job["shared_clip_root"] == str(env.root / "org-b" / "shotB")
+
+
+def test_node_messages_get_the_clip_name_back(env, monkeypatch):  # noqa: F811
+    sent = []
+    monkeypatch.setattr(nodes_routes.manager, "send_job_warning", lambda _id, message, **_k: sent.append(message))
+    monkeypatch.setattr(env.queue, "fail_job", lambda job, error: sent.append(error), raising=False)
+    env.state.set_idle = lambda *_args: None
+    job_id = env.job_a.id
+    text = f"Clip '{job_id}': failed to read frame 3 (/tmp/ck-node-{job_id}-x/{job_id})"
+    restored = f"Clip 'shotA': failed to read frame 3 (/tmp/ck-node-{job_id}-x/{job_id})"
+
+    env.client.post("/api/nodes/node-a/job-warning", headers=_h(TOKEN_A), json={"job_id": job_id, "message": text})
+    r = env.client.post(
+        "/api/nodes/node-a/job-result",
+        headers=_h(TOKEN_A),
+        json={"job_id": job_id, "status": "failed", "error_message": text},
+    )
+
+    assert r.status_code == 200
+    assert sent == [restored, restored]
 
 
 # --- Job-keyed routes -------------------------------------------------------------------------
@@ -391,6 +435,18 @@ def test_shared_storage_job_keeps_names_out_of_logs(farm, node_logs):
     _assert_clean(farm, node_logs)
     assert (farm.clip_root / "Frames").is_dir(), "cleanup must not follow the link"
     assert not os.path.exists(farm.temp_dirs[0])
+
+
+def test_agent_downloads_when_shared_storage_is_not_allowed(farm, node_logs):
+    farm.node.shared_storage = "/mnt/clips"
+    farm.node.org_id = "node-org"
+    farm.job.org_id = "job-org"
+    job_data = _run_job(farm)
+
+    assert job_data["use_shared_storage"] is False and job_data["shared_clip_root"] is None
+    assert any(f"/jobs/{farm.job.id}/files/input/bundle" in url for url in farm.requests)
+    assert any(f"/jobs/{farm.job.id}/files/matte/bundle" in url for url in farm.requests)
+    _assert_clean(farm, node_logs)
 
 
 def test_agent_uses_clip_name_routes_with_an_older_server(farm):
