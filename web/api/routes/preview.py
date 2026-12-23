@@ -679,8 +679,13 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
     encode_lock = _encode_lock(key)
     if not encode_lock.acquire(timeout=0.1):
         # Another request is encoding this exact video — wait for it
-        if encode_lock.acquire():
-            encode_lock.release()
+        if not encode_lock.acquire():
+            raise HTTPException(
+                status_code=503,
+                detail="This preview is still being encoded; try again shortly",
+                headers={"Retry-After": "30"},
+            )
+        encode_lock.release()
         if os.path.isfile(cache_path):
             return _serve_video_file(request, cache_path, clip_name, pass_name, key)
         raise HTTPException(status_code=500, detail="Concurrent encode failed")
