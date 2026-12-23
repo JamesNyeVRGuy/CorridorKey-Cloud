@@ -17,6 +17,9 @@ import re
 import shutil
 import subprocess
 import threading
+import time
+from functools import lru_cache
+from pathlib import Path
 from typing import Callable
 
 logger = logging.getLogger(__name__)
@@ -55,7 +58,34 @@ def find_ffprobe() -> str | None:
     return None
 
 
-def probe_video(path: str) -> dict:
+@lru_cache(maxsize=8)
+def _supports_fps_mode(ffmpeg: str) -> bool:
+    """Check once whether this FFmpeg accepts the modern frame sync option."""
+    try:
+        result = subprocess.run([ffmpeg, "-h", "full"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "-fps_mode" in (result.stdout + result.stderr)
+
+
+def _passthrough_args(ffmpeg: str) -> list[str]:
+    """Return frame passthrough arguments for this FFmpeg generation."""
+    if _supports_fps_mode(ffmpeg):
+        return ["-fps_mode", "passthrough"]
+    return ["-vsync", "passthrough"]
+
+
+def _local_file_url(path: str) -> str:
+    return Path(path).resolve().as_uri()
+
+
+def probe_video(
+    path: str,
+    *,
+    input_format: str | None = None,
+    protocol_whitelist: str = "file",
+    timeout: float = 30,
+) -> dict:
     """Probe a video file for metadata.
 
     Returns dict with keys: fps (float), width (int), height (int),
@@ -68,20 +98,29 @@ def probe_video(path: str) -> dict:
 
     cmd = [
         ffprobe,
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_streams",
-        "-show_format",
-        path,
+        "-protocol_whitelist",
+        protocol_whitelist,
     ]
+    if input_format:
+        cmd.extend(["-f", input_format])
+    cmd.extend(
+        [
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+            "-i",
+            _local_file_url(path),
+        ]
+    )
 
     result = subprocess.run(
         cmd,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=timeout,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
     if result.returncode != 0:
@@ -130,13 +169,17 @@ def probe_video(path: str) -> dict:
                 "stream=nb_read_packets",
                 "-print_format",
                 "csv=p=0",
-                path,
+                "-protocol_whitelist",
+                protocol_whitelist,
+                *(["-f", input_format] if input_format else []),
+                "-i",
+                _local_file_url(path),
             ]
             count_result = subprocess.run(
                 count_cmd,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=timeout,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             if count_result.returncode == 0 and count_result.stdout.strip():
@@ -166,6 +209,10 @@ def extract_frames(
     on_progress: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     total_frames: int = 0,
+    max_frames: int | None = None,
+    input_format: str | None = None,
+    protocol_whitelist: str = "file",
+    timeout: float = 600,
 ) -> int:
     """Extract video frames to PNG image sequence.
 
@@ -225,24 +272,30 @@ def extract_frames(
             ffmpeg,
             "-ss",
             f"{seek_sec:.4f}",
+            "-protocol_whitelist",
+            protocol_whitelist,
+            *(["-f", input_format] if input_format else []),
             "-i",
-            video_path,
+            _local_file_url(video_path),
             "-start_number",
             str(start_frame),
-            "-vsync",
-            "passthrough",
+            *_passthrough_args(ffmpeg),
+            *(["-frames:v", str(max(0, max_frames - start_frame))] if max_frames is not None else []),
             os.path.join(out_dir, pattern),
             "-y",
         ]
     else:
         cmd = [
             ffmpeg,
+            "-protocol_whitelist",
+            protocol_whitelist,
+            *(["-f", input_format] if input_format else []),
             "-i",
-            video_path,
+            _local_file_url(video_path),
             "-start_number",
             "0",
-            "-vsync",
-            "passthrough",
+            *_passthrough_args(ffmpeg),
+            *(["-frames:v", str(max_frames)] if max_frames is not None else []),
             os.path.join(out_dir, pattern),
             "-y",
         ]
@@ -259,6 +312,7 @@ def extract_frames(
     )
 
     last_frame = start_frame
+    deadline = time.monotonic() + timeout
     frame_re = re.compile(r"frame=\s*(\d+)")
 
     # Read stderr in a background thread so cancel checks aren't blocked
@@ -285,6 +339,10 @@ def extract_frames(
                     pass
                 logger.info("Extraction cancelled — FFmpeg killed")
                 return last_frame
+            if time.monotonic() > deadline:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise RuntimeError("FFmpeg extraction timed out")
 
             try:
                 line = line_q.get(timeout=0.2)
@@ -323,7 +381,8 @@ def stitch_video(
     fps: float = 24.0,
     pattern: str = "frame_%06d.png",
     codec: str = "libx264",
-    crf: int = 18,
+    crf: int | None = 18,
+    pixel_format: str = "yuv420p",
     on_progress: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> None:
@@ -359,13 +418,17 @@ def stitch_video(
         os.path.join(in_dir, pattern),
         "-c:v",
         codec,
-        "-crf",
-        str(crf),
-        "-pix_fmt",
-        "yuv420p",
-        out_path,
-        "-y",
     ]
+    if crf is not None:
+        cmd.extend(["-crf", str(crf)])
+    cmd.extend(
+        [
+            "-pix_fmt",
+            pixel_format,
+            out_path,
+            "-y",
+        ]
+    )
 
     logger.info(f"Stitching video: {in_dir} -> {out_path}")
 

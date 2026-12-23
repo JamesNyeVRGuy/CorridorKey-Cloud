@@ -52,6 +52,11 @@ _local_gpu_enabled: bool = True
 _local_claim_delay: float = 0.0
 
 
+def _wait_for_job_claim(stop_event: threading.Event) -> None:
+    """Back off when no compatible local job can be claimed."""
+    stop_event.wait(0.5)
+
+
 def set_local_gpu_enabled(enabled: bool) -> None:
     global _local_gpu_enabled
     _local_gpu_enabled = enabled
@@ -206,6 +211,16 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
     )
     logger.info(f"Extracted {count} frames for clip '{clip.name}'")
 
+    try:
+        from backend.project import invalidate_preview_rev
+
+        from .routes.preview import generate_clip_thumbnail
+
+        invalidate_preview_rev(clip.root_path)
+        generate_clip_thumbnail(clip.root_path)
+    except Exception:
+        logger.warning("Failed to generate preview thumbnail for clip '%s'", clip.name, exc_info=True)
+
     clip.input_asset = ClipAsset(frames_dir, "sequence")
     try:
         clip.transition_to(ClipState.RAW)
@@ -224,7 +239,16 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
     def on_progress(clip_name: str, current: int, total: int) -> None:
         job.current_frame = current
         job.total_frames = total
-        manager.send_job_progress(job.id, clip_name, current, total, org_id=job.org_id)
+        manager.send_job_progress(
+            job.id,
+            clip_name,
+            current,
+            total,
+            org_id=job.org_id,
+            phase=job.phase or None,
+            phase_current=job.phase_current if job.phase else None,
+            phase_total=job.phase_total if job.phase else None,
+        )
         # Check cancel every frame — service.py also checks, but this
         # ensures the UI-driven cancel propagates immediately
         job.check_cancelled()
@@ -232,6 +256,24 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
             vram = service.get_vram_info()
             if vram:
                 manager.send_vram_update(vram)
+
+    def on_phase_progress(clip_name: str, phase: str, current: int, total: int) -> None:
+        job.phase = phase
+        job.phase_current = current
+        job.phase_total = total
+        if phase == "keying":
+            return
+        manager.send_job_progress(
+            job.id,
+            clip_name,
+            job.current_frame,
+            job.total_frames,
+            org_id=job.org_id,
+            phase=phase,
+            phase_current=current,
+            phase_total=total,
+        )
+        job.check_cancelled()
 
     def on_warning(message: str) -> None:
         manager.send_job_warning(job.id, message, org_id=job.org_id)
@@ -245,11 +287,14 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
             params,
             job=job,
             on_progress=on_progress,
+            on_phase_progress=on_phase_progress,
             on_warning=on_warning,
             output_config=output_config,
             frame_range=tuple(frame_range) if frame_range else None,
         )
     elif job.job_type == JobType.GVM_ALPHA:
+        params = InferenceParams.from_dict(job.params.get("inference_params", {}))
+        output_config = OutputConfig.from_dict(job.params.get("output_config", {}))
         gvm_frame_range = job.params.get("frame_range")
         service.run_gvm(
             clip,
@@ -257,10 +302,29 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
             on_progress=on_progress,
             on_warning=on_warning,
             frame_range=tuple(gvm_frame_range) if gvm_frame_range else None,
+            params=params,
+            output_config=output_config,
         )
     elif job.job_type == JobType.VIDEOMAMA_ALPHA:
         chunk_size = job.params.get("chunk_size", 50)
-        service.run_videomama(clip, job=job, on_progress=on_progress, on_warning=on_warning, chunk_size=chunk_size)
+        params = InferenceParams.from_dict(job.params.get("inference_params", {}))
+        output_config = OutputConfig.from_dict(job.params.get("output_config", {}))
+        service.run_videomama(
+            clip,
+            job=job,
+            on_progress=on_progress,
+            on_warning=on_warning,
+            chunk_size=chunk_size,
+            params=params,
+            output_config=output_config,
+        )
+
+    try:
+        from backend.project import invalidate_preview_rev
+
+        invalidate_preview_rev(clip.root_path)
+    except Exception:
+        pass
 
     manager.send_clip_state_changed(job.clip_name, clip.state.value, org_id=job.org_id)
 
@@ -306,53 +370,8 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
 
     next_jobs: list[GPUJob] = []
     frame_count = clip.input_asset.frame_count if clip.input_asset else 0
-
-    if state == "RAW":
-        # Guard: if we just ran an alpha generation step and the clip is still RAW,
-        # the alpha output is incomplete (partial upload, frame mismatch, etc.).
-        # Do NOT re-submit the same step — that would loop forever.
-        if job.job_type in (JobType.GVM_ALPHA, JobType.VIDEOMAMA_ALPHA):
-            alpha_count = clip.alpha_asset.frame_count if clip.alpha_asset else 0
-            logger.warning(
-                f"Pipeline chain: clip '{job.clip_name}' still RAW after {job.job_type.value} "
-                f"(alpha={alpha_count}/{frame_count}). Stopping pipeline to prevent loop."
-            )
-            manager.send_job_warning(
-                job.id,
-                f"Pipeline stopped: alpha generation produced {alpha_count}/{frame_count} frames. "
-                f"Check node connectivity and retry.",
-                org_id=job.org_id,
-            )
-            return
-
-        # Extraction done → need alpha generation
-        alpha_method = params.get("alpha_method", "gvm")
-        if alpha_method == "videomama":
-            next_jobs = [
-                GPUJob(
-                    job_type=JobType.VIDEOMAMA_ALPHA,
-                    clip_name=job.clip_name,
-                    params={**params, "chunk_size": 50},
-                )
-            ]
-        else:
-            from .routes.jobs import _build_gvm_jobs
-            from .tier_limits import get_user_concurrent_limit
-
-            tier_cap = get_user_concurrent_limit(user_id=job.submitted_by) if job.submitted_by else 0
-            next_jobs = _build_gvm_jobs(
-                job.clip_name, frame_count, extra_params=params, org_id=job.org_id, tier_concurrent_limit=tier_cap
-            )
-    elif state == "READY" and job.job_type != JobType.INFERENCE:
-        # Alpha done → need inference (shard across available GPUs)
-        # Guard: don't chain inference→inference (clip should be COMPLETE after inference)
-        from .routes.jobs import _build_inference_shards
-        from .tier_limits import get_user_concurrent_limit
-
-        tier_cap = get_user_concurrent_limit(user_id=job.submitted_by) if job.submitted_by else 0
-        next_jobs = _build_inference_shards(
-            job.clip_name, frame_count, params, org_id=job.org_id, tier_concurrent_limit=tier_cap
-        )
+    if state in ("RAW", "MASKED", "READY") and job.job_type != JobType.INFERENCE:
+        next_jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=job.clip_name, params=params)]
 
     # Check credit balance before chaining (the initial pipeline submission
     # estimated the full cost, but the estimate may have been wrong)
@@ -497,13 +516,38 @@ def worker_loop(
 
         gpu_subprocess_pool = GPUWorkerPool()
 
-        def _on_sp_progress(job_id, clip_name, current, total):
+        def _on_sp_progress(
+            job_id,
+            clip_name,
+            current,
+            total,
+            phase=None,
+            phase_current=None,
+            phase_total=None,
+        ):
             job = queue.find_job_by_id(job_id)
             oid = job.org_id if job else None
             if job:
-                job.current_frame = current
-                job.total_frames = total
-            manager.send_job_progress(job_id, clip_name, current, total, org_id=oid)
+                if current > 0 or total > 0:
+                    job.current_frame = current
+                    job.total_frames = total
+                if phase is not None:
+                    job.phase = phase
+                if phase_current is not None:
+                    job.phase_current = phase_current
+                if phase_total is not None:
+                    job.phase_total = phase_total
+                queue.update_job(job)
+            manager.send_job_progress(
+                job_id,
+                clip_name,
+                job.current_frame if job else current,
+                job.total_frames if job else total,
+                org_id=oid,
+                phase=phase,
+                phase_current=phase_current,
+                phase_total=phase_total,
+            )
 
         def _on_sp_warning(job_id, message):
             job = queue.find_job_by_id(job_id)
@@ -595,8 +639,12 @@ def worker_loop(
             if not gpu_subprocess_pool.has_idle_gpu():
                 stop_event.wait(0.5)
                 continue
-            job = queue.claim_job("local", accepted_types=_gpu_types)
+            job = queue.claim_job(
+                "local",
+                accepted_types=_gpu_types,
+            )
             if job is None:
+                _wait_for_job_claim(stop_event)
                 continue
             if not gpu_subprocess_pool.submit(job, clips_dir):
                 # All GPUs busy (race), requeue
@@ -607,7 +655,10 @@ def worker_loop(
             claimed_job = None
             with _running_gpu_lock:
                 if _running_gpu_count < 1 and _can_start_gpu_job():
-                    claimed_job = queue.claim_job("local", accepted_types=_gpu_types)
+                    claimed_job = queue.claim_job(
+                        "local",
+                        accepted_types=_gpu_types,
+                    )
                     if claimed_job is not None:
                         _running_gpu_count += 1
 

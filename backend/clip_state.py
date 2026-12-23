@@ -41,6 +41,14 @@ from .project import is_video_file as _is_video_file
 logger = logging.getLogger(__name__)
 
 
+_OUTPUT_PASS_DIRS: tuple[tuple[str, str], ...] = (
+    ("fg", "FG"),
+    ("matte", "Matte"),
+    ("comp", "Comp"),
+    ("processed", "Processed"),
+)
+
+
 class ClipState(Enum):
     EXTRACTING = "EXTRACTING"
     RAW = "RAW"
@@ -53,8 +61,11 @@ class ClipState(Enum):
 # Valid transitions: from_state -> set of allowed to_states
 _TRANSITIONS: dict[ClipState, set[ClipState]] = {
     ClipState.EXTRACTING: {ClipState.RAW, ClipState.ERROR},
-    ClipState.RAW: {ClipState.MASKED, ClipState.READY, ClipState.ERROR},
-    ClipState.MASKED: {ClipState.READY, ClipState.ERROR},
+    # v2 note: RAW/MASKED may go straight to COMPLETE — v2 inference requires
+    # only an input asset (no AlphaHint pre-pass), so a completed run can
+    # finish from either state.
+    ClipState.RAW: {ClipState.MASKED, ClipState.READY, ClipState.COMPLETE, ClipState.ERROR},
+    ClipState.MASKED: {ClipState.READY, ClipState.COMPLETE, ClipState.ERROR},
     ClipState.READY: {ClipState.COMPLETE, ClipState.ERROR},
     ClipState.COMPLETE: {ClipState.READY},  # reprocess with different params
     ClipState.ERROR: {ClipState.RAW, ClipState.MASKED, ClipState.READY, ClipState.EXTRACTING},
@@ -187,6 +198,24 @@ class ClipEntry:
             if os.path.isdir(d) and os.listdir(d):
                 return True
         return False
+
+    def available_output_passes(self) -> list[str]:
+        """Return canonical output pass keys whose directories contain image files."""
+        out = self.output_dir
+        if not os.path.isdir(out):
+            return []
+        passes: list[str] = []
+        for key, subdir in _OUTPUT_PASS_DIRS:
+            d = os.path.join(out, subdir)
+            if not os.path.isdir(d):
+                continue
+            try:
+                entries = os.listdir(d)
+            except OSError:
+                continue
+            if any(not f.startswith(".") and _is_image_file(f) and os.path.isfile(os.path.join(d, f)) for f in entries):
+                passes.append(key)
+        return passes
 
     def completed_frame_count(self) -> int:
         """Count existing output frames for resume support.
@@ -344,8 +373,10 @@ class ClipEntry:
           EXTRACTING — video source exists but no frame sequence yet
           RAW       — frame sequence exists, no alpha/mask/output
         """
-        # Check COMPLETE first: outputs exist and cover all input frames
-        if self.alpha_asset is not None and self.input_asset is not None:
+        # Check COMPLETE first: outputs exist and cover all input frames.
+        # v2 note: alpha_asset is no longer required — v2 inference needs only
+        # an input asset, so completed outputs alone mark the clip COMPLETE.
+        if self.input_asset is not None:
             completed = self.completed_stems()
             if completed and len(completed) >= self.input_asset.frame_count:
                 self.state = ClipState.COMPLETE

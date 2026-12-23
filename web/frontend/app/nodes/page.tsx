@@ -6,6 +6,9 @@ import { useNodes, refreshNodes, type NodeInfo } from '@/lib/stores/nodes';
 import { api } from '@/lib/api';
 import { toast } from '@/lib/stores/toasts';
 import { getStoredUser } from '@/lib/auth';
+import { useJobs } from '@/lib/stores/jobs';
+import ConfirmDialog from '@/components/ConfirmDialog';
+import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
 import styles from './page.module.css';
 
 type Metrics = Awaited<ReturnType<typeof api.nodes.getMetrics>>;
@@ -15,8 +18,6 @@ type LocalCpu = { cpu_percent: number; cpu_count: number; ram_total_gb: number; 
 
 const ALL_JOB_TYPES = [
 	{ value: 'inference', label: 'Inference' },
-	{ value: 'gvm_alpha', label: 'GVM Alpha' },
-	{ value: 'videomama_alpha', label: 'VideoMaMa' },
 ];
 
 const noopSubscribe = () => () => {};
@@ -61,13 +62,13 @@ function formatDuration(s: number): string {
 }
 
 function formatJobType(t: string): string {
-	const labels: Record<string, string> = { inference: 'Inference', gvm_alpha: 'GVM Alpha', videomama_alpha: 'VideoMaMa' };
+	const labels: Record<string, string> = { inference: 'Inference' };
 	return labels[t] ?? t;
 }
 
 function formatTypes(node: NodeInfo): string {
 	if (!node.accepted_types.length) return 'all types';
-	const labels: Record<string, string> = { inference: 'Inf', gvm_alpha: 'GVM', videomama_alpha: 'VMa' };
+	const labels: Record<string, string> = { inference: 'Inf' };
 	return node.accepted_types.map((t) => labels[t] ?? t).join(', ');
 }
 
@@ -81,6 +82,9 @@ function vramPct(total: number, free: number): number {
 
 export default function NodesPage() {
 	const nodes = useNodes((s) => s.nodes);
+	const loaded = useNodes((s) => s.loaded);
+	const loadError = useNodes((s) => s.error);
+	const queuedJobs = useJobs((s) => s.queuedJobs.length);
 	// useSyncExternalStore keeps the first client render equal to the server's (false)
 	const isAdmin = useSyncExternalStore(noopSubscribe, getIsAdmin, getIsAdminServer);
 
@@ -90,6 +94,7 @@ export default function NodesPage() {
 	const [scheduleTz, setScheduleTz] = useState<{ timezone: string; abbreviation: string; server_time: string } | null>(null);
 
 	const [expandedNode, setExpandedNode] = useState<string | null>(null);
+	const [removingNode, setRemovingNode] = useState<{ nodeId: string; name: string } | null>(null);
 	const [editingSchedule, setEditingSchedule] = useState<string | null>(null);
 	const [scheduleStart, setScheduleStart] = useState('20:00');
 	const [scheduleEnd, setScheduleEnd] = useState('08:00');
@@ -162,15 +167,17 @@ export default function NodesPage() {
 	}, [healthData, viewingHealth]);
 
 	// Fleet stats
-	const onlineCount = nodes.filter((n) => n.status !== 'offline' && isAlive(n)).length;
-	const busyCount = nodes.filter((n) => n.status === 'busy').length;
-	const totalGpus = nodes.reduce((s, n) => s + (n.gpus?.length || (n.gpu_name ? 1 : 0)), 0);
+	const aliveNodes = nodes.filter((n) => n.status !== 'offline' && isAlive(n));
+	const onlineCount = aliveNodes.length;
+	const busyCount = aliveNodes.filter((n) => n.status === 'busy').length;
+	const totalGpus = aliveNodes.reduce((s, n) => s + (n.gpus?.length || (n.gpu_name ? 1 : 0)), 0);
+	const totalVram = aliveNodes.reduce((sum, n) => sum + (n.gpus?.length ? n.gpus.reduce((v, gpu) => v + gpu.vram_total_gb, 0) : n.vram_total_gb), 0);
 
 	// isOutdated takes priority over online so a live-but-stale node surfaces
 	// in the outdated section rather than hiding in online.
-	const onlineNodes = nodes.filter((n) => isAlive(n) && !isOutdated(n));
-	const outdatedNodes = nodes.filter((n) => isAlive(n) && isOutdated(n));
-	const offlineNodes = nodes.filter((n) => !isAlive(n));
+	const onlineNodes = aliveNodes.filter((n) => !isOutdated(n));
+	const outdatedNodes = aliveNodes.filter(isOutdated);
+	const offlineNodes = nodes.filter((n) => !isAlive(n) || n.status === 'offline');
 
 	async function togglePause(node: NodeInfo) {
 		try {
@@ -182,13 +189,12 @@ export default function NodesPage() {
 		}
 	}
 
-	async function removeNode(nodeId: string) {
-		try {
-			await api.nodes.remove(nodeId);
-			refreshNodes();
-		} catch (e: unknown) {
-			toast.error(errMsg(e));
-		}
+	async function removeNode() {
+		if (!removingNode) return;
+		await api.nodes.remove(removingNode.nodeId);
+		setRemovingNode(null);
+		setExpandedNode(null);
+		await refreshNodes();
 	}
 
 	function openScheduleEditor(node: NodeInfo) {
@@ -282,11 +288,12 @@ export default function NodesPage() {
 		const next = node.visibility === 'shared' ? 'private' : 'shared';
 		try {
 			const token = localStorage.getItem('ck:auth_token');
-			await fetch(`/api/farm/${node.node_id}/visibility`, {
+			const res = await fetch(`/api/farm/${node.node_id}/visibility`, {
 				method: 'PUT',
 				headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
 				body: JSON.stringify({ visibility: next }),
 			});
+			if (!res.ok) throw new Error(`Visibility update failed (${res.status})`);
 			refreshNodes();
 		} catch (e: unknown) {
 			toast.error(errMsg(e));
@@ -321,7 +328,6 @@ export default function NodesPage() {
 		const sc = statusClass(node);
 		const expanded = expandedNode === node.node_id;
 		const bd = node.reputation?.breakdown;
-		const outdated = isOutdated(node);
 		return (
 			<div key={node.node_id} className={cx(styles.nodeCard, expanded && styles.expanded)} data-tour="nodes-overview">
 				<button className={styles.cardMain} onClick={() => setExpandedNode(expanded ? null : node.node_id)}>
@@ -350,34 +356,38 @@ export default function NodesPage() {
 						<span className={`${styles.score} mono`} title="Reputation score" data-tour="nodes-reputation">
 							{node.reputation?.score ?? '—'}
 						</span>
-						{node.paused && <span className={`${styles.tagPaused} mono`}>PAUSED</span>}
 						{node.schedule?.enabled && (
 							<span className={`${styles.tagSched} mono`}>
 								{node.schedule.start}–{node.schedule.end}
 							</span>
 						)}
 						{node.model_compiled && <span className={`${styles.tagCompiled} mono`}>COMPILED</span>}
-						{outdated && <span className={`${styles.tagOutdated} mono`}>OUTDATED</span>}
 					</div>
 				</button>
 
 				{expanded && (
 					<div className={styles.cardExpand}>
-						<div className={styles.expandActions}>
-							<button className={`${styles.btnSm} mono`} onClick={() => togglePause(node)}>
-								{node.paused ? 'RESUME' : 'PAUSE'}
-							</button>
-							<button className={`${styles.btnSm} mono`} onClick={() => openScheduleEditor(node)}>SCHEDULE</button>
-							<button className={`${styles.btnSm} mono`} onClick={() => openTypesEditor(node)}>TYPES</button>
-							<button className={`${styles.btnSm} mono`} onClick={() => toggleHealth(node.node_id)}>HEALTH</button>
-							<button className={`${styles.btnSm} mono`} onClick={() => toggleMetrics(node.node_id)}>METRICS</button>
-							<button className={`${styles.btnSm} mono`} onClick={() => toggleLogs(node.node_id)}>LOGS</button>
-							{node.can_manage && (
-								<button className={`${styles.btnSm} ${styles.btnDangerSm} mono`} onClick={() => removeNode(node.node_id)}>
-									REMOVE
-								</button>
-							)}
+						<div className={styles.actionGroup} role="group" aria-labelledby={`diagnostics-${node.node_id}`}>
+							<h3 id={`diagnostics-${node.node_id}`} className={styles.actionHeading}>Diagnostics</h3>
+							<div className={styles.expandActions}>
+								<button type="button" className={`${styles.btnSm} mono`} onClick={() => toggleHealth(node.node_id)}>HEALTH</button>
+								<button type="button" className={`${styles.btnSm} mono`} onClick={() => toggleMetrics(node.node_id)}>METRICS</button>
+								<button type="button" className={`${styles.btnSm} mono`} onClick={() => toggleLogs(node.node_id)}>LOGS</button>
+							</div>
 						</div>
+						{node.can_manage && <div className={styles.actionGroup} role="group" aria-labelledby={`manage-${node.node_id}`}>
+							<h3 id={`manage-${node.node_id}`} className={styles.actionHeading}>Manage</h3>
+							<div className={styles.expandActions}>
+								<button type="button" className={`${styles.btnSm} mono`} onClick={() => togglePause(node)}>{node.paused ? 'RESUME' : 'PAUSE'}</button>
+								<button type="button" className={`${styles.btnSm} mono`} onClick={() => openScheduleEditor(node)}>SCHEDULE</button>
+								<button type="button" className={`${styles.btnSm} mono`} onClick={() => openTypesEditor(node)}>ACCEPTED TYPES</button>
+								<button type="button" className={cx(styles.visibilityToggle, 'mono', node.visibility === 'shared' && styles.shared)} onClick={() => toggleVisibility(node)}>{node.visibility === 'shared' ? 'SHARED' : 'PRIVATE'}</button>
+							</div>
+						</div>}
+						{node.can_manage && <div className={styles.dangerZone} role="group" aria-labelledby={`danger-${node.node_id}`}>
+							<h3 id={`danger-${node.node_id}`} className={styles.actionHeading}>Danger zone</h3>
+							<button type="button" className={`${styles.btnSm} ${styles.btnDangerSm} mono`} onClick={() => setRemovingNode({ nodeId: node.node_id, name: node.name })}>Remove node</button>
+						</div>}
 
 						<div className={styles.expandInfo}>
 							<div className={styles.infoRow}>
@@ -392,31 +402,16 @@ export default function NodesPage() {
 								<span className={styles.infoLabel}>Accepted</span>
 								<span className="mono">{formatTypes(node)}</span>
 							</div>
-							<div className={styles.infoRow}>
+							{!node.can_manage && <div className={styles.infoRow}>
 								<span className={styles.infoLabel}>Visibility</span>
-								{node.can_manage ? (
-									<button
-										className={cx(styles.visibilityToggle, 'mono', node.visibility === 'shared' && styles.shared)}
-										onClick={() => toggleVisibility(node)}
-									>
-										{node.visibility === 'shared' ? 'SHARED' : 'PRIVATE'}
-									</button>
-								) : (
-									<span className={cx(styles.visibilityBadge, 'mono', node.visibility === 'shared' && styles.shared)}>
-										{node.visibility === 'shared' ? 'SHARED' : 'PRIVATE'}
-									</span>
-								)}
-							</div>
+								<span className={cx(styles.visibilityBadge, 'mono', node.visibility === 'shared' && styles.shared)}>
+									{node.visibility === 'shared' ? 'SHARED' : 'PRIVATE'}
+								</span>
+							</div>}
 							<div className={styles.infoRow}>
 								<span className={styles.infoLabel}>Version</span>
 								<span className="mono">
 									{node.agent_version?.substring(0, 8) || '—'}
-									{outdated && (
-										<>
-											{' '}
-											<span className={`${styles.tagOutdated} mono`}>OUTDATED</span>
-										</>
-									)}
 								</span>
 							</div>
 							{node.reputation && (
@@ -592,22 +587,18 @@ export default function NodesPage() {
 			<header className={styles.pageHeader}>
 				<div className={styles.headerLeft}>
 					<h1 className={styles.pageTitle}>Render Farm</h1>
-					<div className={`${styles.fleetStats} mono`}>
-						<span className={styles.stat}>
-							<span className={cx(styles.statDot, styles.online)} /> {onlineCount} online
-						</span>
-						<span className={styles.stat}>
-							<span className={cx(styles.statDot, styles.busy)} /> {busyCount} busy
-						</span>
-						<span className={styles.stat}>{totalGpus} GPUs</span>
-						<span className={styles.stat}>{nodes.length} total</span>
-					</div>
 				</div>
 				<div className={styles.headerActions}>
 					<button className={`${styles.btnGhost} mono`} onClick={() => refreshNodes()}>Refresh</button>
-					<Link href="/nodes/setup" className={`${styles.btnPrimary} mono`} data-tour="nodes-token">+ Add Node</Link>
+					<Link href="/nodes/setup" className={`${nodes.length === 0 ? styles.btnGhost : styles.btnPrimary} mono`} data-tour={nodes.length > 0 ? 'nodes-token' : undefined}>+ Add Node</Link>
 				</div>
 			</header>
+			<section className={`${styles.fleetStats} mono`} aria-label="Farm summary">
+				<div className={styles.stat}><span className={cx(styles.statDot, styles.online)} /> <span><strong>{onlineCount} / {nodes.length}</strong><small>Online</small></span></div>
+				<div className={styles.stat}><span className={cx(styles.statDot, styles.busy)} /> <span><strong>{busyCount}</strong><small>Busy</small></span></div>
+				<div className={styles.stat}><span><strong>{totalGpus}</strong><small>GPUs · {totalVram.toFixed(0)} GB VRAM</small></span></div>
+				<div className={styles.stat}><span><strong>{queuedJobs}</strong><small>Queue</small></span></div>
+			</section>
 
 			{isAdmin && localGpus.length > 0 && (
 				<div className={styles.localCard} data-tour="nodes-local-gpu">
@@ -641,7 +632,7 @@ export default function NodesPage() {
 				</div>
 			)}
 
-			{nodes.length > 0 ? (
+			{!loaded && nodes.length === 0 ? (loadError ? <LoadError title="Could not load nodes" message={loadError} onRetry={refreshNodes} /> : <LoadingState label="Loading nodes" />) : nodes.length > 0 ? (
 				<>
 					{onlineNodes.length > 0 && (
 						<section className={styles.nodeGroup}>
@@ -683,11 +674,9 @@ export default function NodesPage() {
 					)}
 				</>
 			) : (
-				<div className={styles.emptyState}>
-					<p className={styles.emptyText}>No nodes connected</p>
-					<Link href="/nodes/setup" className={`${styles.btnPrimary} mono`}>Add your first node</Link>
-				</div>
+				<EmptyState title="Connect your first render node" hint="Install the node agent on a workstation to add GPU capacity to your organization." action={<div className={styles.emptyActions}><Link href="/nodes/setup" className={`${styles.btnPrimary} mono`} data-tour="nodes-token">Set up a node</Link><Link href="/nodes/setup#requirements" className={styles.requirementsLink}>Node requirements</Link></div>} />
 			)}
+			{removingNode && <ConfirmDialog role="alertdialog" danger title={`Remove ${removingNode.name}?`} body="The node is disconnected and will not reconnect until its agent is restarted and registers again." confirmLabel="Remove node" typedConfirm={removingNode.name} onCancel={() => setRemovingNode(null)} onConfirm={removeNode} />}
 		</div>
 	);
 }

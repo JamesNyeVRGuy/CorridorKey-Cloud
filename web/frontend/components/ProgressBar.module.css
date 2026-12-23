@@ -31,9 +31,60 @@
 	animation: shimmer 2s ease-in-out infinite;
 }
 
+.progress-fill.prepass {
+	background: linear-gradient(90deg, var(--progress-prepass-dim), var(--progress-prepass));
+	box-shadow: 0 0 8px rgba(255, 157, 46, 0.25);
+}
+
+.prepass-label {
+	color: var(--progress-prepass);
+}
+
+.progress-fill.uploading-fill {
+	background: linear-gradient(90deg, var(--progress-uploading-dim), var(--progress-uploading));
+	box-shadow: 0 0 8px rgba(43, 184, 245, 0.28);
+}
+
+.uploading-label {
+	color: var(--progress-uploading);
+}
+
 .indeterminate {
 	width: 30% !important;
 	animation: indeterminate 1.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.progress-fill {
+		transition: none;
+	}
+	.progress-fill::after,
+	.indeterminate,
+	.uploading {
+		animation: none;
+	}
+}
+
+@media (max-width: 640px) {
+	.progress-wrap {
+		flex-direction: column;
+		align-items: stretch;
+		gap: 4px;
+	}
+
+	.progress-track {
+		flex: none;
+		width: 100%;
+	}
+
+	.progress-stats {
+		flex-direction: row;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: var(--sp-2);
+		min-width: 0;
+	}
 }
 
 .progress-stats {
@@ -45,7 +96,7 @@
 }
 
 .progress-main {
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--text-primary);
 	white-space: nowrap;
 }
@@ -55,7 +106,7 @@
 }
 
 .progress-detail {
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--text-secondary);
 	white-space: nowrap;
 }

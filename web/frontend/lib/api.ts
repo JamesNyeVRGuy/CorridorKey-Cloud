@@ -1,17 +1,31 @@
 /** Typed fetch wrappers for the CorridorKey API. */
 
 import { getToken, refreshToken, logout, getActiveOrgId } from './auth';
+import { getFileTransferBase } from './fileTransfer';
+export { getFileTransferBase } from './fileTransfer';
 
 const BASE = '';
-const RAW_FILE_BASE = `${process.env.NEXT_PUBLIC_CKWEB_FILE_BASE ?? ''}`.trim();
 
-export function getFileTransferBase(): string {
-	if (typeof window === 'undefined') return BASE;
-	if (!RAW_FILE_BASE) return BASE;
-	const withScheme = /^https?:\/\//i.test(RAW_FILE_BASE)
-		? RAW_FILE_BASE
-		: `${window.location.protocol}//${RAW_FILE_BASE}`;
-	return withScheme.replace(/\/+$/, '');
+interface PreviewUrlParams {
+	width?: number;
+	max?: 512 | 720 | 1280;
+	fmt?: 'webp' | 'jpg' | 'png';
+	rev?: string;
+	fps?: number;
+}
+
+function buildPreviewUrl(clipName: string, passName: string, resource: string, params: PreviewUrlParams = {}): string {
+	const base = `${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${encodeURIComponent(passName)}/${resource}`;
+	const query = new URLSearchParams();
+	const orgId = getActiveOrgId();
+	if (orgId) query.set('org', orgId);
+	if (params.width) query.set('width', String(params.width));
+	if (params.max) query.set('max', String(params.max));
+	if (params.fmt) query.set('fmt', params.fmt);
+	if (params.rev) query.set('rev', params.rev);
+	if (params.fps) query.set('fps', String(params.fps));
+	const qs = query.toString();
+	return qs ? `${base}?${qs}` : base;
 }
 
 /** Attach auth + org headers to a request. */
@@ -31,7 +45,7 @@ let _redirecting = false;
 async function handle401(method: string, path: string, opts: RequestInit): Promise<Response | null> {
 	const session = await refreshToken();
 	if (!session) {
-		logout();
+		await logout();
 		// Only redirect once — prevent loop from multiple concurrent 401s.
 		// Reset after 5s so future 401s aren't permanently suppressed.
 		if (!_redirecting && !window.location.pathname.startsWith('/login')) {
@@ -151,16 +165,29 @@ export interface Clip {
 	frame_count: number;
 	completed_frames: number;
 	has_outputs: boolean;
+	available_outputs?: string[];
+	preview_rev?: string;
 	warnings: string[];
 	error_message: string | null;
 	folder_name: string | null;
 	project_name: string | null;
+	alpha_hint: AlphaHintInfo;
+	/** Input is an all-EXR frame sequence (the only source the linear controls accept). */
+	linear_capable?: boolean;
+	width: number | null;
+	height: number | null;
+	fps: number | null;
 }
+
+export interface AlphaHintInfo { present: boolean; kind: 'image' | 'sequence' | null; frames: number; width: number; height: number; filename: string | null; uploaded_at: number | null }
+export interface AlphaHintParams { enabled: boolean; strength: number; internal_strength: number; carry: boolean; reference_frame: number }
 
 export interface ClipListResponse {
 	clips: Clip[];
 	clips_dir: string;
 }
+
+export type JobPhase = '' | 'first_pass' | 'keying' | 'uploading';
 
 export interface Job {
 	id: string;
@@ -169,6 +196,9 @@ export interface Job {
 	status: string;
 	current_frame: number;
 	total_frames: number;
+	phase?: JobPhase;
+	phase_current?: number;
+	phase_total?: number;
 	error_message: string | null;
 	claimed_by: string | null;
 	started_at: number;
@@ -195,9 +225,14 @@ export interface JobListResponse {
 export interface InferenceParams {
 	input_is_linear: boolean;
 	despill_strength: number;
-	auto_despeckle: boolean;
-	despeckle_size: number;
-	refiner_scale: number;
+	time_awareness: 'auto' | 'short' | 'medium' | 'long';
+	frame_start: number | null;
+	frame_end: number | null;
+	linear_brightness: number;
+	linear_contrast: number;
+	linear_contrast_pivot: number;
+	exr_depth: 'half' | 'float';
+	alpha_hint?: AlphaHintParams | null;
 }
 
 export interface OutputConfig {
@@ -329,10 +364,6 @@ export const api = {
 			}),
 		submitExtract: (clip_names: string[]) =>
 			request<Job[]>('POST', '/api/jobs/extract', { clip_names }),
-		submitGVM: (clip_names: string[]) =>
-			request<Job[]>('POST', '/api/jobs/gvm', { clip_names }),
-		submitVideoMaMa: (clip_names: string[], chunk_size = 50) =>
-			request<Job[]>('POST', '/api/jobs/videomama', { clip_names, chunk_size }),
 		estimate: (jobType: string, frameCount: number, numShards = 1) =>
 			request<{ estimated_gpu_minutes: number; estimated_wall_clock_seconds: number; avg_seconds_per_frame: number; based_on_history: number }>(
 				'GET', `/api/jobs/estimate?job_type=${jobType}&frame_count=${frameCount}&num_shards=${numShards}`),
@@ -394,21 +425,31 @@ export const api = {
 			const form = new FormData();
 			form.append('file', file);
 			return uploadRequest(`/api/upload/alpha/${encodeURIComponent(clipName)}`, form);
+		},
+		alphaHint: async (clipName: string, file: File, onProgress?: UploadProgressFn): Promise<AlphaHintInfo> => {
+			const form = new FormData(); form.append('file', file);
+			return uploadRequest(`/api/clips/${encodeURIComponent(clipName)}/alpha-hint`, form, onProgress);
+		}
+	},
+	alphaHints: {
+		get: (name: string) => request<AlphaHintInfo>('GET', `/api/clips/${encodeURIComponent(name)}/alpha-hint`),
+		remove: (name: string) => request<void>('DELETE', `/api/clips/${encodeURIComponent(name)}/alpha-hint`, undefined, true),
+		/** `rev` (e.g. uploaded_at) changes the URL after a replace so the browser cache can't serve the old hint. */
+		previewUrl: (name: string, frame = 0, rev?: string | number | null) => {
+			const query = new URLSearchParams({ frame: String(frame) });
+			const orgId = getActiveOrgId();
+			if (orgId) query.set('org', orgId);
+			if (rev != null) query.set('rev', String(rev));
+			return `${getFileTransferBase()}/api/preview/${encodeURIComponent(name)}/alpha-hint?${query}`;
 		}
 	},
 	preview: {
-		url: (clipName: string, passName: string, frame: number, width?: number) => {
-			const fileBase = getFileTransferBase();
-			const base = `${fileBase}/api/preview/${encodeURIComponent(clipName)}/${passName}/${frame}`;
-			const params = new URLSearchParams();
-			const token = localStorage.getItem('ck:auth_token');
-			if (token) params.set('token', token);
-			const orgId = getActiveOrgId();
-			if (orgId) params.set('org', orgId);
-			if (width) params.set('width', String(width));
-			const qs = params.toString();
-			return qs ? `${base}?${qs}` : base;
-		}
+		url: (clipName: string, passName: string, frame: number, widthOrOptions?: number | { max?: 512 | 720 | 1280; fmt?: 'webp' | 'jpg' | 'png'; rev?: string }) => {
+			const params = typeof widthOrOptions === 'number' ? { width: widthOrOptions } : widthOrOptions;
+			return buildPreviewUrl(clipName, passName, String(frame), params);
+		},
+		downloadUrl: (clipName: string, passName: string) => buildPreviewUrl(clipName, passName, 'download'),
+		videoUrl: (clipName: string, passName: string, fps: number) => buildPreviewUrl(clipName, passName, 'video', { fps }),
 	},
 	nodes: {
 		list: () => request<(import('./stores/nodes').NodeInfo & { can_manage?: boolean })[]>('GET', '/api/farm'),

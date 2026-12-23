@@ -10,6 +10,16 @@ from pydantic import BaseModel, Field, field_validator
 # --- Clips ---
 
 
+class AlphaHintInfo(BaseModel):
+    present: bool = False
+    kind: Literal["image", "sequence"] | None = None
+    frames: int = 0
+    width: int = 0
+    height: int = 0
+    filename: str | None = None
+    uploaded_at: float | None = None
+
+
 class ClipAssetSchema(BaseModel):
     path: str
     asset_type: str
@@ -26,10 +36,19 @@ class ClipSchema(BaseModel):
     frame_count: int = 0
     completed_frames: int = 0
     has_outputs: bool = False
+    available_outputs: list[str] = Field(default_factory=list)
     warnings: list[str] = []
     error_message: str | None = None
     folder_name: str | None = None
     project_name: str | None = None
+    preview_rev: str = ""
+    alpha_hint: AlphaHintInfo = Field(default_factory=AlphaHintInfo)
+    # True when the input is an all-EXR frame sequence, the only source the
+    # linear controls accept (see jobs._validate_linear_source).
+    linear_capable: bool = False
+    width: int | None = None
+    height: int | None = None
+    fps: float | None = None
 
 
 class FolderSchema(BaseModel):
@@ -46,12 +65,32 @@ class ClipListResponse(BaseModel):
 # --- Jobs ---
 
 
+class AlphaHintParams(BaseModel):
+    enabled: bool = False
+    strength: float = Field(0.95, ge=0.0, le=1.0)
+    internal_strength: float = Field(0.95, ge=0.0, le=1.0)
+    carry: bool = True
+    reference_frame: int = Field(0, ge=0)
+
+
 class InferenceParamsSchema(BaseModel):
     input_is_linear: bool = False
     despill_strength: float = Field(1.0, ge=0.0, le=1.0)
+    time_awareness: Literal["auto", "short", "medium", "long"] = "auto"
+    frame_start: int | None = Field(None, ge=0)
+    frame_end: int | None = Field(None, ge=0)
+    linear_brightness: float = Field(1.0, ge=0.1, le=10.0)
+    linear_contrast: float = Field(1.0, ge=0.1, le=10.0)
+    linear_contrast_pivot: float = Field(0.18, ge=0.01, le=1.0)
+    exr_depth: Literal["half", "float"] = "half"
+    alpha_hint: AlphaHintParams | None = None
     auto_despeckle: bool = True
     despeckle_size: int = Field(400, ge=1)
     refiner_scale: float = Field(1.0, ge=0.0)
+
+
+# Legacy optional engine field; accepted during rollout but inference always uses v2.
+EngineChoice = Literal["v1", "v2"]
 
 
 class OutputConfigSchema(BaseModel):
@@ -81,14 +120,16 @@ class PipelineJobRequest(BaseModel):
     params: InferenceParamsSchema = InferenceParamsSchema()
     output_config: OutputConfigSchema = OutputConfigSchema()
     preset_id: str | None = None
+    engine: EngineChoice | None = None
 
 
 class InferenceJobRequest(BaseModel):
     clip_names: list[str] = Field(max_length=_MAX_CLIPS)
     params: InferenceParamsSchema = InferenceParamsSchema()
     output_config: OutputConfigSchema = OutputConfigSchema()
-    frame_range: tuple[int, int] | None = None
+    frame_range: tuple[int, int] | None = None  # deprecated v1 shape; rejected with a migration hint
     preset_id: str | None = None
+    engine: EngineChoice | None = None
 
 
 class GVMJobRequest(BaseModel):
@@ -107,6 +148,9 @@ class JobSchema(BaseModel):
     status: str
     current_frame: int = 0
     total_frames: int = 0
+    phase: str = ""
+    phase_current: int = 0
+    phase_total: int = 0
     error_message: str | None = None
     claimed_by: str | None = None
     started_at: float = 0
@@ -202,6 +246,13 @@ class PresetSchema(BaseModel):
     is_default: bool = False
     created_by: str | None = None
     created_at: float = 0
+
+    @field_validator("params")
+    @classmethod
+    def strip_clip_alpha_hint(cls, value: InferenceParamsSchema) -> InferenceParamsSchema:
+        if value.alpha_hint is not None:
+            return value.model_copy(update={"alpha_hint": None})
+        return value
 
 
 class PresetListResponse(BaseModel):

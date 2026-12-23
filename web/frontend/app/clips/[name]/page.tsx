@@ -1,393 +1,716 @@
-'use client';
+"use client";
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { ChangeEvent, CSSProperties } from 'react';
-import Link from 'next/link';
-import { useParams, useRouter } from 'next/navigation';
-import FrameViewer from '@/components/FrameViewer';
-import InferenceForm from '@/components/InferenceForm';
-import { api, getFileTransferBase } from '@/lib/api';
-import type { Clip, InferenceParams, OutputConfig } from '@/lib/api';
-import { getActiveOrgId } from '@/lib/auth';
-import { refreshClips, useClips } from '@/lib/stores/clips';
-import { refreshJobs, useJobs } from '@/lib/stores/jobs';
-import { useAutoShard, useDefaultOutputConfig, useDefaultParams } from '@/lib/stores/settings';
-import { toast } from '@/lib/stores/toasts';
-import styles from './page.module.css';
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties } from "react";
+import Link from "next/link";
+import { useParams, useRouter } from "next/navigation";
+import {
+  ChevronLeft,
+  Download,
+  MoreHorizontal,
+  Play,
+  Trash2,
+} from "lucide-react";
+import AlphaHintSection from "@/components/clip-inspector/AlphaHintSection";
+import DespillSection from "@/components/clip-inspector/DespillSection";
+import FrameRangeSection from "@/components/clip-inspector/FrameRangeSection";
+import LinearSection from "@/components/clip-inspector/LinearSection";
+import OutputSection from "@/components/clip-inspector/OutputSection";
+import PresetsSection from "@/components/clip-inspector/PresetsSection";
+import TimeAwarenessSection from "@/components/clip-inspector/TimeAwarenessSection";
+import { useOpenSections } from "@/components/clip-inspector/useOpenSections";
+import ConfirmDialog from "@/components/ConfirmDialog";
+import FrameViewer from "@/components/FrameViewer";
+import { Accordion } from "@/components/ui/accordion";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { api } from "@/lib/api";
+import type { Clip, InferenceParams, OutputConfig } from "@/lib/api";
+import {
+  DOWNLOAD_LABELS,
+  pickPrimaryDownloadPass,
+  primaryDownloadLabel,
+  resolveAvailablePasses,
+  resolveOutputPasses,
+} from "@/lib/passes";
+import {
+  paramsForClip,
+  paramsProblem,
+  withV2Defaults,
+} from "@/lib/inferenceDefaults";
+import { refreshClips, useClips } from "@/lib/stores/clips";
+import { refreshJobs, useJobs } from "@/lib/stores/jobs";
+import {
+  useAutoShard,
+  useDefaultOutputConfig,
+  useDefaultParams,
+} from "@/lib/stores/settings";
+import { toast } from "@/lib/stores/toasts";
+import { cn } from "@/lib/utils";
+import { advancedSteps, getNextStep } from "./nextStep";
+import type { StepId } from "./nextStep";
+import styles from "./page.module.css";
 
-type CostEstimates = Record<string, { estimated_gpu_minutes: number; estimated_wall_clock_seconds: number }>;
+type CostEstimates = Record<
+  string,
+  { estimated_gpu_minutes: number; estimated_wall_clock_seconds: number }
+>;
 
-function cx(...names: (string | false | null | undefined)[]): string {
-	return names.filter(Boolean).join(' ');
-}
+const STEP_BUTTONS: Record<StepId, string> = {
+  extract: "Extract frames",
+  inference: "Run inference",
+  pipeline: "Re-run pipeline",
+};
+
+const STEP_DESCRIPTIONS: Record<StepId, string> = {
+  extract: "Split the uploaded video into frames.",
+  inference: "Key the footage and write the output passes.",
+  pipeline: "Run the whole pipeline again and replace the current outputs.",
+};
 
 function errMsg(e: unknown): string {
-	return e instanceof Error ? e.message : String(e);
+  return e instanceof Error ? e.message : String(e);
 }
 
-function downloadUrl(clipName: string, pass: string): string {
-	const params = new URLSearchParams();
-	const token = localStorage.getItem('ck:auth_token');
-	if (token) params.set('token', token);
-	const orgId = getActiveOrgId();
-	if (orgId) params.set('org', orgId);
-	return `${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${pass}/download?${params.toString()}`;
+function clipMeta(clip: Clip): string {
+  const parts = [`${clip.frame_count} frames`];
+  if (clip.input_asset) parts.push(clip.input_asset.asset_type);
+  if (clip.width && clip.height) parts.push(`${clip.width}×${clip.height}`);
+  if (clip.fps) parts.push(`${clip.fps} fps`);
+  return parts.join(" · ");
 }
-
-const UPLOAD_ICON = (
-	<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v8M3 6l4-4 4 4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" /><path d="M2 11h10" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" /></svg>
-);
 
 export default function ClipDetailPage() {
-	const router = useRouter();
-	const routeParams = useParams<{ name: string }>();
-	const clipName = useMemo(() => {
-		try {
-			return decodeURIComponent(routeParams.name);
-		} catch {
-			return routeParams.name;
-		}
-	}, [routeParams.name]);
+  const router = useRouter();
+  const routeParams = useParams<{ name: string }>();
+  const clipName = useMemo(() => {
+    try {
+      return decodeURIComponent(routeParams.name);
+    } catch {
+      return routeParams.name;
+    }
+  }, [routeParams.name]);
 
-	const autoShard = useAutoShard((s) => s);
-	const runningJobs = useJobs((s) => s.runningJobs);
-	const queuedJobs = useJobs((s) => s.queuedJobs);
-	const allClips = useClips((s) => s.clips);
+  const autoShard = useAutoShard((s) => s);
+  const runningJobs = useJobs((s) => s.runningJobs);
+  const queuedJobs = useJobs((s) => s.queuedJobs);
+  const allClips = useClips((s) => s.clips);
 
-	const [clip, setClip] = useState<Clip | null>(null);
-	const [loading, setLoading] = useState(true);
-	const [error, setError] = useState<string | null>(null);
-	const [submitting, setSubmitting] = useState(false);
-	const [uploadingAlpha, setUploadingAlpha] = useState(false);
-	const [uploadingMask, setUploadingMask] = useState(false);
-	const [deleting, setDeleting] = useState(false);
-	const [costEstimates, setCostEstimates] = useState<CostEstimates>({});
-	// Snapshot of the persisted defaults, taken once when the page mounts.
-	const [params, setParams] = useState<InferenceParams>(() => ({ ...useDefaultParams.getState() }));
-	const [outputConfig, setOutputConfig] = useState<OutputConfig>(() => ({ ...useDefaultOutputConfig.getState() }));
+  const [clip, setClip] = useState<Clip | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [currentFrame, setCurrentFrame] = useState(0);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  // Set while a menu item opens a dialog, so the menu doesn't steal focus back.
+  const openingDialog = useRef(false);
+  const [costEstimates, setCostEstimates] = useState<CostEstimates>({});
+  // Snapshot of the persisted defaults, taken once when the page mounts.
+  const [params, setParams] = useState<InferenceParams>(() =>
+    withV2Defaults(useDefaultParams.getState()),
+  );
+  const [outputConfig, setOutputConfig] = useState<OutputConfig>(() => ({
+    ...useDefaultOutputConfig.getState(),
+  }));
+  const [openSections, setOpenSections] = useOpenSections(
+    "ck-clip-inspector-open",
+    ["time", "frames", "hint", "despill", "output"],
+    "cookie",
+  );
 
-	// Fetch the clip plus cost estimates for all job types (no state writes).
-	const fetchClip = useCallback(async () => {
-		const c = await api.clips.get(clipName);
-		const estimates: CostEstimates = {};
-		if (c.frame_count > 0) {
-			const types = ['inference', 'gvm_alpha', 'videomama_alpha'];
-			const shards = autoShard ? 0 : 1;
-			await Promise.all(
-				types.map(async (t) => {
-					try {
-						estimates[t] = await api.jobs.estimate(t, c.frame_count, shards);
-					} catch {
-						/* ignore */
-					}
-				})
-			);
-		}
-		return { clip: c, estimates };
-	}, [clipName, autoShard]);
+  const patchParams = useCallback(
+    (patch: Partial<InferenceParams>) => setParams((p) => ({ ...p, ...patch })),
+    [],
+  );
 
-	const loadClip = useCallback(async () => {
-		setLoading(true);
-		setError(null);
-		try {
-			const res = await fetchClip();
-			setClip(res.clip);
-			if (res.clip.frame_count > 0) setCostEstimates(res.estimates);
-		} catch (e) {
-			setError(errMsg(e));
-		} finally {
-			setLoading(false);
-		}
-	}, [fetchClip]);
+  // In/out marks from the viewer edit the frame range. Marking in after the
+  // out point (or out before the in point) resets the other end.
+  const lastFrame = Math.max(0, (clip?.frame_count ?? 1) - 1);
+  const markIn = useCallback(
+    (frame: number) =>
+      setParams((p) => {
+        const clamped = Math.max(0, Math.min(lastFrame, frame));
+        return {
+          ...p,
+          frame_start: clamped,
+          frame_end:
+            p.frame_end == null || p.frame_end < clamped
+              ? lastFrame
+              : Math.min(lastFrame, p.frame_end),
+        };
+      }),
+    [lastFrame],
+  );
+  const markOut = useCallback(
+    (frame: number) =>
+      setParams((p) => {
+        const clamped = Math.max(0, Math.min(lastFrame, frame));
+        return {
+          ...p,
+          frame_start:
+            p.frame_start == null || p.frame_start > clamped ? 0 : p.frame_start,
+          frame_end: clamped,
+        };
+      }),
+    [lastFrame],
+  );
+  const clearMarks = useCallback(
+    () => setParams((p) => ({ ...p, frame_start: null, frame_end: null })),
+    [],
+  );
 
-	// Initial load (and reload if the route param changes).
-	useEffect(() => {
-		let cancelled = false;
-		fetchClip()
-			.then((res) => {
-				if (cancelled) return;
-				setClip(res.clip);
-				setError(null);
-				if (res.clip.frame_count > 0) setCostEstimates(res.estimates);
-			})
-			.catch((e) => {
-				if (!cancelled) setError(errMsg(e));
-			})
-			.finally(() => {
-				if (!cancelled) setLoading(false);
-			});
-		return () => {
-			cancelled = true;
-		};
-	}, [fetchClip]);
+  // Fetch the clip plus the cost estimate (no state writes).
+  const fetchClip = useCallback(async () => {
+    const c = await api.clips.get(clipName);
+    const estimates: CostEstimates = {};
+    if (c.frame_count > 0) {
+      try {
+        estimates.inference = await api.jobs.estimate(
+          "inference",
+          c.frame_count,
+          autoShard ? 0 : 1,
+        );
+      } catch {
+        /* the estimate is optional */
+      }
+    }
+    return { clip: c, estimates };
+  }, [clipName, autoShard]);
 
-	// Auto-refresh when the clips store updates (e.g. job completes via WebSocket)
-	useEffect(() => {
-		if (allClips.length > 0 && !loading) {
-			const updated = allClips.find((c) => c.name === clipName);
-			if (updated && clip && updated.state !== clip.state) {
-				loadClip();
-			}
-		}
-	}, [allClips, loading, clip, clipName, loadClip]);
+  const applyClip = useCallback((next: Clip, estimates: CostEstimates) => {
+    setClip(next);
+    // A hint can only stay enabled while the clip still has one.
+    setParams((p) =>
+      p.alpha_hint?.enabled && !next.alpha_hint?.present
+        ? { ...p, alpha_hint: { ...p.alpha_hint, enabled: false } }
+        : p,
+    );
+    if (next.frame_count > 0) setCostEstimates(estimates);
+  }, []);
 
-	const availablePasses = useMemo(() => {
-		const passes = ['input'];
-		if (clip?.alpha_asset) passes.push('alpha');
-		if (clip?.has_outputs) passes.push('fg', 'matte', 'comp', 'processed');
-		return passes;
-	}, [clip]);
+  const loadClip = useCallback(async () => {
+    setError(null);
+    try {
+      const res = await fetchClip();
+      applyClip(res.clip, res.estimates);
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [fetchClip, applyClip]);
 
-	const canExtract = clip?.state === 'EXTRACTING';
-	const canRunInference = clip?.state === 'READY' || clip?.state === 'COMPLETE';
-	const canRunGVM = clip?.state === 'RAW' || clip?.state === 'READY' || clip?.state === 'COMPLETE';
-	const canRunVideoMaMa = clip?.state === 'MASKED';
-	const canRunPipeline = clip?.state === 'EXTRACTING' || clip?.state === 'RAW' || clip?.state === 'READY';
+  useEffect(() => {
+    let cancelled = false;
+    fetchClip()
+      .then((res) => {
+        if (cancelled) return;
+        applyClip(res.clip, res.estimates);
+        setError(null);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(errMsg(e));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchClip, applyClip]);
 
-	// Track render progress for this clip's active job
-	const activeJobForClip =
-		runningJobs.find((j) => j.clip_name === clipName && j.status === 'running') ??
-		queuedJobs.find((j) => j.clip_name === clipName) ??
-		null;
-	const completedFrames =
-		activeJobForClip && activeJobForClip.status === 'running' ? activeJobForClip.current_frame : -1;
+  // Refresh when the clips store reports a state or preview revision change.
+  useEffect(() => {
+    if (allClips.length === 0 || loading || !clip) return;
+    const updated = allClips.find((c) => c.name === clipName);
+    if (
+      updated &&
+      (updated.state !== clip.state ||
+        (updated.preview_rev ?? "") !== (clip.preview_rev ?? ""))
+    ) {
+      void loadClip();
+    }
+  }, [allClips, loading, clip, clipName, loadClip]);
 
-	async function submit(action: () => Promise<unknown>, successMessage?: string) {
-		if (!clip) return;
-		setSubmitting(true);
-		try {
-			await action();
-			if (successMessage) toast.success(successMessage);
-			await refreshJobs();
-		} catch (e) {
-			toast.error(errMsg(e));
-		} finally {
-			setSubmitting(false);
-		}
-	}
+  const outputPasses = useMemo(() => resolveOutputPasses(clip), [clip]);
+  const availablePasses = useMemo(() => resolveAvailablePasses(clip), [clip]);
+  const primaryDownloadPass = useMemo(
+    () => pickPrimaryDownloadPass(outputPasses),
+    [outputPasses],
+  );
+  const hasDownloadableOutputs = outputPasses.length > 0;
 
-	const runPipeline = () =>
-		submit(() => api.jobs.submitPipeline([clip!.name], 'gvm', params, outputConfig), 'Pipeline started');
-	const extractFrames = () => submit(() => api.jobs.submitExtract([clip!.name]));
-	const runInference = () =>
-		submit(() =>
-			autoShard
-				? api.jobs.submitShardedInference([clip!.name], params, outputConfig)
-				: api.jobs.submitInference([clip!.name], params, outputConfig)
-		);
-	const runGVM = () => submit(() => api.jobs.submitGVM([clip!.name]));
-	const runVideoMaMa = () => submit(() => api.jobs.submitVideoMaMa([clip!.name]));
+  const activeJobForClip =
+    runningJobs.find(
+      (j) => j.clip_name === clipName && j.status === "running",
+    ) ??
+    queuedJobs.find((j) => j.clip_name === clipName) ??
+    null;
+  const completedFrames =
+    activeJobForClip?.status === "running" &&
+    activeJobForClip.phase !== "first_pass"
+      ? activeJobForClip.current_frame
+      : -1;
 
-	async function onMaskUpload(e: ChangeEvent<HTMLInputElement>) {
-		const input = e.target;
-		if (!input.files?.length || !clip) return;
-		setUploadingMask(true);
-		try {
-			await api.upload.mask(clip.name, input.files[0]);
-			toast.success('VideoMaMa mask uploaded');
-			await refreshClips();
-			await loadClip();
-		} catch (err) {
-			toast.error(errMsg(err));
-		} finally {
-			setUploadingMask(false);
-			input.value = '';
-		}
-	}
+  async function submit(
+    action: () => Promise<unknown>,
+    successMessage: string,
+  ) {
+    if (!clip) return;
+    setSubmitting(true);
+    try {
+      await action();
+      toast.success(successMessage);
+      await refreshJobs();
+    } catch (e) {
+      toast.error(errMsg(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
-	async function onAlphaUpload(e: ChangeEvent<HTMLInputElement>) {
-		const input = e.target;
-		if (!input.files?.length || !clip) return;
-		setUploadingAlpha(true);
-		try {
-			await api.upload.alpha(clip.name, input.files[0]);
-			await refreshClips();
-			await loadClip();
-		} catch (err) {
-			toast.error(errMsg(err));
-		} finally {
-			setUploadingAlpha(false);
-			input.value = '';
-		}
-	}
+  const problem = clip ? paramsProblem(params, clip) : null;
+  const submitParams = clip ? paramsForClip(params, clip) : params;
 
-	async function deleteClip() {
-		if (!clip || !confirm(`Delete clip "${clip.name}" and all its files? This cannot be undone.`)) return;
-		setDeleting(true);
-		try {
-			await api.clips.delete(clip.name);
-			await refreshClips();
-			router.push('/clips');
-		} catch (e) {
-			toast.error(errMsg(e));
-		} finally {
-			setDeleting(false);
-		}
-	}
+  const runPipeline = () =>
+    submit(
+      () =>
+        api.jobs.submitPipeline(
+          [clip!.name],
+          undefined,
+          submitParams,
+          outputConfig,
+        ),
+      "Pipeline started",
+    );
+  const extractFrames = () =>
+    submit(() => api.jobs.submitExtract([clip!.name]), "Extraction started");
+  const runInference = () =>
+    submit(
+      () =>
+        autoShard
+          ? api.jobs.submitShardedInference(
+              [clip!.name],
+              submitParams,
+              outputConfig,
+            )
+          : api.jobs.submitInference([clip!.name], submitParams, outputConfig),
+      "Inference started",
+    );
+  const stepActions: Record<StepId, () => Promise<void>> = {
+    extract: extractFrames,
+    inference: runInference,
+    pipeline: runPipeline,
+  };
 
-	return (
-		<div className={styles.page}>
-			<div className={styles['page-header']}>
-				<Link href="/clips" className={styles['back-link']}>
-					<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M9 3L5 7l4 4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" /></svg>
-					Clips
-				</Link>
-				<h1 className={styles['page-title']}>{clipName}</h1>
-				{clip && (
-					<span
-						className={cx(styles['state-pill'], 'mono')}
-						style={{ '--pill-color': `var(--state-${clip.state.toLowerCase()})` } as CSSProperties}
-					>
-						{clip.state}
-					</span>
-				)}
-			</div>
+  async function deleteClip() {
+    if (!clip) return;
+    try {
+      await api.clips.delete(clip.name);
+      await refreshClips();
+      router.push("/clips");
+    } catch (e) {
+      toast.error(errMsg(e));
+      setConfirmDelete(false);
+    }
+  }
 
-			{loading ? (
-				<div className={styles['loading-state']}>Loading...</div>
-			) : error ? (
-				<div className={cx(styles['error-banner'], 'mono')}>{error}</div>
-			) : clip ? (
-				<div className={styles['detail-layout']}>
-					<div className={styles['detail-main']}>
-						<FrameViewer
-							clipName={clip.name}
-							frameCount={clip.frame_count}
-							availablePasses={availablePasses}
-							completedFrames={completedFrames}
-						/>
+  const nextStep = getNextStep(
+    clip
+      ? { ...clip, has_outputs: clip.has_outputs && hasDownloadableOutputs }
+      : { state: "RAW", has_outputs: false, error_message: null },
+    activeJobForClip,
+  );
+  const estimateMinutes = (() => {
+    if (!clip || clip.frame_count <= 0 || nextStep.estimateTypes.length === 0)
+      return null;
+    let total = 0;
+    for (const t of nextStep.estimateTypes) {
+      const est = costEstimates[t];
+      if (!est) return null;
+      total += est.estimated_gpu_minutes;
+    }
+    return total;
+  })();
+  const advancedList: StepId[] = clip
+    ? advancedSteps(
+        {
+          canExtract: clip.state === "EXTRACTING",
+          canRunInference: clip.state === "READY" || clip.state === "COMPLETE",
+          canRunPipeline:
+            clip.state === "EXTRACTING" ||
+            clip.state === "RAW" ||
+            clip.state === "READY",
+          hasOutputs: clip.has_outputs,
+        },
+        nextStep.kind,
+      )
+    : [];
+  const shared = { params, onChange: patchParams };
+  // One line above the run button: what blocks the run, else the next step.
+  const frameTotal = clip?.frame_count ?? 0;
+  const ranged = params.frame_start != null || params.frame_end != null;
+  const selectedFrames = ranged
+    ? (params.frame_end ?? frameTotal - 1) - (params.frame_start ?? 0) + 1
+    : frameTotal;
+  const showProblem = Boolean(
+    problem &&
+      (nextStep.kind === "pipeline" ||
+        nextStep.kind === "inference" ||
+        advancedList.some((id) => id !== "extract")),
+  );
+  const statusIsError = showProblem || nextStep.kind === "error";
+  const statusText = showProblem
+    ? problem
+    : nextStep.kind === "active"
+      ? `${nextStep.title} · ${nextStep.description}`
+      : nextStep.kind === "error"
+        ? nextStep.description
+        : nextStep.kind === "download"
+          ? "Outputs ready"
+          : ranged
+            ? `${selectedFrames} of ${frameTotal} frames`
+            : `${frameTotal} frames`;
 
-						<div className={styles['clip-info']} data-tour="clip-state">
-							<div className={styles['info-row']}>
-								<span className={cx(styles['info-label'], 'mono')}>FRAMES</span>
-								<span className={styles['info-val']}>{clip.frame_count}</span>
-							</div>
-							{clip.completed_frames > 0 && (
-								<div className={styles['info-row']}>
-									<span className={cx(styles['info-label'], 'mono')}>COMPLETED</span>
-									<span className={styles['info-val']} style={{ color: 'var(--state-complete)' }}>{clip.completed_frames}</span>
-								</div>
-							)}
-							{clip.input_asset && (
-								<div className={styles['info-row']}>
-									<span className={cx(styles['info-label'], 'mono')}>INPUT TYPE</span>
-									<span className={styles['info-val']}>{clip.input_asset.asset_type}</span>
-								</div>
-							)}
-							{clip.alpha_asset && (
-								<div className={styles['info-row']}>
-									<span className={cx(styles['info-label'], 'mono')}>ALPHA FRAMES</span>
-									<span className={styles['info-val']}>{clip.alpha_asset.frame_count}</span>
-								</div>
-							)}
-							{clip.error_message && (
-								<div className={styles['info-row']}>
-									<span className={cx(styles['info-label'], 'mono')}>ERROR</span>
-									<span className={styles['info-val']} style={{ color: 'var(--state-error)' }}>{clip.error_message}</span>
-								</div>
-							)}
-						</div>
-					</div>
+  return (
+    <div className={styles.page}>
+      <header className={styles.header}>
+        <Link href="/clips" className={styles["back-link"]} title="Back to clips">
+          <ChevronLeft className="size-4" aria-hidden="true" />
+          <span className="sr-only">Clips</span>
+        </Link>
+        <h1 className={styles["page-title"]} title={clipName}>
+          {clipName}
+        </h1>
+        {clip && (
+          <span className={cn(styles["clip-meta"], "mono")}>
+            {clipMeta(clip)}
+          </span>
+        )}
+        {clip && (
+          <span
+            className={cn(
+              styles["state-pill"],
+              clip.state === "ERROR" && styles["state-pill-error"],
+              "mono",
+            )}
+            data-tour="clip-state"
+            style={
+              {
+                "--pill-color": `var(--state-${clip.state.toLowerCase()})`,
+              } as CSSProperties
+            }
+          >
+            {clip.state}
+          </span>
+        )}
+      </header>
 
-					<div className={styles['detail-sidebar']}>
-						<InferenceForm
-							params={params}
-							outputConfig={outputConfig}
-							onParamsChange={setParams}
-							onOutputConfigChange={setOutputConfig}
-						/>
+      {loading ? (
+        <div className={styles["loading-state"]}>Loading…</div>
+      ) : error ? (
+        <div role="alert" className={cn(styles["error-banner"], "mono")}>
+          {error}
+        </div>
+      ) : clip ? (
+        <div className={styles["detail-layout"]}>
+          <div className={styles["detail-main"]}>
+            <FrameViewer
+              fill
+              clipName={clip.name}
+              previewRev={clip.preview_rev}
+              frameCount={clip.frame_count}
+              availablePasses={availablePasses}
+              completedFrames={completedFrames}
+              onCurrentFrameChange={setCurrentFrame}
+              inPoint={params.frame_start}
+              outPoint={params.frame_end}
+              onMarkIn={clip.frame_count > 1 ? markIn : undefined}
+              onMarkOut={clip.frame_count > 1 ? markOut : undefined}
+              onClearMarks={clearMarks}
+            />
+          </div>
 
-						<div className={styles['action-buttons']}>
-							{clip.has_outputs ? (
-								<>
-									{/* Post-inference: download + reprocess side by side */}
-									<div className={styles['hero-row']} data-tour="clip-download">
-										<a href={downloadUrl(clip.name, 'processed')} className={cx(styles.btn, styles['btn-hero'], styles['download-hero'])}>
-											<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2v8M4 7l4 4 4-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /><path d="M2 12h12" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
-											Download EXR
-										</a>
-										{canRunPipeline && (
-											<button type="button" className={cx(styles.btn, styles['btn-muted'])} onClick={runPipeline} disabled={submitting}>
-												Re-run Pipeline
-											</button>
-										)}
-									</div>
-									<div className={cx(styles['download-passes'], 'mono')}>
-										<a href={downloadUrl(clip.name, 'fg')} className={styles['pass-dl']}>FG</a>
-										<a href={downloadUrl(clip.name, 'matte')} className={styles['pass-dl']}>Matte</a>
-										<a href={downloadUrl(clip.name, 'comp')} className={styles['pass-dl']}>Comp</a>
-									</div>
-								</>
-							) : canRunPipeline ? (
-								<>
-									<button type="button" className={cx(styles.btn, styles['btn-hero'])} onClick={runPipeline} disabled={submitting} data-tour="clip-pipeline">
-										Run Full Pipeline
-									</button>
-									<div className={cx(styles['divider-label'], 'mono')} data-tour="clip-individual">OR RUN INDIVIDUAL STEPS</div>
-								</>
-							) : null}
+          <aside className={styles.inspector} aria-label="Clip settings">
+            <div className={styles["inspector-body"]}>
+              <Accordion
+                type="multiple"
+                value={openSections}
+                onValueChange={setOpenSections}
+                className="px-1"
+                data-tour="clip-inference-form"
+              >
+                <PresetsSection
+                  {...shared}
+                  outputConfig={outputConfig}
+                  onOutputConfigChange={setOutputConfig}
+                  rememberSelection
+                />
+                <TimeAwarenessSection {...shared} />
+                <FrameRangeSection
+                  {...shared}
+                  frameCount={clip.frame_count}
+                  currentFrame={currentFrame}
+                />
+                <AlphaHintSection
+                  {...shared}
+                  clip={clip}
+                  onHintChanged={loadClip}
+                />
+                <DespillSection {...shared} />
+                <LinearSection
+                  {...shared}
+                  linearCapable={clip.linear_capable === true}
+                />
+                <OutputSection
+                  {...shared}
+                  outputConfig={outputConfig}
+                  onOutputConfigChange={setOutputConfig}
+                />
+              </Accordion>
+            </div>
 
-							{Object.keys(costEstimates).length > 0 && clip.frame_count > 0 && (
-								<div className={cx(styles['cost-estimate'], 'mono')} data-tour="clip-cost">
-									<span className={styles['est-label']}>Estimated GPU cost ({clip.frame_count} frames):</span>
-									{costEstimates.inference && (
-										<span className={styles['est-row']}>Inference: ~{costEstimates.inference.estimated_gpu_minutes} min</span>
-									)}
-									{costEstimates.gvm_alpha && (
-										<span className={styles['est-row']}>GVM Alpha: ~{costEstimates.gvm_alpha.estimated_gpu_minutes} min</span>
-									)}
-									{costEstimates.inference && costEstimates.gvm_alpha && (
-										<span className={styles['est-total']}>
-											Full pipeline: ~{(costEstimates.inference.estimated_gpu_minutes + costEstimates.gvm_alpha.estimated_gpu_minutes).toFixed(1)} GPU-min
-										</span>
-									)}
-								</div>
-							)}
+            <footer className={styles.deliver}>
+              {activeJobForClip?.status === "running" && (
+                <div className="mb-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-3)]">
+                  <div
+                    className={cn(
+                      "h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none",
+                      activeJobForClip.phase === "first_pass"
+                        ? "bg-[var(--progress-prepass)]"
+                        : activeJobForClip.phase === "uploading"
+                          ? "bg-[var(--progress-uploading)]"
+                          : "bg-[var(--accent)]",
+                      ((activeJobForClip.phase === "first_pass" &&
+                        (activeJobForClip.phase_total ?? 0) === 0) ||
+                        (activeJobForClip.phase === "uploading" &&
+                          ((activeJobForClip.phase_total ?? 0) === 0 ||
+                            (activeJobForClip.phase_current ?? 0) === 0))) &&
+                        "animate-pulse motion-reduce:animate-none",
+                    )}
+                    style={{
+                      width: `${
+                        activeJobForClip.phase === "first_pass"
+                          ? (activeJobForClip.phase_total ?? 0) > 0
+                            ? Math.min(
+                                100,
+                                ((activeJobForClip.phase_current ?? 0) /
+                                  (activeJobForClip.phase_total ?? 1)) *
+                                  100,
+                              )
+                            : 30
+                          : activeJobForClip.phase === "uploading"
+                            ? (activeJobForClip.phase_total ?? 0) > 0 &&
+                              (activeJobForClip.phase_current ?? 0) > 0
+                              ? Math.min(
+                                  100,
+                                  ((activeJobForClip.phase_current ?? 0) /
+                                    (activeJobForClip.phase_total ?? 1)) *
+                                    100,
+                                )
+                              : 30
+                            : activeJobForClip.total_frames > 0
+                              ? Math.min(
+                                  100,
+                                  (activeJobForClip.current_frame /
+                                    activeJobForClip.total_frames) *
+                                    100,
+                                )
+                              : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              )}
+              <div className="flex min-h-4 items-start justify-between gap-2 text-[11px] leading-snug">
+                <span
+                  className={cn(
+                    // Wraps (up to a few lines) so long errors stay readable on touch.
+                    "line-clamp-4 min-w-0 [overflow-wrap:anywhere]",
+                    statusIsError
+                      ? "text-destructive"
+                      : activeJobForClip?.status === "running" &&
+                          activeJobForClip.phase === "first_pass"
+                        ? "text-[var(--progress-prepass)]"
+                        : activeJobForClip?.status === "running" &&
+                            activeJobForClip.phase === "uploading"
+                          ? "text-[var(--progress-uploading)]"
+                          : "text-muted-foreground",
+                  )}
+                  role={statusIsError ? "alert" : undefined}
+                  title={statusText ?? undefined}
+                >
+                  {statusText}
+                </span>
+                {estimateMinutes != null && (
+                  <span
+                    className="shrink-0 font-mono text-muted-foreground"
+                    data-tour="clip-cost"
+                    title="Estimated GPU time"
+                  >
+                    ~{estimateMinutes.toFixed(1)} GPU min
+                  </span>
+                )}
+              </div>
+              <div className="flex gap-2">
+                {nextStep.kind === "active" && (
+                  <Button asChild variant="outline" className="flex-1">
+                    <Link href="/jobs">View in Jobs</Link>
+                  </Button>
+                )}
+                {nextStep.kind === "download" && primaryDownloadPass && (
+                  <Button asChild className="flex-1">
+                    <a
+                      href={api.preview.downloadUrl(
+                        clip.name,
+                        primaryDownloadPass,
+                      )}
+                    >
+                      <Download aria-hidden="true" />
+                      {primaryDownloadLabel(primaryDownloadPass)}
+                    </a>
+                  </Button>
+                )}
+                {(nextStep.kind === "pipeline" ||
+                  nextStep.kind === "inference") && (
+                  <Button
+                    className="flex-1"
+                    onClick={
+                      nextStep.kind === "pipeline" ? runPipeline : runInference
+                    }
+                    disabled={submitting || problem != null}
+                    data-tour="clip-pipeline"
+                  >
+                    <Play aria-hidden="true" />
+                    {nextStep.kind === "pipeline"
+                      ? "Run pipeline"
+                      : autoShard
+                        ? "Run inference (sharded)"
+                        : "Run inference"}
+                  </Button>
+                )}
+                {nextStep.kind === "error" && (
+                  <Button
+                    variant="outline"
+                    className="flex-1 text-destructive hover:bg-destructive/15 hover:text-destructive"
+                    onClick={() => setConfirmDelete(true)}
+                  >
+                    <Trash2 aria-hidden="true" />
+                    Delete clip
+                  </Button>
+                )}
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      variant="outline"
+                      size="icon"
+                      aria-label="More actions"
+                      title="More actions"
+                      data-tour={
+                        [
+                          advancedList.length > 0 && "clip-individual",
+                          hasDownloadableOutputs && "clip-download",
+                        ]
+                          .filter(Boolean)
+                          .join(" ") || undefined
+                      }
+                    >
+                      <MoreHorizontal aria-hidden="true" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent
+                    align="end"
+                    side="top"
+                    className="w-64"
+                    onCloseAutoFocus={(e) => {
+                      // Open the delete dialog only once the menu (and its focus
+                      // trap) is gone, and don't send focus back to the trigger
+                      // behind the dialog's backdrop.
+                      if (openingDialog.current) {
+                        e.preventDefault();
+                        openingDialog.current = false;
+                        setConfirmDelete(true);
+                      }
+                    }}
+                  >
+                    {advancedList.length > 0 && (
+                      <>
+                        <DropdownMenuLabel>STEPS</DropdownMenuLabel>
+                        {advancedList.map((id) => (
+                          <DropdownMenuItem
+                            key={id}
+                            disabled={
+                              submitting ||
+                              (id !== "extract" && problem != null)
+                            }
+                            onSelect={() => void stepActions[id]()}
+                            className="items-start"
+                          >
+                            <Play aria-hidden="true" className="mt-0.5" />
+                            <span className="grid gap-0.5">
+                              <span>
+                                {id === "inference" && autoShard
+                                  ? "Run inference (sharded)"
+                                  : STEP_BUTTONS[id]}
+                              </span>
+                              <span className="text-[11px] leading-snug text-muted-foreground">
+                                {STEP_DESCRIPTIONS[id]}
+                              </span>
+                            </span>
+                          </DropdownMenuItem>
+                        ))}
+                        <DropdownMenuSeparator />
+                      </>
+                    )}
+                    {hasDownloadableOutputs && (
+                      <>
+                        <DropdownMenuLabel>DOWNLOAD</DropdownMenuLabel>
+                        {outputPasses.map((pass) => (
+                          <DropdownMenuItem key={pass} asChild>
+                            <a href={api.preview.downloadUrl(clip.name, pass)}>
+                              <Download aria-hidden="true" />
+                              {DOWNLOAD_LABELS[pass]}
+                            </a>
+                          </DropdownMenuItem>
+                        ))}
+                        <DropdownMenuSeparator />
+                      </>
+                    )}
+                    <DropdownMenuItem
+                      variant="destructive"
+                      disabled={submitting}
+                      onSelect={() => {
+                        openingDialog.current = true;
+                      }}
+                    >
+                      <Trash2 aria-hidden="true" />
+                      Delete clip
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+            </footer>
+          </aside>
+        </div>
+      ) : null}
 
-							{canExtract && (
-								<button type="button" className={cx(styles.btn, styles['btn-primary'])} onClick={extractFrames} disabled={submitting}>
-									Extract Frames
-								</button>
-							)}
-							{canRunInference && (
-								<button type="button" className={cx(styles.btn, styles['btn-primary'])} onClick={runInference} disabled={submitting}>
-									{autoShard ? 'Run Inference (Sharded)' : 'Run Inference'}
-								</button>
-							)}
-							{canRunGVM && (
-								<button type="button" className={cx(styles.btn, styles['btn-secondary'])} onClick={runGVM} disabled={submitting}>
-									Run GVM Alpha
-								</button>
-							)}
-							{canRunVideoMaMa && (
-								<button type="button" className={cx(styles.btn, styles['btn-secondary'])} onClick={runVideoMaMa} disabled={submitting}>
-									Run VideoMaMa
-								</button>
-							)}
-							{(canRunGVM || canRunVideoMaMa || canExtract) && (
-								<>
-									<label className={cx(styles.btn, styles['btn-outline'], uploadingAlpha && styles.disabled)}>
-										{UPLOAD_ICON}
-										{uploadingAlpha ? 'Uploading...' : 'Upload Alpha Hints (.zip)'}
-										<input type="file" accept=".zip" hidden onChange={onAlphaUpload} disabled={uploadingAlpha} />
-									</label>
-									<label className={cx(styles.btn, styles['btn-outline'], uploadingMask && styles.disabled)}>
-										{UPLOAD_ICON}
-										{uploadingMask ? 'Uploading...' : 'Upload VideoMaMa Mask (.zip)'}
-										<input type="file" accept=".zip" hidden onChange={onMaskUpload} disabled={uploadingMask} />
-									</label>
-								</>
-							)}
-							{!canRunInference && !canRunGVM && !canRunVideoMaMa && !canExtract && !canRunPipeline && (
-								<p className={cx(styles['no-actions'], 'mono')}>Clip is complete.</p>
-							)}
-							<button type="button" className={cx(styles.btn, styles['btn-danger'])} onClick={deleteClip} disabled={deleting || submitting}>
-								{deleting ? 'Deleting...' : 'Delete Clip'}
-							</button>
-						</div>
-					</div>
-				</div>
-			) : null}
-		</div>
-	);
+      {confirmDelete && clip && (
+        <ConfirmDialog
+          title={`Delete ${clip.name}?`}
+          body="This deletes the clip and all of its files. This cannot be undone."
+          confirmLabel="Delete"
+          danger
+          onCancel={() => setConfirmDelete(false)}
+          onConfirm={deleteClip}
+        />
+      )}
+    </div>
+  );
 }

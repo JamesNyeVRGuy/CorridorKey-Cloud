@@ -25,7 +25,7 @@
   import KeyboardHelp from "../components/KeyboardHelp.svelte";
   import { toast } from "$lib/stores/toasts";
   import { goto } from "$app/navigation";
-  import { logout, getStoredUser, initAuth } from "$lib/auth";
+  import { logout, getStoredUser, initAuth, syncMediaCookie } from "$lib/auth";
   import {
     userOrgs,
     activeOrgId,
@@ -138,8 +138,8 @@
     }
   }
 
-  function handleLogout() {
-    logout();
+  async function handleLogout() {
+    await logout();
     window.location.href = "/login";
   }
 
@@ -201,6 +201,9 @@
 
     // Only connect and refresh stores on app pages, not login/signup/pending
     if (isPublic) return;
+
+    void syncMediaCookie();
+    const mediaCookieInterval = window.setInterval(() => { void syncMediaCookie(); }, 10 * 60 * 1000);
 
     _initAppStores();
 
@@ -274,6 +277,7 @@
       unsubWs();
       clearInterval(connectionCheck);
       clearInterval(vramInterval);
+      clearInterval(mediaCookieInterval);
       disconnect();
     };
   });

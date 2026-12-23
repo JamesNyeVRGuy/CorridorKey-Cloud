@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { adminFetch } from '../adminFetch';
+import { LoadError, LoadingState } from '@/components/AsyncState';
 import styles from './page.module.css';
 
 type BannerLevel = 'info' | 'warning' | 'critical';
@@ -91,12 +92,23 @@ export default function AdminSystemPage() {
 		return (
 			<>
 				<title>System — Admin — CorridorKey</title>
-				<div className={`${styles.loading} mono`}>Loading...</div>
+				<LoadingState label="Loading system settings" />
 			</>
 		);
 	}
 
-	if (loadError) return <><title>System — Admin — CorridorKey</title><div className={styles.loadError}>Could not load system settings. <button className={`${styles.retryButton} mono`} onClick={() => setLoadAttempt((n) => n + 1)}>RETRY</button></div></>;
+	if (loadError) {
+		return (
+			<>
+				<title>System — Admin — CorridorKey</title>
+				<LoadError
+					title="Could not load system settings"
+					message="The admin API did not respond. Check the connection and try again."
+					onRetry={() => setLoadAttempt((n) => n + 1)}
+				/>
+			</>
+		);
+	}
 
 	return (
 		<>

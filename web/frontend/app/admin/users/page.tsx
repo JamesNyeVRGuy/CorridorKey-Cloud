@@ -1,8 +1,11 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, Fragment } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { adminFetch } from '../adminFetch';
 import { getStoredUser } from '@/lib/auth';
+import ConfirmDialog from '@/components/ConfirmDialog';
+import ContextMenu, { type MenuItem } from '@/components/ContextMenu';
+import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
 import UserOverview from './UserOverview';
 import BanDialog from './BanDialog';
 import { displayName, timeAgo, type Overview, type UserRecord } from './types';
@@ -14,6 +17,13 @@ interface GrantResult {
 	msg: string;
 	ok: boolean;
 	failures?: { org_id: string; error: string }[];
+}
+
+interface RowMenuState {
+	user: UserRecord;
+	x: number;
+	y: number;
+	trigger: HTMLElement;
 }
 
 const TIERS = ['pending', 'member', 'contributor', 'org_admin', 'platform_admin'];
@@ -30,14 +40,26 @@ function formatDate(ts: number | null | undefined): string {
 	return new Date(ts * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+function getStatusMeta(u: UserRecord): { key: 'banned' | 'pending' | 'active'; label: string } {
+	if (u.banned) return { key: 'banned', label: 'Banned' };
+	if (u.tier === 'pending') return { key: 'pending', label: 'Pending confirmation' };
+	return { key: 'active', label: 'Active' };
+}
+
 export default function AdminUsersPage() {
 	const [users, setUsers] = useState<UserRecord[]>([]);
 	const [loading, setLoading] = useState(true);
+	const [loadError, setLoadError] = useState<string | null>(null);
+	const [listError, setListError] = useState<string | null>(null);
 	const [actionInProgress, setActionInProgress] = useState<string | null>(null);
 	const [searchQuery, setSearchQuery] = useState('');
 	const [status, setStatus] = useState('all');
 	const [overview, setOverview] = useState<Overview | null>(null);
 	const [banTarget, setBanTarget] = useState<UserRecord | null>(null);
+	const [banReturnFocus, setBanReturnFocus] = useState<HTMLElement | null>(null);
+	const [unbanTarget, setUnbanTarget] = useState<UserRecord | null>(null);
+	const [menu, setMenu] = useState<RowMenuState | null>(null);
+	const [statusMessage, setStatusMessage] = useState('');
 	const [myId, setMyId] = useState<string | null>(null);
 	const listRef = useRef<HTMLDivElement>(null);
 	const [inviteUrl, setInviteUrl] = useState('');
@@ -50,11 +72,13 @@ export default function AdminUsersPage() {
 	const [total, setTotal] = useState(0);
 	const [listLoading, setListLoading] = useState(false);
 	const searchDebounce = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const listRequestId = useRef(0);
 
 	// Expandable user detail
 	const [expandedUser, setExpandedUser] = useState<string | null>(null);
 	const [userActivity, setUserActivity] = useState<any>(null);
 	const [activityLoading, setActivityLoading] = useState(false);
+	const [activityError, setActivityError] = useState<string | null>(null);
 
 	// Credit grant (single user)
 	const [grantHours, setGrantHours] = useState('');
@@ -70,15 +94,18 @@ export default function AdminUsersPage() {
 	const [actionError, setActionError] = useState<string | null>(null);
 
 	const hasSelection = selectedUsers.size > 0;
+	const hasFilters = status !== 'all' || searchQuery.trim() !== '';
 	const totalPages = Math.max(1, Math.ceil(total / pageSize));
 	const pageStart = total === 0 ? 0 : (page - 1) * pageSize + 1;
 	const pageEnd = Math.min(page * pageSize, total);
 
 	// The list query takes explicit params so callers can load with just-changed
-	// values (Svelte's synchronous state assignment has no React equivalent).
+	// values rather than waiting for React state updates to commit.
 	const loadUsers = useCallback(
 		async (p: { page: number; pageSize: number; status: string; q: string }) => {
+			const requestId = ++listRequestId.current;
 			setListLoading(true);
+			setListError(null);
 			try {
 				const params = new URLSearchParams();
 				params.set('status', p.status);
@@ -86,10 +113,18 @@ export default function AdminUsersPage() {
 				params.set('page_size', String(p.pageSize));
 				if (p.q.trim()) params.set('q', p.q.trim());
 				const res = await adminFetch(`/api/admin/users?${params.toString()}`);
-				setUsers(res.users);
-				setTotal(res.total ?? res.users.length);
+				if (requestId === listRequestId.current) {
+					setUsers(res.users);
+					setTotal(res.total ?? res.users.length);
+				}
+			} catch (e) {
+				if (requestId === listRequestId.current) {
+					const msg = e instanceof Error ? e.message : String(e);
+					setListError(msg);
+				}
+				throw e;
 			} finally {
-				setListLoading(false);
+				if (requestId === listRequestId.current) setListLoading(false);
 			}
 		},
 		[],
@@ -108,21 +143,53 @@ export default function AdminUsersPage() {
 	const reload = () => loadUsers(current());
 	const refreshAll = () => Promise.all([reload(), loadOverview()]).catch(() => {});
 
-	useEffect(() => {
-		(async () => {
-			try {
-				setMyId(getStoredUser()?.id ?? null);
-				await Promise.all([loadUsers({ page: 1, pageSize: 50, status: 'all', q: '' }), loadOverview()]);
-			} catch (e) {
-				setActionError(e instanceof Error ? e.message : String(e));
-			} finally {
-				setLoading(false);
-			}
-		})();
+	const loadInitial = useCallback(async () => {
+		setLoading(true);
+		setLoadError(null);
+		setActionError(null);
+		setMyId(getStoredUser()?.id ?? null);
+		const [usersRes, overviewRes] = await Promise.allSettled([
+			loadUsers({ page: 1, pageSize: 50, status: 'all', q: '' }),
+			loadOverview(),
+		]);
+		if (usersRes.status === 'rejected') {
+			const msg = usersRes.reason instanceof Error ? usersRes.reason.message : String(usersRes.reason);
+			setLoadError(msg);
+		} else if (overviewRes.status === 'rejected') {
+			const msg = overviewRes.reason instanceof Error ? overviewRes.reason.message : String(overviewRes.reason);
+			setActionError(`Could not load overview: ${msg}`);
+		}
+		setLoading(false);
 	}, [loadUsers, loadOverview]);
 
-	function toggleSelect(userId: string, e: React.SyntheticEvent) {
-		e.stopPropagation();
+	useEffect(() => {
+		loadInitial();
+	}, [loadInitial]);
+
+	useEffect(() => {
+		return () => {
+			if (searchDebounce.current) clearTimeout(searchDebounce.current);
+		};
+	}, []);
+
+	function getTabCount(tabValue: string): number | null {
+		if (!overview) return null;
+		const { total: totalCount, pending, banned } = overview.counts;
+		switch (tabValue) {
+			case 'all':
+				return totalCount;
+			case 'active':
+				return Math.max(0, totalCount - pending - banned);
+			case 'pending':
+				return pending;
+			case 'banned':
+				return banned;
+			default:
+				return null;
+		}
+	}
+
+	function toggleSelect(userId: string) {
 		const next = new Set(selectedUsers);
 		if (next.has(userId)) next.delete(userId);
 		else next.add(userId);
@@ -169,11 +236,13 @@ export default function AdminUsersPage() {
 			const failures = (res.results ?? [])
 				.filter((r: any) => !r.ok)
 				.map((r: any) => ({ org_id: r.org_id, error: r.error || 'Unknown error' }));
+			const msg = `${sign}${hours}h granted to ${res.granted} org${res.granted !== 1 ? 's' : ''}${res.failed ? `, ${res.failed} failed` : ''}`;
 			setBulkResult({
-				msg: `${sign}${hours}h granted to ${res.granted} org${res.granted !== 1 ? 's' : ''}${res.failed ? `, ${res.failed} failed` : ''}`,
+				msg,
 				ok: res.failed === 0,
 				failures: failures.length > 0 ? failures : undefined,
 			});
+			setStatusMessage(msg);
 		} catch (e) {
 			setBulkResult({ msg: e instanceof Error ? e.message : 'Bulk grant failed', ok: false });
 		}
@@ -190,7 +259,15 @@ export default function AdminUsersPage() {
 		};
 		setPage(1);
 		setSelectedUsers(new Set());
-		loadUsers(p).catch((e) => setActionError(e instanceof Error ? e.message : String(e)));
+		setMenu(null);
+		loadUsers(p).catch(() => {});
+	}
+
+	function resetFilters() {
+		if (searchDebounce.current) clearTimeout(searchDebounce.current);
+		setSearchQuery('');
+		setStatus('all');
+		onFiltersChanged({ status: 'all', q: '' });
 	}
 
 	function onSearchInput(value: string) {
@@ -206,11 +283,17 @@ export default function AdminUsersPage() {
 		const nextPage = Math.min(Math.max(1, p), maxPage);
 		setPage(nextPage);
 		setSelectedUsers(new Set());
+		setMenu(null);
 		loadUsers({ ...current(), page: nextPage }).catch(() => {});
 	}
 
 	function canBan(u: UserRecord): boolean {
 		return !u.banned && u.tier !== 'platform_admin' && u.user_id !== myId;
+	}
+
+	function openBanDialog(u: UserRecord, trigger?: HTMLElement | null) {
+		setBanReturnFocus(trigger ?? null);
+		setBanTarget(u);
 	}
 
 	async function banUser(u: UserRecord, reason: string) {
@@ -220,6 +303,7 @@ export default function AdminUsersPage() {
 		});
 		setBanTarget(null);
 		setActionError(null);
+		setStatusMessage(`Banned ${displayName(u)}.`);
 		await refreshAll();
 	}
 
@@ -228,12 +312,12 @@ export default function AdminUsersPage() {
 		setActionError(null);
 		try {
 			await adminFetch(`/api/admin/users/${encodeURIComponent(u.user_id)}/unban`, { method: 'POST' });
-		} catch (e) {
-			setActionError(e instanceof Error ? e.message : String(e));
+			setUnbanTarget(null);
+			setStatusMessage(`Unbanned ${displayName(u)}.`);
+			await refreshAll();
 		} finally {
 			setActionInProgress(null);
 		}
-		await refreshAll();
 	}
 
 	function focusUser(u: { user_id: string; email?: string }) {
@@ -255,14 +339,18 @@ export default function AdminUsersPage() {
 		);
 	}
 
-	async function setTier(userId: string, tier: string) {
-		setActionInProgress(userId);
+	async function setTier(u: UserRecord, tier: string) {
+		setActionInProgress(u.user_id);
+		setActionError(null);
 		try {
-			await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}/tier`, {
+			await adminFetch(`/api/admin/users/${encodeURIComponent(u.user_id)}/tier`, {
 				method: 'POST',
 				body: JSON.stringify({ tier }),
 			});
+			setStatusMessage(`Updated tier for ${displayName(u)} to ${tier}.`);
 			await refreshAll();
+		} catch (e) {
+			setActionError(e instanceof Error ? e.message : String(e));
 		} finally {
 			setActionInProgress(null);
 		}
@@ -296,7 +384,9 @@ export default function AdminUsersPage() {
 				body: JSON.stringify({ org_id: orgId, hours }),
 			});
 			const bal = (res.balance_seconds / 3600).toFixed(1);
-			setGrantResult({ msg: `${hours > 0 ? '+' : ''}${hours}h applied. Balance: ${bal}h`, ok: true });
+			const msg = `${hours > 0 ? '+' : ''}${hours}h applied. Balance: ${bal}h`;
+			setGrantResult({ msg, ok: true });
+			setStatusMessage(msg);
 			setGrantHours('');
 		} catch (e) {
 			setGrantResult({ msg: e instanceof Error ? e.message : 'Failed', ok: false });
@@ -304,6 +394,18 @@ export default function AdminUsersPage() {
 			setGrantInProgress(false);
 		}
 	}
+
+	const loadActivity = useCallback(async (userId: string) => {
+		setActivityLoading(true);
+		setActivityError(null);
+		try {
+			setUserActivity(await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}/activity`));
+		} catch (e) {
+			setActivityError(e instanceof Error ? e.message : 'Failed to load activity');
+		} finally {
+			setActivityLoading(false);
+		}
+	}, []);
 
 	async function toggleExpand(userId: string) {
 		if (expandedUser === userId) {
@@ -313,31 +415,82 @@ export default function AdminUsersPage() {
 		setExpandedUser(userId);
 		setGrantHours('');
 		setGrantResult(null);
-		setActivityLoading(true);
 		setUserActivity(null);
-		try {
-			setUserActivity(await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}/activity`));
-		} catch {
-			/* ignore */
-		} finally {
-			setActivityLoading(false);
-		}
+		await loadActivity(userId);
 	}
 
+	function handleRowClick(e: React.MouseEvent, userId: string) {
+		const target = e.target as HTMLElement | null;
+		if (target?.closest('button, input, select, textarea, a, label, [role="menuitem"]')) return;
+		toggleExpand(userId);
+	}
+
+	function openRowMenu(u: UserRecord, trigger: HTMLButtonElement) {
+		if (menu?.user.user_id === u.user_id) {
+			setMenu(null);
+			return;
+		}
+		const rect = trigger.getBoundingClientRect();
+		setMenu({
+			user: u,
+			x: Math.max(8, rect.right - 180),
+			y: rect.bottom + 4,
+			trigger,
+		});
+	}
+
+	const menuItems: MenuItem[] = menu
+		? [
+				{
+					label: expandedUser === menu.user.user_id ? 'Hide details' : 'View details',
+					action: () => toggleExpand(menu.user.user_id),
+				},
+				...(canBan(menu.user)
+					? [
+							{ label: '---' },
+							{
+								label: 'Ban user…',
+								danger: true,
+								action: () => openBanDialog(menu.user, menu.trigger),
+							},
+						]
+					: menu.user.banned
+						? [
+								{ label: '---' },
+								{
+									label: 'Unban user…',
+									action: () => setUnbanTarget(menu.user),
+								},
+							]
+						: []),
+			]
+		: [];
+
 	if (loading) {
+		return <LoadingState label="Loading users" rows={6} />;
+	}
+
+	if (loadError) {
 		return (
-			<>
-				<div className={`${styles.loading} mono`}>Loading users...</div>
-			</>
+			<LoadError
+				title="Could not load users"
+				message={loadError}
+				onRetry={loadInitial}
+			/>
 		);
 	}
 
 	return (
 		<>
+			<div role="status" aria-live="polite" className={styles['sr-only']}>
+				{statusMessage}
+			</div>
+
 			{actionError && (
 				<div className={`${styles['action-error']} mono`} role="alert">
 					<span>{actionError}</span>
 					<button
+						type="button"
 						className={styles['action-error-close']}
 						onClick={() => setActionError(null)}
 						aria-label="Dismiss"
@@ -351,20 +504,51 @@ export default function AdminUsersPage() {
 				<UserOverview
 					overview={overview}
 					canBan={canBan}
-					onBan={setBanTarget}
+					onBan={openBanDialog}
 					onFocusUser={focusUser}
 					lookup={lookupUser}
 				/>
 			)}
 
 			{banTarget && (
-				<BanDialog user={banTarget} onCancel={() => setBanTarget(null)} onConfirm={(r) => banUser(banTarget, r)} />
+				<BanDialog
+					user={banTarget}
+					returnFocusTo={banReturnFocus}
+					onCancel={() => setBanTarget(null)}
+					onConfirm={(r) => banUser(banTarget, r)}
+				/>
 			)}
+
+			{unbanTarget && (
+				<ConfirmDialog
+					title={`Unban ${displayName(unbanTarget)}?`}
+					body={
+						<span>
+							Restore account access for <strong className="mono">{unbanTarget.email}</strong>.
+						</span>
+					}
+					confirmLabel="Unban user"
+					cancelLabel="Cancel"
+					onCancel={() => setUnbanTarget(null)}
+					onConfirm={() => unbanUser(unbanTarget)}
+				/>
+			)}
+
+			<ContextMenu
+				items={menuItems}
+				x={menu?.x ?? 0}
+				y={menu?.y ?? 0}
+				visible={Boolean(menu)}
+				onVisibleChange={(v) => {
+					if (!v) setMenu(null);
+				}}
+			/>
 
 			{/* Invite link generator */}
 			<div className={styles['invite-section']}>
 				<div className={styles['invite-row']}>
 					<button
+						type="button"
 						className={`${styles['btn-ghost']} mono`}
 						onClick={generateInvite}
 						disabled={inviteGenerating}
@@ -373,8 +557,15 @@ export default function AdminUsersPage() {
 					</button>
 					{inviteUrl && (
 						<div className={`${styles['invite-result']} mono`}>
-							<input type="text" readOnly value={inviteUrl} className={styles['invite-input']} />
+							<input
+								type="text"
+								readOnly
+								value={inviteUrl}
+								aria-label="Generated invite link"
+								className={styles['invite-input']}
+							/>
 							<button
+								type="button"
 								className={`${styles['btn-copy']} mono`}
 								onClick={() => navigator.clipboard.writeText(inviteUrl)}
 							>
@@ -387,20 +578,25 @@ export default function AdminUsersPage() {
 			</div>
 
 			<div className={styles['status-tabs']} role="tablist" ref={listRef}>
-				{STATUS_TABS.map((t) => (
-					<button
-						key={t.value}
-						role="tab"
-						aria-selected={status === t.value}
-						className={`${styles['status-tab']} mono${status === t.value ? ` ${styles.active}` : ''}`}
-						onClick={() => {
-							setStatus(t.value);
-							onFiltersChanged({ status: t.value });
-						}}
-					>
-						{t.label}
-					</button>
-				))}
+				{STATUS_TABS.map((t) => {
+					const count = getTabCount(t.value);
+					return (
+						<button
+							key={t.value}
+							type="button"
+							role="tab"
+							aria-selected={status === t.value}
+							className={`${styles['status-tab']} mono${status === t.value ? ` ${styles.active}` : ''}`}
+							onClick={() => {
+								setStatus(t.value);
+								onFiltersChanged({ status: t.value });
+							}}
+						>
+							<span>{t.label}</span>
+							{count !== null && <span className={styles['tab-count']}>{count}</span>}
+						</button>
+					);
+				})}
 			</div>
 
 			{/* Filter bar */}
@@ -408,6 +604,7 @@ export default function AdminUsersPage() {
 				<input
 					type="text"
 					className={`${styles['filter-search']} mono`}
+					aria-label="Search users"
 					placeholder="Search name, email, company..."
 					value={searchQuery}
 					onChange={(e) => onSearchInput(e.target.value)}
@@ -421,7 +618,7 @@ export default function AdminUsersPage() {
 					Select page
 				</label>
 				<span className={`${styles['filter-count']} mono`}>
-					{listLoading ? 'loading…' : total === 0 ? '0 users' : `${pageStart}–${pageEnd} of ${total}`}
+					{listLoading ? 'Loading…' : total === 0 ? '0 users' : `${pageStart}–${pageEnd} of ${total}`}
 				</span>
 			</div>
 
@@ -434,6 +631,7 @@ export default function AdminUsersPage() {
 								type="number"
 								step="0.5"
 								className={`${styles['credit-input']} mono`}
+								aria-label="Hours to grant to selected users"
 								placeholder="hours"
 								value={bulkHours}
 								onChange={(e) => setBulkHours(e.target.value)}
@@ -442,6 +640,7 @@ export default function AdminUsersPage() {
 								}}
 							/>
 							<button
+								type="button"
 								className={`${styles['btn-grant']} mono`}
 								onClick={bulkGrantCredits}
 								disabled={bulkInProgress}
@@ -456,7 +655,11 @@ export default function AdminUsersPage() {
 								{bulkResult.msg}
 							</span>
 						)}
-						<button className={`${styles['btn-ghost']} mono ${styles['bulk-clear']}`} onClick={clearSelection}>
+						<button
+							type="button"
+							className={`${styles['btn-ghost']} mono ${styles['bulk-clear']}`}
+							onClick={clearSelection}
+						>
 							Clear
 						</button>
 					</div>
@@ -478,225 +681,340 @@ export default function AdminUsersPage() {
 			)}
 
 			{/* User list */}
-			<div className={styles['user-list']}>
-				{users.map((u) => {
-					const rowClass = [
-						styles['user-row'],
-						expandedUser === u.user_id ? styles.expanded : '',
-						selectedUsers.has(u.user_id) ? styles.selected : '',
-						u.banned ? styles.banned : u.tier === 'pending' ? styles.pending : '',
-					]
-						.filter(Boolean)
-						.join(' ');
-					return (
-						<Fragment key={u.user_id}>
-							<div
-								className={rowClass}
-								onClick={() => toggleExpand(u.user_id)}
-								role="button"
-								tabIndex={0}
-								onKeyDown={(e) => {
-									if (e.key === 'Enter' || e.key === ' ') {
-										e.preventDefault();
-										toggleExpand(u.user_id);
-									}
-								}}
-							>
-								<input
-									type="checkbox"
-									className={styles['row-check']}
-									checked={selectedUsers.has(u.user_id)}
-									onClick={(e) => toggleSelect(u.user_id, e)}
-									onChange={() => {}}
+			<div
+				className={`${styles['user-list']}${listLoading && users.length > 0 ? ` ${styles['list-busy']}` : ''}`}
+				role="table"
+				aria-label="Users"
+				aria-busy={listLoading}
+			>
+				<div role="rowgroup">
+					<div className={styles['list-head']} role="row">
+						<span className={styles['cell-check']} role="columnheader">
+							<span className={styles['sr-only']}>Select</span>
+						</span>
+						<span className={styles['cell-user']} role="columnheader">User</span>
+						<span className={styles['cell-tier']} role="columnheader">Tier</span>
+						<span className={styles['cell-status']} role="columnheader">Status</span>
+						<span className={styles['cell-joined']} role="columnheader">Joined</span>
+						<span className={styles['cell-actions']} role="columnheader">
+							<span className={styles['sr-only']}>Actions</span>
+						</span>
+						<span className={styles['cell-expand']} role="columnheader">
+							<span className={styles['sr-only']}>Details</span>
+						</span>
+					</div>
+				</div>
+
+				<div role="rowgroup" className={styles['row-body']}>
+					{listError && (
+						<div className={styles['list-state']} role="row">
+							<div role="cell" aria-colspan={7}>
+								<LoadError
+									title="Could not load users"
+									message={listError}
+									onRetry={() => reload()}
 								/>
-								<span className={styles['tier-dot']} data-tier={u.tier}></span>
-								<span className={styles['user-name']}>{displayName(u)}</span>
-								<span className={`${styles['user-email']} mono`}>{u.email}</span>
-								{u.company && <span className={`${styles['user-company']} mono`}>{u.company}</span>}
-								<span className={`${styles['tier-badge']} mono`} data-tier={u.tier}>
-									{u.tier === 'pending' ? 'pending confirmation' : u.tier}
-								</span>
-								{u.banned && (
-									<span
-										className={`${styles['banned-badge']} mono`}
-										title={u.ban_reason ?? undefined}
-									>
-										BANNED{u.ban_reason ? `: ${u.ban_reason}` : ''}
-									</span>
-								)}
-								<span className={styles['row-actions']}>
-									{u.banned ? (
-										<button
-											className={`${styles['btn-unban-sm']} mono`}
-											title="Unban this user"
-											onClick={(e) => {
-												e.stopPropagation();
-												unbanUser(u);
-											}}
-											disabled={actionInProgress === u.user_id}
-										>
-											UNBAN
-										</button>
-									) : (
-										canBan(u) && (
+							</div>
+						</div>
+					)}
+
+					{!listError && listLoading && users.length === 0 && (
+						<div className={styles['list-state']} role="row">
+							<div role="cell" aria-colspan={7}>
+								<LoadingState label="Loading users" rows={5} />
+							</div>
+						</div>
+					)}
+
+					{!listError && !listLoading && users.length === 0 && (
+						<div role="row">
+							<div role="cell" aria-colspan={7}>
+								<EmptyState
+									title={hasFilters ? 'No users match the current filters' : 'No users yet'}
+									hint={
+										hasFilters
+											? 'Try a different status tab or clear your search.'
+											: 'Generate an invite link above to add users.'
+									}
+									action={
+										hasFilters ? (
 											<button
-												className={`${styles['btn-ban-sm']} mono`}
-												title="Ban this user"
+												type="button"
+												className={`${styles['btn-ghost']} mono`}
+												onClick={resetFilters}
+											>
+												Reset filters
+											</button>
+										) : undefined
+									}
+								/>
+							</div>
+						</div>
+					)}
+
+					{!listError &&
+						users.map((u) => {
+							const name = displayName(u);
+							const isExpanded = expandedUser === u.user_id;
+							const isSelected = selectedUsers.has(u.user_id);
+							const isMenuOpen = menu?.user.user_id === u.user_id;
+							const statusMeta = getStatusMeta(u);
+							const rowClass = [
+								styles['user-row'],
+								isExpanded ? styles.expanded : '',
+								isSelected ? styles.selected : '',
+								u.banned ? styles.banned : u.tier === 'pending' ? styles.pending : '',
+							]
+								.filter(Boolean)
+								.join(' ');
+							return (
+								<Fragment key={u.user_id}>
+									<div
+										className={rowClass}
+										role="row"
+										onClick={(e) => handleRowClick(e, u.user_id)}
+									>
+										<label
+											className={styles['cell-check']}
+											role="cell"
+											onClick={(e) => e.stopPropagation()}
+										>
+											<input
+												type="checkbox"
+												className={styles['row-check']}
+												aria-label={`Select ${name}`}
+												checked={isSelected}
+												onChange={() => toggleSelect(u.user_id)}
+											/>
+										</label>
+
+										<div className={styles['cell-user']} role="cell">
+											<span className={styles['tier-dot']} data-tier={u.tier} aria-hidden="true" />
+											<div className={styles['user-identity']}>
+												<span className={styles['user-name']}>{name}</span>
+												<span className={`${styles['user-email']} mono`}>{u.email}</span>
+											</div>
+										</div>
+
+										<div className={styles['cell-tier']} role="cell">
+											<span className={`${styles['tier-badge']} mono`} data-tier={u.tier}>
+												{u.tier}
+											</span>
+										</div>
+
+										<div className={styles['cell-status']} role="cell">
+											<span className={styles['status-badge']} data-status={statusMeta.key}>
+												{statusMeta.label}
+											</span>
+										</div>
+
+										<div className={styles['cell-joined']} role="cell">
+											<span
+												className={`${styles['user-date']} mono`}
+												title={formatDate(u.signed_up_at)}
+											>
+												{timeAgo(u.signed_up_at)}
+											</span>
+										</div>
+
+										<div className={styles['cell-actions']} role="cell">
+											<button
+												type="button"
+												className={styles['btn-actions']}
+												aria-label={`Actions for ${name}`}
+												aria-haspopup="menu"
+												aria-expanded={isMenuOpen}
+												disabled={actionInProgress === u.user_id}
 												onClick={(e) => {
 													e.stopPropagation();
-													setBanTarget(u);
+													openRowMenu(u, e.currentTarget);
 												}}
 											>
-												BAN
+												<span aria-hidden="true">⋯</span>
 											</button>
-										)
-									)}
-								</span>
-								<span className={`${styles['user-date']} mono`}>{timeAgo(u.signed_up_at)}</span>
-								<span className={`${styles['expand-icon']} mono`}>
-									{expandedUser === u.user_id ? '▲' : '▼'}
-								</span>
-							</div>
-
-							{expandedUser === u.user_id && (
-								<div className={styles['user-detail']}>
-									<div className={styles['detail-grid']}>
-										<div className={styles['detail-section']}>
-											<h4 className={`${styles['detail-title']} mono`}>PROFILE</h4>
-											<div className={styles['detail-rows']}>
-												<div className={styles['detail-row']}>
-													<span className={styles['detail-label']}>Name</span>
-													<span>{u.name || '—'}</span>
-												</div>
-												<div className={styles['detail-row']}>
-													<span className={styles['detail-label']}>Email</span>
-													<span className="mono">{u.email}</span>
-												</div>
-												<div className={styles['detail-row']}>
-													<span className={styles['detail-label']}>Company</span>
-													<span>{u.company || '—'}</span>
-												</div>
-												<div className={styles['detail-row']}>
-													<span className={styles['detail-label']}>Role</span>
-													<span>{u.role || '—'}</span>
-												</div>
-												<div className={styles['detail-row']}>
-													<span className={styles['detail-label']}>Use case</span>
-													<span>{u.use_case || '—'}</span>
-												</div>
-												<div className={styles['detail-row']}>
-													<span className={styles['detail-label']}>Signed up</span>
-													<span className="mono">{formatDate(u.signed_up_at)}</span>
-												</div>
-												{u.banned ? (
-													<div className={styles['detail-row']}>
-														<span className={styles['detail-label']}>Banned</span>
-														<span className="mono">
-															{formatDate(u.banned_at)}
-															{u.banned_by ? ` by ${u.banned_by}` : ''}
-														</span>
-													</div>
-												) : null}
-											</div>
 										</div>
-										<div className={styles['detail-section']}>
-											<h4 className={`${styles['detail-title']} mono`}>ORGANIZATIONS</h4>
-											{u.orgs && u.orgs.length > 0 ? (
-												<div className={styles['org-tags']}>
-													{u.orgs.map((org) => (
-														<span key={org.org_id} className={`${styles['org-tag']} mono`}>
-															{org.name}
-														</span>
-													))}
-												</div>
-											) : (
-												<span className={styles['detail-empty']}>No organizations</span>
-											)}
 
-											{activityLoading ? (
-												<span className={`${styles['detail-empty']} mono`}>Loading activity...</span>
-											) : userActivity ? (
-												<>
-													<h4
-														className={`${styles['detail-title']} mono`}
-														style={{ marginTop: 'var(--sp-3)' }}
-													>
-														ACTIVITY
-													</h4>
-													<div className={styles['detail-rows']}>
-														<div className={styles['detail-row']}>
-															<span className={styles['detail-label']}>Jobs submitted</span>
-															<span className="mono">{userActivity.job_count ?? 0}</span>
-														</div>
-														<div className={styles['detail-row']}>
-															<span className={styles['detail-label']}>Frames processed</span>
-															<span className="mono">{userActivity.total_frames ?? 0}</span>
-														</div>
-														<div className={styles['detail-row']}>
-															<span className={styles['detail-label']}>GPU time</span>
-															<span className="mono">
-																{((userActivity.total_gpu_seconds ?? 0) / 3600).toFixed(1)}h
-															</span>
-														</div>
-													</div>
-												</>
-											) : null}
-										</div>
-									</div>
-									<div className={styles['detail-actions']}>
-										<label className={styles['tier-change']}>
-											<span className={styles['detail-label']}>Set tier:</span>
-											<select
-												className={`${styles['filter-select']} mono`}
-												value={u.tier}
-												onChange={(e) => setTier(u.user_id, e.target.value)}
+										<div className={styles['cell-expand']} role="cell">
+											<button
+												type="button"
+												className={`${styles['btn-expand']} mono`}
+												aria-expanded={isExpanded}
+												aria-controls={`user-detail-${u.user_id}`}
+												aria-label={`${isExpanded ? 'Collapse' : 'Expand'} details for ${name}`}
+												onClick={(e) => {
+													e.stopPropagation();
+													toggleExpand(u.user_id);
+												}}
 											>
-												{TIERS.map((t) => (
-													<option key={t} value={t}>
-														{t}
-													</option>
-												))}
-											</select>
-										</label>
-										{u.orgs && u.orgs.length > 0 && (
-											<div className={styles['credit-grant']}>
-												<span className={styles['detail-label']}>Credits:</span>
-												<input
-													type="number"
-													step="0.5"
-													className={`${styles['credit-input']} mono`}
-													placeholder="hours"
-													value={grantHours}
-													onChange={(e) => setGrantHours(e.target.value)}
-													onKeyDown={(e) => {
-														if (e.key === 'Enter' && u.orgs?.[0]) grantCredits(u.orgs[0].org_id);
-													}}
-												/>
-												<button
-													className={`${styles['btn-grant']} mono`}
-													onClick={() => grantCredits(u.orgs![0].org_id)}
-													disabled={grantInProgress}
-												>
-													{grantInProgress ? '...' : 'GRANT'}
-												</button>
-												{grantResult && (
-													<span
-														className={`${styles['grant-msg']} mono ${grantResult.ok ? styles['grant-ok'] : styles['grant-err']}`}
-													>
-														{grantResult.msg}
-													</span>
-												)}
-											</div>
-										)}
+												<span aria-hidden="true">{isExpanded ? '▲' : '▼'}</span>
+											</button>
+										</div>
 									</div>
-								</div>
-							)}
-						</Fragment>
-					);
-				})}
-				{!listLoading && users.length === 0 && (
-					<div className={`${styles['empty-row']} mono`}>No users match the current filters.</div>
-				)}
+
+									{isExpanded && (
+										<div
+											id={`user-detail-${u.user_id}`}
+											className={styles['user-detail']}
+											role="row"
+										>
+											<div role="cell" aria-colspan={7}>
+												<div className={styles['detail-grid']}>
+													<div className={styles['detail-section']}>
+														<h4 className={`${styles['detail-title']} mono`}>PROFILE</h4>
+														<div className={styles['detail-rows']}>
+															<div className={styles['detail-row']}>
+																<span className={styles['detail-label']}>Name</span>
+																<span className={styles['detail-value']}>{u.name || '—'}</span>
+															</div>
+															<div className={styles['detail-row']}>
+																<span className={styles['detail-label']}>Email</span>
+																<span className={`${styles['detail-value']} mono`}>{u.email}</span>
+															</div>
+															<div className={styles['detail-row']}>
+																<span className={styles['detail-label']}>Company</span>
+																<span className={styles['detail-value']}>{u.company || '—'}</span>
+															</div>
+															<div className={styles['detail-row']}>
+																<span className={styles['detail-label']}>Role</span>
+																<span className={styles['detail-value']}>{u.role || '—'}</span>
+															</div>
+															<div className={styles['detail-row']}>
+																<span className={styles['detail-label']}>Use case</span>
+																<span className={styles['detail-value']}>{u.use_case || '—'}</span>
+															</div>
+															<div className={styles['detail-row']}>
+																<span className={styles['detail-label']}>Signed up</span>
+																<span className={`${styles['detail-value']} mono`}>
+																	{formatDate(u.signed_up_at)}
+																</span>
+															</div>
+															{u.banned ? (
+																<>
+																	<div className={styles['detail-row']}>
+																		<span className={styles['detail-label']}>Banned</span>
+																		<span className={`${styles['detail-value']} mono`}>
+																			{formatDate(u.banned_at)}
+																			{u.banned_by ? ` by ${u.banned_by}` : ''}
+																		</span>
+																	</div>
+																	<div className={styles['detail-row']}>
+																		<span className={styles['detail-label']}>Ban reason</span>
+																		<span className={styles['detail-value']}>
+																			{u.ban_reason || '—'}
+																		</span>
+																	</div>
+																</>
+															) : null}
+														</div>
+													</div>
+													<div className={styles['detail-section']}>
+														<h4 className={`${styles['detail-title']} mono`}>ORGANIZATIONS</h4>
+														{u.orgs && u.orgs.length > 0 ? (
+															<div className={styles['org-tags']}>
+																{u.orgs.map((org) => (
+																	<span key={org.org_id} className={`${styles['org-tag']} mono`}>
+																		{org.name}
+																	</span>
+																))}
+															</div>
+														) : (
+															<span className={styles['detail-empty']}>No organizations</span>
+														)}
+
+														<h4
+															className={`${styles['detail-title']} mono`}
+															style={{ marginTop: 'var(--sp-3)' }}
+														>
+															ACTIVITY
+														</h4>
+														{activityLoading ? (
+															<LoadingState label="Loading activity" rows={2} />
+														) : activityError ? (
+															<LoadError
+																title="Could not load activity"
+																message={activityError}
+																onRetry={() => loadActivity(u.user_id)}
+															/>
+														) : userActivity ? (
+															<div className={styles['detail-rows']}>
+																<div className={styles['detail-row']}>
+																	<span className={styles['detail-label']}>Jobs submitted</span>
+																	<span className={`${styles['detail-value']} mono`}>
+																		{userActivity.job_count ?? 0}
+																	</span>
+																</div>
+																<div className={styles['detail-row']}>
+																	<span className={styles['detail-label']}>Frames processed</span>
+																	<span className={`${styles['detail-value']} mono`}>
+																		{userActivity.total_frames ?? 0}
+																	</span>
+																</div>
+																<div className={styles['detail-row']}>
+																	<span className={styles['detail-label']}>GPU time</span>
+																	<span className={`${styles['detail-value']} mono`}>
+																		{((userActivity.total_gpu_seconds ?? 0) / 3600).toFixed(1)}h
+																	</span>
+																</div>
+															</div>
+														) : null}
+													</div>
+												</div>
+												<div className={styles['detail-actions']}>
+													<label className={styles['tier-change']}>
+														<span className={styles['detail-label']}>Set tier:</span>
+														<select
+															className={`${styles['filter-select']} mono`}
+															value={u.tier}
+															disabled={actionInProgress === u.user_id}
+															onChange={(e) => setTier(u, e.target.value)}
+														>
+															{TIERS.map((t) => (
+																<option key={t} value={t}>
+																	{t}
+																</option>
+															))}
+														</select>
+													</label>
+													{u.orgs && u.orgs.length > 0 && (
+														<div className={styles['credit-grant']}>
+															<span className={styles['detail-label']}>Credits:</span>
+															<input
+																type="number"
+																step="0.5"
+																className={`${styles['credit-input']} mono`}
+																aria-label={`Hours to grant to ${name}`}
+																placeholder="hours"
+																value={grantHours}
+																onChange={(e) => setGrantHours(e.target.value)}
+																onKeyDown={(e) => {
+																	if (e.key === 'Enter' && u.orgs?.[0]) grantCredits(u.orgs[0].org_id);
+																}}
+															/>
+															<button
+																type="button"
+																className={`${styles['btn-grant']} mono`}
+																onClick={() => grantCredits(u.orgs![0].org_id)}
+																disabled={grantInProgress}
+															>
+																{grantInProgress ? '...' : 'GRANT'}
+															</button>
+															{grantResult && (
+																<span
+																	className={`${styles['grant-msg']} mono ${grantResult.ok ? styles['grant-ok'] : styles['grant-err']}`}
+																>
+																	{grantResult.msg}
+																</span>
+															)}
+														</div>
+													)}
+												</div>
+											</div>
+										</div>
+									)}
+								</Fragment>
+							);
+						})}
+				</div>
 			</div>
 
 			{/* Pagination controls */}
@@ -721,6 +1039,7 @@ export default function AdminUsersPage() {
 				</label>
 				<div className={styles['pagination-controls']}>
 					<button
+						type="button"
 						className={`${styles['btn-ghost']} mono`}
 						onClick={() => goToPage(1)}
 						disabled={page <= 1 || listLoading}
@@ -728,6 +1047,7 @@ export default function AdminUsersPage() {
 						« First
 					</button>
 					<button
+						type="button"
 						className={`${styles['btn-ghost']} mono`}
 						onClick={() => goToPage(page - 1)}
 						disabled={page <= 1 || listLoading}
@@ -738,6 +1058,7 @@ export default function AdminUsersPage() {
 						Page {page} / {totalPages}
 					</span>
 					<button
+						type="button"
 						className={`${styles['btn-ghost']} mono`}
 						onClick={() => goToPage(page + 1)}
 						disabled={page >= totalPages || listLoading}
@@ -745,6 +1066,7 @@ export default function AdminUsersPage() {
 						Next ›
 					</button>
 					<button
+						type="button"
 						className={`${styles['btn-ghost']} mono`}
 						onClick={() => goToPage(totalPages)}
 						disabled={page >= totalPages || listLoading}

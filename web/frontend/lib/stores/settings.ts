@@ -47,9 +47,8 @@ export const useAutoShard = persisted<boolean>('ck:autoShard', true);
 export const useDefaultParams = persisted<InferenceParams>('ck:defaultParams', {
 	input_is_linear: false,
 	despill_strength: 1.0,
-	auto_despeckle: true,
-	despeckle_size: 400,
-	refiner_scale: 1.0
+	time_awareness: 'auto', frame_start: null, frame_end: null,
+	linear_brightness: 1, linear_contrast: 1, linear_contrast_pivot: 0.18, exr_depth: 'half'
 });
 
 export const useDefaultOutputConfig = persisted<OutputConfig>('ck:defaultOutputConfig:v2', {
