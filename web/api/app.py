@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipResponder
@@ -202,6 +202,26 @@ def _resolve_clips_dir() -> str:
     if CLIPS_DIR:
         return os.path.abspath(CLIPS_DIR)
     return projects_root()
+
+
+def _check_replica_config() -> None:
+    """Refuse to run several replicas without the shared state they need."""
+    raw = os.environ.get("CK_API_REPLICAS", "").strip() or "1"
+    try:
+        replicas = int(raw)
+    except ValueError:
+        replicas = 0
+    if replicas < 1:
+        raise RuntimeError(f"CK_API_REPLICAS must be a positive integer, got {raw!r}")
+    if replicas > 1:
+        from .redis_client import get_redis, is_redis_configured
+
+        if not is_redis_configured():
+            raise RuntimeError(
+                f"CK_API_REPLICAS is {replicas} but CK_REDIS_URL is not set. "
+                "Multiple API replicas need Redis to share locks and limits."
+            )
+        get_redis()  # fail now if Redis is unreachable
 
 
 @asynccontextmanager
@@ -409,6 +429,14 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
         openapi_url="/openapi.json" if DOCS_PUBLIC else None,
         lifespan=lifespan,
     )
+
+    _check_replica_config()
+
+    from .distributed import LockTimeout
+
+    @app.exception_handler(LockTimeout)
+    async def _lock_timeout(request, exc):
+        return JSONResponse({"detail": "Resource is busy, try again"}, status_code=503, headers={"Retry-After": "5"})
 
     from .auth import AUTH_ENABLED, JWT_SECRET, AuthMiddleware
 

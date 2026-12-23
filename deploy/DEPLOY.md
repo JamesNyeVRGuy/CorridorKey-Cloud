@@ -66,6 +66,7 @@ Postgres is required in every mode. Without a working `CK_DATABASE_URL` the API 
 | Variable             | Default | Description                                |
 | -------------------- | ------- | ------------------------------------------ |
 | `CK_METRICS_ENABLED` | `false` | Enable Prometheus /metrics endpoint        |
+| `CK_API_REPLICAS`    | `1`     | API replicas you run; above 1 requires `CK_REDIS_URL` or startup fails |
 | `CK_LOG_FORMAT`      | `text`  | `json` for Loki/structured logging         |
 | `CK_DOCS_PUBLIC`     | auto    | `true`/`false` to override API docs access |
 | `CK_STORAGE_BACKEND` | `local` | `s3` for S3-compatible storage             |
