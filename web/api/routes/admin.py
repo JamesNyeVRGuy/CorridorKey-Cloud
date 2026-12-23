@@ -691,10 +691,13 @@ def preview_cache_runs(
     job: Literal["preview_cache_sweep", "clip_retention"] | None = None,
     limit: int = 50,
 ):
-    """Recorded sweep and retention runs, newest first."""
-    from ..cache_runs import list_runs
+    """Recorded sweep and retention runs, newest first. 503 when Postgres is unavailable."""
+    from ..cache_runs import RunHistoryUnavailable, list_runs
 
-    return {"runs": list_runs(job, _clamp_limit(limit))}
+    try:
+        return {"runs": list_runs(job, _clamp_limit(limit))}
+    except RunHistoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Run history needs Postgres, which is unavailable") from exc
 
 
 @router.put("/preview-cache/settings")

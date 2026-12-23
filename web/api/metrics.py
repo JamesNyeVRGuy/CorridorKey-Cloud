@@ -306,12 +306,15 @@ def prometheus_metrics(request: Request):
 
     # ── Preview cache ───────────────────────────────────────────
     try:
-        from .cache_runs import JOB_SWEEP, eviction_counts, latest_sizes, list_runs
+        from .cache_runs import JOB_SWEEP, RunHistoryUnavailable, eviction_counts, latest_sizes, list_runs
 
         lines.append(_header("ck_preview_cache_evictions_total", "Preview cache files evicted", "counter"))
         for reason, count in eviction_counts().items():
             lines.append(_l("ck_preview_cache_evictions_total", count, f'reason="{reason}"'))
-        sweeps = list_runs(JOB_SWEEP)
+        try:
+            sweeps = list_runs(JOB_SWEEP)
+        except RunHistoryUnavailable:
+            sweeps = []  # Sizes and the last sweep time come from the run history.
         lines.append(_header("ck_preview_cache_bytes", "Preview cache size in bytes at the last sweep"))
         sized = latest_sizes(sweeps)
         if sized:
