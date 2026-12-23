@@ -11,7 +11,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from backend.job_queue import GPUJob, JobType
-from web.api import worker
+from web.api import auth, worker
+from web.api.routes import jobs as jobs_routes
 from web.api.routes import system as system_routes
 
 
@@ -257,21 +258,33 @@ def test_capability_cache_ttl_and_settings_invalidation(monkeypatch):
     assert calls == 5
 
 
+def _fake_request(user: auth.UserContext | None = None) -> types.SimpleNamespace:
+    return types.SimpleNamespace(state=types.SimpleNamespace(user=user))
+
+
 def test_local_gpu_status_endpoint_and_toggle(monkeypatch):
     fake_storage = MagicMock()
     monkeypatch.setattr("web.api.database.get_storage", lambda: fake_storage)
-    monkeypatch.setattr(
-        worker,
-        "_probe_local_gpu_capability",
-        lambda: (False, "missing runtime asset(s): /app/weights/corridorkey_v2.safetensors"),
-    )
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    admin = auth.UserContext(user_id="u-admin", email="admin@example.com", tier="platform_admin")
+    member = auth.UserContext(user_id="u-member", email="member@example.com", tier="member")
+    reason = "missing runtime asset(s): /app/weights/corridorkey_v2.safetensors"
+    monkeypatch.setattr(worker, "_probe_local_gpu_capability", lambda: (False, reason))
 
-    status = system_routes.get_local_gpu_setting()
-    assert status == {
+    admin_status = system_routes.get_local_gpu_setting(_fake_request(admin))
+    assert admin_status == {
         "enabled": True,
         "capable": False,
-        "reason": "missing runtime asset(s): /app/weights/corridorkey_v2.safetensors",
+        "reason": reason,
     }
+
+    member_status = system_routes.get_local_gpu_setting(_fake_request(member))
+    assert member_status == {
+        "enabled": True,
+        "capable": False,
+    }
+    assert "reason" not in member_status
+    assert "/app/weights" not in str(member_status)
 
     result = system_routes.set_local_gpu_setting(enabled=False)
     assert result == {"status": "ok", "enabled": False}
@@ -279,5 +292,33 @@ def test_local_gpu_status_endpoint_and_toggle(monkeypatch):
     fake_storage.set_setting.assert_called_with("local_gpu_enabled", False)
 
     monkeypatch.setattr(worker, "_probe_local_gpu_capability", lambda: (True, None))
-    status_after = system_routes.get_local_gpu_setting()
+    status_after = system_routes.get_local_gpu_setting(_fake_request(admin))
     assert status_after == {"enabled": False, "capable": True, "reason": None}
+
+
+def test_available_gpus_excludes_local_when_not_capable(monkeypatch):
+    fake_nodes = MagicMock()
+    fake_nodes.list_nodes.return_value = []
+    monkeypatch.setattr(jobs_routes, "get_node_state", lambda: fake_nodes)
+    monkeypatch.setattr(worker, "_local_gpu_enabled", True)
+    monkeypatch.setattr(worker, "local_gpu_capable", lambda: (False, "CUDA is not available"))
+    monkeypatch.setitem(sys.modules, "torch", None)
+
+    assert jobs_routes._get_available_gpus("inference") == []
+
+
+def test_available_gpus_includes_local_device_name_when_capable(monkeypatch):
+    fake_nodes = MagicMock()
+    fake_nodes.list_nodes.return_value = []
+    monkeypatch.setattr(jobs_routes, "get_node_state", lambda: fake_nodes)
+    monkeypatch.setattr(worker, "_local_gpu_enabled", True)
+    monkeypatch.setattr(worker, "local_gpu_capable", lambda: (True, None))
+
+    torch_mod = types.ModuleType("torch")
+    torch_mod.cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        get_device_name=lambda idx: "NVIDIA RTX 4090",
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+
+    assert jobs_routes._get_available_gpus("inference") == ["NVIDIA RTX 4090"]

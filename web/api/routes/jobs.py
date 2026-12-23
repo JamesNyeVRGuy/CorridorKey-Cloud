@@ -421,20 +421,18 @@ def _get_available_gpus(job_type: str, org_id: str | None = None) -> list[str]:
     When org_id is provided, only counts nodes visible to that org
     (shared nodes + private nodes belonging to that org).
     """
-    from ..worker import get_local_gpu_enabled
+    from ..worker import get_local_gpu_enabled, local_gpu_capable
 
     gpu_names: list[str] = []
 
-    if get_local_gpu_enabled():
+    if get_local_gpu_enabled() and local_gpu_capable()[0]:
         try:
             import torch
 
             if torch.cuda.is_available():
                 gpu_names.append(torch.cuda.get_device_name(0))
-            else:
-                gpu_names.append("unknown")
         except Exception:
-            gpu_names.append("unknown")
+            pass
 
     online_nodes = [
         n
