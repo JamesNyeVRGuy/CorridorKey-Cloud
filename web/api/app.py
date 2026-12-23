@@ -18,8 +18,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import projects_root
 
+from . import shutdown
 from .database import get_storage
 from .deps import get_service, get_state
+from .distributed import LockTimeout, SharedLock, api_replicas
 from .legacy_state_import import check_no_legacy_state
 from .metrics import router as metrics_router
 from .reaper import start_reaper
@@ -206,13 +208,7 @@ def _resolve_clips_dir() -> str:
 
 def _check_replica_config() -> None:
     """Refuse to run several replicas without the shared state they need."""
-    raw = os.environ.get("CK_API_REPLICAS", "").strip() or "1"
-    try:
-        replicas = int(raw)
-    except ValueError:
-        replicas = 0
-    if replicas < 1:
-        raise RuntimeError(f"CK_API_REPLICAS must be a positive integer, got {raw!r}")
+    replicas = api_replicas()
     if replicas > 1:
         from .redis_client import get_redis, is_redis_configured
 
@@ -232,6 +228,7 @@ async def lifespan(app: FastAPI):
     from .email import validate_startup_config
 
     validate_startup_config()
+    shutdown.reset()
 
     global _app_start_time
     _app_start_time = _time.time()
@@ -246,7 +243,12 @@ async def lifespan(app: FastAPI):
 
     app.state.migration_error = None
     migration_configured = bool((os.environ.get("CK_MIGRATION_URL") or os.environ.get("CK_DATABASE_URL", "")).strip())
-    if migration_configured and not run_migrations():
+    migrated = True
+    if migration_configured:
+        # Replicas start together; Alembic must not run twice at once.
+        with SharedLock("migrations", timeout=600):
+            migrated = run_migrations()
+    if not migrated:
         app.state.migration_error = (
             "Database migrations failed; check Alembic revision 015 and CK_MIGRATION_URL configuration."
         )
@@ -365,7 +367,13 @@ async def lifespan(app: FastAPI):
     try:
         from .orgs import heal_missing_personal_orgs
 
-        heal_missing_personal_orgs()
+        # One replica is enough; two at once could create duplicate orgs.
+        heal_lock = SharedLock("heal-personal-orgs")
+        if heal_lock.acquire(blocking=False):
+            try:
+                heal_missing_personal_orgs()
+            finally:
+                heal_lock.release()
     except Exception:
         logger.warning("Personal org heal failed on startup", exc_info=True)
 
@@ -390,6 +398,10 @@ async def lifespan(app: FastAPI):
     start_status_sampler(interval=60)
 
     yield
+
+    # serve.py has already drained and closed sockets; this covers plain uvicorn.
+    shutdown.start_draining()
+    await manager.close_all()
 
     # Stop status sampler
     from .status import stop_status_sampler
@@ -432,8 +444,6 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
 
     _check_replica_config()
 
-    from .distributed import LockTimeout
-
     @app.exception_handler(LockTimeout)
     async def _lock_timeout(request, exc):
         return JSONResponse({"detail": "Resource is busy, try again"}, status_code=503, headers={"Retry-After": "5"})
@@ -458,6 +468,7 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
 
     from .rate_limit import RateLimitMiddleware
 
+    app.add_middleware(shutdown.DrainMiddleware)  # innermost: after auth and CORS
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(AuthMiddleware)
     app.add_middleware(_MediaAwareGZipMiddleware, minimum_size=1000)

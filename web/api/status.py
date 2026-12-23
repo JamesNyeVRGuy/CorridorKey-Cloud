@@ -13,6 +13,7 @@ Status levels: operational, degraded, down
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -20,6 +21,8 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from fastapi import APIRouter
+
+from . import distributed
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/status", tags=["status"])
@@ -31,7 +34,14 @@ _history: deque[dict] = deque(maxlen=_MAX_HISTORY)
 _history_lock = threading.Lock()
 
 # Track incidents (transitions from operational to degraded/down)
-_incidents: deque[dict] = deque(maxlen=100)
+_MAX_INCIDENTS = 100
+_incidents: deque[dict] = deque(maxlen=_MAX_INCIDENTS)
+
+# With Redis, history and incidents are capped lists shared by every replica.
+_HISTORY_KEY = "ck:status:history"
+_INCIDENTS_KEY = "ck:status:incidents"
+_HISTORY_TTL = 2 * 86400
+_INCIDENTS_TTL = 30 * 86400
 
 
 @dataclass
@@ -202,44 +212,68 @@ def _compute_status() -> StatusSnapshot:
     return snap
 
 
+def _incident_for(prev: dict, snap: StatusSnapshot) -> dict | None:
+    """The incident entry for a status transition, if this is one."""
+    if prev.get("status") == "operational" and snap.status != "operational":
+        return {"timestamp": snap.timestamp, "status": snap.status, "type": "degradation"}
+    if prev.get("status") != "operational" and snap.status == "operational":
+        return {
+            "timestamp": snap.timestamp,
+            "status": "resolved",
+            "type": "recovery",
+            "duration_seconds": round(snap.timestamp - prev["timestamp"], 1),
+        }
+    return None
+
+
 def record_snapshot() -> StatusSnapshot:
     """Take a status snapshot and store it in history."""
     snap = _compute_status()
-    with _history_lock:
-        # Detect incidents (status transitions)
-        if _history:
-            prev = _history[-1]
-            if prev.get("status") == "operational" and snap.status != "operational":
-                _incidents.append(
-                    {
-                        "timestamp": snap.timestamp,
-                        "status": snap.status,
-                        "type": "degradation",
-                    }
-                )
-            elif prev.get("status") != "operational" and snap.status == "operational":
-                _incidents.append(
-                    {
-                        "timestamp": snap.timestamp,
-                        "status": "resolved",
-                        "type": "recovery",
-                        "duration_seconds": round(snap.timestamp - prev["timestamp"], 1),
-                    }
-                )
-        _history.append(snap.to_dict())
+    client = distributed.shared_client()
+    if client is None:
+        with _history_lock:
+            incident = _incident_for(_history[-1], snap) if _history else None
+            if incident:
+                _incidents.append(incident)
+            _history.append(snap.to_dict())
+        return snap
+
+    last = client.lindex(_HISTORY_KEY, -1)
+    incident = _incident_for(json.loads(last), snap) if last else None
+    pipe = client.pipeline()
+    if incident:
+        pipe.rpush(_INCIDENTS_KEY, json.dumps(incident))
+        pipe.ltrim(_INCIDENTS_KEY, -_MAX_INCIDENTS, -1)
+        pipe.expire(_INCIDENTS_KEY, _INCIDENTS_TTL)
+    pipe.rpush(_HISTORY_KEY, json.dumps(snap.to_dict()))
+    pipe.ltrim(_HISTORY_KEY, -_MAX_HISTORY, -1)
+    pipe.expire(_HISTORY_KEY, _HISTORY_TTL)
+    pipe.execute()
     return snap
+
+
+def _recent(key: str, local: deque[dict], limit: int) -> list[dict]:
+    client = distributed.shared_client()
+    if client is None:
+        with _history_lock:
+            return list(local)[-limit:]
+    try:
+        items = [json.loads(item) for item in client.lrange(key, 0, -1)]
+    except Exception:
+        # The public status page must stay up when Redis is not.
+        logger.warning("Could not read status from Redis", exc_info=True)
+        return []
+    return items[-limit:]
 
 
 def get_history(limit: int = 60) -> list[dict]:
     """Return recent status snapshots."""
-    with _history_lock:
-        items = list(_history)
-    return items[-limit:]
+    return _recent(_HISTORY_KEY, _history, limit)
 
 
 def get_incidents(limit: int = 20) -> list[dict]:
     """Return recent incidents."""
-    return list(_incidents)[-limit:]
+    return _recent(_INCIDENTS_KEY, _incidents, limit)
 
 
 # --- Background sampling thread ---
@@ -257,21 +291,19 @@ def start_status_sampler(interval: int = 60) -> None:
 
     _stop_event = threading.Event()
 
-    def _loop():
-        # Initial snapshot immediately
+    def _sample():
         try:
-            record_snapshot()
+            distributed.run_once_per_interval("status-sampler", interval, record_snapshot)
         except Exception as e:
             logger.debug(f"Status snapshot failed: {e}")
 
+    def _loop():
+        _sample()  # initial snapshot immediately
         while not _stop_event.is_set():
             _stop_event.wait(interval)
             if _stop_event.is_set():
                 break
-            try:
-                record_snapshot()
-            except Exception as e:
-                logger.debug(f"Status snapshot failed: {e}")
+            _sample()
 
     _sample_thread = threading.Thread(target=_loop, daemon=True, name="status-sampler")
     _sample_thread.start()

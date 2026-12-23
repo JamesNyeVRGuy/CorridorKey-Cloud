@@ -20,19 +20,20 @@ import json
 import logging
 import os
 import time
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 
+from .distributed import INSTANCE_ID
+from .shutdown import is_draining
 from .ws_topics import MAX_TOPICS_PER_CONNECTION, topics_for, valid_topics
 
 logger = logging.getLogger(__name__)
 
 # Unique per-process — used for pub/sub echo suppression
-_INSTANCE_ID = uuid.uuid4().hex
+_INSTANCE_ID = INSTANCE_ID
 
 # Only publish job:progress to Redis at most once per this interval (seconds)
 _PROGRESS_DEBOUNCE_INTERVAL = 0.5
@@ -42,6 +43,12 @@ MAX_TOTAL_CONNECTIONS = int(os.environ.get("CK_MAX_WS_CONNECTIONS", "500").strip
 
 # How long an accepted socket may wait before sending its auth message
 AUTH_TIMEOUT_SECONDS = 5.0
+
+
+# RFC 6455 "service restart": the client should reconnect.
+CLOSE_SERVICE_RESTART = 1012
+RESTART_REASON = "Service restart"
+_CLOSE_TIMEOUT = 5.0
 
 
 @dataclass
@@ -80,6 +87,11 @@ class ConnectionManager:
         accepted: bool = False,
     ) -> bool:
         """Register a WebSocket, accepting it unless already accepted. Returns False if rejected."""
+        if is_draining():
+            if not accepted:
+                await ws.accept()
+            await ws.close(code=CLOSE_SERVICE_RESTART, reason=RESTART_REASON)
+            return False
         # Global connection limit
         if MAX_TOTAL_CONNECTIONS > 0 and len(self._connections) >= MAX_TOTAL_CONNECTIONS:
             await ws.close(code=4029, reason="Server connection limit reached")
@@ -128,6 +140,20 @@ class ConnectionManager:
             except Exception:
                 logger.debug("Could not close banned user's WebSocket", exc_info=True)
             self.disconnect(conn.ws)
+
+    async def close_all(self, code: int = CLOSE_SERVICE_RESTART, reason: str = RESTART_REASON) -> None:
+        """Close every socket, so clients reconnect to another replica."""
+        connections, self._connections = self._connections, []
+
+        async def _close(conn: AuthenticatedConnection) -> None:
+            try:
+                await asyncio.wait_for(conn.ws.close(code=code, reason=reason), _CLOSE_TIMEOUT)
+            except Exception:
+                logger.debug("Could not close WebSocket", exc_info=True)
+
+        if connections:
+            await asyncio.gather(*(_close(c) for c in connections))
+            logger.info(f"Closed {len(connections)} WebSocket(s) with code {code}")
 
     def close_user_sync(self, user_id: str, code: int = 4003) -> None:
         """Schedule close_user from synchronous admin routes."""

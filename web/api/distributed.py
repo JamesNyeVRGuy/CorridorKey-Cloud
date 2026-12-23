@@ -10,6 +10,7 @@ while the holder is alive, so a crashed replica frees them on its own.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import uuid
@@ -18,6 +19,9 @@ from collections.abc import Callable
 from .redis_client import get_redis, is_redis_configured
 
 logger = logging.getLogger(__name__)
+
+# Identifies this replica in pub/sub echo suppression and merged logs.
+INSTANCE_ID = uuid.uuid4().hex
 
 # Stop renewing after this long so a holder that was never released cannot live forever.
 MAX_HOLD_SECONDS = 6 * 3600.0
@@ -73,6 +77,18 @@ return 1
 def shared_client():
     """The Redis client when Redis is configured, otherwise None."""
     return get_redis() if is_redis_configured() else None
+
+
+def api_replicas() -> int:
+    """How many API replicas the operator says they run (CK_API_REPLICAS)."""
+    raw = os.environ.get("CK_API_REPLICAS", "").strip() or "1"
+    try:
+        replicas = int(raw)
+    except ValueError:
+        replicas = 0
+    if replicas < 1:
+        raise RuntimeError(f"CK_API_REPLICAS must be a positive integer, got {raw!r}")
+    return replicas
 
 
 class LockTimeout(Exception):
@@ -282,3 +298,31 @@ class SharedSemaphore:
             slots.pop(holder, None)
             if not slots:
                 self.local_slots.pop(key, None)
+
+
+def run_once_per_interval(name: str, interval: float, job: Callable[[], object]) -> bool:
+    """Run ``job`` on at most one replica per ``interval`` seconds.
+
+    Every replica calls this on each tick of its own loop. The lock stops two
+    replicas running the job at once, however long it takes; the marker stops a
+    replica with an offset tick from running it again within the same interval.
+    Returns True if this replica ran it. Without Redis it always runs.
+    """
+    lock = SharedLock(f"loop:{name}")
+    if not lock.acquire(blocking=False):
+        return False
+    try:
+        client = shared_client()
+        marker = f"ck:ran:{name}"
+        # Slightly shorter than the interval so the next tick is not skipped.
+        if client is not None and not client.set(marker, INSTANCE_ID, nx=True, px=max(1, int(interval * 900))):
+            return False
+        try:
+            job()
+        except Exception:
+            if client is not None:
+                client.delete(marker)  # let the next tick retry
+            raise
+        return True
+    finally:
+        lock.release()

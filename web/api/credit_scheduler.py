@@ -18,6 +18,8 @@ from __future__ import annotations
 import logging
 import threading
 
+from .distributed import run_once_per_interval
+
 logger = logging.getLogger(__name__)
 
 # Re-run cadence. The ledger makes this cheap — re-runs inside the
@@ -48,40 +50,43 @@ def grant_loop(stop_event: threading.Event) -> None:
     if stop_event.is_set():
         return
 
+    def _grant() -> None:
+        result = run_monthly_grant_cycle()
+        if result.get("disabled"):
+            return
+        if result.get("granted", 0) > 0:
+            logger.info(
+                "Monthly grant cycle %s: granted=%d skipped=%d total=%.1fh",
+                result["period"],
+                result["granted"],
+                result["skipped"],
+                result["total_seconds"] / 3600.0,
+            )
+            try:
+                audit_log(
+                    "credits.monthly_grant",
+                    actor="system",
+                    target_type="cycle",
+                    target_id=result["period"],
+                    details={
+                        "granted": result["granted"],
+                        "skipped": result["skipped"],
+                        "total_seconds": result["total_seconds"],
+                        "per_org_seconds": MONTHLY_CREDITS,
+                    },
+                )
+            except Exception:
+                logger.debug("Failed to record audit entry for monthly grant", exc_info=True)
+        else:
+            logger.debug(
+                "Monthly grant cycle %s: no-op (granted=0, skipped=%d)",
+                result["period"],
+                result["skipped"],
+            )
+
     while not stop_event.is_set():
         try:
-            result = run_monthly_grant_cycle()
-            if result.get("disabled"):
-                return
-            if result.get("granted", 0) > 0:
-                logger.info(
-                    "Monthly grant cycle %s: granted=%d skipped=%d total=%.1fh",
-                    result["period"],
-                    result["granted"],
-                    result["skipped"],
-                    result["total_seconds"] / 3600.0,
-                )
-                try:
-                    audit_log(
-                        "credits.monthly_grant",
-                        actor="system",
-                        target_type="cycle",
-                        target_id=result["period"],
-                        details={
-                            "granted": result["granted"],
-                            "skipped": result["skipped"],
-                            "total_seconds": result["total_seconds"],
-                            "per_org_seconds": MONTHLY_CREDITS,
-                        },
-                    )
-                except Exception:
-                    logger.debug("Failed to record audit entry for monthly grant", exc_info=True)
-            else:
-                logger.debug(
-                    "Monthly grant cycle %s: no-op (granted=0, skipped=%d)",
-                    result["period"],
-                    result["skipped"],
-                )
+            run_once_per_interval("credit-grant", _GRANT_CHECK_INTERVAL, _grant)
         except Exception:
             logger.exception("Monthly grant cycle failed")
 
