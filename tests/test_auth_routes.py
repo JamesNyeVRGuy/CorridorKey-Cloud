@@ -116,6 +116,14 @@ class FakeGoTrue:
         if self.password_exc:
             raise self.password_exc
 
+    def update_user(self, uid, **fields):
+        self.calls.append(("update_user", uid, tuple(sorted(fields))))
+        if "password" in fields:
+            self.last_password = fields["password"]
+            if self.password_exc:
+                raise self.password_exc
+        return {"id": uid}
+
     def logout(self, token, *, scope="others"):
         self.calls.append(("logout", token, scope))
         self.logout_calls.append((token, scope))
@@ -153,6 +161,7 @@ def env(tmp_path, monkeypatch):
         "verify_token_hash",
         "email_confirmed",
         "set_password",
+        "update_user",
         "logout",
         "get_user",
         "find_user_id_by_email",
@@ -160,6 +169,9 @@ def env(tmp_path, monkeypatch):
         monkeypatch.setattr(gotrue_admin, name, getattr(fake, name))
     monkeypatch.setattr(gotrue_admin, "service_key", lambda: "svc")
     monkeypatch.setattr(auth_routes, "AUTH_ENABLED", True)
+    monkeypatch.setattr("web.api.auth.JWT_SECRET", "test-secret-for-reset-tickets-0123456789")
+    monkeypatch.setattr("web.api.redis_client.get_redis", lambda: None)
+    auth_routes._used_reset_tickets.clear()
     monkeypatch.setattr(auth_routes, "get_user_store", lambda: store)
     monkeypatch.setattr(admin_routes, "get_user_store", lambda: store)
     monkeypatch.setattr("web.api.users.get_user_store", lambda: store)
@@ -737,23 +749,98 @@ def test_forgot_password_smtp_failure_502(env, monkeypatch):
     assert client.post("/api/auth/forgot-password", json={"email": "a@b.com"}).status_code == 502
 
 
+def _reset_ticket(client, store):
+    store.record_signup(UID, "a@example.com")
+    r = client.post("/api/auth/verify", json={"token_hash": "H", "type": "recovery"})
+    assert r.status_code == 200, r.text
+    return r.json()["reset_token"]
+
+
 def test_reset_password(env):
-    client, fake, _ = env
-    r = client.post("/api/auth/reset-password", json={"access_token": "tok", "new_password": "new-pw-1234"})
+    client, fake, store = env
+    ticket = _reset_ticket(client, store)
+    r = client.post("/api/auth/reset-password", json={"reset_token": ticket, "new_password": "new-pw-1234"})
     assert r.status_code == 200 and r.json() == {"status": "ok"}
-    assert ("set_password", "tok") in fake.calls
+    assert ("update_user", UID, ("password",)) in fake.calls
+    assert fake.last_password == "new-pw-1234"
+    assert "set_password" not in fake.names()
+
+
+def test_reset_password_ticket_is_single_use(env):
+    client, fake, store = env
+    ticket = _reset_ticket(client, store)
+    body = {"reset_token": ticket, "new_password": "new-pw-1234"}
+    assert client.post("/api/auth/reset-password", json=body).status_code == 200
+    r = client.post("/api/auth/reset-password", json={**body, "new_password": "other-pw-1234"})
+    assert r.status_code == 401 and r.json()["code"] == "invalid_or_expired_link"
+    assert fake.last_password == "new-pw-1234"
+
+
+def test_reset_password_rejects_session_tokens(env):
+    """A normal access token (or any other JWT) must not reset the password."""
+    import jwt as pyjwt
+
+    from web.api import auth as auth_core
+
+    client, fake, store = env
+    session_like = pyjwt.encode({"sub": UID, "aud": "authenticated", "exp": 9999999999}, auth_core.JWT_SECRET)
+    media = auth_core._encode_media_token(
+        type("U", (), {"user_id": UID, "email": "a@b", "tier": "member", "org_ids": []})()
+    )
+    wrong_key = pyjwt.encode(
+        {
+            "sub": UID,
+            "aud": "ck_password_reset",
+            "iss": "corridorkey-auth",
+            "scope": "password_reset",
+            "jti": "j",
+            "exp": 9999999999,
+        },
+        "not-the-server-secret-0123456789abcdef",
+    )
+    for tok in ("AT", "tok", session_like, media, wrong_key):
+        for key in ("reset_token", "access_token"):
+            r = client.post("/api/auth/reset-password", json={key: tok, "new_password": "new-pw-1234"})
+            assert r.status_code in (401, 422), (key, r.status_code)
+    assert "update_user" not in fake.names() and "set_password" not in fake.names()
+
+
+def test_reset_password_expired_ticket(env, monkeypatch):
+    import time as _time
+    import types
+
+    client, fake, store = env
+    past = _time.time() - auth_routes.RESET_TICKET_TTL - 120
+    with monkeypatch.context() as m:
+        m.setattr(auth_routes, "time", types.SimpleNamespace(time=lambda: past))
+        ticket = auth_routes._issue_reset_ticket(UID)
+    r = client.post("/api/auth/reset-password", json={"reset_token": ticket, "new_password": "new-pw-1234"})
+    assert r.status_code == 401 and r.json()["code"] == "invalid_or_expired_link"
+    assert "update_user" not in fake.names()
 
 
 def test_reset_password_errors(env):
-    client, fake, _ = env
-    body = {"access_token": "tok", "new_password": "new-pw-1234"}
+    client, fake, store = env
+    ticket = _reset_ticket(client, store)
+    body = {"reset_token": ticket, "new_password": "new-pw-1234"}
     r = client.post("/api/auth/reset-password", json={**body, "new_password": "x"})
     assert r.status_code == 400 and r.json()["code"] == "weak_password"
     fake.password_exc = GoTrueError(422, '{"error_code":"weak_password","msg":"Password is too weak"}')
     assert client.post("/api/auth/reset-password", json=body).json()["code"] == "weak_password"
-    fake.password_exc = GoTrueError(401, '{"msg":"invalid JWT"}')
-    r = client.post("/api/auth/reset-password", json=body)
-    assert r.status_code == 401 and r.json()["code"] == "invalid_or_expired_link"
+    # A weak password doesn't burn the ticket.
+    fake.password_exc = None
+    assert client.post("/api/auth/reset-password", json=body).status_code == 200
+
+
+def test_reset_password_banned(env):
+    client, fake, store = env
+    ticket = _reset_ticket(client, store)
+    rec = store.get_user(UID)
+    rec.banned_at = 1.0
+    store.get_user = lambda uid: rec
+    r = client.post("/api/auth/reset-password", json={"reset_token": ticket, "new_password": "new-pw-1234"})
+    assert r.status_code == 403 and r.json()["code"] == "banned"
+    assert "update_user" not in fake.names()
 
 
 def test_status_reports_confirmation_flag(env, monkeypatch):
@@ -834,11 +921,14 @@ def test_verify_signup_activates_and_returns_session(env):
     assert store.get_user(UID).tier == "member"
 
 
-def test_verify_recovery_returns_session_without_activation(env):
+def test_verify_recovery_returns_ticket_not_session(env):
     client, fake, store = env
     store.record_signup(UID, "a@example.com")
     r = client.post("/api/auth/verify", json={"token_hash": "H", "type": "recovery"})
-    assert r.status_code == 200 and r.json()["type"] == "recovery" and r.json()["access_token"] == "AT"
+    body = r.json()
+    assert r.status_code == 200 and body["type"] == "recovery" and body["reset_token"]
+    assert "access_token" not in body and "refresh_token" not in body
+    assert ("logout", "AT", "local") in fake.calls
     assert store.get_user(UID).tier == "pending"
 
 
