@@ -235,6 +235,8 @@ class RedisNodeState:
             info.schedule = existing.schedule
             info.accepted_types = existing.accepted_types
             info.visibility = existing.visibility
+            if not info.owner_user_id:
+                info.owner_user_id = existing.owner_user_id
             info.health_history = existing.health_history
             info.recent_logs = existing.recent_logs
             if not info.org_id:

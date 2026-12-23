@@ -1,5 +1,12 @@
 # CorridorKey Cloud Deployment Guide
 
+Email confirmation is **on by default in production** (`docker-compose.web.yml`)
+and off in the dev and reload stacks. With it on, new accounts stay `pending`
+until the user opens the emailed link (`/auth/confirm`). It requires
+`SMTP_HOST` and `SMTP_ADMIN_EMAIL`: the API refuses to start without them.
+Set `CK_REQUIRE_EMAIL_CONFIRMATION=false` in `.env` to let sign-ups log in
+immediately (for example on a private instance without mail).
+
 ## Quick Start
 
 ```bash
@@ -279,7 +286,7 @@ After the stack is up:
 ./create-admin.sh
 ```
 
-This creates the first `platform_admin` user via GoTrue's admin API, bypassing the `DISABLE_SIGNUP=true` restriction.
+This creates the first `platform_admin` user via GoTrue's admin API, bypassing GoTrue's disabled public signup.
 
 ### 3. Invite Users
 
@@ -628,7 +635,7 @@ services:
       GOTRUE_JWT_AUD: authenticated
       GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
       GOTRUE_DISABLE_SIGNUP: "true"
-      GOTRUE_MAILER_AUTOCONFIRM: "true"
+      GOTRUE_MAILER_AUTOCONFIRM: "false"
       GOTRUE_SITE_URL: ${SITE_URL:-http://localhost:3000}
     deploy:
       restart_policy:
