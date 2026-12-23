@@ -1,13 +1,9 @@
 """Run history for the preview cache sweep and clip retention jobs (CKC-62).
 
-The newest ``MAX_RUNS`` records per job type are kept in Postgres when it is the
-storage backend, otherwise in a Redis capped list, otherwise in the JSON state
-file. A store that fails is skipped in favour of the next one; records written
-there during an outage are not copied back afterwards.
-
-Postgres and Redis give every API replica the same history. The JSON file is
-for single-instance deployments only: its read-modify-write is not safe across
-processes.
+The newest ``MAX_RUNS`` records per job type are kept in Postgres
+(``ck.cache_runs``), so every API replica sees the same history. There is no
+other store: when Postgres is not configured or is down, runs still execute but
+are not recorded, and reading the history raises ``RunHistoryUnavailable``.
 
 Callers of ``run_retention`` / ``run_sweep`` must hold the cleanup lock.
 """
@@ -23,7 +19,7 @@ import uuid
 from collections.abc import Callable
 
 from . import clip_retention, preview_cache
-from .database import JSONBackend, get_pg_conn
+from .database import get_pg_conn
 from .redis_client import get_redis, is_redis_configured
 from .ws import _INSTANCE_ID
 
@@ -39,8 +35,6 @@ OVERFLOW_WINDOW_RUNS = 24
 OVERFLOW_MIN_EVICTION_RUNS = 6
 OVERFLOW_CAP_RATIO = 0.9
 
-_SETTINGS_KEY = "preview_cache_runs"
-_REDIS_PREFIX = "ck:cache_runs:"
 _COOLDOWN_KEY = "ck:preview_cache:clear_cooldown"
 _MAX_ERROR_CHARS = 500
 # Eviction reason label -> run record field.
@@ -49,8 +43,7 @@ _COUNT_FIELDS = ("expired", "cap_evicted", "orphan", "cleared", "retention_delet
 
 _LOCK_LOST_ERROR = "cleanup lock lost"
 
-_json_lock = threading.Lock()
-_down_stores: set[str] = set()
+_history_down = False
 # Per-process Prometheus counters; replicas are aggregated with sum().
 _eviction_counts = dict.fromkeys(_EVICTION_REASONS, 0)
 _counter_lock = threading.Lock()
@@ -69,6 +62,10 @@ class CleanupCooldown(Exception):
         self.retry_after = retry_after
 
 
+class RunHistoryUnavailable(Exception):
+    """Postgres is not configured or cannot be reached."""
+
+
 # --- Store ---
 
 
@@ -76,109 +73,66 @@ def _redis():
     return get_redis() if is_redis_configured() else None
 
 
-def _store_failed(store: str) -> None:
-    """Log the start of an outage once; call from an ``except`` block."""
-    if store not in _down_stores:
-        _down_stores.add(store)
-        logger.warning("%s run history unavailable; using the next store", store, exc_info=True)
+def _history_failed(message: str, *, exc_info: bool = False) -> None:
+    """Log the start of an outage once."""
+    global _history_down
+    if not _history_down:
+        _history_down = True
+        logger.warning("Run history unavailable: %s", message, exc_info=exc_info)
 
 
-def _store_ok(store: str) -> None:
-    if store in _down_stores:
-        _down_stores.discard(store)
-        logger.info("%s run history available again", store)
-
-
-def _record_postgres(run: dict) -> bool:
-    """Write to Postgres. Returns False when it is not the storage backend."""
-    with get_pg_conn() as conn:
-        if conn is None:
-            return False
-        job = run["job"]
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO ck.cache_runs (id, job, started_at, record) VALUES (%s, %s, %s, %s::jsonb)",
-                (run["id"], job, run["started_at"], json.dumps(run)),
-            )
-            cur.execute(
-                """DELETE FROM ck.cache_runs WHERE job = %s AND id NOT IN (
-                       SELECT id FROM ck.cache_runs WHERE job = %s ORDER BY started_at DESC LIMIT %s)""",
-                (job, job, MAX_RUNS),
-            )
-    return True
-
-
-def _record_redis(run: dict) -> bool:
-    r = _redis()
-    if r is None:
-        return False
-    key = _REDIS_PREFIX + run["job"]
-    pipe = r.pipeline()
-    pipe.lpush(key, json.dumps(run))
-    pipe.ltrim(key, 0, MAX_RUNS - 1)
-    pipe.execute()
-    return True
-
-
-def _record_json(run: dict) -> bool:
-    # The file backend directly: get_storage() is Postgres when that is configured.
-    with _json_lock:
-        storage = JSONBackend()
-        history = storage.get_setting(_SETTINGS_KEY, {}) or {}
-        history[run["job"]] = [run, *history.get(run["job"], [])][:MAX_RUNS]
-        storage.set_setting(_SETTINGS_KEY, history)
-    return True
+def _history_ok() -> None:
+    global _history_down
+    if _history_down:
+        _history_down = False
+        logger.info("Run history available again")
 
 
 def record_run(run: dict) -> None:
     """Persist *run* and trim its job's history. Failures are logged, not raised."""
-    for store, write in (("Postgres", _record_postgres), ("Redis", _record_redis), ("JSON", _record_json)):
-        try:
-            if write(run):
-                _store_ok(store)
+    try:
+        with get_pg_conn() as conn:
+            if conn is None:
+                _history_failed("Postgres is not configured; run not recorded")
                 return
-        except Exception:
-            _store_failed(store)
-
-
-def _list_postgres(jobs: list[str], limit: int) -> list[dict] | None:
-    with get_pg_conn() as conn:
-        if conn is None:
-            return None
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT record FROM ck.cache_runs WHERE job = ANY(%s) ORDER BY started_at DESC LIMIT %s",
-                (jobs, limit),
-            )
-            rows = cur.fetchall()
-    return [json.loads(row[0]) if isinstance(row[0], str) else row[0] for row in rows]
-
-
-def _list_redis(jobs: list[str], limit: int) -> list[dict] | None:
-    r = _redis()
-    if r is None:
-        return None
-    return [json.loads(raw) for name in jobs for raw in r.lrange(_REDIS_PREFIX + name, 0, limit - 1)]
-
-
-def _list_json(jobs: list[str], limit: int) -> list[dict] | None:
-    history = JSONBackend().get_setting(_SETTINGS_KEY, {}) or {}
-    return [run for name in jobs for run in history.get(name, [])]
+            job = run["job"]
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO ck.cache_runs (id, job, started_at, record) VALUES (%s, %s, %s, %s::jsonb)",
+                    (run["id"], job, run["started_at"], json.dumps(run)),
+                )
+                cur.execute(
+                    """DELETE FROM ck.cache_runs WHERE job = %s AND id NOT IN (
+                           SELECT id FROM ck.cache_runs WHERE job = %s ORDER BY started_at DESC LIMIT %s)""",
+                    (job, job, MAX_RUNS),
+                )
+    except Exception:
+        _history_failed("Postgres write failed; run not recorded", exc_info=True)
+        return
+    _history_ok()
 
 
 def list_runs(job: str | None = None, limit: int = MAX_RUNS) -> list[dict]:
-    """Return recorded runs, newest first."""
+    """Return recorded runs, newest first. Raises ``RunHistoryUnavailable``."""
     jobs = [job] if job else list(JOBS)
-    for store, read in (("Postgres", _list_postgres), ("Redis", _list_redis), ("JSON", _list_json)):
-        try:
-            runs = read(jobs, limit)
-        except Exception:
-            _store_failed(store)
-            continue
-        if runs is not None:
-            _store_ok(store)
-            return sorted(runs, key=lambda run: run["started_at"], reverse=True)[:limit]
-    return []
+    try:
+        with get_pg_conn() as conn:
+            if conn is None:
+                _history_failed("Postgres is not configured")
+                raise RunHistoryUnavailable("Postgres is not configured")
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT record FROM ck.cache_runs WHERE job = ANY(%s) ORDER BY started_at DESC LIMIT %s",
+                    (jobs, limit),
+                )
+                rows = cur.fetchall()
+    except RunHistoryUnavailable:
+        raise
+    except Exception as exc:
+        _history_failed("Postgres read failed", exc_info=True)
+        raise RunHistoryUnavailable("Postgres read failed") from exc
+    _history_ok()
+    return [json.loads(row[0]) if isinstance(row[0], str) else row[0] for row in rows]
 
 
 # --- Running jobs ---
@@ -390,7 +344,12 @@ def cache_stats() -> dict:
     """Payload for the admin preview cache stats endpoint."""
     cap_gb, ttl_days = preview_cache.get_preview_cache_policy()
     cap_bytes = preview_cache.get_policy_cap_bytes(cap_gb)
-    by_job = {job: list_runs(job) for job in JOBS}
+    try:
+        by_job = {job: list_runs(job) for job in JOBS}
+        history_available = True
+    except RunHistoryUnavailable:
+        by_job = {job: [] for job in JOBS}
+        history_available = False
     runs = [run for job_runs in by_job.values() for run in job_runs]
     sweeps = by_job[JOB_SWEEP]
     sized = latest_sizes(sweeps)
@@ -422,6 +381,7 @@ def cache_stats() -> dict:
         "next_run_at": next_runs[JOB_SWEEP],
         "next_run_at_by_job": next_runs,
         "in_progress": clip_retention.is_cleanup_running(),
+        "history_available": history_available,
         "totals": {"24h": _totals(runs, now - 86400), "7d": _totals(runs, now - 7 * 86400)},
         "warning": overflow_warning(sweeps, cap_bytes),
     }

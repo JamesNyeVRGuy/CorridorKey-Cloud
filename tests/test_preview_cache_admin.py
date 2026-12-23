@@ -21,6 +21,38 @@ from web.api.routes import admin as admin_routes
 API = "/api/admin/preview-cache"
 
 
+class _FakePostgres:
+    """In-memory ck.cache_runs answering the three statements cache_runs issues."""
+
+    def __init__(self):
+        self.rows: list[tuple[str, str, float, str]] = []
+
+    @contextmanager
+    def conn(self):
+        yield self
+
+    @contextmanager
+    def cursor(self):
+        yield self
+
+    def execute(self, sql: str, params: tuple) -> None:
+        if sql.startswith("INSERT INTO ck.cache_runs"):
+            self.rows.append(params)
+        elif sql.startswith("DELETE FROM ck.cache_runs"):
+            job, _, limit = params
+            keep = {r[0] for r in sorted((r for r in self.rows if r[1] == job), key=lambda r: -r[2])[:limit]}
+            self.rows = [r for r in self.rows if r[1] != job or r[0] in keep]
+        elif sql.startswith("SELECT record FROM ck.cache_runs"):
+            jobs, limit = params
+            self._result = [(r[3],) for r in sorted((r for r in self.rows if r[1] in jobs), key=lambda r: -r[2])]
+            self._result = self._result[:limit]
+        else:
+            raise AssertionError(sql)
+
+    def fetchall(self):
+        return self._result
+
+
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import web.api.tier_guard as tg_mod
@@ -34,6 +66,8 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(db_mod, "_USE_POSTGRES", False)
     monkeypatch.setattr(cache_runs, "is_redis_configured", lambda: False)
     monkeypatch.setattr(cache_runs, "_cooldown_until", 0.0)
+    monkeypatch.setattr(cache_runs, "_history_down", False)
+    monkeypatch.setattr(cache_runs, "get_pg_conn", _FakePostgres().conn)
     monkeypatch.setattr(tg_mod, "AUTH_ENABLED", True)
     monkeypatch.delenv("CK_PREVIEW_CACHE_TTL_DAYS", raising=False)
     monkeypatch.delenv("CK_PREVIEW_CACHE_MAX_GB", raising=False)
@@ -163,32 +197,6 @@ def test_history_capped_per_job(env, monkeypatch):
     for i in range(5):
         cache_runs.record_run(_sweep_record(id=str(i), started_at=float(i)))
     assert [r["id"] for r in cache_runs.list_runs(JOB_SWEEP)] == ["4", "3", "2"]
-
-
-def test_history_in_redis(env, monkeypatch):
-    lists: dict[str, list[str]] = {}
-
-    class _Redis:
-        def pipeline(self):
-            return self
-
-        def lpush(self, key, value):
-            lists.setdefault(key, []).insert(0, value)
-
-        def ltrim(self, key, start, end):
-            lists[key] = lists[key][start : end + 1]
-
-        def execute(self):
-            pass
-
-        def lrange(self, key, start, end):
-            return lists.get(key, [])[start : end + 1]
-
-    monkeypatch.setattr(cache_runs, "_redis", _Redis)
-    run = _sweep_record()
-    cache_runs.record_run(run)
-    assert cache_runs.list_runs() == [run]
-    assert list(lists) == [f"ck:cache_runs:{JOB_SWEEP}"]
 
 
 def test_stats_and_runs_endpoints(env):
@@ -366,7 +374,7 @@ def test_metrics_exposed(env, monkeypatch):
         _file(files["preview"].with_name(name), 50, age=30 * 86400)
     cache_runs.run_sweep(str(base))
     # Losing the stored history must not lower the counter.
-    (base.parent / "corridorkey_server_state.json").unlink()
+    cache_runs.get_pg_conn.__self__.rows.clear()
     last = cache_runs.run_sweep(str(base))
     text = client.get("/metrics").text
 
@@ -390,39 +398,58 @@ def test_next_run_per_job(env):
     }
 
 
-def test_postgres_failure_falls_back(env, monkeypatch, caplog):
-    base, _, _ = env
+class _DownConn:
+    def cursor(self):
+        raise RuntimeError("database down")
 
-    class _Conn:
-        def cursor(self):
-            raise RuntimeError("database down")
 
-    @contextmanager
-    def _down():
-        yield _Conn()
+@contextmanager
+def _pg_down():
+    yield _DownConn()
 
-    monkeypatch.setattr(cache_runs, "get_pg_conn", _down)
-    monkeypatch.setattr(cache_runs, "_down_stores", set())
+
+@contextmanager
+def _pg_not_configured():
+    yield None
+
+
+@pytest.mark.parametrize("conn", [_pg_down, _pg_not_configured])
+def test_runs_continue_unrecorded_without_postgres(env, monkeypatch, caplog, conn):
+    base, client, _ = env
+    monkeypatch.setattr(cache_runs, "get_pg_conn", conn)
     files = _clip_files(base)
     old = _file(files["preview"].with_name("000002.webp"), age=30 * 86400)
 
     first = cache_runs.run_sweep(str(base))
-    second = cache_runs.run_sweep(str(base))
+    cache_runs.run_sweep(str(base))
 
     assert not old.exists() and first["error"] is None
-    assert cache_runs.list_runs() == [second, first]
-    assert sum("Postgres run history unavailable" in r.message for r in caplog.records) == 1
+    with pytest.raises(cache_runs.RunHistoryUnavailable):
+        cache_runs.list_runs()
+    assert sum("Run history unavailable" in r.message for r in caplog.records) == 1
+    assert client.get(f"{API}/runs").status_code == 503
+    body = client.get(API).json()
+    assert body["history_available"] is False and body["last_runs"] == {JOB_SWEEP: None, JOB_RETENTION: None}
+    assert body["cap_gb"] is not None
+    monkeypatch.setattr(metrics, "METRICS_ENABLED", True)
+    monkeypatch.setattr(metrics, "_METRICS_TOKEN", "")
+    metrics_app = FastAPI()
+    metrics_app.include_router(metrics.router)
+    text = TestClient(metrics_app).get("/metrics").text
+    assert 'ck_preview_cache_evictions_total{reason="ttl"}' in text
+    assert "ck_preview_cache_last_sweep_timestamp" not in text
 
 
-def test_redis_failure_falls_back_to_json(env, monkeypatch):
-    def _down():
-        raise ConnectionError("redis down")
-
-    monkeypatch.setattr(cache_runs, "_redis", _down)
-    monkeypatch.setattr(cache_runs, "_down_stores", set())
+def test_history_recovers_after_outage(env, monkeypatch, caplog):
+    caplog.set_level("INFO", logger=cache_runs.__name__)
+    fake = _FakePostgres()
+    monkeypatch.setattr(cache_runs, "get_pg_conn", _pg_down)
+    cache_runs.record_run(_sweep_record())
+    monkeypatch.setattr(cache_runs, "get_pg_conn", fake.conn)
     run = _sweep_record()
     cache_runs.record_run(run)
     assert cache_runs.list_runs() == [run]
+    assert any("Run history available again" in r.message for r in caplog.records)
 
 
 @pytest.mark.parametrize("reply", [0, ConnectionError("redis down")])
