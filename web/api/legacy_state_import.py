@@ -3,7 +3,8 @@
 Releases that could run without a database kept server state in
 ``<clips_dir>/corridorkey_server_state.json``. On startup that file is copied
 into Postgres and renamed to ``*.imported``. Data already in Postgres always
-wins. Only key names are logged: values include tokens and webhook URLs.
+wins, and a file older than the database's last settings write adds no rows for
+keys Postgres already has. Only key names are logged: values include tokens and webhook URLs.
 
 Alembic revisions 004-012 copied the matching ``ck.settings`` blobs into their
 own tables, but only once, when each revision ran. A file imported later needs
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 STATE_FILE = "corridorkey_server_state.json"
 _MALFORMED = object()
+_BAD_DATA = (psycopg2.DataError, psycopg2.IntegrityError)
 
 # Settings key -> statement copying its blob (passed as JSON text) into the
 # table the application reads. Order matters: orgs before org_members.
@@ -184,18 +186,38 @@ def _clean(key: str, value: object) -> object:
     return cleaned
 
 
-def _import_key(storage: StorageBackend, key: str, value: object) -> bool:
-    """Import one top-level key. Returns True if anything new was stored."""
+def _merge_tables(storage: StorageBackend, values: dict, stale: bool) -> tuple[set[str], set[str]]:
+    """Copy blobs into their tables. Returns (keys that added rows, keys Postgres rejected).
+
+    A stale file is only copied for keys Postgres has no setting for: merging the
+    others would bring back rows deleted since, such as revoked node tokens.
+    """
+    merged: set[str] = set()
+    rejected: set[str] = set()
+    for key, value in values.items():
+        if key not in _TABLE_COPIES or not value or (stale and storage.has_setting(key)):
+            continue
+        try:
+            if _copy_into_table(key, value):
+                merged.add(key)
+        except _BAD_DATA as e:
+            _log_rejected(key, e)
+            rejected.add(key)
+    return merged, rejected
+
+
+def _store(storage: StorageBackend, key: str, value: object) -> bool:
+    """Add one key where Postgres has nothing for it. Returns True if stored."""
     if key == "invite_tokens":
         return any([storage.add_invite_token(token, data) for token, data in value.items()])
     if key == "job_history":
         return bool(value) and storage.add_job_history(value)
-    # The table merge runs even when the setting exists: the table may have been
-    # filled from an older copy of the blob. Existing rows are never changed.
-    # It runs first so an interrupted import is completed on the next start.
-    copied = key in _TABLE_COPIES and bool(value) and _copy_into_table(key, value)
-    added = storage.add_setting(key, value)
-    return copied or added
+    return storage.add_setting(key, value)
+
+
+def _log_rejected(key: str, error: Exception) -> None:
+    # Bad values in the file. The message can quote them, so log the type only.
+    logger.warning(f"Skipping legacy key {key!r}, Postgres rejected its data: {type(error).__name__}")
 
 
 def _finish(claimed: str, path: str) -> None:
@@ -225,21 +247,34 @@ def _import_file(claimed: str, path: str, storage: StorageBackend) -> list[str]:
         _release(claimed, path)
         return []
 
+    # A file older than the database's last settings write is a leftover from a
+    # deployment that has since run on Postgres. Read this before writing anything.
+    last_write = storage.last_settings_write()
+    stale = last_write is not None and os.path.getmtime(claimed) <= last_write
+
     order = list(_TABLE_COPIES)
     keys = sorted(state, key=lambda k: order.index(k) if k in order else len(order))
+    values = {key: value for key in keys if (value := _clean(key, state[key])) is not _MALFORMED}
+    if stale:
+        kept = [key for key in values if storage.has_setting(key)]
+        if kept:
+            logger.warning(
+                f"Legacy state file is older than the database's last write; not merging keys already set: {kept}"
+            )
+
+    # All table copies come before any setting is written. A setting write makes
+    # the file look stale to a retry, which must not lose a pending merge.
+    merged, rejected = _merge_tables(storage, values, stale)
     imported: list[str] = []
-    skipped: list[str] = []
-    for key in keys:
-        value = _clean(key, state[key])
-        if value is _MALFORMED:
-            skipped.append(key)
+    for key, value in values.items():
+        if key in rejected:
             continue
         try:
-            (imported if _import_key(storage, key, value) else skipped).append(key)
-        except (psycopg2.DataError, psycopg2.IntegrityError) as e:
-            # Bad values in the file. The message can quote them, so log the type only.
-            logger.warning(f"Skipping legacy key {key!r}, Postgres rejected its data: {type(e).__name__}")
-            skipped.append(key)
+            if _store(storage, key, value) or key in merged:
+                imported.append(key)
+        except _BAD_DATA as e:
+            _log_rejected(key, e)
+    skipped = [key for key in keys if key not in imported]
 
     _finish(claimed, path)
     logger.info(f"Imported legacy state file into Postgres: imported={imported}, not imported={skipped}")

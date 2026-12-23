@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import time
 from contextlib import contextmanager
 
 import psycopg2
@@ -13,8 +15,12 @@ from web.api import legacy_state_import as legacy
 from web.api.legacy_state_import import STATE_FILE, import_legacy_state
 
 
-def _write(tmp_path, state) -> None:
-    (tmp_path / STATE_FILE).write_text(state if isinstance(state, str) else json.dumps(state), encoding="utf-8")
+def _write(tmp_path, state, *, age: float = -60) -> None:
+    """Write the state file, by default newer than any setting (a live file)."""
+    path = tmp_path / STATE_FILE
+    path.write_text(state if isinstance(state, str) else json.dumps(state), encoding="utf-8")
+    mtime = time.time() - age
+    os.utime(path, (mtime, mtime))
 
 
 def _job(job_id: str) -> dict:
@@ -225,3 +231,52 @@ def test_data_rejected_by_postgres_skips_only_that_key(tmp_path, memory_storage,
 
     assert "node_reputations" not in memory_storage.settings
     assert "secret-value" not in caplog.text
+
+
+def test_stale_file_does_not_merge_keys_already_set(tmp_path, memory_storage, monkeypatch, caplog):
+    executed = _fake_tables(monkeypatch)
+    memory_storage.set_setting("node_tokens", {"kept": {}})
+    _write(
+        tmp_path,
+        {"node_tokens": {"revoked-secret": {}}, "webhooks": {"w": {}}, "invite_tokens": {"i": {}}},
+        age=3600,
+    )
+
+    imported = import_legacy_state(str(tmp_path), memory_storage)
+
+    assert sorted(imported) == ["invite_tokens", "webhooks"]
+    assert executed == [("ck.webhooks", {"w": {}})]
+    assert memory_storage.settings == {"node_tokens": {"kept": {}}, "webhooks": {"w": {}}}
+    assert "older than the database's last write" in caplog.text
+    assert "node_tokens" in caplog.text
+    assert "revoked-secret" not in caplog.text
+    assert _names(tmp_path) == [f"{STATE_FILE}.imported"]
+
+
+def test_old_file_is_live_when_no_setting_was_ever_written(tmp_path, memory_storage, monkeypatch):
+    executed = _fake_tables(monkeypatch)
+    _write(tmp_path, {"node_tokens": {"t": {}}}, age=3600)
+
+    assert import_legacy_state(str(tmp_path), memory_storage) == ["node_tokens"]
+    assert executed == [("ck.node_tokens", {"t": {}})]
+
+
+def test_retry_after_partial_import_has_already_merged_every_table(tmp_path, memory_storage, monkeypatch):
+    executed = _fake_tables(monkeypatch)
+    memory_storage.set_setting("webhooks", {})
+    memory_storage.last_write -= 120
+    add_setting = memory_storage.add_setting
+
+    def fail_on_webhooks(key, value):
+        if key == "webhooks":
+            raise OSError("database went away")
+        return add_setting(key, value)
+
+    monkeypatch.setattr(memory_storage, "add_setting", fail_on_webhooks)
+    _write(tmp_path, {"orgs": {"o": {}}, "webhooks": {"w": {}}}, age=60)
+
+    with pytest.raises(OSError):
+        import_legacy_state(str(tmp_path), memory_storage)
+
+    # "orgs" was stored before the failure, so a retry treats the file as stale.
+    assert [table for table, _ in executed] == ["ck.orgs", "ck.webhooks"]

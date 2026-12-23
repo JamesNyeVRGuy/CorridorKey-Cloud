@@ -87,6 +87,13 @@ class StorageBackend:
     # Used by the one-time legacy state import. Unlike the methods above these
     # raise on database errors, so a failed import is never mistaken for done.
 
+    def has_setting(self, key: str) -> bool:
+        raise NotImplementedError
+
+    def last_settings_write(self) -> float | None:
+        """Epoch seconds of the newest settings write, or None if there are none."""
+        raise NotImplementedError
+
     def add_setting(self, key: str, value: Any) -> bool:
         """Store a setting only if the key is unset. Returns True if stored."""
         raise NotImplementedError
@@ -376,6 +383,19 @@ class PostgresBackend(StorageBackend):
                 return cur.rowcount
             finally:
                 cur.close()
+
+    def has_setting(self, key: str) -> bool:
+        return self._execute("SELECT 1 FROM settings WHERE key = %s", (key,)) > 0
+
+    def last_settings_write(self) -> float | None:
+        with self._conn() as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute("SELECT EXTRACT(EPOCH FROM max(updated_at)) FROM settings")
+                (newest,) = cur.fetchone()
+            finally:
+                cur.close()
+        return None if newest is None else float(newest)
 
     def add_setting(self, key: str, value: Any) -> bool:
         sql = "INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING"

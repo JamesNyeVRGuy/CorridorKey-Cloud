@@ -336,7 +336,7 @@ docker compose exec supabase-db psql -U supabase_admin -d corridorkey \
   -c "ALTER USER postgres WITH PASSWORD '<POSTGRES_PASSWORD>'"
 ```
 
-**Existing JSON state:** on first start, `corridorkey_server_state.json` in the Projects directory is imported into Postgres and renamed to `corridorkey_server_state.json.imported`. Data already in Postgres is never overwritten; rows the file has and Postgres lacks are added, so entries deleted from Postgres after an earlier migration can return. If the API was killed during the import, the file is left as `corridorkey_server_state.json.importing.<id>`: rename it back to `corridorkey_server_state.json` to retry. The renamed file still contains node tokens and webhook URLs; delete it once you have checked the import.
+**Existing JSON state:** on first start, `corridorkey_server_state.json` in the Projects directory is imported into Postgres and renamed to `corridorkey_server_state.json.imported`. Data already in Postgres is never overwritten. If the file is newer than the last write to `ck.settings` (or that table is empty), rows it has and Postgres lacks are added; an older file is treated as a leftover and only fills keys that `ck.settings` does not have, so copy or restore the file with its timestamp preserved (`cp -p`). If the API was killed during the import, the file is left as `corridorkey_server_state.json.importing.<id>`: rename it back to `corridorkey_server_state.json` to retry. The renamed file still contains node tokens and webhook URLs; delete it once you have checked the import.
 
 ## Upgrading from the `server.js` layout
 

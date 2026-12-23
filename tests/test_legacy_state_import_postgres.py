@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 
 import psycopg2
 import pytest
@@ -36,8 +38,11 @@ def _rows(sql: str) -> list[tuple]:
         return cur.fetchall()
 
 
-def _run_import(tmp_path, backend, state) -> list[str]:
-    (tmp_path / STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
+def _run_import(tmp_path, backend, state, *, age: float = -60) -> list[str]:
+    path = tmp_path / STATE_FILE
+    path.write_text(json.dumps(state), encoding="utf-8")
+    mtime = time.time() - age
+    os.utime(path, (mtime, mtime))
     return import_legacy_state(str(tmp_path), backend)
 
 
@@ -98,3 +103,18 @@ def test_rejected_values_do_not_stop_the_import(tmp_path, backend):
 
     assert _rows("SELECT count(*) FROM ck.node_reputations") == [(0,)]
     assert backend.get_setting("vram_limit_gb") == 12
+
+
+def test_stale_file_does_not_restore_a_deleted_node_token(tmp_path, backend):
+    assert backend.last_settings_write() is None
+    backend.set_setting("node_tokens", {"revoked": {"org_id": "o1"}})
+    assert abs(backend.last_settings_write() - time.time()) < 60
+    # The migration's copy of the token has since been deleted from the table.
+    assert _rows("SELECT count(*) FROM ck.node_tokens") == [(0,)]
+
+    state = {"node_tokens": {"revoked": {"org_id": "o1"}}, "node_configs": {"n1": {"paused": True}}}
+    assert _run_import(tmp_path, backend, state, age=3600) == ["node_configs"]
+
+    assert _rows("SELECT count(*) FROM ck.node_tokens") == [(0,)]
+    assert _rows("SELECT node_id FROM ck.node_configs") == [("n1",)]
+    assert (tmp_path / f"{STATE_FILE}.imported").exists()

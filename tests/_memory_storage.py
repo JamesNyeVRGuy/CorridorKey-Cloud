@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import time
 from typing import Any
 
 from web.api.database import StorageBackend
@@ -15,12 +16,14 @@ class MemoryStorage(StorageBackend):
         self.settings: dict[str, Any] = {}
         self.invite_tokens: dict[str, dict] = {}
         self.job_history: list[dict] = []
+        self.last_write: float | None = None
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         return copy.deepcopy(self.settings[key]) if key in self.settings else default
 
     def set_setting(self, key: str, value: Any) -> None:
         self.settings[key] = copy.deepcopy(value)
+        self.last_write = time.time()
 
     def get_all_settings(self) -> dict[str, Any]:
         return copy.deepcopy(self.settings)
@@ -36,6 +39,12 @@ class MemoryStorage(StorageBackend):
 
     def load_job_history(self) -> list[dict]:
         return copy.deepcopy(self.job_history)
+
+    def has_setting(self, key: str) -> bool:
+        return key in self.settings
+
+    def last_settings_write(self) -> float | None:
+        return self.last_write
 
     def add_setting(self, key: str, value: Any) -> bool:
         if key in self.settings:
