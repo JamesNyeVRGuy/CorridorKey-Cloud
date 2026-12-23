@@ -11,14 +11,15 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.datastructures import Headers, MutableHeaders
+from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipResponder
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import projects_root
 
 from . import persist
+from .cache_headers import APICacheControlMiddleware
 from .database import get_storage
 from .deps import get_service, get_state
 from .metrics import router as metrics_router
@@ -48,18 +49,11 @@ _NO_GZIP_CONTENT_TYPES = ("text/event-stream", "image/", "video/", "audio/", "ap
 
 
 class _MediaAwareGZipResponder(GZipResponder):
-    """Skip gzip for already-compressed media/ZIP and default API JSON to private, no-store."""
-
-    def __init__(self, app: ASGIApp, minimum_size: int, is_api: bool, compresslevel: int = 9) -> None:
-        super().__init__(app, minimum_size, compresslevel=compresslevel)
-        self._is_api = is_api
+    """Skip gzip for already-compressed media and ZIP responses."""
 
     async def send_with_compression(self, message: Message) -> None:
         if message["type"] == "http.response.start":
-            headers = MutableHeaders(scope=message)
-            ct = headers.get("content-type", "").lower()
-            if self._is_api and "cache-control" not in headers and ct.startswith("application/json"):
-                headers["Cache-Control"] = "private, no-store"
+            ct = Headers(raw=message["headers"]).get("content-type", "").lower()
             await super().send_with_compression(message)
             if ct.startswith(_NO_GZIP_CONTENT_TYPES):
                 self.content_type_is_excluded = True
@@ -68,35 +62,14 @@ class _MediaAwareGZipResponder(GZipResponder):
 
 
 class _MediaAwareGZipMiddleware(GZipMiddleware):
-    """Apply gzip only to compressible responses; default API JSON to private, no-store."""
+    """Apply gzip only to compressible responses."""
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-
-        path = scope.get("path", "")
-        is_api = path.startswith("/api/")
-        headers = Headers(scope=scope)
-        if "gzip" in headers.get("Accept-Encoding", ""):
-            responder = _MediaAwareGZipResponder(
-                self.app,
-                self.minimum_size,
-                is_api=is_api,
-                compresslevel=self.compresslevel,
-            )
+        if scope["type"] == "http" and "gzip" in Headers(scope=scope).get("Accept-Encoding", ""):
+            responder = _MediaAwareGZipResponder(self.app, self.minimum_size, compresslevel=self.compresslevel)
             await responder(scope, receive, send)
             return
-
-        async def send_with_defaults(message: Message) -> None:
-            if message["type"] == "http.response.start" and is_api:
-                resp_headers = MutableHeaders(scope=message)
-                ct = resp_headers.get("content-type", "").lower()
-                if "cache-control" not in resp_headers and ct.startswith("application/json"):
-                    resp_headers["Cache-Control"] = "private, no-store"
-            await send(message)
-
-        await self.app(scope, receive, send_with_defaults if is_api else send)
+        await self.app(scope, receive, send)
 
 
 _app_start_time = 0.0
@@ -447,6 +420,9 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
     from .api_version import APIVersionMiddleware
 
     app.add_middleware(APIVersionMiddleware)
+
+    # Wraps auth, CORS and rate limiting so their error responses are covered too.
+    app.add_middleware(APICacheControlMiddleware)
 
     # Outermost: apply X-Forwarded-* only on the mTLS edge listener and strip them always.
     from .proxy_headers import TrustedEdgeHeadersMiddleware

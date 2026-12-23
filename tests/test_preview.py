@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from web.api.app import _MediaAwareGZipMiddleware
 from web.api.auth import UserContext
+from web.api.cache_headers import APICacheControlMiddleware
 from web.api.org_isolation import set_base_clips_dir
 from web.api.routes import preview
 
@@ -32,6 +33,7 @@ def _write_png(path: Path, arr: np.ndarray, compression: int = 9) -> bytes:
 def _make_app() -> FastAPI:
     app = FastAPI()
     app.add_middleware(_MediaAwareGZipMiddleware, minimum_size=100)
+    app.add_middleware(APICacheControlMiddleware)
     app.include_router(preview.router)
 
     @app.get("/api/test-json")
