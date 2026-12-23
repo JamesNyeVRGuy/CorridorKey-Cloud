@@ -324,7 +324,7 @@ class NodeAgent:
         phase_total: int | None = None,
     ) -> bool:
         """Report progress. Returns False if the job was cancelled server-side."""
-        if self.tray and current > 0:
+        if getattr(self, "tray", None) and current > 0:
             self.tray.set_progress(job_id, current, total)
         try:
             params: dict[str, str | int] = {"job_id": job_id, "current": current, "total": total}
