@@ -28,11 +28,7 @@ fi
 # Optional TLS/HTTPS via Caddy
 if [[ " $* " == *" --with-tls "* ]]; then
     COMPOSE_FILES="$COMPOSE_FILES -f docker-compose.caddy.yml"
-    export CK_BIND_ADDR="${CK_BIND_ADDR:-127.0.0.1}"
-    echo "Including Caddy TLS (set CK_DOMAIN in .env)"
-    echo "Note: the published web port now binds to ${CK_BIND_ADDR}. Remote"
-    echo "render nodes must use https://\$CK_DOMAIN as CK_MAIN_URL, or run"
-    echo "CK_BIND_ADDR=0.0.0.0 ./prod-up.sh --with-tls to keep LAN access on port \$CK_PORT."
+    echo "Including Caddy public TLS (set CK_DOMAIN in .env; binds ports 80 and 443)"
 fi
 
 COMPOSE="docker compose $COMPOSE_FILES --env-file .env"

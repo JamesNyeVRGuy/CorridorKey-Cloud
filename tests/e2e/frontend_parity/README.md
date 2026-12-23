@@ -30,12 +30,14 @@ auth v2 contract, `/admin/users` is now a user overview), `error`.
    echo "export const ssr = false;" > src/routes/+layout.ts   # old dev server breaks under SSR (localStorage)
    CK_API_PROXY=http://127.0.0.1:3000 npx vite dev --port 5174 --host 127.0.0.1
    ```
-3. New app (production mode; dev-mode HMR through the custom server breaks hydration):
+3. New app (production standalone mode):
 
    ```sh
    cd web/frontend && npm ci && npx next build
-   NODE_ENV=production CK_API_PROXY=http://127.0.0.1:3000 PORT=5173 HOST=127.0.0.1 node server.js
+   NODE_ENV=production PORT=5173 HOSTNAME=127.0.0.1 node .next/standalone/server.js
    ```
+   Standalone Next.js serves pages only; put `deploy/Caddyfile` (or another
+   proxy) in front to route `/api`, `/ws`, `/_next/static`, and `public/`.
 4. Harness:
 
    ```sh

@@ -69,7 +69,7 @@ fi
 
 echo ""
 # Print the host ports compose actually published (CK_PORT / STUDIO_PORT).
-web_port="$($COMPOSE port corridorkey-web 3000 2>/dev/null | sed 's/.*://')" || true
+web_port="$($COMPOSE port caddy-edge 80 2>/dev/null | sed 's/.*://')" || true
 studio_port="$($COMPOSE port supabase-studio 3000 2>/dev/null | sed 's/.*://')" || true
 echo "CorridorKey:      http://localhost:${web_port:-3000}"
 echo "Supabase Studio:  http://localhost:${studio_port:-54323}"
