@@ -1,5 +1,3 @@
-.loading { text-align: center; padding: var(--sp-8); color: var(--text-tertiary); font-size: 12px; }
-
 .stat-grid {
 	display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
 	gap: var(--sp-3);
@@ -19,7 +17,7 @@ button.stat-card:hover { border-color: var(--accent); background: var(--surface-
 	color: var(--text-primary); letter-spacing: -0.02em; line-height: 1;
 }
 .stat-sub { font-size: 16px; color: var(--text-tertiary); font-weight: 400; }
-.stat-label { font-size: 9px; letter-spacing: 0.1em; color: var(--text-tertiary); }
+.stat-label { font-size: 12px; letter-spacing: 0.1em; color: var(--text-tertiary); }
 
 .stat-alert {
 	position: absolute; top: 12px; right: 12px; width: 8px; height: 8px;
@@ -40,7 +38,7 @@ button.stat-card:hover { border-color: var(--accent); background: var(--surface-
 }
 
 .section-title {
-	font-size: 10px; letter-spacing: 0.1em; color: var(--text-tertiary); font-weight: 600;
+	font-size: 12px; letter-spacing: 0.1em; color: var(--text-tertiary); font-weight: 600;
 }
 
 .tier-list { display: flex; flex-direction: column; gap: var(--sp-2); }
@@ -51,7 +49,7 @@ button.stat-card:hover { border-color: var(--accent); background: var(--surface-
 .tier-count { color: var(--text-primary); font-weight: 600; }
 
 .tier-badge {
-	font-size: 10px; padding: 2px 8px; border-radius: 3px; letter-spacing: 0.06em;
+	font-size: 12px; padding: 2px 8px; border-radius: 3px; letter-spacing: 0.06em;
 }
 .tier-badge[data-tier="pending"] { background: rgba(255, 242, 3, 0.12); color: var(--accent); }
 .tier-badge[data-tier="member"] { background: rgba(61, 184, 255, 0.12); color: var(--state-ready); }
@@ -62,6 +60,3 @@ button.stat-card:hover { border-color: var(--accent); background: var(--surface-
 .credit-stats { display: flex; flex-direction: column; gap: var(--sp-2); }
 .credit-row { display: flex; justify-content: space-between; font-size: 13px; color: var(--text-secondary); }
 .credit-value { font-weight: 600; }
-
-.loadError { padding: var(--sp-4); color: var(--state-error); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-md); }
-.retryButton { margin-left: var(--sp-3); padding: 6px 14px; color: var(--text-primary); background: var(--surface-3); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }

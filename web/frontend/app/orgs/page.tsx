@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { LoadError, LoadingState } from '@/components/AsyncState';
 import { getStoredUser } from '@/lib/auth';
 import { loadUserOrgs } from '@/lib/stores/orgs';
 import styles from './page.module.css';
@@ -48,6 +49,7 @@ async function authFetch<T>(path: string, opts?: RequestInit): Promise<T> {
 export default function OrgsPage() {
 	const [orgs, setOrgs] = useState<OrgInfo[]>([]);
 	const [loading, setLoading] = useState(true);
+	const [error, setError] = useState<string | null>(null);
 	const [newOrgName, setNewOrgName] = useState('');
 	const [creating, setCreating] = useState(false);
 	const [createError, setCreateError] = useState('');
@@ -58,6 +60,7 @@ export default function OrgsPage() {
 	const userId = useSyncExternalStore(subscribeNoop, getUserIdSnapshot, getUserIdServerSnapshot);
 
 	const loadOrgs = useCallback(async () => {
+		setError(null);
 		try {
 			const res = await authFetch<{ orgs: OrgInfo[] }>('/api/orgs');
 			const list = res.orgs;
@@ -77,8 +80,8 @@ export default function OrgsPage() {
 					)
 					.catch(() => {});
 			}
-		} catch {
-			setOrgs([]);
+		} catch (e) {
+			setError(e instanceof Error ? e.message : 'Failed to load organizations');
 		}
 	}, []);
 
@@ -145,7 +148,9 @@ export default function OrgsPage() {
 			</div>
 
 			{loading ? (
-				<div className={`${styles.loading} mono`}>Loading...</div>
+				<LoadingState label="Loading organizations" />
+			) : error ? (
+				<LoadError title="Could not load organizations" message={error} onRetry={loadOrgs} />
 			) : orgs.length === 0 ? (
 				<div className={styles['empty-state']}>
 					<p className={styles['empty-text']}>No organizations yet</p>

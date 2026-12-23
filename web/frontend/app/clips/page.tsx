@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent, KeyboardEvent, MouseEvent } from 'react';
 import { useRouter } from 'next/navigation';
+import { LoadError, LoadingState } from '@/components/AsyncState';
 import ClipCard from '@/components/ClipCard';
 import ContextMenu from '@/components/ContextMenu';
 import type { MenuItem } from '@/components/ContextMenu';
@@ -116,7 +117,16 @@ export default function ClipsPage() {
 
 	function openMenu(e: MouseEvent, items: MenuItem[]) {
 		e.preventDefault();
-		setCtx({ visible: true, x: e.clientX, y: e.clientY, items });
+		// Keyboard invocation (Shift+F10 / Menu key) reports clientX/Y of 0,0;
+		// anchor the menu to the invoking element instead.
+		const keyboard = e.clientX === 0 && e.clientY === 0;
+		const rect = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect();
+		setCtx({
+			visible: true,
+			x: keyboard && rect ? rect.left : e.clientX,
+			y: keyboard && rect ? rect.bottom + 4 : e.clientY,
+			items,
+		});
 	}
 
 	async function moveClip(clipName: string, project: string, folder?: string) {
@@ -160,14 +170,6 @@ export default function ClipsPage() {
 						? api.jobs.submitShardedInference(names, params, outputConfig)
 						: api.jobs.submitInference(names, params, outputConfig);
 				}),
-			},
-			{
-				label: `Run GVM Alpha (${names.length} clips)`,
-				action: run('GVM', () => api.jobs.submitGVM(names)),
-			},
-			{
-				label: `Run VideoMaMa (${names.length} clips)`,
-				action: run('VideoMaMa', () => api.jobs.submitVideoMaMa(names)),
 			},
 			SEPARATOR,
 			{
@@ -289,11 +291,11 @@ export default function ClipsPage() {
 
 		const allMoveItems: MenuItem[] = [];
 		if (moveFolderItems.length > 0) {
-			allMoveItems.push({ label: 'Move to folder', disabled: true, action: () => {} });
+			allMoveItems.push({ label: 'Move to folder', header: true });
 			allMoveItems.push(...moveFolderItems);
 		}
 		if (moveProjectItems.length > 0) {
-			allMoveItems.push({ label: 'Move to project', disabled: true, action: () => {} });
+			allMoveItems.push({ label: 'Move to project', header: true });
 			allMoveItems.push(...moveProjectItems);
 		}
 
@@ -575,8 +577,10 @@ export default function ClipsPage() {
 					</div>
 				)}
 
-				{(error || uploadError) && (
-					<div className={cx(styles['error-banner'], 'mono')}>{error || uploadError}</div>
+				{(uploadError || (error && projects.length > 0)) && (
+					<div className={cx(styles['error-banner'], 'mono')} role="alert">
+						{uploadError || error}
+					</div>
 				)}
 
 				{uploading && (
@@ -595,7 +599,11 @@ export default function ClipsPage() {
 					</div>
 				)}
 
-				{filteredProjects.length === 0 && !loading ? (
+				{loading ? (
+					<LoadingState label="Loading clips" />
+				) : error && projects.length === 0 ? (
+					<LoadError title="Could not load clips" message={error} onRetry={reloadAll} />
+				) : filteredProjects.length === 0 ? (
 					<div className={styles['empty-state']}>
 						{searchQuery || stateFilter !== 'all' ? (
 							<>

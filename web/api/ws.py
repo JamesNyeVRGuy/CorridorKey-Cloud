@@ -119,12 +119,27 @@ class ConnectionManager:
         self._publish_to_redis(message, org_id=org_id)
 
     def send_job_progress(
-        self, job_id: str, clip_name: str, current: int, total: int, org_id: str | None = None
+        self,
+        job_id: str,
+        clip_name: str,
+        current: int,
+        total: int,
+        org_id: str | None = None,
+        phase: str | None = None,
+        phase_current: int | None = None,
+        phase_total: int | None = None,
     ) -> None:
+        data: dict[str, Any] = {"job_id": job_id, "clip_name": clip_name, "current": current, "total": total}
+        if phase is not None:
+            data["phase"] = phase
+        if phase_current is not None:
+            data["phase_current"] = phase_current
+        if phase_total is not None:
+            data["phase_total"] = phase_total
         self.broadcast_sync(
             {
                 "type": "job:progress",
-                "data": {"job_id": job_id, "clip_name": clip_name, "current": current, "total": total},
+                "data": data,
             },
             org_id=org_id,
         )

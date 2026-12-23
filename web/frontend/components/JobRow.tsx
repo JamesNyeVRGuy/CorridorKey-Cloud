@@ -4,9 +4,15 @@ import { useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { api } from '@/lib/api';
 import type { Job } from '@/lib/api';
+import { formatBytes, formatUploadPassLabel } from '@/lib/uploadProgress';
 import { dismissJob, refreshJobs } from '@/lib/stores/jobs';
+import { toast } from '@/lib/stores/toasts';
 import ProgressBar from './ProgressBar';
 import styles from './JobRow.module.css';
+
+function errMsg(e: unknown): string {
+	return e instanceof Error ? e.message : String(e);
+}
 
 function formatDuration(seconds: number): string {
 	if (seconds <= 0) return '—';
@@ -54,34 +60,57 @@ export default function JobRow({
 	const isQueued = job.status === 'queued';
 	const isRunning = job.status === 'running';
 	const isFailed = job.status === 'failed';
+	const isFirstPass = isRunning && job.phase === 'first_pass';
+	const isKeying = isRunning && job.phase === 'keying';
+	const isUploading = isRunning && job.phase === 'uploading';
 	const label = typeLabels[job.job_type] ?? job.job_type;
-	const statusColor = statusColors[job.status] ?? 'var(--text-tertiary)';
+	const statusColor = isFirstPass
+		? 'var(--progress-prepass)'
+		: isUploading
+			? 'var(--progress-uploading)'
+			: (statusColors[job.status] ?? 'var(--text-tertiary)');
 
 	async function handleCancel() {
-		if (job.shard_group && job.shard_total > 1) {
-			await api.jobs.cancelShardGroup(job.shard_group);
-		} else {
-			await api.jobs.cancel(job.id);
+		try {
+			if (job.shard_group && job.shard_total > 1) {
+				await api.jobs.cancelShardGroup(job.shard_group);
+			} else {
+				await api.jobs.cancel(job.id);
+			}
+			refreshJobs();
+		} catch (e) {
+			toast.error(errMsg(e));
 		}
-		refreshJobs();
 	}
 
 	async function handleRetryShards() {
 		if (!job.shard_group) return;
-		await api.jobs.retryShardGroup(job.shard_group);
-		refreshJobs();
+		try {
+			await api.jobs.retryShardGroup(job.shard_group);
+			refreshJobs();
+		} catch (e) {
+			toast.error(errMsg(e));
+		}
 	}
 
 	async function moveUp() {
 		if (queueIndex > 0) {
-			await api.jobs.move(job.id, queueIndex - 1);
-			refreshJobs();
+			try {
+				await api.jobs.move(job.id, queueIndex - 1);
+				refreshJobs();
+			} catch (e) {
+				toast.error(errMsg(e));
+			}
 		}
 	}
 
 	async function moveDown() {
-		await api.jobs.move(job.id, queueIndex + 1);
-		refreshJobs();
+		try {
+			await api.jobs.move(job.id, queueIndex + 1);
+			refreshJobs();
+		} catch (e) {
+			toast.error(errMsg(e));
+		}
 	}
 
 	async function toggleLog() {
@@ -113,6 +142,8 @@ export default function JobRow({
 
 	const rowClasses = [styles['job-row']];
 	if (isRunning) rowClasses.push(styles.running);
+	if (isFirstPass) rowClasses.push(styles.prepass);
+	if (isUploading) rowClasses.push(styles.uploading);
 	if (isFailed) rowClasses.push(styles.failed);
 
 	return (
@@ -145,15 +176,60 @@ export default function JobRow({
 							total={job.total_frames}
 							startedAt={job.started_at > 0 ? job.started_at * 1000 : null}
 							uploadPass={job.upload_pass}
+							phase={job.phase}
+							phaseCurrent={job.phase_current}
+							phaseTotal={job.phase_total}
 						/>
 						<div className={`${styles['job-stats']} mono`}>
-							<span>
-								{job.current_frame}/{job.total_frames} frames
-							</span>
-							<span className={styles['stat-sep']}>&bull;</span>
-							<span>{job.fps} fps</span>
-							<span className={styles['stat-sep']}>&bull;</span>
-							<span>{formatDuration(job.duration_seconds)}</span>
+							{isFirstPass ? (
+								<>
+									<span className={styles['prepass-text']}>
+										{(job.phase_total ?? 0) > 0
+											? `First pass · window ${job.phase_current ?? 0} of ${job.phase_total}`
+											: 'First pass'}
+									</span>
+									{job.total_frames > 0 && (
+										<>
+											<span className={styles['stat-sep']}>&bull;</span>
+											<span>{job.total_frames} frames</span>
+										</>
+									)}
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{formatDuration(job.duration_seconds)}</span>
+								</>
+							) : isUploading ? (
+								<>
+									<span className={styles['uploading-text']}>
+										{(job.phase_total ?? 0) > 0
+											? (job.phase_current ?? 0) === 0
+												? `${formatUploadPassLabel(job.upload_pass)} · preparing…`
+												: `${formatUploadPassLabel(job.upload_pass)} · ${Math.min(100, Math.round(((job.phase_current ?? 0) / (job.phase_total ?? 1)) * 100))}% (${formatBytes(job.phase_current ?? 0)} / ${formatBytes(job.phase_total ?? 0)})`
+											: formatUploadPassLabel(job.upload_pass)}
+									</span>
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{formatDuration(job.duration_seconds)}</span>
+								</>
+							) : isKeying ? (
+								<>
+									<span>
+										Keying · {job.current_frame} of {job.total_frames} frames
+									</span>
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{job.fps} fps</span>
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{formatDuration(job.duration_seconds)}</span>
+								</>
+							) : (
+								<>
+									<span>
+										{job.current_frame}/{job.total_frames} frames
+									</span>
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{job.fps} fps</span>
+									<span className={styles['stat-sep']}>&bull;</span>
+									<span>{formatDuration(job.duration_seconds)}</span>
+								</>
+							)}
 						</div>
 					</>
 				) : job.status === 'completed' ? (

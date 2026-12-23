@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import styles from './page.module.css';
+import ConfirmDialog from '@/components/ConfirmDialog';
 
 type GpuVendor = 'nvidia' | 'amd';
 
@@ -111,6 +112,7 @@ export default function NodeSetupPage() {
 	// Existing tokens
 	const [nodeTokens, setNodeTokens] = useState<NodeToken[]>([]);
 	const [showRevokedTokens, setShowRevokedTokens] = useState(false);
+	const [revokingToken, setRevokingToken] = useState<NodeToken | null>(null);
 
 	const nodeImage = setupInfo ? setupInfo.image.replace(/:[\w.-]+$/, `:${gpuVendor}`) : '';
 
@@ -159,13 +161,16 @@ export default function NodeSetupPage() {
 		}
 	}
 
-	async function revokeToken(preview: string) {
-		const prefix = preview.replace(/\.+$/, '');
-		setNodeTokens((prev) => prev.map((t) => (t.token_preview === preview ? { ...t, revoked: true } : t)));
-		await fetch(`/api/farm/tokens/${encodeURIComponent(prefix)}`, {
+	async function revokeToken() {
+		if (!revokingToken) return;
+		const prefix = revokingToken.token_preview.replace(/\.+$/, '');
+		const response = await fetch(`/api/farm/tokens/${encodeURIComponent(prefix)}`, {
 			method: 'DELETE',
 			headers: { Authorization: `Bearer ${localStorage.getItem('ck:auth_token')}` },
 		});
+		if (!response.ok) throw new Error(`Token revocation failed (${response.status})`);
+		setNodeTokens((prev) => prev.map((t) => (t.token_preview === revokingToken.token_preview ? { ...t, revoked: true } : t)));
+		setRevokingToken(null);
 	}
 
 	const composeText = useMemo(() => {
@@ -178,16 +183,14 @@ export default function NodeSetupPage() {
       - CK_NODE_NAME=${name}
       - CK_NODE_GPUS=auto
     volumes:
-      - ck-weights:/app/CorridorKeyModule/checkpoints
-      - ck-weights-gvm:/app/gvm_core/weights
-      - ck-weights-vm:/app/VideoMaMaInferenceModule/checkpoints
+      - ck-weights-v2:/app/weights
+      - ck-vfms:/app/vfms
       - ck-compile-cache:/app/.cache/corridorkey
 ${WATCHTOWER}
 
 volumes:
-  ck-weights:
-  ck-weights-gvm:
-  ck-weights-vm:
+  ck-weights-v2:
+  ck-vfms:
   ck-compile-cache:`;
 		const head = `services:
   corridorkey-node:
@@ -236,6 +239,16 @@ ${common}`;
 				<h1 className={styles.pageTitle}>Add a Node</h1>
 				<p className={styles.pageSubtitle}>Connect a GPU to the community render farm</p>
 			</header>
+
+			<section id="requirements" className={styles.requirements} aria-labelledby="requirements-title">
+				<h2 id="requirements-title" className={styles.stepTitle}>Requirements</h2>
+				<ul>
+					<li>NVIDIA GPUs with NVIDIA Container Toolkit, AMD GPUs with ROCm on Linux, or the Windows standalone binary.</li>
+					<li>Docker with Compose v2 for Linux container installs.</li>
+					<li>Outbound HTTPS access to the server URL shown in the compose file.</li>
+					<li>Free disk space for model weights.</li>
+				</ul>
+			</section>
 
 			<div className={styles.steps}>
 				{STEPS.map((s) => (
@@ -481,7 +494,7 @@ ${common}`;
 									) : (
 										<span className={`${styles.tokenStatus} ${styles.unused} mono`}>UNUSED</span>
 									)}
-									<button className={`${styles.btnRevoke} mono`} onClick={() => revokeToken(t.token_preview)}>
+										<button type="button" className={`${styles.btnRevoke} mono`} onClick={() => setRevokingToken(t)}>
 										REVOKE
 									</button>
 								</div>
@@ -506,6 +519,7 @@ ${common}`;
 							)}
 						</>
 					)}
+			{revokingToken && <ConfirmDialog danger title={`Revoke ${revokingToken.label}?`} body={revokingToken.node_id ? 'The connected node will be disconnected and will stop working until it is re-provisioned.' : 'This token is not currently connected to a node.'} confirmLabel="Revoke token" onCancel={() => setRevokingToken(null)} onConfirm={revokeToken} />}
 				</div>
 			)}
 		</div>

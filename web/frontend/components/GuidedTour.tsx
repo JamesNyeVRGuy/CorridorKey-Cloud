@@ -29,11 +29,11 @@ const ALL_STEPS: TourStep[] = [
 
 	// Clip detail page — comprehensive walkthrough
 	{ id: 'clip-viewer', selector: '[data-tour~="clip-viewer"]', title: 'FRAME VIEWER', text: 'Preview your footage frame by frame. Use the scrubber to navigate. Switch between Input, Alpha, and Output passes.', position: 'bottom', page: '/clips/' },
-	{ id: 'clip-state', selector: '[data-tour~="clip-state"]', title: 'CLIP STATE', text: 'RAW = needs alpha hints. READY = has hints, ready for keying. COMPLETE = fully processed with output passes available.', position: 'left', page: '/clips/' },
-	{ id: 'clip-inference-form', selector: '[data-tour~="clip-inference-form"]', title: 'INFERENCE SETTINGS', text: 'Fine-tune the keying parameters. The defaults work well for most green screen footage. Advanced users can adjust refiner scale and backbone settings.', position: 'left', page: '/clips/' },
+	{ id: 'clip-state', selector: '[data-tour~="clip-state"]', title: 'CLIP STATE', text: 'EXTRACTING = video frames not extracted yet (Run pipeline does both). RAW or READY = ready to key. COMPLETE = keyed, with output passes available. ERROR = the last job failed; the details show what went wrong.', position: 'left', page: '/clips/' },
+	{ id: 'clip-inference-form', selector: '[data-tour~="clip-inference-form"]', title: 'INFERENCE SETTINGS', text: 'Fine-tune keying: time awareness, frame range, alpha hint, despill and output passes. The defaults work well for most green screen footage.', position: 'left', page: '/clips/' },
 	{ id: 'clip-output-config', selector: '[data-tour~="clip-output-config"]', title: 'OUTPUT PASSES', text: 'Processed = premultiplied RGBA EXR (drop into Nuke/AE). Comp = PNG preview. FG/Matte are separate passes for advanced compositing.', position: 'left', page: '/clips/' },
-	{ id: 'clip-pipeline', selector: '[data-tour~="clip-pipeline"]', title: 'RUN PIPELINE', text: 'One click to do everything: generate alpha hints (GVM) then key the footage (inference). Automatically shards across all available GPUs.', position: 'left', page: '/clips/' },
-	{ id: 'clip-individual', selector: '[data-tour~="clip-individual"]', title: 'INDIVIDUAL STEPS', text: 'Or run steps separately. "Run GVM Alpha" generates hints only. "Run Inference" keys footage using existing hints. Useful for re-keying with different params.', position: 'left', page: '/clips/' },
+	{ id: 'clip-pipeline', selector: '[data-tour~="clip-pipeline"]', title: 'RUN PIPELINE', text: 'One click to extract frames when needed, then key the footage with CorridorKey 2.0.', position: 'left', page: '/clips/' },
+	{ id: 'clip-individual', selector: '[data-tour~="clip-individual"]', title: 'INDIVIDUAL STEPS', text: 'Run inference separately to key footage with CorridorKey 2.0.', position: 'left', page: '/clips/' },
 	{ id: 'clip-cost', selector: '[data-tour~="clip-cost"]', title: 'GPU COST ESTIMATE', text: 'Shows estimated processing time and GPU credit cost based on frame count and recent job history. Helps you plan before submitting.', position: 'left', page: '/clips/' },
 	{ id: 'clip-download', selector: '[data-tour~="clip-download"]', title: 'DOWNLOAD', text: 'After processing completes, download your keyed EXR sequence. Individual passes (FG, Matte, Comp) available as separate downloads.', position: 'left', page: '/clips/' },
 
@@ -67,6 +67,24 @@ function loadDismissed(): Set<string> {
 	} catch {
 		return new Set<string>();
 	}
+}
+
+function findVisibleTarget(selector: string): HTMLElement | null {
+	const candidates = Array.from(document.querySelectorAll(selector));
+	for (const candidate of candidates) {
+		const rect = candidate.getBoundingClientRect();
+		if (
+			rect.width > 0 &&
+			rect.height > 0 &&
+			rect.right > 0 &&
+			rect.left < window.innerWidth &&
+			rect.bottom > 0 &&
+			rect.top < window.innerHeight
+		) {
+			return candidate as HTMLElement;
+		}
+	}
+	return null;
 }
 
 export default function GuidedTour({ ref }: { ref?: Ref<GuidedTourHandle> }) {
@@ -113,11 +131,11 @@ export default function GuidedTour({ ref }: { ref?: Ref<GuidedTourHandle> }) {
 			if (dismissedRef.current.has(step.id)) continue;
 			if (step.page && !currentPath.startsWith(step.page)) continue;
 
-			const el = document.querySelector(step.selector);
+			const el = findVisibleTarget(step.selector);
 			if (!el) continue;
 
 			setCurrentStep(step);
-			positionTooltip(el as HTMLElement, step.position);
+			positionTooltip(el, step.position);
 			return;
 		}
 		setCurrentStep(null);

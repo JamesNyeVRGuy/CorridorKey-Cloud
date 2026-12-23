@@ -8,14 +8,28 @@ import { CFG, APPS, ensureDir, apiLogin, sessionToStorage, tourDismissed, launch
 const PIXEL_TOLERANCE = Number(process.env.PARITY_PIXEL_TOLERANCE || 0.1); // pixelmatch per-pixel colour threshold
 const VISUAL_OK = Number(process.env.PARITY_VISUAL_OK || 0.03); // <= 3% differing pixels counts as visually equal
 
-// Differences here follow the auth v2 contract / user overview rewrite by design.
+// Differences here follow the auth contract and UI wave changes by design.
 const EXPECTED = {
+	'/': 'new navigation drawer, shared contrast tokens and control sizing',
+	'/privacy': 'shared contrast tokens and control sizing',
+	'/terms': 'shared contrast tokens and control sizing',
+	'/status': 'shared contrast tokens and control sizing',
+	'/profile': 'shared contrast tokens and control sizing',
+	'/settings': 'shared contrast tokens and control sizing',
+	'/clips': 'shared contrast tokens, clip list controls and layout sizing',
+	'/clips/': 'clip detail controls and shared contrast sizing',
+	'/jobs': 'jobs controls and shared contrast sizing',
+	'/nodes': 'nodes controls and shared contrast sizing',
+	'/nodes/setup': 'shared contrast tokens and control sizing',
+	'/orgs': 'shared contrast tokens and control sizing',
+	'/orgs/': 'shared contrast tokens and control sizing',
+	'/admin/users': 'admin users overview and shared contrast/control sizing',
+	'/admin/audit': 'audit actions request, shared async states and control sizing',
+	'/admin/system': 'shared contrast tokens and control sizing',
 	'/login': 'auth v2 contract (email_not_confirmed / banned handling)',
 	'/signup': 'auth v2 contract (open signup, email confirmation)',
 	'/pending': 'auth v2 contract (pending = unconfirmed email)',
 	'/auth/confirm': 'auth v2 contract (new route, no old equivalent)',
-	'/admin/users': 'admin users page is now a user overview',
-	'/admin/audit': 'paginated actor lookup across /api/admin/users and /api/admin/users/pending',
 	'/admin': 'admin overview reads /api/admin/users/overview (pending confirmation instead of pending approval)',
 	'/does-not-exist': 'new styled not-found page (old app rendered a blank shell)',
 };
@@ -112,7 +126,8 @@ for (const e of results) {
 	const structural = [d.status, d.finalPath, d.title].some(Boolean) || !(empty(d.headings) && empty(d.api) && empty(d.consoleErrors));
 	const minor = !(empty(d.nav) && empty(d.buttons) && empty(d.labels) && empty(d.placeholders) && empty(d.tableHeaders)) || d.visual.ratio > VISUAL_OK;
 	e.diff = d;
-	const expected = EXPECTED[e.route.replace(/\/[^/]+$/, (m) => m)] || EXPECTED[e.route];
+	const slash = e.route.lastIndexOf('/');
+	const expected = (slash > 0 && EXPECTED[e.route.slice(0, slash + 1)]) || EXPECTED[e.route];
 	e.verdict = !structural && !minor ? 'match' : expected ? 'expected-diff' : structural ? 'diff' : 'minor-diff';
 	if (expected && e.verdict === 'expected-diff') e.expectedReason = expected;
 }

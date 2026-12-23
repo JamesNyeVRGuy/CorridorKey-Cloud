@@ -13,6 +13,7 @@
 .menu-item {
 	display: block;
 	width: 100%;
+	min-height: 36px;
 	padding: 8px 12px;
 	font-size: 13px;
 	font-family: inherit;
@@ -44,6 +45,18 @@
 
 .menu-item.disabled:hover {
 	background: none;
+}
+
+.menu-header {
+	display: block;
+	padding: 6px 12px 4px;
+	font-size: 12px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--text-secondary);
+	cursor: default;
+	user-select: none;
 }
 
 .separator {

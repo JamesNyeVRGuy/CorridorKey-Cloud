@@ -37,6 +37,11 @@
 	font-size: 22px;
 	cursor: pointer;
 	line-height: 1;
+	min-width: 36px;
+	min-height: 36px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
 }
 .kb-close:hover { color: var(--text-primary); }
 

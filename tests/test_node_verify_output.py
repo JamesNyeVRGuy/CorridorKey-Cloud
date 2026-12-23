@@ -9,8 +9,6 @@ this guard those jobs ride the normal completion path and users see
 
 from __future__ import annotations
 
-import os
-
 import pytest
 
 from web.node.agent import NodeAgent
@@ -23,35 +21,26 @@ def _make_agent() -> NodeAgent:
 
 
 class TestVerifyOutputProduced:
-    def test_gvm_empty_output_raises(self, tmp_path):
+    def test_legacy_gvm_job_requires_v2_outputs(self, tmp_path):
         clip_dir = tmp_path / "clip"
         clip_dir.mkdir()
-        (clip_dir / "AlphaHint").mkdir()
-        with pytest.raises(RuntimeError, match="empty"):
+        with pytest.raises(RuntimeError, match="no output"):
             _make_agent()._verify_output_produced("gvm_alpha", str(clip_dir))
 
-    def test_gvm_missing_output_dir_raises(self, tmp_path):
+    def test_legacy_gvm_with_v2_output_passes(self, tmp_path):
         clip_dir = tmp_path / "clip"
-        clip_dir.mkdir()
-        # Note: AlphaHint directory was never created
-        with pytest.raises(RuntimeError, match="never created"):
-            _make_agent()._verify_output_produced("gvm_alpha", str(clip_dir))
-
-    def test_gvm_with_output_passes(self, tmp_path):
-        clip_dir = tmp_path / "clip"
-        clip_dir.mkdir()
-        alpha = clip_dir / "AlphaHint"
-        alpha.mkdir()
-        (alpha / "frame_0001.png").write_bytes(b"\x89PNG")
-        # Should not raise
+        processed = clip_dir / "Output" / "Processed"
+        processed.mkdir(parents=True)
+        (processed / "frame_0001.exr").write_bytes(b"OpenEXR")
         _make_agent()._verify_output_produced("gvm_alpha", str(clip_dir))
 
-    def test_videomama_shares_alpha_path(self, tmp_path):
+    def test_legacy_videomama_job_uses_v2_output(self, tmp_path):
         clip_dir = tmp_path / "clip"
         clip_dir.mkdir()
-        (clip_dir / "AlphaHint").mkdir()
-        with pytest.raises(RuntimeError):
-            _make_agent()._verify_output_produced("videomama_alpha", str(clip_dir))
+        processed = clip_dir / "Output" / "Processed"
+        processed.mkdir(parents=True)
+        (processed / "frame_0001.exr").write_bytes(b"OpenEXR")
+        _make_agent()._verify_output_produced("videomama_alpha", str(clip_dir))
 
     def test_inference_any_output_pass_is_ok(self, tmp_path):
         clip_dir = tmp_path / "clip"
@@ -87,7 +76,3 @@ class TestVerifyOutputProduced:
         (clip_dir / "Output" / "FG").write_bytes(b"")
         with pytest.raises(RuntimeError):
             _make_agent()._verify_output_produced("inference", str(clip_dir))
-
-
-# Ensure os is imported (ruff F401 appeasement for readers):
-assert os is os
