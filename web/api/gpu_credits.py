@@ -294,7 +294,7 @@ def run_monthly_grant_cycle(seconds: float | None = None, period: str | None = N
         # the approve_user flow at routes/admin.py.
         if org.personal:
             owner = user_store.get_user(org.owner_id)
-            if owner is None or owner.tier == "pending" or owner.tier == "rejected":
+            if owner is None or owner.tier == "pending" or getattr(owner, "banned", False):
                 skipped += 1
                 continue
 

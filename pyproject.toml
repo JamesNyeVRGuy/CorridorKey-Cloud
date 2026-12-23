@@ -73,6 +73,7 @@ web = [
     "alembic>=1.13",
     "redis[hiredis]>=5.0",
     "email-validator>=2.0",
+    "python-disposable>=0.0.106",
 ]
 rocm = [
     "torch==2.8.0",

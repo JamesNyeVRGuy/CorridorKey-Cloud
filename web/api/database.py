@@ -410,7 +410,34 @@ def get_pg_conn() -> Generator:
         conn.autocommit = True
         try:
             yield conn
+        except BaseException:
+            # Explicit transactions (for example UserStore's one-shot
+            # migration) can be left aborted by an exception even though this
+            # connection normally runs in autocommit mode. Clean it before it
+            # returns to the pool.
+            try:
+                conn.rollback()
+            except Exception:
+                logger.exception("Could not roll back pooled Postgres connection; discarding it")
+                backend._pool.putconn(conn, close=True)
+                conn = None
+            raise
         finally:
-            backend._pool.putconn(conn)
+            if conn is not None:
+                # psycopg2's rollback() is a no-op while autocommit is enabled.
+                # A caller may have left an explicit transaction open, so end
+                # it with SQL before returning the connection to the pool.
+                try:
+                    status = getattr(getattr(conn, "info", None), "transaction_status", 0)
+                    if status != 0:  # TRANSACTION_STATUS_IDLE
+                        with conn.cursor() as cur:
+                            cur.execute("ROLLBACK")
+                    conn.autocommit = True
+                except Exception:
+                    logger.exception("Could not clean pooled Postgres connection; discarding it")
+                    backend._pool.putconn(conn, close=True)
+                    conn = None
+                if conn is not None:
+                    backend._pool.putconn(conn)
     else:
         yield None

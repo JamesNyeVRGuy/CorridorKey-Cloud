@@ -148,10 +148,10 @@ class TestApprovalWorkflow:
         # Pending list is now empty
         assert user_store.list_users(tier_filter="pending") == []
 
-    def test_signup_then_reject(self, user_store):
+    def test_signup_then_ban(self, user_store):
         user_store.record_signup("u1", "alice@test.com")
-        updated = user_store.set_tier("u1", "rejected", approved_by="admin-1")
-        assert updated.tier == "rejected"
+        updated = user_store.ban_user("u1", "admin-1", "spam")
+        assert updated.tier == "pending" and updated.banned and updated.ban_reason == "spam"
 
     def test_promote_to_contributor(self, user_store):
         user_store.record_signup("u1", "alice@test.com")

@@ -23,7 +23,21 @@ from .database import get_storage
 from .deps import get_service, get_state
 from .metrics import router as metrics_router
 from .reaper import start_reaper
-from .routes import admin, auth, clips, jobs, nodes, nodes_mgmt, orgs, presets, preview, projects, system, upload
+from .routes import (
+    admin,
+    admin_users,
+    auth,
+    clips,
+    jobs,
+    nodes,
+    nodes_mgmt,
+    orgs,
+    presets,
+    preview,
+    projects,
+    system,
+    upload,
+)
 from .status import router as status_router
 from .worker import start_worker
 from .ws import manager, websocket_endpoint
@@ -195,6 +209,10 @@ async def lifespan(app: FastAPI):
     """Startup: detect device, start worker. Shutdown: stop worker."""
     import time as _time
 
+    from .email import validate_startup_config
+
+    validate_startup_config()
+
     global _app_start_time
     _app_start_time = _time.time()
     clips_dir = _resolve_clips_dir()
@@ -207,7 +225,13 @@ async def lifespan(app: FastAPI):
     # Run database migrations if Postgres is configured (CRKY-49)
     from .migrate import run_migrations
 
-    run_migrations()
+    app.state.migration_error = None
+    migration_configured = bool((os.environ.get("CK_MIGRATION_URL") or os.environ.get("CK_DATABASE_URL", "")).strip())
+    if migration_configured and not run_migrations():
+        app.state.migration_error = (
+            "Database migrations failed; check Alembic revision 015 and CK_MIGRATION_URL configuration."
+        )
+        logger.error(app.state.migration_error)
 
     # Set base clips dir for org isolation (CRKY-10)
     from .org_isolation import set_base_clips_dir
@@ -462,6 +486,11 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
         checks: dict = {}
         healthy = True
 
+        migration_error = getattr(app.state, "migration_error", None)
+        if migration_error:
+            checks["migrations"] = {"status": "error", "detail": migration_error}
+            healthy = False
+
         # Worker thread (instant check)
         worker_thread = getattr(app.state, "worker_thread", None)
         if worker_thread:
@@ -538,6 +567,7 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
     app.include_router(upload.router)
     app.include_router(orgs.router)
     app.include_router(presets.router)
+    app.include_router(admin_users.router)  # before admin: /users/overview must beat any /users/{id} route
     app.include_router(admin.router)
     app.include_router(status_router)
 

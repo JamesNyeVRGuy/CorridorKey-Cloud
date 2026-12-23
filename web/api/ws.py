@@ -87,6 +87,21 @@ class ConnectionManager:
         self._connections = [c for c in self._connections if c.ws is not ws]
         logger.info(f"WebSocket disconnected ({len(self._connections)} total)")
 
+    async def close_user(self, user_id: str, code: int = 4003) -> None:
+        """Close every active socket owned by a user."""
+        matches = [c for c in self._connections if c.user_id == user_id]
+        for conn in matches:
+            try:
+                await conn.ws.close(code=code, reason="Account suspended")
+            except Exception:
+                logger.debug("Could not close banned user's WebSocket", exc_info=True)
+            self.disconnect(conn.ws)
+
+    def close_user_sync(self, user_id: str, code: int = 4003) -> None:
+        """Schedule close_user from synchronous admin routes."""
+        if self._loop is not None and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.close_user(user_id, code), self._loop)
+
     @property
     def connection_count(self) -> int:
         return len(self._connections)
@@ -305,7 +320,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     When CK_AUTH_ENABLED=true, requires ?token=<JWT> query parameter.
     When disabled, accepts all connections.
     """
-    from .auth import AUTH_ENABLED, TIER_HIERARCHY
+    from .auth import AUTH_ENABLED, account_state
 
     user_id = ""
     org_ids: list[str] = []
@@ -316,30 +331,27 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         token = ws.query_params.get("token", "")
         if not token:
             logger.debug("WebSocket rejected: no token in query params")
+            await ws.accept()
             await ws.close(code=4001, reason="Missing token")
             return
         claims = _validate_ws_token(token)
         if claims is None:
             logger.debug("WebSocket rejected: JWT validation failed")
+            await ws.accept()
             await ws.close(code=4001, reason="Invalid token")
             return
         user_id = claims.get("sub", "")
         if not user_id:
+            await ws.accept()
             await ws.close(code=4001, reason="Invalid token")
             return
         expires_at = claims.get("exp", 0)
         app_metadata = claims.get("app_metadata", {})
-        tier = app_metadata.get("tier", "pending")
-
-        # Cross-check tier against local store — local store is authoritative
-        try:
-            from .users import get_user_store
-
-            local_user = get_user_store().get_user(user_id)
-            if local_user and local_user.tier in TIER_HIERARCHY and local_user.tier != tier:
-                tier = local_user.tier
-        except Exception:
-            pass
+        tier, banned = account_state(user_id, claims)
+        if banned:
+            await ws.accept()
+            await ws.close(code=4003, reason="Account suspended")
+            return
 
         # Look up org_ids from org store (JWT org_ids may be stale)
         try:
@@ -352,6 +364,17 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     is_admin = (tier == "platform_admin") if AUTH_ENABLED else True
     if not await manager.connect(ws, user_id=user_id, org_ids=org_ids, is_admin=is_admin, expires_at=expires_at):
         return  # Connection was rejected (limit reached)
+
+    # A ban can land after the first account-state check and before connect()
+    # registers the socket. Recheck after registration to close that window.
+    if AUTH_ENABLED:
+        _, banned = account_state(user_id, claims)
+        if banned:
+            try:
+                await ws.close(code=4003, reason="Account suspended")
+            finally:
+                manager.disconnect(ws)
+            return
 
     async def _expiry_watchdog():
         """Close connection when JWT expires."""
