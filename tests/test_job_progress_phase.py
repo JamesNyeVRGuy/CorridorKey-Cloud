@@ -343,7 +343,7 @@ def test_v2_engine_run_clip_inference_passes_on_window(monkeypatch, tmp_path):
 
     monkeypatch.setattr(v2_engine, "build_inference_config", lambda *_a: SimpleNamespace())
     monkeypatch.setattr(v2_engine, "_configure_vram", lambda *_a: None)
-    monkeypatch.setattr(v2_engine, "_alpha_hint_runtime", lambda *_a: (None, None, 0.95, 0.95, True))
+    monkeypatch.setattr(v2_engine, "_alpha_hint_runtime", lambda *_a, **_k: (None, None, 0.95, 0.95, True))
     monkeypatch.setattr(v2_engine, "_v2_run_inference", fake_v2_run_inference)
 
     windows = []

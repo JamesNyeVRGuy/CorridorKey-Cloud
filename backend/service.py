@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import threading
+import uuid
 from dataclasses import asdict, dataclass
 from typing import Callable
 
@@ -270,6 +271,9 @@ class CorridorKeyService:
         Codex: base resume on manifest, not hardcoded FG/Matte intersection.
         Uses atomic write (tmp + rename) to prevent corruption.
         """
+        # Written by shard (keep_range) jobs too: it holds no frame range, so
+        # every shard of a clip writes the same content, and completed_stems()
+        # needs it to know which outputs to expect.
         manifest = {
             "version": 1,
             "enabled_outputs": output_config.enabled_outputs,
@@ -282,7 +286,8 @@ class CorridorKeyService:
             "params": params.to_dict(),
         }
         manifest_path = os.path.join(output_root, ".corridorkey_manifest.json")
-        tmp_path = manifest_path + ".tmp"
+        # Unique per writer: shards on shared storage write concurrently.
+        tmp_path = f"{manifest_path}.{uuid.uuid4().hex}.tmp"
         try:
             with open(tmp_path, "w") as f:
                 json.dump(manifest, f, indent=2)
@@ -309,6 +314,8 @@ class CorridorKeyService:
         skip_stems: set[str] | None = None,
         output_config: OutputConfig | None = None,
         frame_range: tuple[int, int] | None = None,
+        keep_range: tuple[int, int] | None = None,
+        temporal_profile: dict | None = None,
     ) -> list[FrameResult]:
         """Run CorridorKey 2.0 inference on a complete clip.
 
@@ -321,6 +328,10 @@ class CorridorKeyService:
             skip_stems: Frame stems to skip (currently ignored by v2).
             output_config: Which outputs to write and their formats.
             frame_range: Optional inclusive, zero-based frame range to process.
+            keep_range: Optional inclusive range inside frame_range; only these
+                frames are published (the rest are run-in and tail).
+            temporal_profile: Optional {"chunk", "stride"} to use exactly,
+                instead of picking temporal windows from free VRAM.
 
         Returns:
             List of FrameResult for each frame.
@@ -354,6 +365,8 @@ class CorridorKeyService:
             on_warning=on_warning,
             skip_stems=skip_stems,
             frame_range=frame_range,
+            keep_range=keep_range,
+            temporal_profile=temporal_profile,
         )
         published = impl.publish_outputs(run, clip, cfg)
 

@@ -154,6 +154,8 @@ def gpu_worker_main(gpu_index: int, task_queue: Queue, result_queue: Queue) -> N
                     on_warning=on_warning,
                     output_config=output_config,
                     frame_range=tuple(frame_range) if frame_range else None,
+                    keep_range=params.get("keep_range"),
+                    temporal_profile=params.get("temporal_profile"),
                 )
             elif job_type == JobType.GVM_ALPHA:
                 inf_params = InferenceParams.from_dict(params.get("inference_params", {}))

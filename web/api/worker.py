@@ -370,6 +370,8 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
             on_warning=on_warning,
             output_config=output_config,
             frame_range=tuple(frame_range) if frame_range else None,
+            keep_range=job.params.get("keep_range"),
+            temporal_profile=job.params.get("temporal_profile"),
         )
     elif job.job_type == JobType.GVM_ALPHA:
         params = InferenceParams.from_dict(job.params.get("inference_params", {}))

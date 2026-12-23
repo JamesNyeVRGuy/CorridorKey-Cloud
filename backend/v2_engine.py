@@ -118,6 +118,35 @@ def load_runtime_model(device: str = "cuda"):
     return load_model(build_runtime_paths(), device=device)
 
 
+def parse_keep_range(value) -> tuple[int, int] | None:
+    """Validate a ``keep_range`` job param: the inclusive frames to publish.
+
+    Indices are positions in the source sequence, the same space as
+    ``frame_range``. Returns None when unset.
+    """
+    if value is None:
+        return None
+    if not (isinstance(value, (list, tuple)) and len(value) == 2 and all(type(v) is int for v in value)):
+        raise CorridorKeyError(f"keep_range must be [start, end] frame indices, got {value!r}")
+    start, end = value
+    if start < 0 or end < start:
+        raise CorridorKeyError(f"keep_range must satisfy 0 <= start <= end, got [{start}, {end}]")
+    return start, end
+
+
+def parse_temporal_profile(value) -> tuple[int, int] | None:
+    """Validate a ``temporal_profile`` job param into (chunk, stride)."""
+    if value is None:
+        return None
+    chunk = value.get("chunk") if isinstance(value, dict) else None
+    stride = value.get("stride") if isinstance(value, dict) else None
+    if type(chunk) is not int or type(stride) is not int or not 1 <= stride <= chunk:
+        raise CorridorKeyError(
+            f"temporal_profile must be {{'chunk': int, 'stride': int}} with 1 <= stride <= chunk, got {value!r}"
+        )
+    return chunk, stride
+
+
 def make_scratch_dir(job_id: str, frame_range=None) -> Path:
     """Create an isolated v2 scratch directory under the configured temp volume."""
     root = Path(os.environ.get("CK_TEMP_DIR", "").strip() or tempfile.gettempdir()) / "corridorkey_v2"
@@ -163,8 +192,12 @@ def build_inference_config(params, output_config, scratch_dir: Path) -> Inferenc
     )
 
 
-def _source_frames(input_path: str | os.PathLike, frame_range, destination: Path) -> list[int]:
-    """Stage a selected positional range and return original output frame numbers."""
+def _source_frames(input_path: str | os.PathLike, frame_range, destination: Path, frame_offset: int = 0) -> list[int]:
+    """Stage a selected positional range and return original output frame numbers.
+
+    ``frame_offset`` is the position of the first file when ``input_path``
+    already holds only a subset of the clip (node downloads).
+    """
     from backend.natural_sort import natsorted
 
     source = Path(input_path)
@@ -181,7 +214,8 @@ def _source_frames(input_path: str | os.PathLike, frame_range, destination: Path
         mixed_extensions = len({path.suffix.lower() for path in selected}) > 1
         for index, path in enumerate(selected):
             match = re.search(r"(\d+)$", path.stem)
-            source_numbers.append(int(match.group(1)) if match else (frame_range[0] if frame_range else 0) + index)
+            first = frame_range[0] if frame_range else frame_offset
+            source_numbers.append(int(match.group(1)) if match else first + index)
             if mixed_extensions:
                 target = destination / f"{index:06d}.exr"
                 image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
@@ -345,6 +379,42 @@ def _exr_write_params(params, compression: int = cv2.IMWRITE_EXR_COMPRESSION_ZIP
     ]
 
 
+def _model_input_shape(cfg: InferenceConfig, input_path: Path) -> tuple[int, int] | None:
+    """(height, width) of the padded model input, or None if no frame can be read."""
+    if input_path.is_dir():
+        files = list(input_path.iterdir())
+        if not files:
+            return None
+        image = cv2.imread(str(files[0]), cv2.IMREAD_UNCHANGED)
+    else:
+        cap = cv2.VideoCapture(str(input_path))
+        ok, image = cap.read()
+        cap.release()
+        if ok:
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    if image is None:
+        return None
+    h, w = image.shape[:2]
+    h = ((h + cfg.shape_quantum - 1) // cfg.shape_quantum) * cfg.shape_quantum
+    w = ((w + cfg.shape_quantum - 1) // cfg.shape_quantum) * cfg.shape_quantum
+    return h, w
+
+
+def _vram_budget_gb() -> float:
+    import torch
+
+    return (torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved()) / 2**30
+
+
+def _fit_low_vram(shape_hw, frames: int, budget_gb: float) -> bool | None:
+    """The ``low_vram`` setting under which a window of ``frames`` fits, or None."""
+    megapixels = shape_hw[0] * shape_hw[1] / 1e6
+    for low_vram in (False, True):
+        if estimate_peak_vram_gb(megapixels, frames, low_vram) * 1.1 + 0.3 <= budget_gb:
+            return low_vram
+    return None
+
+
 def _configure_vram(
     cfg: InferenceConfig,
     input_path: Path,
@@ -352,11 +422,34 @@ def _configure_vram(
     mode: str,
     on_warning,
     device: str | None = None,
+    profile: tuple[int, int] | None = None,
 ) -> None:
-    """Choose a fixed temporal profile when it fits; otherwise delegate to auto VRAM."""
+    """Choose a fixed temporal profile when it fits; otherwise delegate to auto VRAM.
+
+    A pinned ``profile`` (chunk, stride) is never changed, because shards of
+    one clip must use the same windows: only ``low_vram`` adapts, and the job
+    fails if even that does not fit.
+    """
     import torch
 
     is_cuda_device = torch.cuda.is_available() and (device is None or str(device).startswith("cuda"))
+    if profile is not None:
+        cfg.hann_chunk, cfg.hann_stride = profile
+        cfg.auto_vram = False
+        if not is_cuda_device:
+            return
+        shape = _model_input_shape(cfg, input_path)
+        if shape is None:
+            return
+        budget = _vram_budget_gb()
+        low_vram = _fit_low_vram(shape, min(cfg.hann_chunk, frame_count), budget)
+        if low_vram is None:
+            raise CorridorKeyError(
+                f"Temporal profile chunk={cfg.hann_chunk}, stride={cfg.hann_stride} does not fit in "
+                f"{budget:.1f} GB of GPU memory at {shape[1]}x{shape[0]}, even in low-VRAM mode"
+            )
+        cfg.low_vram = low_vram
+        return
     if mode == "auto" and is_cuda_device:
         cfg.auto_vram = True
         return
@@ -366,35 +459,16 @@ def _configure_vram(
             cfg.hann_chunk, cfg.hann_stride = 8, 4
         return
 
-    if input_path.is_dir():
-        files = list(input_path.iterdir())
-        if not files:
-            return
-        image = cv2.imread(str(files[0]), cv2.IMREAD_UNCHANGED)
-    else:
-        cap = cv2.VideoCapture(str(input_path))
-        ok, image = cap.read()
-        cap.release()
-        if ok:
-            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    if image is None:
+    shape = _model_input_shape(cfg, input_path)
+    if shape is None:
         return
-    h, w = image.shape[:2]
-    h = ((h + cfg.shape_quantum - 1) // cfg.shape_quantum) * cfg.shape_quantum
-    w = ((w + cfg.shape_quantum - 1) // cfg.shape_quantum) * cfg.shape_quantum
-    budget = (torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved()) / 2**30
-    requested = cfg.hann_chunk
-    megapixels = h * w / 1e6
-    normal = estimate_peak_vram_gb(megapixels, min(requested, frame_count), False)
-    low = estimate_peak_vram_gb(megapixels, min(requested, frame_count), True)
-    if normal * 1.1 + 0.3 <= budget:
-        cfg.low_vram = False
-        cfg.auto_vram = False
-    elif low * 1.1 + 0.3 <= budget:
-        cfg.low_vram = True
+    budget = _vram_budget_gb()
+    low_vram = _fit_low_vram(shape, min(cfg.hann_chunk, frame_count), budget)
+    if low_vram is not None:
+        cfg.low_vram = low_vram
         cfg.auto_vram = False
     else:
-        chunk, stride, low_vram, _estimate = select_vram_profile((h, w), frame_count, budget)
+        chunk, stride, low_vram, _estimate = select_vram_profile(shape, frame_count, budget)
         cfg.hann_chunk, cfg.hann_stride, cfg.low_vram = chunk, stride, low_vram
         warning = f"Time awareness '{mode}' does not fit in {budget:.1f} GB; using auto"
         if on_warning is not None:
@@ -403,7 +477,9 @@ def _configure_vram(
         cfg.auto_vram = True
 
 
-def _alpha_hint_runtime(params, hint_dir: Path | None, scratch_dir: Path, frame_range=None, selected_count=None):
+def _alpha_hint_runtime(
+    params, hint_dir: Path | None, scratch_dir: Path, frame_range=None, selected_count=None, full_sequence=False
+):
     """Return runtime hint paths and quality settings from clip hint files."""
     hint_params = getattr(params, "alpha_hint", None) or {}
     if hasattr(hint_params, "__dict__"):
@@ -420,7 +496,16 @@ def _alpha_hint_runtime(params, hint_dir: Path | None, scratch_dir: Path, frame_
     except (OSError, ValueError):
         pass
     enabled = bool(hint_params.get("enabled"))
-    if enabled and selected_count is not None and len(hint_files) > selected_count and frame_range is not None:
+    if full_sequence and enabled and kind == "sequence" and selected_count is not None:
+        # Shards: the hint dir covers the whole clip, so it must slice exactly.
+        start = frame_range[0] if frame_range else 0
+        hint_files = hint_files[start : start + selected_count]
+        if len(hint_files) != selected_count:
+            raise ValueError(
+                f"Alpha hint sequence does not cover the render range: "
+                f"{len(hint_files)} of {selected_count} frames from frame {start}"
+            )
+    elif enabled and selected_count is not None and len(hint_files) > selected_count and frame_range is not None:
         hint_files = hint_files[frame_range[0] : frame_range[1] + 1]
     initial_hint = str(hint_files[0]) if enabled and kind == "image" and len(hint_files) == 1 else None
     hint_video = None
@@ -478,6 +563,8 @@ def run_clip_inference(
     on_warning: Callable[[str], None] | None = None,
     source_frame_offset: int = 0,
     device: str | None = None,
+    keep_range: tuple[int, int] | None = None,
+    temporal_profile: tuple[int, int] | None = None,
 ) -> list[int]:
     """Run CorridorKey v2 on one clip into ``scratch_dir``.
 
@@ -521,7 +608,7 @@ def run_clip_inference(
     )
     if frame_range is not None or (source.is_dir() and (adjust_linear or mixed_frame_extensions)):
         frame_dir = scratch_dir / "selected_input_frames"
-        frame_numbers = _source_frames(input_path, frame_range, frame_dir)
+        frame_numbers = _source_frames(input_path, frame_range, frame_dir, source_frame_offset)
         if not frame_numbers:
             raise RuntimeError("The selected frame range contains no readable input frames")
         if adjust_linear:
@@ -557,13 +644,20 @@ def run_clip_inference(
         getattr(params, "time_awareness", "auto"),
         on_warning,
         device,
+        temporal_profile,
     )
     hint_path = getattr(params, "alpha_hint_path", None)
     hint_dir = Path(hint_path) if hint_path else None
     hint_range = getattr(params, "alpha_hint_frame_range", frame_range)
     initial_hint, hint_video, quality, carry_quality, carry = _alpha_hint_runtime(
-        params, hint_dir, scratch_dir, hint_range, len(frame_numbers)
+        params, hint_dir, scratch_dir, hint_range, len(frame_numbers), full_sequence=keep_range is not None
     )
+    render_start = frame_range[0] if frame_range else source_frame_offset
+    if keep_range is not None and initial_hint is not None and render_start != 0:
+        raise CorridorKeyError(
+            f"Clip '{clip_name}': a first-frame alpha hint only applies to a render that starts at frame 0, "
+            f"but this render range starts at frame {render_start}"
+        )
     cfg.hint_quality = quality
     cfg.carry_hint_quality = carry_quality
     cfg.carry_hint = carry
@@ -634,6 +728,7 @@ def _publish_sequence(
     srgb: bool,
     frame_offset: int = 0,
     frame_numbers: list[int] | None = None,
+    keep: set[int] | None = None,
 ) -> int:
     """Publish one v2 EXR sequence into the cloud Output/ layout.
 
@@ -641,12 +736,13 @@ def _publish_sequence(
     consistent across all four passes so completed_stems() intersection and
     frame alignment hold for video and frame-dir inputs alike. EXR output is a
     lossless copy (preserves v2's half-float ZIP encoding); PNG output runs the
-    sRGB conversion above.
+    sRGB conversion above. ``keep`` limits publication to those sequence
+    indices; names are the same as a render of the whole clip would produce.
     """
     entries: list[tuple[int, Path]] = []
     for path in src_dir.glob("*.exr"):
         idx = _parse_frame_index(path.name)
-        if idx is not None:
+        if idx is not None and (keep is None or idx in keep):
             entries.append((idx, path))
     entries.sort(key=lambda item: item[0])
     published = 0
@@ -672,6 +768,7 @@ def publish_outputs(
     clip_name: str,
     frame_offset: int = 0,
     frame_numbers: list[int] | None = None,
+    keep: set[int] | None = None,
 ) -> dict[str, int]:
     """Move v2 EXR sequences from scratch into the cloud Output/ layout.
 
@@ -692,7 +789,7 @@ def publish_outputs(
             published[dir_key] = 0
             continue
         published[dir_key] = _publish_sequence(
-            src_dir, dirs[dir_key], fmt, clip_name, srgb, frame_offset, frame_numbers
+            src_dir, dirs[dir_key], fmt, clip_name, srgb, frame_offset, frame_numbers, keep
         )
     return published
 
@@ -750,7 +847,11 @@ class V2InferenceEngine:
         on_warning=None,
         skip_stems=None,
         frame_range=None,
+        keep_range=None,
+        temporal_profile=None,
     ) -> ClipRun:
+        keep_range = parse_keep_range(keep_range)
+        temporal_profile = parse_temporal_profile(temporal_profile)
         total = clip.input_asset.frame_count
         if total <= 0:
             logger.warning("Clip '%s': input reports 0 frames", clip.name)
@@ -772,9 +873,14 @@ class V2InferenceEngine:
         start = requested_range[0] if requested_range else 0
         end = start + total - 1 if is_downloaded_subset else (requested_range[1] if requested_range else total - 1)
         selected_count = max(0, end - start + 1)
+        if keep_range is not None and not start <= keep_range[0] <= keep_range[1] <= end:
+            raise CorridorKeyError(
+                f"keep_range [{keep_range[0]}, {keep_range[1]}] must lie inside the render range [{start}, {end}]"
+            )
         keying_started = False
-        # Each shard/job builds its own Hann windows. Overlaps therefore provide
-        # context only inside that range; no Hann window crosses a shard edge.
+        # Each shard/job builds its own Hann windows, starting at the first
+        # rendered frame. Context across a shard edge comes from the extra
+        # frames the render range holds around keep_range.
 
         def _window(done: int, total_windows: int) -> None:
             if keying_started:
@@ -817,21 +923,43 @@ class V2InferenceEngine:
                     on_warning=on_warning,
                     source_frame_offset=start if is_downloaded_subset else 0,
                     device=self._device,
+                    keep_range=keep_range,
+                    temporal_profile=temporal_profile,
                 )
+            keep = None
+            if keep_range is not None:
+                keep = {i for i in range(len(frame_numbers)) if keep_range[0] <= start + i <= keep_range[1]}
+                if len(keep) != keep_range[1] - keep_range[0] + 1:
+                    raise CorridorKeyError(
+                        f"Clip '{clip.name}': only {len(frame_numbers)} frames could be read from frame {start}, "
+                        f"which does not cover keep_range [{keep_range[0]}, {keep_range[1]}]"
+                    )
         except BaseException:
             shutil.rmtree(scratch, ignore_errors=True)
             raise
         return ClipRun(
-            results=[FrameResult(frame_index=i, input_stem=f"{i:05d}", success=True) for i in frame_numbers],
-            complete=True,
-            handle=(scratch, t_start),
+            results=[
+                FrameResult(frame_index=number, input_stem=f"{number:05d}", success=True)
+                for position, number in enumerate(frame_numbers)
+                if keep is None or position in keep
+            ],
+            # A shard alone never completes the clip.
+            complete=keep is None,
+            handle=(scratch, t_start, frame_numbers, keep),
         )
 
     def publish_outputs(self, run: ClipRun, clip, output_config) -> dict[str, int]:
-        scratch, t_start = run.handle
+        scratch, t_start, frame_numbers, keep = run.handle
         try:
-            frame_numbers = [result.frame_index for result in run.results]
-            published = publish_outputs(scratch, clip.root_path, output_config, clip.name, frame_numbers=frame_numbers)
+            published = publish_outputs(
+                scratch, clip.root_path, output_config, clip.name, frame_numbers=frame_numbers, keep=keep
+            )
+            if keep is not None:
+                short = {key: count for key, count in published.items() if count != len(keep)}
+                if short:
+                    raise CorridorKeyError(
+                        f"Clip '{clip.name}': expected {len(keep)} kept frames per output, published {short}"
+                    )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
         logger.info(

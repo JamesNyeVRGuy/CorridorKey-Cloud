@@ -96,6 +96,8 @@ class InferenceEngine(Protocol):
         on_warning: Callable[[str], None] | None = None,
         skip_stems: set[str] | None = None,
         frame_range: tuple[int, int] | None = None,
+        keep_range: tuple[int, int] | None = None,
+        temporal_profile: dict | None = None,
     ) -> ClipRun:
         """Run inference over one clip. Raises JobCancelledError on cancel."""
         ...

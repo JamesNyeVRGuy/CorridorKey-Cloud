@@ -204,7 +204,8 @@ class NodeAgent:
             "gpu_name": first_gpu.get("name", ""),
             "vram_total_gb": first_gpu.get("vram_total_gb", 0),
             "vram_free_gb": first_gpu.get("vram_free_gb", 0),
-            "capabilities": ["cuda"] if gpu_slots else ["cpu"],
+            # keep_range_v1: can render a run-in/tail and publish only keep_range.
+            "capabilities": ["cuda" if gpu_slots else "cpu", "keep_range_v1"],
             "model_compiled": getattr(self, "_model_compiled", False),
             "shared_storage": self.shared_storage,
             "accepted_types": [t.strip() for t in config.ACCEPTED_TYPES.split(",") if t.strip()],
@@ -406,7 +407,14 @@ class NodeAgent:
             with self._busy_lock:
                 self._busy_gpus.discard(gpu_index)
 
-    def _verify_output_produced(self, job_type: str, clip_dir: str) -> None:
+    @staticmethod
+    def _enabled_outputs(params: dict) -> list[str]:
+        """Output passes a job asked for, with OutputConfig's defaults."""
+        out_cfg = params.get("output_config", {})
+        defaults = (("fg", False), ("matte", False), ("comp", True), ("processed", True))
+        return [name for name, default in defaults if out_cfg.get(f"{name}_enabled", default)]
+
+    def _verify_output_produced(self, job_type: str, clip_dir: str, params: dict | None = None) -> None:
         """Raise if the expected output directory is empty after a run.
 
         Catches the "finished successfully but produced no frames" silent-
@@ -414,7 +422,23 @@ class NodeAgent:
         a lib crashes after emitting a success, or a shard ends up with zero
         input frames. Without this guard those jobs ride the normal completion
         path and show up as "completed 0 frames" in the user's UI.
+
+        With ``keep_range``, every enabled pass must hold at least the kept
+        frame count (other shards may add more on shared storage).
         """
+        keep_range = (params or {}).get("keep_range")
+        if job_type == "inference" and keep_range:
+            expected = keep_range[1] - keep_range[0] + 1
+            subdirs = {"fg": "FG", "matte": "Matte", "comp": "Comp", "processed": "Processed"}
+            for name in self._enabled_outputs(params):
+                d = os.path.join(clip_dir, "Output", subdirs[name])
+                count = len(os.listdir(d)) if os.path.isdir(d) else 0
+                if count < expected:
+                    raise RuntimeError(
+                        f"Job finished with {count} of {expected} kept frames in Output/{subdirs[name]} "
+                        f"under '{clip_dir}'"
+                    )
+            return
         if job_type == "inference" or job_type in ("gvm_alpha", "videomama_alpha"):
             # Inference writes at least one of FG/Matte/Comp/Processed. Consider
             # the run successful if any of these has content.
@@ -462,24 +486,14 @@ class NodeAgent:
                 self._run_subprocess_gpu(job_data, clips_dir, gpu_index)
 
             clip_output_dir = os.path.join(clips_dir, clip_name)
-            self._verify_output_produced(job_data.get("job_type", ""), clip_output_dir)
+            self._verify_output_produced(job_data.get("job_type", ""), clip_output_dir, job_data.get("params", {}))
             if self._is_cancelled(job_id):
                 logger.info(f"Job {job_id} cancelled before upload -- skipping result upload")
                 self._report_result(job_id, "cancelled", download_mbps=dl_stats.mbps)
                 return
 
             if not use_shared and clips_dir:
-                out_cfg = job_data.get("params", {}).get("output_config", {})
-                enabled_outputs = [
-                    k
-                    for k, enabled in [
-                        ("fg", out_cfg.get("fg_enabled", False)),
-                        ("matte", out_cfg.get("matte_enabled", False)),
-                        ("comp", out_cfg.get("comp_enabled", True)),
-                        ("processed", out_cfg.get("processed_enabled", True)),
-                    ]
-                    if enabled
-                ] or None
+                enabled_outputs = self._enabled_outputs(job_data.get("params", {})) or None
                 ul_stats = self._upload_results(
                     clip_name,
                     clips_dir,
@@ -766,6 +780,8 @@ class NodeAgent:
                     on_warning=on_warning,
                     output_config=output_config,
                     frame_range=tuple(frame_range) if frame_range else None,
+                    keep_range=params.get("keep_range"),
+                    temporal_profile=params.get("temporal_profile"),
                 )
             elif job_type == JobType.GVM_ALPHA:
                 gvm_frame_range = params.get("frame_range")
