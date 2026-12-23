@@ -19,16 +19,11 @@ from web.api.users import UserStore
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
-    from web.api import database as db_mod
-    from web.api import persist
 
-    persist.init(str(tmp_path))
-    db_mod._backend = None
     s = UserStore()
     monkeypatch.setattr("web.api.users.get_user_store", lambda: s)
     monkeypatch.setattr(admin_routes, "get_user_store", lambda: s)
     yield s
-    db_mod._backend = None
 
 
 @pytest.fixture

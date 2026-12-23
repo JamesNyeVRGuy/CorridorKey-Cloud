@@ -101,11 +101,7 @@ def local_gpu_capable(force: bool = False) -> tuple[bool, str | None]:
     global _capability_cache
     now = time.monotonic()
     with _capability_lock:
-        if (
-            not force
-            and _capability_cache is not None
-            and (now - _capability_cache[2]) < _CAPABILITY_TTL_SECONDS
-        ):
+        if not force and _capability_cache is not None and (now - _capability_cache[2]) < _CAPABILITY_TTL_SECONDS:
             return _capability_cache[0], _capability_cache[1]
         capable, reason = _probe_local_gpu_capability()
         _capability_cache = (capable, reason, time.monotonic())

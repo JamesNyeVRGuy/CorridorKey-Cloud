@@ -92,14 +92,10 @@ def _compute_status() -> StatusSnapshot:
 
     # Database
     try:
-        from .database import PostgresBackend, get_storage
+        from .database import get_storage
 
-        storage = get_storage()
-        if isinstance(storage, PostgresBackend):
-            storage.get_setting("_status_check")
-            snap.database = "ok"
-        else:
-            snap.database = "ok"
+        get_storage().get_setting("_status_check")
+        snap.database = "ok"
     except Exception:
         snap.database = "error"
 

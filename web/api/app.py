@@ -18,9 +18,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import projects_root
 
-from . import persist
 from .database import get_storage
 from .deps import get_service, get_state
+from .legacy_state_import import check_no_legacy_state
 from .metrics import router as metrics_router
 from .reaper import start_reaper
 from .routes import (
@@ -220,7 +220,6 @@ async def lifespan(app: FastAPI):
 
     clips.set_clips_dir(clips_dir)
     preview.set_clips_dir(clips_dir)
-    persist.init(clips_dir)
 
     # Run database migrations if Postgres is configured (CRKY-49)
     from .migrate import run_migrations
@@ -232,6 +231,11 @@ async def lifespan(app: FastAPI):
             "Database migrations failed; check Alembic revision 015 and CK_MIGRATION_URL configuration."
         )
         logger.error(app.state.migration_error)
+
+    # Postgres is required: raises here, at startup, when it is not available.
+    get_storage()
+    # The JSON storage backend is gone; unmigrated state must be imported by hand first.
+    check_no_legacy_state(clips_dir)
 
     # Set base clips dir for org isolation (CRKY-10)
     from .org_isolation import set_base_clips_dir
@@ -510,13 +514,8 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
             # Database
             try:
                 storage = get_storage()
-                from .database import PostgresBackend
-
-                if isinstance(storage, PostgresBackend):
-                    storage.get_setting("_health_check")
-                    checks["database"] = {"status": "ok", "backend": "postgres", **storage.pool_stats}
-                else:
-                    checks["database"] = {"status": "ok", "backend": "json"}
+                storage.get_setting("_health_check")
+                checks["database"] = {"status": "ok", "backend": "postgres", **getattr(storage, "pool_stats", {})}
             except Exception as e:
                 checks["database"] = {"status": "error", "detail": str(e)}
                 healthy = False
