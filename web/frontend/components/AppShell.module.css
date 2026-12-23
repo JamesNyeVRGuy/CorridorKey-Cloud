@@ -1,0 +1,692 @@
+.layout-root {
+	/* CRKY-199: wrap banner + shell so their heights compose properly.
+	   Previously .shell was height: 100vh while the banner sat above it
+	   as a sibling, pushing sidebar content (including the credit
+	   indicator) below the fold. */
+	display: flex;
+	flex-direction: column;
+	height: 100vh;
+	overflow: hidden;
+}
+.shell {
+	display: flex;
+	flex: 1;
+	min-height: 0;
+	overflow: hidden;
+}
+
+.sidebar {
+	width: var(--nav-w, var(--sidebar-w));
+	min-width: var(--nav-w, var(--sidebar-w));
+	background: var(--surface-1);
+	border-right: 1px solid var(--border);
+	display: flex;
+	flex-direction: column;
+	justify-content: space-between;
+	overflow: hidden;
+	position: relative;
+	height: 100%;
+}
+
+.sidebar::before {
+	content: '';
+	position: absolute;
+	top: 0;
+	left: 0;
+	right: 0;
+	height: 1px;
+	background: linear-gradient(90deg, transparent, var(--accent), transparent);
+	opacity: 0.5;
+}
+
+.sidebar-top {
+	display: flex;
+	flex-direction: column;
+	overflow-y: auto;
+	min-height: 0;
+	flex: 1;
+}
+
+.logo {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: var(--sp-2);
+	padding: var(--sp-4);
+	border-bottom: 1px solid var(--border);
+	transition: background 0.2s;
+}
+
+.logo:hover {
+	background: var(--surface-2);
+}
+
+.logo-img {
+	width: 150px;
+	height: auto;
+	filter: drop-shadow(0 0 4px rgba(255, 242, 3, 0.15));
+}
+
+.org-switcher {
+	padding: var(--sp-2) var(--sp-4);
+	border-bottom: 1px solid var(--border);
+}
+
+.org-select {
+	width: 100%;
+	background: var(--surface-3);
+	color: var(--text-primary);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	padding: 5px 8px;
+	min-height: var(--control-h);
+	border-color: var(--border-control);
+	font-size: 12px;
+	cursor: pointer;
+	appearance: auto;
+}
+
+.org-label {
+	padding: 6px var(--sp-4);
+	font-size: 12px;
+	color: var(--text-secondary);
+	border-bottom: 1px solid var(--border);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.logo-product {
+	font-size: 9px;
+	letter-spacing: 0.2em;
+	color: var(--text-tertiary);
+	font-weight: 500;
+}
+
+.beta-badge {
+	font-size: 8px;
+	letter-spacing: 0.1em;
+	padding: 1px 5px;
+	border-radius: 3px;
+	background: rgba(255, 242, 3, 0.12);
+	color: var(--accent);
+	border: 1px solid rgba(255, 242, 3, 0.2);
+	margin-left: 2px;
+}
+
+.nav-links {
+	display: flex;
+	flex-direction: column;
+	padding: var(--sp-3) var(--sp-2);
+	gap: 1px;
+}
+
+.nav-link {
+	min-height: 40px;
+	display: flex;
+	align-items: center;
+	gap: var(--sp-3);
+	padding: 8px var(--sp-3);
+	border-radius: var(--radius-md);
+	color: var(--text-secondary);
+	font-size: 14px;
+	font-weight: 500;
+	transition: all 0.15s ease;
+	position: relative;
+}
+
+.nav-link:hover {
+	color: var(--text-primary);
+	background: var(--surface-3);
+}
+
+.nav-link.active {
+	color: var(--accent);
+	background: var(--accent-muted);
+}
+
+.nav-link.active::before {
+	content: '';
+	position: absolute;
+	left: 0;
+	top: 50%;
+	transform: translateY(-50%);
+	width: 3px;
+	height: 16px;
+	background: var(--accent);
+	border-radius: 0 3px 3px 0;
+	box-shadow: 0 0 8px rgba(255, 242, 3, 0.3);
+}
+
+.nav-icon {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 18px;
+	height: 18px;
+	flex-shrink: 0;
+}
+
+.sidebar-bottom {
+	padding: var(--sp-3) var(--sp-4) var(--sp-4);
+	border-top: 1px solid var(--border);
+	display: flex;
+	flex-direction: column;
+	gap: var(--sp-3);
+	flex-shrink: 0;
+}
+
+.device-row {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-2);
+}
+
+.device-dot {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: var(--state-error);
+	flex-shrink: 0;
+	transition: all 0.3s ease;
+}
+
+.device-dot.online {
+	background: var(--accent);
+	box-shadow: 0 0 6px rgba(255, 242, 3, 0.4);
+}
+
+.device-label {
+	flex: 1;
+	font-size: 12px;
+	color: var(--text-tertiary);
+}
+
+.conn-badge {
+	font-size: 11px;
+	letter-spacing: 0.08em;
+	color: var(--state-error);
+	padding: 1px 5px;
+	border: 1px solid currentColor;
+	border-radius: 3px;
+}
+
+.conn-badge.live {
+	color: var(--accent);
+	opacity: 1;
+}
+
+.nav-badge {
+	margin-left: auto;
+	min-width: 20px;
+	height: 18px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 0 4px;
+	font-size: 11px;
+	font-weight: 700;
+	background: var(--accent);
+	color: #000;
+	border-radius: 8px;
+}
+
+.content {
+	flex: 1;
+	overflow-y: auto;
+	overflow-x: hidden;
+	min-width: 0;
+	background: var(--surface-0);
+	display: flex;
+	flex-direction: column;
+}
+
+.activity-bar {
+	flex-shrink: 0;
+	display: flex;
+	align-items: center;
+	gap: var(--sp-3);
+	padding: 5px var(--sp-6);
+	background: var(--surface-1);
+	border-bottom: 1px solid var(--border);
+}
+
+.activity-info {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-2);
+	font-size: 11px;
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+
+.activity-type {
+	color: var(--accent);
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+}
+
+.activity-clip {
+	color: var(--text-secondary);
+}
+
+.activity-pct {
+	color: var(--text-primary);
+	font-weight: 600;
+}
+.activity-pct.uploading {
+	color: var(--secondary);
+	animation: pulse-upload 1.5s ease-in-out infinite;
+}
+@keyframes pulse-upload {
+	0%,
+	100% {
+		opacity: 1;
+	}
+	50% {
+		opacity: 0.5;
+	}
+}
+
+.activity-track {
+	flex: 1;
+	height: 3px;
+	background: var(--surface-3);
+	border-radius: 2px;
+	overflow: hidden;
+}
+
+.activity-fill {
+	height: 100%;
+	background: var(--accent);
+	border-radius: 2px;
+	transition: width 0.3s ease-out;
+	box-shadow: 0 0 6px rgba(255, 242, 3, 0.2);
+}
+
+.activity-prepass {
+	color: var(--progress-prepass);
+}
+
+.activity-fill-prepass {
+	background: var(--progress-prepass);
+	box-shadow: 0 0 6px rgba(255, 157, 46, 0.25);
+}
+
+.activity-uploading {
+	color: var(--progress-uploading);
+}
+
+.activity-fill-uploading {
+	background: var(--progress-uploading);
+	box-shadow: 0 0 6px rgba(43, 184, 245, 0.28);
+}
+
+.activity-fill-indeterminate {
+	animation: activity-indeterminate 1.5s ease-in-out infinite;
+}
+
+@keyframes activity-indeterminate {
+	0% {
+		transform: translateX(-100%);
+	}
+	100% {
+		transform: translateX(400%);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.activity-fill {
+		transition: none;
+	}
+	.activity-fill-indeterminate,
+	.activity-pct.uploading {
+		animation: none;
+	}
+}
+
+@media (max-width: 640px) {
+	.activity-bar {
+		flex-direction: column;
+		align-items: stretch;
+		gap: 4px;
+		padding: 6px var(--sp-3);
+	}
+
+	.activity-info {
+		white-space: normal;
+		flex-wrap: wrap;
+		gap: 4px var(--sp-2);
+	}
+
+	.activity-track {
+		flex: none;
+		width: 100%;
+	}
+}
+
+.credit-indicator {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-2);
+	padding: var(--sp-1) var(--sp-2);
+	border-radius: var(--radius-sm);
+}
+.credit-indicator.positive {
+	background: rgba(93, 216, 121, 0.08);
+}
+.credit-indicator.negative {
+	background: rgba(255, 82, 82, 0.08);
+}
+.credit-icon {
+	font-size: 11px;
+	letter-spacing: 0.06em;
+	color: var(--text-tertiary);
+}
+.credit-amt {
+	font-size: 12px;
+	font-weight: 600;
+}
+.credit-indicator.positive .credit-amt {
+	color: var(--state-complete);
+}
+.credit-indicator.negative .credit-amt {
+	color: var(--state-error);
+}
+
+.site-banner {
+	padding: 8px 16px;
+	text-align: center;
+	font-size: 12px;
+	font-weight: 500;
+	background: rgba(59, 130, 246, 0.12);
+	color: #60a5fa;
+	border-bottom: 1px solid rgba(59, 130, 246, 0.2);
+}
+.banner-warning {
+	background: rgba(255, 242, 3, 0.1);
+	color: var(--accent);
+	border-color: rgba(255, 242, 3, 0.2);
+}
+.banner-critical {
+	background: rgba(255, 82, 82, 0.1);
+	color: var(--state-error);
+	border-color: rgba(255, 82, 82, 0.2);
+}
+.banner-text {
+	letter-spacing: 0.02em;
+}
+
+.external-links {
+	display: flex;
+	gap: var(--sp-2);
+}
+.external-link {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 12px;
+	letter-spacing: 0.06em;
+	color: var(--text-tertiary);
+	padding: 6px 10px;
+	min-height: var(--control-h);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	transition: all 0.15s;
+	text-decoration: none;
+	flex: 1;
+	justify-content: center;
+}
+.external-link:hover {
+	color: #7b86f7;
+	border-color: #7b86f7;
+}
+.external-link.support-link:hover {
+	color: var(--accent);
+	border-color: var(--accent);
+}
+
+.user-row {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-2);
+	padding-top: var(--sp-2);
+	border-top: 1px solid var(--border);
+}
+
+.user-email {
+	display: flex;
+	align-items: center;
+	gap: var(--sp-2);
+	min-width: 0;
+	flex: 1;
+	font-size: 12px;
+	color: var(--text-tertiary);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.logout-btn {
+	font-size: 11px;
+	letter-spacing: 0.08em;
+	color: var(--text-tertiary);
+	background: none;
+	border: 1px solid var(--border-control);
+	border-radius: 3px;
+	padding: 6px 10px;
+	min-height: 32px;
+	cursor: pointer;
+	transition: all 0.15s;
+	flex-shrink: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+}
+.logout-btn:hover {
+	color: var(--state-error);
+	border-color: var(--state-error);
+}
+.user-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.avatar,
+.logout-icon {
+	display: none;
+}
+
+.avatar {
+	align-items: center;
+	justify-content: center;
+	width: 32px;
+	height: 32px;
+	flex-shrink: 0;
+	border-radius: 50%;
+	background: var(--surface-4);
+	color: var(--text-primary);
+	font-size: 13px;
+	font-weight: 600;
+}
+
+/* ---- Responsive navigation ---- */
+.mobile-topbar,
+.nav-backdrop {
+	display: none;
+}
+
+.mobile-topbar {
+	flex-shrink: 0;
+	align-items: center;
+	justify-content: space-between;
+	height: 48px;
+	padding: 0 var(--sp-3);
+	background: var(--surface-1);
+	border-bottom: 1px solid var(--border);
+}
+
+.topbar-logo {
+	font-size: 12px;
+	letter-spacing: 0.2em;
+	color: var(--text-primary);
+}
+
+.menu-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 44px;
+	height: 44px;
+	background: none;
+	border: 0;
+	border-radius: var(--radius-md);
+	color: var(--text-primary);
+	cursor: pointer;
+}
+
+.menu-btn:hover {
+	background: var(--surface-3);
+}
+
+/* Mobile: off-canvas drawer */
+@media (max-width: 767px) {
+	.mobile-topbar {
+		display: flex;
+	}
+
+	.sidebar {
+		position: fixed;
+		inset: 0 auto 0 0;
+		width: min(280px, 85vw);
+		min-width: 0;
+		z-index: 500;
+		transform: translateX(-100%);
+		transition: transform 0.2s ease, visibility 0s linear 0.2s;
+		visibility: hidden;
+	}
+
+	.sidebar.open {
+		transform: none;
+		visibility: visible;
+		transition: transform 0.2s ease;
+	}
+
+	.sidebar-top,
+	.sidebar-bottom {
+		overflow-y: auto;
+	}
+
+	.nav-backdrop {
+		display: block;
+		position: fixed;
+		inset: 0;
+		z-index: 499;
+		background: rgba(0, 0, 0, 0.6);
+	}
+}
+
+/*
+ * Icon rail (clip detail, desktop pointers only): the sidebar collapses to its
+ * icons and expands over the page on hover or keyboard focus (not mouse clicks, which would pin it open), so the viewer
+ * keeps the width. .has-rail reserves the rail's width in the layout.
+ */
+@media (min-width: 768px) and (hover: hover) {
+	.shell.has-rail {
+		--rail-w: 56px;
+		position: relative;
+		padding-left: var(--rail-w);
+	}
+
+	.sidebar.rail {
+		position: absolute;
+		inset: 0 auto 0 0;
+		/* Above viewer overlays (z 1-5), below popovers (50) and dialogs (100+). */
+		z-index: 40;
+		width: var(--rail-w);
+		min-width: var(--rail-w);
+		white-space: nowrap;
+		/* Collapse after a short grace period so brushing past doesn't flicker. */
+		transition:
+			width 0.18s ease 0.2s,
+			min-width 0.18s ease 0.2s,
+			box-shadow 0.18s ease 0.2s;
+	}
+
+	.sidebar.rail:hover,
+	.sidebar.rail:has(:focus-visible) {
+		width: var(--sidebar-w);
+		min-width: var(--sidebar-w);
+		box-shadow: 8px 0 32px rgba(0, 0, 0, 0.55);
+		transition-delay: 0.08s;
+	}
+
+	/* Collapsed: keep the logo mark and nav icons, fade everything else. */
+	.sidebar.rail .logo {
+		padding-left: 4px;
+		transition: padding 0.18s ease 0.2s, background 0.2s;
+	}
+
+	/* At 125px the emblem is ~50px wide, so it fits the collapsed rail. */
+	.sidebar.rail .logo-img {
+		width: 125px;
+		transition: width 0.18s ease 0.2s;
+	}
+
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .logo-img {
+		width: 150px;
+		transition-delay: 0.08s;
+	}
+
+	/* Thin scrollbar so a short viewport doesn't eat the rail's icon room. */
+	.sidebar.rail .sidebar-top {
+		scrollbar-width: thin;
+	}
+
+	.sidebar.rail :is(.logo-product, .beta-badge, .org-switcher, .org-label, .sidebar-bottom),
+	.sidebar.rail .nav-link :global(.nav-label) {
+		opacity: 0;
+		visibility: hidden;
+		transition: opacity 0.12s ease 0.2s, visibility 0s linear 0.32s;
+	}
+
+	.sidebar.rail .nav-badge {
+		position: absolute;
+		top: 7px;
+		left: 26px;
+		min-width: 8px;
+		height: 8px;
+		padding: 0;
+		font-size: 0;
+	}
+
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .logo {
+		padding-left: var(--sp-4);
+		transition-delay: 0.08s;
+	}
+
+	.sidebar.rail:is(:hover, :has(:focus-visible)) :is(.logo-product, .beta-badge, .org-switcher, .org-label, .sidebar-bottom),
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .nav-link :global(.nav-label) {
+		opacity: 1;
+		visibility: visible;
+		transition: opacity 0.12s ease 0.12s, visibility 0s;
+	}
+
+	.sidebar.rail:is(:hover, :has(:focus-visible)) .nav-badge {
+		position: static;
+		min-width: 20px;
+		height: 18px;
+		padding: 0 4px;
+		font-size: 11px;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.sidebar,
+	.sidebar.rail,
+	.sidebar.rail * {
+		transition: none !important;
+	}
+}

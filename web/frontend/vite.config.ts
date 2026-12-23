@@ -1,14 +1,16 @@
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
 
+const apiTarget = process.env.CK_API_PROXY ?? 'http://localhost:3000';
+
 export default defineConfig({
 	plugins: [sveltekit()],
 	envPrefix: ['VITE_', 'CKWEB_'],
 	server: {
 		proxy: {
-			'/api': 'http://localhost:3000',
+			'/api': apiTarget,
 			'/ws': {
-				target: 'ws://localhost:3000',
+				target: apiTarget.replace(/^http/, 'ws'),
 				ws: true
 			}
 		}

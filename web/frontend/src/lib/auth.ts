@@ -24,6 +24,42 @@ export interface AuthSession {
 	user: AuthUser;
 }
 
+function mediaApiBase(): string {
+	const raw = `${import.meta.env.CKWEB_FILE_BASE ?? ''}`.trim();
+	if (!raw) return '';
+	const base = /^https?:\/\//i.test(raw) ? raw : `${window.location.protocol}//${raw}`;
+	return base.replace(/\/+$/, '');
+}
+
+export async function syncMediaCookie(tokenOverride?: string): Promise<void> {
+	const token = tokenOverride ?? await getToken();
+	if (!token) return;
+	const orgId = getActiveOrgId();
+	try {
+		await fetch(`${mediaApiBase()}/api/auth/media-cookie`, {
+			method: 'POST',
+			headers: { Authorization: `Bearer ${token}`, ...(orgId ? { 'X-Org-Id': orgId } : {}) },
+			credentials: 'include',
+			cache: 'no-store',
+		});
+	} catch {
+		// Keep ordinary API authentication available if the media endpoint is temporarily offline.
+	}
+}
+
+async function clearMediaCookie(): Promise<void> {
+	try {
+		await fetch(`${mediaApiBase()}/api/auth/media-cookie/clear`, {
+			method: 'POST',
+			credentials: 'include',
+			cache: 'no-store',
+			signal: AbortSignal.timeout(2000),
+		});
+	} catch {
+		// Logout still clears browser-held session state if the API is offline.
+	}
+}
+
 /** Initialize auth — check if auth is enabled on the server. */
 export async function initAuth(): Promise<{ enabled: boolean }> {
 	const res = await fetch('/api/auth/status');
@@ -47,6 +83,7 @@ export async function login(email: string, password: string): Promise<AuthSessio
 	const data = await res.json();
 	const session = parseSession(data);
 	storeSession(session);
+	await syncMediaCookie(session.access_token);
 	return session;
 }
 
@@ -72,6 +109,7 @@ export async function refreshToken(): Promise<AuthSession | null> {
 		const data = await res.json();
 		const session = parseSession(data);
 		storeSession(session);
+		await syncMediaCookie(session.access_token);
 		return session;
 	} catch {
 		return null;
@@ -112,8 +150,9 @@ export function getStoredUser(): AuthUser | null {
 }
 
 /** Logout — clear stored tokens, active org, and GoTrue URL. */
-export function logout(): void {
-	clearSession();
+export async function logout(): Promise<void> {
+	await clearMediaCookie();
+	clearSession(false);
 	localStorage.removeItem(ORG_KEY);
 }
 
@@ -125,6 +164,7 @@ export function getActiveOrgId(): string | null {
 /** Set the active org_id. */
 export function setActiveOrgId(orgId: string): void {
 	localStorage.setItem(ORG_KEY, orgId);
+	void syncMediaCookie();
 }
 
 /** Check if a session exists (not necessarily valid). */
@@ -156,7 +196,8 @@ function storeSession(session: AuthSession): void {
 	localStorage.setItem(USER_KEY, JSON.stringify(session.user));
 }
 
-function clearSession(): void {
+function clearSession(clearCookie = true): void {
+	if (clearCookie) void clearMediaCookie();
 	localStorage.removeItem(TOKEN_KEY);
 	localStorage.removeItem(REFRESH_KEY);
 	localStorage.removeItem(USER_KEY);

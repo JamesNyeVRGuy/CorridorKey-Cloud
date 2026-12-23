@@ -25,28 +25,30 @@ from hypothesis import strategies as st
 
 PYPROJECT_PATH = Path(__file__).resolve().parents[1] / "pyproject.toml"
 
-# Known original non-torch, non-torchvision base dependencies from the design doc.
-# These are the dependencies that MUST be preserved after the restructuring.
-KNOWN_ORIGINAL_NON_TORCH_DEPS: list[str] = [
-    "timm==1.0.24",
-    "numpy",
-    "opencv-python",
-    "tqdm",
+# v2 base dependencies (non-torch, non-torchvision) that MUST be preserved in
+# pyproject.toml. Mirrors the "CorridorKey 2.0 runtime" and CLI/node-agent
+# sections of the base dependency list; torch/torchvision/triton-windows are
+# excluded by design (this is the non-torch preservation property).
+KNOWN_V2_NON_TORCH_DEPS: list[str] = [
+    "numpy>=1.26,<2",
+    "opencv-python>=4.11",
+    "transformers>=4.57,<5",
+    "timm>=1.0",
+    "safetensors>=0.6",
+    "huggingface-hub>=0.36",
+    "einops>=0.8",
+    "scipy>=1.16",
+    "Pillow>=11",
+    "tqdm>=4.67",
+    "utils3d @ git+https://github.com/EasternJournalist/utils3d.git@83bfa5bda008803f6521ce9547f94023b8afeddd",
     "setuptools",
-    "diffusers>=0.27",
-    "transformers",
-    "accelerate",
-    "peft>=0.17.0",
-    "av",
-    "Pillow",
-    "PIMS",
-    "easydict",
-    "imageio",
-    "matplotlib",
-    "einops",
-    "huggingface-hub>=0.23",
     "typer>=0.12",
     "rich>=13",
+    "httpx>=0.27",
+    "python-dotenv>=1.0",
+    "psutil>=5.9",
+    "pystray>=0.19",
+    "desktop-notifier>=5.0",
 ]
 
 
@@ -76,17 +78,17 @@ def _dep_present(dep: str, dep_list: list[str]) -> bool:
 
 
 @settings(max_examples=200)
-@given(dep=st.sampled_from(KNOWN_ORIGINAL_NON_TORCH_DEPS))
+@given(dep=st.sampled_from(KNOWN_V2_NON_TORCH_DEPS))
 def test_non_torch_dependency_preserved(dep: str) -> None:
-    """For any non-torch, non-torchvision dependency from the original base
-    dependencies list, that dependency (with identical name and version
-    constraint) shall appear in the updated pyproject.toml base dependencies.
+    """For any non-torch, non-torchvision dependency from the v2 base
+    dependency list, that dependency (with identical name and version
+    constraint) shall appear in the pyproject.toml base dependencies.
 
     **Validates: Requirements 6.1, 6.2, 6.3**
     """
     current_deps = _parse_base_dependencies()
     assert _dep_present(dep, current_deps), (
-        f"Dependency {dep!r} from the original pyproject.toml is missing "
+        f"Dependency {dep!r} from the v2 base dependency list is missing "
         f"or has a different version constraint in the current base dependencies.\n"
         f"Current dependencies: {current_deps}"
     )

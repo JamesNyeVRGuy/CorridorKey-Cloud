@@ -28,6 +28,15 @@ from web.api.schemas import (
 
 
 class TestPresetSchemas:
+    def test_clip_alpha_hint_is_not_persisted_in_presets(self):
+        preset = PresetSchema(
+            id="hinted",
+            name="Hinted",
+            scope="org",
+            params=InferenceParamsSchema(alpha_hint={"enabled": True, "strength": 0.6}),
+        )
+        assert preset.params.alpha_hint is None
+
     def test_create_request_defaults(self):
         req = PresetCreateRequest(name="Test")
         assert req.name == "Test"
@@ -102,6 +111,15 @@ def mem_storage(monkeypatch):
 
 
 class TestPresetStorage:
+    def test_create_and_update_strip_per_clip_alpha_hint(self, mem_storage):
+        params = InferenceParamsSchema(alpha_hint={"enabled": True, "strength": 0.2})
+        preset = create_preset("org-1", "Hint", "", params, OutputConfigSchema(), False, None)
+        saved = mem_storage.get_setting("presets")["org-1"][preset.id]
+        assert saved["params"]["alpha_hint"] is None
+        updated = update_preset(preset.id, "org-1", params=params)
+        assert updated.params.alpha_hint is None
+        assert mem_storage.get_setting("presets")["org-1"][preset.id]["params"]["alpha_hint"] is None
+
     def test_list_presets_no_org(self, mem_storage):
         result = list_presets(None)
         assert len(result) == 0

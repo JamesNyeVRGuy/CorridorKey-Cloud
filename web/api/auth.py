@@ -36,6 +36,13 @@ _JWT_CACHE_MAX = 1000  # max cached tokens
 AUTH_ENABLED = os.environ.get("CK_AUTH_ENABLED", "false").strip().lower() in ("true", "1", "yes")
 JWT_SECRET = os.environ.get("CK_JWT_SECRET", "").strip()
 JWT_ALGORITHMS = ["HS256"]
+MEDIA_COOKIE_NAME = "ck_media"
+MEDIA_COOKIE_PATH = "/api/preview"
+MEDIA_COOKIE_ISSUER = "corridorkey-media"
+try:
+    MEDIA_COOKIE_TTL = max(60, min(3600, int(os.environ.get("CK_MEDIA_COOKIE_TTL_SECONDS", "900"))))
+except ValueError:
+    MEDIA_COOKIE_TTL = 900
 
 # Paths that don't require authentication
 PUBLIC_PATHS = {
@@ -43,6 +50,7 @@ PUBLIC_PATHS = {
     "/api/auth/signup",
     "/api/auth/register",
     "/api/auth/refresh",
+    "/api/auth/media-cookie/clear",
     "/api/auth/callback",
     "/api/auth/forgot-password",
     "/api/auth/resend-confirmation",
@@ -254,6 +262,44 @@ def _decode_jwt(token: str) -> dict[str, Any]:
     return payload
 
 
+def _encode_media_token(user: UserContext, now: int | None = None) -> str:
+    """Create a short-lived token containing only the claims media access needs."""
+    issued_at = int(time.time()) if now is None else now
+    return jwt.encode(
+        {
+            "sub": user.user_id,
+            "email": user.email,
+            "app_metadata": {"tier": user.tier, "org_ids": list(user.org_ids)},
+            "scope": "media",
+            "aud": "ck_media",
+            "iss": MEDIA_COOKIE_ISSUER,
+            "iat": issued_at,
+            "exp": issued_at + MEDIA_COOKIE_TTL,
+        },
+        JWT_SECRET,
+        algorithm="HS256",
+    )
+
+
+def _decode_media_token(token: str) -> dict[str, Any]:
+    """Validate the distinct, media-only cookie token."""
+    try:
+        claims = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=JWT_ALGORITHMS,
+            audience="ck_media",
+            issuer=MEDIA_COOKIE_ISSUER,
+        )
+    except jwt.ExpiredSignatureError as e:
+        raise HTTPException(status_code=401, detail="Media session expired") from e
+    except jwt.InvalidTokenError as e:
+        raise HTTPException(status_code=401, detail="Invalid media session") from e
+    if claims.get("scope") != "media" or not claims.get("sub"):
+        raise HTTPException(status_code=401, detail="Invalid media session")
+    return claims
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     """FastAPI middleware that validates JWTs and injects user context.
 
@@ -311,23 +357,23 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if not path.startswith("/api/") and request.method == "GET":
             return await call_next(request)
 
-        # Extract Bearer token from header
+        # Browser media elements cannot set Authorization headers, so GETs
+        # under /api/preview accept the narrowly scoped HttpOnly media cookie.
+        # Other routes and methods continue to require the session Bearer token.
         auth_header = request.headers.get("Authorization", "")
+        media_cookie = False
         if auth_header.startswith("Bearer "):
             token = auth_header[7:]
+        elif request.method == "GET" and path.startswith("/api/preview/"):
+            token = request.cookies.get(MEDIA_COOKIE_NAME, "")
+            media_cookie = bool(token)
         else:
-            # Query param token ONLY for preview/download endpoints (img/video src tags)
-            # Restricted to prevent JWT leakage via URLs, logs, and referrer headers
-            _QUERY_TOKEN_PREFIXES = ("/api/preview/",)
-            if any(path.startswith(p) for p in _QUERY_TOKEN_PREFIXES):
-                token = request.query_params.get("token", "")
-            else:
-                token = ""
+            token = ""
 
         if not token:
             return JSONResponse(status_code=401, content={"detail": "Missing Authorization header"})
         try:
-            claims = _decode_jwt(token)
+            claims = _decode_media_token(token) if media_cookie else _decode_jwt(token)
         except HTTPException as e:
             return JSONResponse(status_code=e.status_code, content={"detail": e.detail})
 

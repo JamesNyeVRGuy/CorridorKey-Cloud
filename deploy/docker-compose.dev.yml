@@ -8,6 +8,14 @@
 #
 # Or use the shorthand:
 #   ./dev-up.sh
+#
+# ./dev-up.sh creates Projects/ and weights/{corridorkey,gvm,videomama} first.
+# When running plain `docker compose up`, create them yourself first
+# (mkdir -p Projects weights/corridorkey weights/gvm weights/videomama) so
+# Docker doesn't create them root-owned.
+#
+# POSTGRES_HOST_PORT / POSTGRES_PORT is the HOST port only; inside the Docker
+# network Postgres always listens on 5432.
 
 services:
   # ─── Supabase Stack ──────────────────────────────────────────────
@@ -16,13 +24,15 @@ services:
     image: supabase/postgres:15.6.1.143
     restart: unless-stopped
     ports:
-      - "${POSTGRES_PORT:-54322}:5432"
+      - "${POSTGRES_HOST_PORT:-${POSTGRES_PORT:-54322}}:5432"
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me}
       PGPASSWORD: ${POSTGRES_PASSWORD:-change_me}
       POSTGRES_DB: ${POSTGRES_DB:-corridorkey}
-      PGDATABSE: ${POSTGRES_DB:-corridorkey}
-      PGPORT: ${POSTGRES_PORT:-5432}
+      PGDATABASE: ${POSTGRES_DB:-corridorkey}
+      # The image's initdb migrate.sh uses POSTGRES_PORT as the in-container port;
+      # pin it so the host-port value from env_file .env can't leak in (issue #10).
+      POSTGRES_PORT: "5432"
       JWT_SECRET: ${JWT_SECRET:-change_me}
       JWT_EXP: ${JWT_EXPIRY:-3600}
     env_file:
@@ -43,7 +53,7 @@ services:
       retries: 5
 
   supabase-auth:
-    image: supabase/gotrue:v2.143.0
+    image: supabase/gotrue:v2.170.0
     restart: unless-stopped
     depends_on:
       supabase-db:
@@ -53,7 +63,7 @@ services:
       GOTRUE_API_PORT: 9999
       API_EXTERNAL_URL: ${API_EXTERNAL_URL:-http://localhost:54321}
       GOTRUE_DB_DRIVER: postgres
-      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${POSTGRES_PASSWORD}@supabase-db:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-corridorkey}?sslmode=disable
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${POSTGRES_PASSWORD}@supabase-db:5432/${POSTGRES_DB:-corridorkey}?sslmode=disable
       GOTRUE_SITE_URL: ${SITE_URL:-http://localhost:3000}
       GOTRUE_URI_ALLOW_LIST: ${ADDITIONAL_REDIRECT_URLS:-}
       GOTRUE_DISABLE_SIGNUP: ${DISABLE_SIGNUP:-true}
@@ -80,7 +90,7 @@ services:
       supabase-db:
         condition: service_healthy
     environment:
-      PGRST_DB_URI: postgres://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-corridorkey}
+      PGRST_DB_URI: postgres://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/${POSTGRES_DB:-corridorkey}
       PGRST_DB_SCHEMAS: public,storage
       PGRST_DB_ANON_ROLE: anon
       PGRST_JWT_SECRET: ${JWT_SECRET}
@@ -115,7 +125,7 @@ services:
     environment:
       PG_META_PORT: 8080
       PG_META_DB_HOST: supabase-db
-      PG_META_DB_PORT: ${POSTGRES_PORT:-5432}
+      PG_META_DB_PORT: 5432
       PG_META_DB_NAME: ${POSTGRES_DB:-corridorkey}
       PG_META_DB_USER: supabase_admin
       PG_META_DB_PASSWORD: ${POSTGRES_PASSWORD}
@@ -136,30 +146,17 @@ services:
       timeout: 5s
       retries: 5
 
-  # ─── CorridorKey Web Server ──────────────────────────────────────
-  corridorkey-web:
+  # ─── CorridorKey API and Web Services ──────────────────────────────
+  corridorkey-api:
     build:
       context: ..
-      dockerfile: web/Dockerfile.web
-    user: "${UID:-1000}:${GID:-1000}"
+      dockerfile: web/Dockerfile.api
     restart: unless-stopped
     depends_on:
       supabase-db:
         condition: service_healthy
-    ports:
-      - "${CK_PORT:-3000}:3000"
-    healthcheck:
-      test:
-        [
-          "CMD",
-          "python",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://localhost:3000/api/health', timeout=5)",
-        ]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
+      redis:
+        condition: service_healthy
     deploy:
       resources:
         reservations:
@@ -167,6 +164,12 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:3000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     environment:
       - OPENCV_IO_ENABLE_OPENEXR=1
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
@@ -179,8 +182,9 @@ services:
       - CK_GOTRUE_URL=http://localhost:${GOTRUE_PORT:-54324}
       - CK_GOTRUE_INTERNAL_URL=http://supabase-auth:9999
       - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
-      - CK_DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@supabase-db:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-corridorkey}
-      - CK_MIGRATION_URL=postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-corridorkey}
+      - ANON_KEY=${ANON_KEY:-}
+      - CK_DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@supabase-db:5432/${POSTGRES_DB:-corridorkey}
+      - CK_MIGRATION_URL=postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/${POSTGRES_DB:-corridorkey}
       - CK_SENTRY_DSN=${CK_SENTRY_DSN:-}
       - CK_METRICS_ENABLED=${CK_METRICS_ENABLED:-true}
       - CK_ENVIRONMENT=${CK_ENVIRONMENT:-development}
@@ -201,12 +205,44 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-noreply@corridorkey.cloud}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
+      - HF_HOME=/app/.cache/huggingface
+      - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
+      - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1,::1,172.16.0.0/12}
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
-      - ${CK_WEIGHTS_DIR:-./weights}/corridorkey:/app/CorridorKeyModule/checkpoints
-      - ${CK_WEIGHTS_DIR:-./weights}/gvm:/app/gvm_core/weights
-      - ${CK_WEIGHTS_DIR:-./weights}/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
+      - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
+      - ${CK_VMS_DIR:-./vfms}:/app/vfms
+      - hf-cache:/app/.cache/huggingface
+
+  corridorkey-web:
+    build:
+      context: ..
+      dockerfile: web/Dockerfile.web
+      args:
+        NEXT_PUBLIC_CKWEB_FILE_BASE: ${CKWEB_FILE_BASE-}
+    restart: unless-stopped
+    depends_on:
+      corridorkey-api:
+        condition: service_healthy
+    ports:
+      - "${CK_PORT:-3000}:5173"
+    environment:
+      - NODE_ENV=production
+      - PORT=5173
+      - HOST=0.0.0.0
+      - CK_API_PROXY=http://corridorkey-api:3000
+      - CK_TRUSTED_PROXIES=${CK_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}
+      - CK_API_PROXY_TIMEOUT_MS=${CK_API_PROXY_TIMEOUT_MS:-300000}
+      - CK_PROXY_TIMEOUT_MS=${CK_PROXY_TIMEOUT_MS:-300000}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
 
 volumes:
   supabase-db-data:
   redis-data:
+  hf-cache:
