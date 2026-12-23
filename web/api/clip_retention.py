@@ -157,13 +157,16 @@ def _find_project_dir(clip_root: str) -> str | None:
     return None
 
 
-def _delete_clip_outputs(clip_root: str) -> int:
-    """Delete only the Output/ directory. Returns bytes freed."""
+def _delete_clip_outputs(clip_root: str, *, base_clips_dir: str | None = None) -> int:
+    """Delete Output/ and output-pass preview caches. Returns bytes freed."""
+    from .preview_cache import remove_output_preview_caches
+
     output_dir = os.path.join(clip_root, "Output")
     if not os.path.isdir(output_dir):
         return 0
     freed = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fns in os.walk(output_dir) for f in fns)
     shutil.rmtree(output_dir)
+    freed += remove_output_preview_caches(clip_root, base_clips_dir=base_clips_dir)
     return freed
 
 
@@ -321,7 +324,7 @@ def cleanup_once(base_clips_dir: str) -> dict[str, list[str]]:
                 if policy.delete_mode == "full":
                     freed = _delete_clip_full(clip.root_path)
                 else:
-                    freed = _delete_clip_outputs(clip.root_path)
+                    freed = _delete_clip_outputs(clip.root_path, base_clips_dir=base_clips_dir)
 
                 if freed > 0:
                     total_freed += freed
@@ -400,6 +403,12 @@ def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
             cleanup_once(base_clips_dir)
         except Exception:
             logger.exception("Clip cleanup error")
+        try:
+            from .preview_cache import sweep_preview_cache_configured
+
+            sweep_preview_cache_configured(base_clips_dir)
+        except Exception:
+            logger.exception("Preview cache sweep error")
         finally:
             _release_lock(token)
 
