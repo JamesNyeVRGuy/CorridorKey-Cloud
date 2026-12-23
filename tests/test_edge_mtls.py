@@ -596,3 +596,33 @@ def test_middleware_trusts_nothing_unless_launcher_enables_it(monkeypatch):
     asyncio.run(mw(scope, None, None))
     assert seen["client"] == ("10.0.0.5", 1234)
     assert all(not k.startswith(b"x-forwarded-") for k, _ in seen["headers"])
+
+
+def test_failed_lifespan_startup_exits_non_zero():
+    """uvicorn's serve() returns quietly when startup fails; the launcher must not exit 0."""
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _failing_lifespan(app):
+        raise RuntimeError("CorridorKey needs Postgres: set CK_DATABASE_URL")
+        yield
+
+    settings = ServerSettings(
+        mtls_enabled=False,
+        tls_bind="127.0.0.1",
+        tls_port=_free_port(),
+        internal_bind="127.0.0.1",
+        internal_port=_free_port(),
+        cert_file="",
+        key_file="",
+        ca_file="",
+        allowed_client_cns=frozenset(),
+        timeout_keep_alive=5,
+    )
+
+    async def _run():
+        await asyncio.wait_for(run_dual_servers(FastAPI(lifespan=_failing_lifespan), settings, None), timeout=10)
+
+    with pytest.raises(SystemExit) as exc:
+        asyncio.run(_run())
+    assert exc.value.code == 3
