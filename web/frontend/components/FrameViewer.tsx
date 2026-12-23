@@ -3,7 +3,37 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ChangeEvent, CSSProperties, PointerEvent, SyntheticEvent } from 'react';
 import { api, getFileTransferBase } from '@/lib/api';
+import {
+	ChevronDown,
+	ChevronFirst,
+	ChevronLast,
+	ChevronLeft,
+	ChevronRight,
+	Columns2,
+	Download,
+	SlidersHorizontal,
+	SquareSplitHorizontal,
+} from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import {
+	DropdownMenu,
+	DropdownMenuCheckboxItem,
+	DropdownMenuContent,
+	DropdownMenuItem,
+	DropdownMenuLabel,
+	DropdownMenuRadioGroup,
+	DropdownMenuRadioItem,
+	DropdownMenuSeparator,
+	DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import styles from './FrameViewer.module.css';
+
+/** Keyboard shortcut hint shown at the end of a menu item. */
+function Kbd({ children }: { children: string }) {
+	return <kbd className="ml-auto font-mono text-[10px] text-muted-foreground">{children}</kbd>;
+}
 
 type Mode = 'frame' | 'video' | 'compare';
 type CompareMode = 'split' | 'wipe';
@@ -21,7 +51,7 @@ const PASS_LABELS: Record<string, string> = {
 };
 
 const BG_MODES: BgMode[] = ['checker', 'black', 'white', 'green'];
-const BG_GLYPHS: Record<BgMode, string> = { checker: 'BG ▦', black: 'BG ■', white: 'BG □', green: 'BG ●' };
+const BG_LABELS: Record<BgMode, string> = { checker: 'Checkerboard', black: 'Black', white: 'White', green: 'Green' };
 const RESET_VIEW = { zoom: 1, panX: 0, panY: 0 };
 
 // The original was fully client-rendered (adapter-static). Next.js dynamic
@@ -140,6 +170,7 @@ export default function FrameViewer({
 	const histCanvasRef = useRef<HTMLCanvasElement>(null);
 	const mainImgRef = useRef<HTMLImageElement>(null);
 	const viewportRef = useRef<HTMLDivElement>(null);
+	const scrubInputRef = useRef<HTMLInputElement>(null);
 	const previousFrame = useRef(currentFrame);
 	const navigationDirection = useRef<-1 | 0 | 1>(0);
 
@@ -306,7 +337,28 @@ export default function FrameViewer({
 	useEffect(() => {
 		if (mode === 'video') return;
 		const handler = (e: KeyboardEvent) => {
-			if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+			if (e.defaultPrevented) return;
+			const target = e.target;
+			const onOwnScrubber = scrubInputRef.current !== null && target === scrubInputRef.current;
+			const isEditable =
+				target instanceof HTMLInputElement ||
+				target instanceof HTMLTextAreaElement ||
+				target instanceof HTMLSelectElement ||
+				(target instanceof HTMLElement && target.isContentEditable);
+			if (isEditable && !onOwnScrubber) return;
+			if (document.querySelector('[aria-modal="true"], [role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"])')) return;
+			if (document.querySelector('[role="menu"]:not([data-state="closed"]), [role="listbox"]:not([data-state="closed"]), [data-slot="popover-content"]:not([data-state="closed"]), [data-radix-popover-content]:not([data-state="closed"])')) return;
+			const isNavKey =
+				e.key === 'ArrowLeft' ||
+				e.key === 'ArrowRight' ||
+				e.key === 'ArrowUp' ||
+				e.key === 'ArrowDown' ||
+				e.key === 'Home' ||
+				e.key === 'End';
+			if (isNavKey) {
+				if (onOwnScrubber) return;
+				if (target instanceof Element && target.closest('[data-slot="toggle-group"], [role="menu"], [role="listbox"], [role="radiogroup"]')) return;
+			}
 			const last = frameCount - 1;
 			switch (e.key) {
 				case 'ArrowLeft': e.preventDefault(); setCurrentFrame((f) => Math.max(0, f - 1)); break;
@@ -562,7 +614,7 @@ export default function FrameViewer({
 			) : frameNotReady ? (
 				<div className={styles['not-ready-overlay']}>
 					<span className="mono">Not yet rendered</span>
-					<span className={cx(styles['not-ready-hint'], 'mono')}>Frame {currentFrame + 1} — processing up to {completedFrames}</span>
+					<span className={cx(styles['not-ready-hint'], 'mono')}>Frame {currentFrame} — processing up to {completedFrames}</span>
 				</div>
 			) : imgUrl && !error ? (
 				<>
@@ -597,9 +649,6 @@ export default function FrameViewer({
 			{frameCount === 0 && !videoUrl && (
 				<div className={styles.overlay}><span className="mono">No frames</span></div>
 			)}
-			{mode !== 'video' && frameCount > 0 && (
-				<div className={cx(styles['frame-counter'], 'mono')}>{currentFrame + 1} / {frameCount}</div>
-			)}
 			{isZoomed && (
 				<button type="button" className={cx(styles['zoom-badge'], 'mono')} onClick={resetZoom} title="Reset zoom (0)">
 					{Math.round(view.zoom * 100)}%
@@ -613,149 +662,168 @@ export default function FrameViewer({
 		<div className={cx(styles.viewer, fill && styles.fill)} data-tour="clip-viewer">
 			{fill ? <div className={styles.stage}>{viewport}</div> : viewport}
 
-			<div className={styles['viewer-controls']}>
-				<div className={styles['controls-row']}>
-					<div className={styles['pass-tabs']}>
-						{availablePasses.map((pass) => (
-							<button
-								key={pass}
-								type="button"
-								className={cx(styles['pass-tab'], 'mono', selectedPass === pass && styles.active)}
-								onClick={() => switchPass(pass)}
-							>
-								{PASS_LABELS[pass] ?? pass}
-							</button>
-						))}
-					</div>
-
-					<div className={styles['mode-actions']}>
-						{frameCount > 1 && (
-							<>
-								<div className={styles['mode-toggle']}>
-									<button type="button" className={cx(styles['mode-btn'], 'mono', mode === 'frame' && styles.active)} onClick={() => selectMode('frame')}>Frames</button>
-									<button type="button" className={cx(styles['mode-btn'], 'mono', mode === 'video' && styles.active)} onClick={() => selectMode('video')}>Play</button>
-									<button type="button" className={cx(styles['mode-btn'], 'mono', mode === 'compare' && styles.active)} onClick={() => selectMode('compare')}>A/B</button>
-								</div>
-								{mode === 'compare' && (
-									<div className={styles['mode-toggle']}>
-										<button type="button" className={cx(styles['mode-btn'], 'mono', compareMode === 'split' && styles.active)} onClick={() => setCompareMode('split')} title="Side by side">
-											<svg width="14" height="10" viewBox="0 0 14 10" fill="none"><rect x="0.5" y="0.5" width="5.5" height="9" rx="0.5" stroke="currentColor" strokeWidth="1" /><rect x="8" y="0.5" width="5.5" height="9" rx="0.5" stroke="currentColor" strokeWidth="1" /></svg>
-										</button>
-										<button type="button" className={cx(styles['mode-btn'], 'mono', compareMode === 'wipe' && styles.active)} onClick={() => setCompareMode('wipe')} title="Wipe">
-											<svg width="14" height="10" viewBox="0 0 14 10" fill="none"><rect x="0.5" y="0.5" width="13" height="9" rx="0.5" stroke="currentColor" strokeWidth="1" /><line x1="7" y1="0" x2="7" y2="10" stroke="currentColor" strokeWidth="1.5" /></svg>
-										</button>
-									</div>
-								)}
-							</>
-						)}
-						{downloadUrl && (
-							<a href={downloadUrl} className={cx(styles['dl-btn'], 'mono')} title={`Download ${passLabel} as ZIP`}>
-								<svg width="12" height="12" viewBox="0 0 14 14" fill="none">
-									<path d="M7 2v7M3 9l4 3 4-3" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
-									<path d="M2 12h10" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
-								</svg>
-								{passLabel}
-							</a>
-						)}
-						<div className={styles['mode-toggle']}>
-							<button type="button" className={cx(styles['mode-btn'], 'mono', zoomIs(1) && styles.active)} onClick={() => setView(RESET_VIEW)} title="100% (1)">1x</button>
-							<button type="button" className={cx(styles['mode-btn'], 'mono', zoomIs(2) && styles.active)} onClick={() => setView((v) => ({ ...v, zoom: 2 }))} title="200% (2)">2x</button>
-							<button type="button" className={cx(styles['mode-btn'], 'mono', zoomIs(4) && styles.active)} onClick={() => setView((v) => ({ ...v, zoom: 4 }))} title="400% (4)">4x</button>
-						</div>
-						<button
-							type="button"
-							className={cx(styles['mode-btn'], styles['full-res-toggle'], 'mono', (fullRes || fullResToggled) && styles.active)}
-							aria-pressed={fullRes || fullResToggled}
-							onClick={() => setFullResToggled((enabled) => !enabled)}
-							title="Full resolution (F)"
-						>
-							Full res
-						</button>
-						<button
-							type="button"
-							className={cx(styles['mode-btn'], 'mono', styles['bg-toggle'])}
-							onClick={() => setBgMode((m) => BG_MODES[(BG_MODES.indexOf(m) + 1) % BG_MODES.length])}
-							title={`Background (${bgMode}) (B)`}
-						>
-							{BG_GLYPHS[bgMode]}
-						</button>
-						<button
-							type="button"
-							className={cx(styles['mode-btn'], 'mono', styles['bg-toggle'], showHistogram && styles.active)}
-							onClick={() => setShowHistogram((h) => !h)}
-							title="Histogram (H)"
-						>
-							RGB
-						</button>
-						{frameCount > 1 && (
-							<button
-								type="button"
-								className={cx(styles['mode-btn'], 'mono', styles['bg-toggle'], onionSkin && styles.active)}
-								onClick={() => setOnionSkin((o) => !o)}
-								title="Onion skin (O)"
-							>
-								ON
-							</button>
-						)}
-					</div>
-				</div>
-
+			<div className={styles['viewer-bar']}>
 				{(mode === 'frame' || mode === 'compare') && frameCount > 1 && (
-					<div className={styles['scrub-row']}>
-						<button type="button" className={styles.tbtn} onClick={() => setCurrentFrame(Math.max(0, currentFrame - 1))} title="Previous frame">
-							<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M4 6l4-3v6z" fill="currentColor" /></svg>
-						</button>
+					<div className={styles.transport}>
+						<Button variant="ghost" size="icon-sm" className="size-7" onClick={() => setCurrentFrame(0)} title="First frame (Home)" aria-label="First frame">
+							<ChevronFirst aria-hidden="true" />
+						</Button>
+						<Button variant="ghost" size="icon-sm" className="size-7" onClick={() => setCurrentFrame(Math.max(0, currentFrame - 1))} title="Previous frame (←)" aria-label="Previous frame">
+							<ChevronLeft aria-hidden="true" />
+						</Button>
+						<Button variant="ghost" size="icon-sm" className="size-7" onClick={() => setCurrentFrame(Math.min(frameCount - 1, currentFrame + 1))} title="Next frame (→)" aria-label="Next frame">
+							<ChevronRight aria-hidden="true" />
+						</Button>
+						<Button variant="ghost" size="icon-sm" className="size-7" onClick={() => setCurrentFrame(frameCount - 1)} title="Last frame (End)" aria-label="Last frame">
+							<ChevronLast aria-hidden="true" />
+						</Button>
 						<div className={styles['scrub-wrap']}>
 							{progressPct >= 0 && <div className={styles['scrub-progress']} style={{ width: `${progressPct}%` }} />}
 							<input
+								ref={scrubInputRef}
 								type="range"
 								min={0}
 								max={frameCount - 1}
 								value={currentFrame}
 								onChange={onFrameChange}
 								className={styles['scrub-slider']}
+								aria-label="Frame"
 							/>
 						</div>
-						<button type="button" className={styles.tbtn} onClick={() => setCurrentFrame(Math.min(frameCount - 1, currentFrame + 1))} title="Next frame">
-							<svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M8 6l-4-3v6z" fill="currentColor" /></svg>
-						</button>
+						<span className={cx(styles.counter, 'mono')} title="Current frame / last frame (frame numbers start at 0)">
+							{currentFrame}
+							<span className={styles['counter-total']}> / {frameCount - 1}</span>
+						</span>
 					</div>
 				)}
-
-				{mode === 'compare' && (
-					<div className={styles['compare-controls']}>
-						<span className={cx(styles['compare-ctrl-label'], 'mono')}>COMPARE LEFT</span>
-						<div className={styles['pass-tabs']}>
-							{availablePasses.map((pass) => (
-								<button
-									key={pass}
-									type="button"
-									className={cx(styles['pass-tab'], 'mono', comparePass === pass && styles.active)}
-									onClick={() => setComparePass(pass)}
-								>
-									{PASS_LABELS[pass] ?? pass}
-								</button>
-							))}
-						</div>
-					</div>
-				)}
-
 				{mode === 'video' && frameCount > 1 && (
-					<div className={styles['fps-row']}>
-						<span className={cx(styles['fps-label'], 'mono')}>FPS</span>
-						<select
-							value={playbackFps}
-							onChange={(e) => changeFps(Number(e.target.value))}
-							className={cx(styles['fps-select'], 'mono')}
-						>
-							<option value={8}>8</option>
-							<option value={12}>12</option>
-							<option value={24}>24</option>
-							<option value={30}>30</option>
-						</select>
-						<span className={cx(styles['fps-hint'], 'mono')}>Change FPS to re-encode preview</span>
+					<div className={styles.transport}>
+						<span className={cx(styles['bar-label'], 'mono')}>Preview video</span>
+						<Select value={String(playbackFps)} onValueChange={(v) => changeFps(Number(v))}>
+							<SelectTrigger size="sm" className="h-7 w-[86px] px-2 text-xs" aria-label="Playback FPS" title="Changing FPS re-encodes the preview">
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								{[8, 12, 24, 30].map((fps) => (
+									<SelectItem key={fps} value={String(fps)}>{fps} fps</SelectItem>
+								))}
+							</SelectContent>
+						</Select>
 					</div>
 				)}
+
+				<div className={styles.tools}>
+					<Select value={selectedPass} onValueChange={switchPass}>
+						<SelectTrigger size="sm" className="h-7 w-[118px] px-2 text-xs max-md:w-auto max-md:min-w-[96px] max-md:flex-1" aria-label="Pass to view" title="Pass to view">
+							<SelectValue />
+						</SelectTrigger>
+						<SelectContent>
+							{availablePasses.map((pass) => (
+								<SelectItem key={pass} value={pass}>{PASS_LABELS[pass] ?? pass}</SelectItem>
+							))}
+						</SelectContent>
+					</Select>
+					{mode === 'compare' && (
+						<>
+							<span className={cx(styles['bar-label'], 'mono')}>vs</span>
+							<Select value={comparePass} onValueChange={setComparePass}>
+								<SelectTrigger size="sm" className="h-7 w-[118px] px-2 text-xs" aria-label="Pass to compare against" title="Pass to compare against">
+									<SelectValue />
+								</SelectTrigger>
+								<SelectContent>
+									{availablePasses.map((pass) => (
+										<SelectItem key={pass} value={pass}>{PASS_LABELS[pass] ?? pass}</SelectItem>
+									))}
+								</SelectContent>
+							</Select>
+							<ToggleGroup
+								type="single"
+								className="w-auto"
+								value={compareMode}
+								onValueChange={(v) => { if (v) setCompareMode(v as CompareMode); }}
+								aria-label="Compare layout"
+							>
+								<ToggleGroupItem value="split" className="px-2" title="Side by side" aria-label="Side by side"><Columns2 className="size-3.5" aria-hidden="true" /></ToggleGroupItem>
+								<ToggleGroupItem value="wipe" className="px-2" title="Wipe (W)" aria-label="Wipe"><SquareSplitHorizontal className="size-3.5" aria-hidden="true" /></ToggleGroupItem>
+							</ToggleGroup>
+						</>
+					)}
+					{frameCount > 1 && (
+						<ToggleGroup
+							type="single"
+							className="w-auto"
+							value={mode}
+							onValueChange={(v) => { if (v) selectMode(v as Mode); }}
+							aria-label="Viewer mode"
+						>
+							<ToggleGroupItem value="frame" className="px-2.5 max-md:px-2" title="Step through frames">Frames</ToggleGroupItem>
+							<ToggleGroupItem value="video" className="px-2.5 max-md:px-2" title="Play an encoded preview video">Play</ToggleGroupItem>
+							<ToggleGroupItem value="compare" className="px-2.5 max-md:px-2" title="Compare two passes">A/B</ToggleGroupItem>
+						</ToggleGroup>
+					)}
+					<DropdownMenu>
+						<DropdownMenuTrigger asChild>
+							<Button variant="ghost" size="sm" className="h-7 gap-1 px-2 font-mono text-[11px]" title="Zoom" aria-label="Zoom">
+								{isZoomed ? `${Math.round(view.zoom * 100)}%` : 'Fit'}
+								{(fullRes || fullResToggled) && <span className="text-primary">·HD</span>}
+								<ChevronDown className="size-3 opacity-60" aria-hidden="true" />
+							</Button>
+						</DropdownMenuTrigger>
+						<DropdownMenuContent align="end" side="top" className="w-48">
+							<DropdownMenuLabel>ZOOM</DropdownMenuLabel>
+							<DropdownMenuRadioGroup
+								value={zoomIs(1) ? '1' : zoomIs(2) ? '2' : zoomIs(4) ? '4' : ''}
+								onValueChange={(v) => setView(v === '1' ? RESET_VIEW : (cur) => ({ ...cur, zoom: Number(v) }))}
+							>
+								<DropdownMenuRadioItem value="1">Fit <Kbd>1</Kbd></DropdownMenuRadioItem>
+								<DropdownMenuRadioItem value="2">200% <Kbd>2</Kbd></DropdownMenuRadioItem>
+								<DropdownMenuRadioItem value="4">400% <Kbd>4</Kbd></DropdownMenuRadioItem>
+							</DropdownMenuRadioGroup>
+							<DropdownMenuSeparator />
+							<DropdownMenuCheckboxItem
+								checked={fullRes || fullResToggled}
+								onCheckedChange={(checked) => setFullResToggled(Boolean(checked))}
+							>
+								Full resolution <Kbd>F</Kbd>
+							</DropdownMenuCheckboxItem>
+						</DropdownMenuContent>
+					</DropdownMenu>
+					<DropdownMenu>
+						<DropdownMenuTrigger asChild>
+							<Button variant="ghost" size="icon-sm" className="size-7" title="View options" aria-label="View options">
+								<SlidersHorizontal aria-hidden="true" />
+							</Button>
+						</DropdownMenuTrigger>
+						<DropdownMenuContent align="end" side="top" className="w-56">
+							<DropdownMenuLabel className="flex items-center">BACKGROUND <Kbd>B</Kbd></DropdownMenuLabel>
+							<DropdownMenuRadioGroup value={bgMode} onValueChange={(v) => setBgMode(v as BgMode)}>
+								{BG_MODES.map((m) => (
+									<DropdownMenuRadioItem key={m} value={m}>{BG_LABELS[m]}</DropdownMenuRadioItem>
+								))}
+							</DropdownMenuRadioGroup>
+							<DropdownMenuSeparator />
+							<DropdownMenuCheckboxItem checked={showHistogram} onCheckedChange={(c) => setShowHistogram(Boolean(c))}>
+								RGB histogram <Kbd>H</Kbd>
+							</DropdownMenuCheckboxItem>
+							{frameCount > 1 && (
+								<DropdownMenuCheckboxItem checked={onionSkin} onCheckedChange={(c) => setOnionSkin(Boolean(c))}>
+									Onion skin <Kbd>O</Kbd>
+								</DropdownMenuCheckboxItem>
+							)}
+							{downloadUrl && (
+								<>
+									<DropdownMenuSeparator />
+									<DropdownMenuItem asChild>
+										<a href={downloadUrl}>
+											<Download aria-hidden="true" />
+											Download {passLabel} (ZIP)
+										</a>
+									</DropdownMenuItem>
+								</>
+							)}
+						</DropdownMenuContent>
+					</DropdownMenu>
+				</div>
 			</div>
 		</div>
 	);

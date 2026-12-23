@@ -53,7 +53,7 @@ async function measure(page, route, width, state) {
 				});
 			}
 		}
-		const controls = [...document.querySelectorAll('[class*=mode-actions], [class*=pass-tabs]')];
+		const controls = [...document.querySelectorAll('[class*=viewer-bar], [class*=transport], [class*=tools]')];
 		const clippedControls = controls.flatMap((group) => {
 			const style = getComputedStyle(group);
 			const rect = group.getBoundingClientRect();
