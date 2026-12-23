@@ -620,7 +620,7 @@ async def get_next_job(node_id: str, request: Request):
 
     # Assign the job to this node
     get_node_state().set_busy(node_id, job.id)
-    manager.send_job_status(job.id, JobStatus.RUNNING.value, org_id=job.org_id)
+    manager.send_job_status(job.id, JobStatus.RUNNING.value, org_id=job.org_id, clip_name=job.clip_name)
 
     # Build job payload with file info
     clip = None
@@ -647,7 +647,7 @@ async def get_next_job(node_id: str, request: Request):
     }
 
 
-_VALID_JOB_PHASES = {"", "first_pass", "keying", "uploading"}
+_VALID_JOB_PHASES = {"", "downloading", "first_pass", "keying", "uploading"}
 
 
 @router.post("/{node_id}/job-progress")
@@ -669,7 +669,7 @@ def report_job_progress(
         raise HTTPException(status_code=422, detail="phase_current must be non-negative")
     if phase_total is not None and phase_total < 0:
         raise HTTPException(status_code=422, detail="phase_total must be non-negative")
-    if phase_current is not None and phase_total is not None and phase_current > phase_total:
+    if phase_current is not None and phase_total is not None and phase_total > 0 and phase_current > phase_total:
         raise HTTPException(status_code=422, detail="phase_current cannot exceed phase_total")
     queue = get_queue()
     job = queue.find_job_by_id(job_id)
@@ -727,7 +727,7 @@ def report_job_warning(node_id: str, req: JobWarningRequest, request: Request):
     if job.claimed_by and job.claimed_by != node_id:
         raise HTTPException(status_code=403, detail="Job is assigned to a different node")
     logger.warning("Job %s warning from node %s: %s", req.job_id, node_id, req.message)
-    manager.send_job_warning(req.job_id, req.message, org_id=job.org_id)
+    manager.send_job_warning(req.job_id, req.message, org_id=job.org_id, clip_name=job.clip_name)
     return {"status": "ok"}
 
 
@@ -759,7 +759,7 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
     if req.status == "completed" or req.status == "cancelled":
         queue.complete_job(job) if req.status == "completed" else queue.mark_cancelled(job)
         status_val = JobStatus.COMPLETED.value if req.status == "completed" else JobStatus.CANCELLED.value
-        manager.send_job_status(job.id, status_val, org_id=oid)
+        manager.send_job_status(job.id, status_val, org_id=oid, clip_name=job.clip_name)
 
         # Credit/charge GPU time for completed AND cancelled (user got partial output).
         # Failed jobs are not charged — system fault, no usable output.
@@ -790,7 +790,9 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
         # Failed — no credit charge (system fault)
         error_detail = req.error_message or "Unknown error"
         queue.fail_job(job, error_detail)
-        manager.send_job_status(job.id, JobStatus.FAILED.value, error="Remote processing error", org_id=oid)
+        manager.send_job_status(
+            job.id, JobStatus.FAILED.value, error="Remote processing error", org_id=oid, clip_name=job.clip_name
+        )
         from ..node_reputation import record_job_failed
 
         record_job_failed(node_id)

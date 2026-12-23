@@ -72,20 +72,6 @@
 	border-bottom: 1px solid var(--border);
 }
 
-.org-select {
-	width: 100%;
-	background: var(--surface-3);
-	color: var(--text-primary);
-	border: 1px solid var(--border);
-	border-radius: var(--radius-sm);
-	padding: 5px 8px;
-	min-height: var(--control-h);
-	border-color: var(--border-control);
-	font-size: 12px;
-	cursor: pointer;
-	appearance: auto;
-}
-
 .org-label {
 	padding: 6px var(--sp-4);
 	font-size: 12px;
@@ -616,7 +602,8 @@
 	}
 
 	.sidebar.rail:hover,
-	.sidebar.rail:has(:focus-visible) {
+	.sidebar.rail:has(:focus-visible),
+	.sidebar.rail:has([data-slot='select-trigger'][data-state='open']) {
 		width: var(--sidebar-w);
 		min-width: var(--sidebar-w);
 		box-shadow: 8px 0 32px rgba(0, 0, 0, 0.55);
@@ -635,7 +622,7 @@
 		transition: width 0.18s ease 0.2s;
 	}
 
-	.sidebar.rail:is(:hover, :has(:focus-visible)) .logo-img {
+	.sidebar.rail:is(:hover, :has(:focus-visible), :has([data-slot='select-trigger'][data-state='open'])) .logo-img {
 		width: 150px;
 		transition-delay: 0.08s;
 	}
@@ -662,19 +649,19 @@
 		font-size: 0;
 	}
 
-	.sidebar.rail:is(:hover, :has(:focus-visible)) .logo {
+	.sidebar.rail:is(:hover, :has(:focus-visible), :has([data-slot='select-trigger'][data-state='open'])) .logo {
 		padding-left: var(--sp-4);
 		transition-delay: 0.08s;
 	}
 
-	.sidebar.rail:is(:hover, :has(:focus-visible)) :is(.logo-product, .beta-badge, .org-switcher, .org-label, .sidebar-bottom),
-	.sidebar.rail:is(:hover, :has(:focus-visible)) .nav-link :global(.nav-label) {
+	.sidebar.rail:is(:hover, :has(:focus-visible), :has([data-slot='select-trigger'][data-state='open'])) :is(.logo-product, .beta-badge, .org-switcher, .org-label, .sidebar-bottom),
+	.sidebar.rail:is(:hover, :has(:focus-visible), :has([data-slot='select-trigger'][data-state='open'])) .nav-link :global(.nav-label) {
 		opacity: 1;
 		visibility: visible;
 		transition: opacity 0.12s ease 0.12s, visibility 0s;
 	}
 
-	.sidebar.rail:is(:hover, :has(:focus-visible)) .nav-badge {
+	.sidebar.rail:is(:hover, :has(:focus-visible), :has([data-slot='select-trigger'][data-state='open'])) .nav-badge {
 		position: static;
 		min-width: 20px;
 		height: 18px;

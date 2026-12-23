@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -9,9 +10,10 @@ import sys
 import threading
 from pathlib import Path, PurePosixPath
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 
+from .. import distributed
 from ..deps import get_service
 from ..schemas import DeviceResponse, VRAMResponse
 from ..tier_guard import require_admin, require_member
@@ -25,6 +27,42 @@ _BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.p
 # Weight download state
 _download_status: dict[str, dict] = {}
 _download_lock = threading.Lock()
+
+# With Redis, each status is a key every replica can read.
+_DOWNLOAD_TIMEOUT = 3600
+_DOWNLOAD_STATUS_TTL = 86400
+
+
+def _download_key(name: str) -> str:
+    return f"ck:download:{name}"
+
+
+def _set_download_status(name: str, status: str, error: str | None = None) -> None:
+    value = {"status": status, "error": error}
+    client = distributed.shared_client()
+    if client is None:
+        with _download_lock:
+            _download_status[name] = value
+        return
+    try:
+        client.set(_download_key(name), json.dumps(value), ex=_DOWNLOAD_STATUS_TTL)
+    except Exception:
+        logger.warning("Could not store download status for %s", name, exc_info=True)
+
+
+def _get_download_status(name: str) -> dict | None:
+    client = distributed.shared_client()
+    if client is None:
+        with _download_lock:
+            return _download_status.get(name)
+    raw = client.get(_download_key(name))
+    if raw is None:
+        return None
+    value = json.loads(raw)
+    # The downloader holds the lock for as long as it lives.
+    if value["status"] == "downloading" and not distributed.SharedLock(f"download:{name}").locked():
+        return {"status": "failed", "error": "Download was interrupted"}
+    return value
 
 
 # v2 weights/VFMs live where corridorkey.runtime.RuntimePaths expects them.
@@ -173,10 +211,20 @@ def set_vram_limit_setting(vram_limit_gb: float):
 
 
 @router.get("/local-gpu")
-def get_local_gpu_setting():
-    from ..worker import get_local_gpu_enabled
+def get_local_gpu_setting(request: Request):
+    from ..auth import AUTH_ENABLED, get_current_user
+    from ..worker import get_local_gpu_enabled, local_gpu_capable
 
-    return {"enabled": get_local_gpu_enabled()}
+    user = get_current_user(request)
+    is_admin = (not AUTH_ENABLED) or (user is not None and user.is_admin)
+    capable, reason = local_gpu_capable()
+    payload: dict[str, object] = {
+        "enabled": get_local_gpu_enabled(),
+        "capable": capable,
+    }
+    if is_admin:
+        payload["reason"] = reason
+    return payload
 
 
 @router.post("/local-gpu", dependencies=[Depends(require_admin)])
@@ -245,10 +293,10 @@ def get_weights(engine: str | None = None):
     """Check installed v2 weights; accepts and ignores the old engine query."""
     info = _weights_info(engine)
     # Merge in download status
-    with _download_lock:
-        for key, status in _download_status.items():
-            if key in info:
-                info[key]["download"] = status
+    for key in info:
+        status = _get_download_status(key)
+        if status:
+            info[key]["download"] = status
     return info
 
 
@@ -317,10 +365,12 @@ def download_weight_file(name: str, file_path: str):
 
 
 def _run_download(name: str, cmd: list[str], target_dir: str) -> None:
-    """Run a weight download in a background thread."""
+    """Run a weight download in a background thread, once across all replicas."""
+    lock = distributed.SharedLock(f"download:{name}")
+    if not lock.acquire(blocking=False):
+        return
     try:
-        with _download_lock:
-            _download_status[name] = {"status": "downloading", "error": None}
+        _set_download_status(name, "downloading")
 
         logger.info(f"Starting weight download: {name} → {target_dir}")
         os.makedirs(target_dir, exist_ok=True)
@@ -330,25 +380,26 @@ def _run_download(name: str, cmd: list[str], target_dir: str) -> None:
             capture_output=True,
             text=True,
             cwd=_BASE_DIR,
-            timeout=3600,  # 1 hour max
+            timeout=_DOWNLOAD_TIMEOUT,
         )
 
         if result.returncode != 0:
             error = result.stderr.strip()[-500:] if result.stderr else "Unknown error"
             logger.error(f"Weight download failed for {name}: {error}")
-            with _download_lock:
-                _download_status[name] = {"status": "failed", "error": error}
+            _set_download_status(name, "failed", error)
         else:
             logger.info(f"Weight download complete: {name}")
-            with _download_lock:
-                _download_status[name] = {"status": "complete", "error": None}
+            from ..worker import invalidate_local_gpu_capability
+
+            invalidate_local_gpu_capability()
+            _set_download_status(name, "complete")
 
     except subprocess.TimeoutExpired:
-        with _download_lock:
-            _download_status[name] = {"status": "failed", "error": "Download timed out (1 hour)"}
+        _set_download_status(name, "failed", "Download timed out (1 hour)")
     except Exception as e:
-        with _download_lock:
-            _download_status[name] = {"status": "failed", "error": str(e)}
+        _set_download_status(name, "failed", str(e))
+    finally:
+        lock.release()
 
 
 @router.post("/weights/download/{name}", dependencies=[Depends(require_admin)])
@@ -357,9 +408,9 @@ def download_weights(name: str, engine: str | None = None):
     valid = list(_V2_WEIGHT_FILES)
     if name not in valid:
         raise HTTPException(status_code=400, detail=f"Unknown weight set: {name}. Valid: {', '.join(valid)}")
-    with _download_lock:
-        if name in _download_status and _download_status[name].get("status") == "downloading":
-            return {"status": "already_downloading"}
+    current = _get_download_status(name)
+    if current and current.get("status") == "downloading":
+        return {"status": "already_downloading"}
 
     python_bin = os.path.join(_BASE_DIR, ".venv", "bin", "python")
     if not os.path.isfile(python_bin):

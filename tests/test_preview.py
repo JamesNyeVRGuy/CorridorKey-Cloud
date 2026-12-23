@@ -66,11 +66,7 @@ def preview_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import web.api.orgs as orgs_mod
     import web.api.tier_guard as tg_mod
     from web.api import auth as auth_mod
-    from web.api import database as db_mod
-    from web.api import persist
 
-    persist.init(str(tmp_path))
-    db_mod._backend = None
     orgs_mod._org_store = None
     set_base_clips_dir(str(tmp_path))
     preview.set_clips_dir(str(tmp_path))
@@ -81,7 +77,6 @@ def preview_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     yield tmp_path
 
-    db_mod._backend = None
     orgs_mod._org_store = None
 
 
@@ -541,14 +536,15 @@ class TestReviewFixes:
         (clip_root / "Frames" / "nested_empty_dir").mkdir()
 
         # Verify out-of-order release removes only the targeted slot.
-        preview._download_slots.clear()
+        slots = preview._download_semaphore.local_slots
+        slots.clear()
         s1 = preview._acquire_download_slot("anon_test")
         s2 = preview._acquire_download_slot("anon_test")
-        assert len(preview._download_slots["anon_test"]) == 2
+        assert len(slots["anon_test"]) == 2
         preview._release_download_slot("anon_test", s2)
-        assert list(preview._download_slots["anon_test"].keys()) == [s1]
+        assert list(slots["anon_test"]) == [s1]
         preview._release_download_slot("anon_test", s1)
-        assert "anon_test" not in preview._download_slots
+        assert "anon_test" not in slots
 
         class _Svc:
             def scan_clips(self, d):

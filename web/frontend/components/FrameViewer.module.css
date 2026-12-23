@@ -48,7 +48,7 @@
 }
 
 /* Phones scroll the page, so there is no height to fill: size by width. */
-@media (max-width: 767px) {
+@media (max-width: 768px) {
 	.viewer.fill {
 		flex: none;
 	}
@@ -67,6 +67,7 @@
 	width: 100%;
 	height: 100%;
 	object-fit: contain;
+	object-position: center;
 	transition: opacity 0.1s;
 	transform: var(--zoom-transform, none);
 	transform-origin: 0 0;
@@ -119,7 +120,12 @@
 }
 
 .compare-side {
+	display: flex;
 	flex: 1;
+	align-items: center;
+	justify-content: center;
+	min-width: 0;
+	min-height: 0;
 	position: relative;
 	overflow: hidden;
 }
@@ -128,6 +134,7 @@
 	width: 100%;
 	height: 100%;
 	object-fit: contain;
+	object-position: center;
 	transform: var(--zoom-transform, none);
 	transform-origin: 0 0;
 }
@@ -167,6 +174,7 @@
 	width: 100%;
 	height: 100%;
 	object-fit: contain;
+	object-position: center;
 	transform: var(--zoom-transform, none);
 	transform-origin: 0 0;
 }
@@ -432,7 +440,6 @@
 .compare-side img,
 .wipe-layer img {
 	max-width: 100%;
-	height: auto;
 	max-height: 100%;
 }
 
@@ -515,7 +522,7 @@
 	white-space: nowrap;
 }
 
-@media (max-width: 767px) {
+@media (max-width: 768px) {
 	.transport {
 		flex-basis: 100%;
 		flex-wrap: wrap;

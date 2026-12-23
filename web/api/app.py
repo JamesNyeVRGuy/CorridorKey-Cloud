@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipResponder
@@ -18,10 +18,12 @@ from starlette.types import Message, Receive, Scope, Send
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import projects_root
 
-from . import persist
+from . import shutdown
 from .cache_headers import APICacheControlMiddleware
 from .database import get_storage
 from .deps import get_service, get_state
+from .distributed import LockTimeout, SharedLock, api_replicas
+from .legacy_state_import import check_no_legacy_state
 from .metrics import router as metrics_router
 from .reaper import start_reaper
 from .routes import (
@@ -177,6 +179,20 @@ def _resolve_clips_dir() -> str:
     return projects_root()
 
 
+def _check_replica_config() -> None:
+    """Refuse to run several replicas without the shared state they need."""
+    replicas = api_replicas()
+    if replicas > 1:
+        from .redis_client import get_redis, is_redis_configured
+
+        if not is_redis_configured():
+            raise RuntimeError(
+                f"CK_API_REPLICAS is {replicas} but CK_REDIS_URL is not set. "
+                "Multiple API replicas need Redis to share locks and limits."
+            )
+        get_redis()  # fail now if Redis is unreachable
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup: detect device, start worker. Shutdown: stop worker."""
@@ -185,6 +201,7 @@ async def lifespan(app: FastAPI):
     from .email import validate_startup_config
 
     validate_startup_config()
+    shutdown.reset()
 
     global _app_start_time
     _app_start_time = _time.time()
@@ -193,18 +210,27 @@ async def lifespan(app: FastAPI):
 
     clips.set_clips_dir(clips_dir)
     preview.set_clips_dir(clips_dir)
-    persist.init(clips_dir)
 
     # Run database migrations if Postgres is configured (CRKY-49)
     from .migrate import run_migrations
 
     app.state.migration_error = None
     migration_configured = bool((os.environ.get("CK_MIGRATION_URL") or os.environ.get("CK_DATABASE_URL", "")).strip())
-    if migration_configured and not run_migrations():
+    migrated = True
+    if migration_configured:
+        # Replicas start together; Alembic must not run twice at once.
+        with SharedLock("migrations", timeout=600):
+            migrated = run_migrations()
+    if not migrated:
         app.state.migration_error = (
             "Database migrations failed; check Alembic revision 015 and CK_MIGRATION_URL configuration."
         )
         logger.error(app.state.migration_error)
+
+    # Postgres is required: raises here, at startup, when it is not available.
+    get_storage()
+    # The JSON storage backend is gone; unmigrated state must be imported by hand first.
+    check_no_legacy_state(clips_dir)
 
     # Set base clips dir for org isolation (CRKY-10)
     from .org_isolation import set_base_clips_dir
@@ -314,7 +340,13 @@ async def lifespan(app: FastAPI):
     try:
         from .orgs import heal_missing_personal_orgs
 
-        heal_missing_personal_orgs()
+        # One replica is enough; two at once could create duplicate orgs.
+        heal_lock = SharedLock("heal-personal-orgs")
+        if heal_lock.acquire(blocking=False):
+            try:
+                heal_missing_personal_orgs()
+            finally:
+                heal_lock.release()
     except Exception:
         logger.warning("Personal org heal failed on startup", exc_info=True)
 
@@ -339,6 +371,10 @@ async def lifespan(app: FastAPI):
     start_status_sampler(interval=60)
 
     yield
+
+    # serve.py has already drained and closed sockets; this covers plain uvicorn.
+    shutdown.start_draining()
+    await manager.close_all()
 
     # Stop status sampler
     from .status import stop_status_sampler
@@ -379,6 +415,12 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
         lifespan=lifespan,
     )
 
+    _check_replica_config()
+
+    @app.exception_handler(LockTimeout)
+    async def _lock_timeout(request, exc):
+        return JSONResponse({"detail": "Resource is busy, try again"}, status_code=503, headers={"Retry-After": "5"})
+
     from .auth import AUTH_ENABLED, JWT_SECRET, AuthMiddleware
 
     if AUTH_ENABLED and not JWT_SECRET:
@@ -399,6 +441,7 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
 
     from .rate_limit import RateLimitMiddleware
 
+    app.add_middleware(shutdown.DrainMiddleware)  # innermost: after auth and CORS
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(AuthMiddleware)
     app.add_middleware(_MediaAwareGZipMiddleware, minimum_size=1000)
@@ -486,13 +529,8 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
             # Database
             try:
                 storage = get_storage()
-                from .database import PostgresBackend
-
-                if isinstance(storage, PostgresBackend):
-                    storage.get_setting("_health_check")
-                    checks["database"] = {"status": "ok", "backend": "postgres", **storage.pool_stats}
-                else:
-                    checks["database"] = {"status": "ok", "backend": "json"}
+                storage.get_setting("_health_check")
+                checks["database"] = {"status": "ok", "backend": "postgres", **getattr(storage, "pool_stats", {})}
             except Exception as e:
                 checks["database"] = {"status": "error", "detail": str(e)}
                 healthy = False

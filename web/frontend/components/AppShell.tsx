@@ -4,7 +4,11 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { connect, disconnect, onMessage, isConnected, type WSMessage } from '@/lib/ws';
+import { liveSocket, pageVisibility, type WSMessage } from '@/lib/ws';
+import { skipResync } from '@/lib/liveSocket';
+import { startPolling } from '@/lib/poller';
+import { announceJobFinish } from '@/lib/stores/jobToasts';
+import { useLiveStatus } from '@/lib/useLiveUpdates';
 import { refreshClips } from '@/lib/stores/clips';
 import { refreshJobs, updateJobFromWS, useJobs } from '@/lib/stores/jobs';
 import { formatUploadPassLabel } from '@/lib/uploadProgress';
@@ -18,6 +22,13 @@ import VramMeter from '@/components/VramMeter';
 import ToastContainer from '@/components/ToastContainer';
 import KeyboardHelp from '@/components/KeyboardHelp';
 import { useNavDrawer } from '@/components/nav/useNavDrawer';
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from '@/components/ui/select';
 import styles from './AppShell.module.css';
 
 const publicPaths = [
@@ -122,7 +133,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const [authEnabled, setAuthEnabled] = useState(false);
 	const [creditBalance, setCreditBalance] = useState<{ hours: string; positive: boolean } | null>(null);
 	const [banner, setBanner] = useState<{ message: string; level: string } | null>(null);
-	const [connected, setConnected] = useState(false);
+	const { active: live, connected } = useLiveStatus();
 	const {
 		open: navOpen,
 		close: closeNav,
@@ -132,10 +143,12 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	} = useNavDrawer(pathname);
 
 	const storesInitialized = useRef(false);
+	const storesFetchedAt = useRef(0);
 
 	const userOrgs = useOrgs((s) => s.userOrgs);
 	const userOrgIds = new Set(userOrgs.map((org) => org.org_id));
 	const activeOrgId = useOrgs((s) => s.activeOrgId);
+	const activeOrg = userOrgs.find((org) => org.org_id === activeOrgId);
 	const runningJobs = useJobs((s) => s.runningJobs);
 	const activeJobCount = useJobs((s) => s.runningJobs.length + s.queuedJobs.length);
 	const nodes = useNodes((s) => s.nodes);
@@ -200,7 +213,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			// Use active org (from store or localStorage), not hardcoded first org
 			const orgId = getActiveOrgId();
 			if (orgId) {
-				const credits = await fetch(`/api/orgs/${orgId}/credits`, { headers }).then((r) => r.json());
+				const res = await fetch(`/api/orgs/${orgId}/credits`, { headers });
+				if (!res.ok) return;
+				const credits = await res.json();
 				const hrs = (credits.balance_seconds / 3600).toFixed(1);
 				setCreditBalance({ hours: hrs, positive: credits.balance_seconds >= 0 });
 			}
@@ -208,6 +223,20 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			/* ignore */
 		}
 	}, []);
+
+	// Everything that socket events keep current, refetched over REST. The
+	// `jobs` topic covers jobs, clips and credits; `nodes` covers nodes.
+	const refreshLiveStores = useCallback(
+		(jobs: boolean, nodes: boolean) => {
+			if (jobs) {
+				refreshJobs();
+				refreshClips();
+				refreshCredits();
+			}
+			if (nodes) refreshNodes();
+		},
+		[refreshCredits],
+	);
 
 	const handleMessage = useCallback(
 		(msg: WSMessage) => {
@@ -217,7 +246,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 					clip_name: string;
 					current: number;
 					total: number;
-					phase?: '' | 'first_pass' | 'keying' | 'uploading';
+					phase?: '' | 'downloading' | 'first_pass' | 'keying' | 'uploading';
 					phase_current?: number;
 					phase_total?: number;
 				};
@@ -235,13 +264,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			} else if (msg.type === 'job:status') {
 				const d = msg.data as { job_id: string; status: string; error?: string };
 				updateJobFromWS(d.job_id, { status: d.status, error_message: d.error ?? null });
-				if (d.status === 'completed') {
-					toast.success(`Job completed: ${d.job_id}`);
-				} else if (d.status === 'failed') {
-					toast.error(`Job failed: ${d.error ?? d.job_id}`);
-				} else if (d.status === 'cancelled') {
-					toast.warning(`Job cancelled: ${d.job_id}`);
-				}
+				announceJobFinish(d.job_id, d.status, d.error);
 				refreshJobs();
 				refreshClips();
 				if (d.status === 'completed' || d.status === 'failed') refreshCredits();
@@ -272,19 +295,42 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	);
 
 	const initAppStores = useCallback(() => {
-		// connect() is idempotent (doConnect() early-returns while OPEN/CONNECTING)
-		// and lives outside the flag guard so the socket is re-established after a
-		// StrictMode remount, whose cleanup called disconnect().
-		connect();
 		if (storesInitialized.current) return;
 		storesInitialized.current = true;
 		refreshDevice();
-		refreshClips();
-		refreshJobs();
-		refreshNodes();
 		loadUserOrgs();
-		refreshCredits();
-	}, [refreshCredits]);
+		storesFetchedAt.current = Date.now();
+		refreshLiveStores(true, true);
+	}, [refreshLiveStores]);
+
+	// Listening is free; pages that show live state open the socket (useLiveUpdates).
+	useEffect(() => {
+		const unsubscribeMessage = liveSocket.onMessage(handleMessage);
+		const unsubscribeSync = liveSocket.onSync((gained, first) => {
+			if (!skipResync(first, storesFetchedAt.current)) {
+				refreshLiveStores(gained.has('jobs'), gained.has('nodes'));
+			}
+		});
+		return () => {
+			unsubscribeMessage();
+			unsubscribeSync();
+		};
+	}, [handleMessage, refreshLiveStores]);
+
+	// What the page's socket topics do not cover (everything, on pages without the
+	// socket) is polled, to keep the sidebar, activity bar and toasts current.
+	useEffect(() => {
+		if (!authChecked || isPublicPage) return;
+		const poll = () => {
+			const topics = liveSocket.getTopics();
+			refreshLiveStores(!topics.has('jobs'), !topics.has('nodes'));
+		};
+		return startPolling({ poll, ...pageVisibility });
+	}, [authChecked, isPublicPage, refreshLiveStores]);
+
+	useEffect(() => {
+		useSystem.setState({ wsConnected: connected });
+	}, [connected]);
 
 	// Re-check when navigating from public page (login/signup) to app page
 	useEffect(() => {
@@ -297,8 +343,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 	useEffect(() => {
 		let cancelled = false;
-		let unsubWs: (() => void) | null = null;
-		let connectionCheck: ReturnType<typeof setInterval> | null = null;
 
 		const currentPath = window.location.pathname;
 		const token = !!window.localStorage.getItem('ck:auth_token');
@@ -349,29 +393,17 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 			setAuthChecked(true);
 
-			// Only connect and refresh stores on app pages, not login/signup/pending
+			// Only load stores on app pages, not login/signup/pending
 			if (isPublic) return;
 
 			initAppStores();
-
-			unsubWs = onMessage(handleMessage);
-
-			connectionCheck = setInterval(() => {
-				const c = isConnected();
-				setConnected(c);
-				useSystem.setState({ wsConnected: c });
-			}, 1000);
-
 		})();
 
 		return () => {
 			cancelled = true;
 			bannerController.abort();
-			unsubWs?.();
-			if (connectionCheck) clearInterval(connectionCheck);
-			disconnect();
 		};
-	}, [router, initAppStores, fetchBanner, handleMessage]);
+	}, [router, initAppStores, fetchBanner]);
 
 	async function handleLogout() {
 		await logout();
@@ -452,18 +484,30 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 								{authEnabled && userOrgs.length > 1 ? (
 									<div className={styles['org-switcher']}>
-										<select
-											className={`${styles['org-select']} mono`}
-											value={activeOrgId}
-											onChange={(e) => handleOrgSwitch(e.currentTarget.value)}
-											aria-label="Switch workspace"
-										>
-											{userOrgs.map((org) => (
-												<option key={org.org_id} value={org.org_id}>
-													{org.name}
-												</option>
-											))}
-										</select>
+										<Select value={activeOrgId} onValueChange={handleOrgSwitch}>
+											<SelectTrigger
+												className="mono w-full min-w-0 rounded-(--radius-sm) border-(--border-control) bg-(--surface-3) px-2.5 text-xs text-(--text-primary) transition-[border-color,background-color,box-shadow] hover:border-(--text-secondary) hover:bg-(--surface-4) data-[size=default]:h-(--control-h) *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:truncate [&>svg]:transition-transform data-[state=open]:[&>svg]:rotate-180"
+												aria-label="Switch workspace"
+												title={activeOrg?.name}
+											>
+												<SelectValue placeholder="Switch workspace" />
+											</SelectTrigger>
+											<SelectContent
+												sideOffset={4}
+												className="z-[600] max-h-[min(18rem,var(--radix-select-content-available-height))] w-(--radix-select-trigger-width) max-w-[calc(100vw-2rem)] rounded-(--radius-sm) border-(--border-control)/50 bg-popover shadow-xl"
+											>
+												{userOrgs.map((org) => (
+													<SelectItem
+														key={org.org_id}
+														value={org.org_id}
+														title={org.name}
+														className="mono min-h-(--control-h) cursor-pointer py-1.5 pr-8 pl-2.5 text-xs text-(--text-secondary) focus:bg-accent focus:text-(--text-primary) data-[state=checked]:text-(--text-primary) [&>span:last-child]:min-w-0 [&>span:last-child]:overflow-hidden [&_svg]:text-primary"
+													>
+														<span className="block truncate">{org.name}</span>
+													</SelectItem>
+												))}
+											</SelectContent>
+										</Select>
 									</div>
 								) : (
 									authEnabled &&
@@ -501,17 +545,21 @@ export default function AppShell({ children }: { children: ReactNode }) {
 								{!authEnabled || user?.tier === 'platform_admin' ? (
 									<>
 										<div className={styles['device-row']}>
-											<span
-												className={cx(styles['device-dot'], connected && styles.online)}
-												title={connected ? 'LIVE' : 'OFFLINE'}
-												aria-label={connected ? 'LIVE' : 'OFFLINE'}
-											/>
+											{live && (
+												<span
+													className={cx(styles['device-dot'], connected && styles.online)}
+													title={connected ? 'LIVE' : 'OFFLINE'}
+													aria-label={connected ? 'LIVE' : 'OFFLINE'}
+												/>
+											)}
 											<span className={`${styles['device-label']} mono`}>{device}</span>
-											<span
-												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
-											>
-												{connected ? 'LIVE' : 'OFFLINE'}
-											</span>
+											{live && (
+												<span
+													className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+												>
+													{connected ? 'LIVE' : 'OFFLINE'}
+												</span>
+											)}
 										</div>
 									</>
 								) : (
@@ -534,18 +582,20 @@ export default function AppShell({ children }: { children: ReactNode }) {
 												</span>
 											</div>
 										)}
-										<div className={styles['device-row']}>
-											<span
-												className={cx(styles['device-dot'], connected && styles.online)}
-												title={connected ? 'CONNECTED' : 'OFFLINE'}
-												aria-label={connected ? 'CONNECTED' : 'OFFLINE'}
-											/>
-											<span
-												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
-											>
-												{connected ? 'CONNECTED' : 'OFFLINE'}
-											</span>
-										</div>
+										{live && (
+											<div className={styles['device-row']}>
+												<span
+													className={cx(styles['device-dot'], connected && styles.online)}
+													title={connected ? 'CONNECTED' : 'OFFLINE'}
+													aria-label={connected ? 'CONNECTED' : 'OFFLINE'}
+												/>
+												<span
+													className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+												>
+													{connected ? 'CONNECTED' : 'OFFLINE'}
+												</span>
+											</div>
+										)}
 									</>
 								)}
 								<div className={styles['external-links']}>

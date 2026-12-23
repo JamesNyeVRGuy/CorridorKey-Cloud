@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from backend.clip_state import ClipAsset, ClipState
@@ -14,6 +15,8 @@ from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import is_video_file
 from backend.service import CorridorKeyService, InferenceParams, OutputConfig
 
+from .distributed import api_replicas
+from .shutdown import is_draining
 from .state import JobState
 from .ws import manager
 
@@ -47,9 +50,77 @@ _vram_lock = threading.Lock()
 # GPU jobs stay in the queue for remote nodes to claim.
 _local_gpu_enabled: bool = True
 
+# Cached local GPU capability probe (avoids importing torch on every poll).
+_CAPABILITY_TTL_SECONDS = 300.0
+_capability_lock = threading.Lock()
+_capability_cache: tuple[bool, str | None, float] | None = None
+_logged_gpu_unavailable_reason: str | None = None
+
 # Claim delay: local worker waits this many seconds before claiming a GPU job,
 # giving remote nodes a head start. 0 = no delay (claim immediately).
 _local_claim_delay: float = 0.0
+
+
+def _probe_local_gpu_capability() -> tuple[bool, str | None]:
+    """Check whether this host can execute local GPU jobs."""
+    try:
+        import torch
+    except Exception as exc:
+        return False, f"PyTorch is not available ({exc.__class__.__name__})"
+
+    try:
+        if not torch.cuda.is_available():
+            return False, "CUDA is not available"
+    except Exception as exc:
+        return False, f"CUDA check failed ({exc})"
+
+    try:
+        from backend.v2_engine import build_runtime_paths
+
+        build_runtime_paths().validate()
+    except FileNotFoundError as exc:
+        first_line = str(exc).splitlines()[0].strip()
+        return False, first_line or "missing runtime asset(s)"
+    except Exception as exc:
+        return False, f"runtime asset check failed ({exc})"
+
+    return True, None
+
+
+def invalidate_local_gpu_capability() -> None:
+    """Clear cached local GPU capability so the next check re-probes."""
+    global _capability_cache
+    with _capability_lock:
+        _capability_cache = None
+
+
+def local_gpu_capable(force: bool = False) -> tuple[bool, str | None]:
+    """Return cached ``(capable, reason)`` for running GPU jobs locally.
+
+    Re-probes on first call, when ``force=True``, after invalidation, or
+    once the cached result is older than ``_CAPABILITY_TTL_SECONDS``.
+    """
+    global _capability_cache
+    now = time.monotonic()
+    with _capability_lock:
+        if not force and _capability_cache is not None and (now - _capability_cache[2]) < _CAPABILITY_TTL_SECONDS:
+            return _capability_cache[0], _capability_cache[1]
+        capable, reason = _probe_local_gpu_capability()
+        _capability_cache = (capable, reason, time.monotonic())
+        return capable, reason
+
+
+def _log_capability_state(capable: bool, reason: str | None) -> None:
+    """Log transitions into/out of local GPU unavailability once."""
+    global _logged_gpu_unavailable_reason
+    if capable:
+        if _logged_gpu_unavailable_reason is not None:
+            logger.info("Local GPU processing is now available")
+            _logged_gpu_unavailable_reason = None
+        return
+    if reason != _logged_gpu_unavailable_reason:
+        logger.warning("Local GPU unavailable: %s", reason)
+        _logged_gpu_unavailable_reason = reason
 
 
 def _wait_for_job_claim(stop_event: threading.Event) -> None:
@@ -60,14 +131,20 @@ def _wait_for_job_claim(stop_event: threading.Event) -> None:
 def set_local_gpu_enabled(enabled: bool) -> None:
     global _local_gpu_enabled
     _local_gpu_enabled = enabled
+    invalidate_local_gpu_capability()
     logger.info(f"Local GPU processing {'enabled' if enabled else 'disabled (remote-only)'}")
     from .database import get_storage
 
     get_storage().set_setting("local_gpu_enabled", enabled)
 
 
+def local_gpu_allowed() -> bool:
+    """With several replicas the API must not run GPU jobs itself; nodes do."""
+    return api_replicas() == 1
+
+
 def get_local_gpu_enabled() -> bool:
-    return _local_gpu_enabled
+    return _local_gpu_enabled and local_gpu_allowed()
 
 
 def set_local_claim_delay(seconds: float) -> None:
@@ -86,6 +163,7 @@ def get_local_claim_delay() -> float:
 def set_vram_limit(gb: float) -> None:
     global _vram_limit_gb
     _vram_limit_gb = max(0.0, gb)
+    invalidate_local_gpu_capability()
     logger.info(f"VRAM limit set to {_vram_limit_gb:.1f} GB")
     from .database import get_storage
 
@@ -100,6 +178,7 @@ def restore_settings() -> None:
     storage = get_storage()
     _local_gpu_enabled = storage.get_setting("local_gpu_enabled", True)
     _vram_limit_gb = storage.get_setting("vram_limit_gb", 0.0)
+    invalidate_local_gpu_capability()
     if not _local_gpu_enabled:
         logger.info("Restored setting: local GPU processing disabled (remote-only)")
     if _vram_limit_gb > 0:
@@ -276,7 +355,7 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
         job.check_cancelled()
 
     def on_warning(message: str) -> None:
-        manager.send_job_warning(job.id, message, org_id=job.org_id)
+        manager.send_job_warning(job.id, message, org_id=job.org_id, clip_name=job.clip_name)
 
     if job.job_type == JobType.INFERENCE:
         params = InferenceParams.from_dict(job.params.get("inference_params", {}))
@@ -365,6 +444,7 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
                 f"Pipeline stopped: {progress.get('failed', 0)} shard(s) failed. "
                 f"Retry failed shards or re-run the pipeline.",
                 org_id=job.org_id,
+                clip_name=job.clip_name,
             )
             return
 
@@ -387,6 +467,7 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
                 job.id,
                 "Pipeline stopped: insufficient GPU credits for next step.",
                 org_id=job.org_id,
+                clip_name=job.clip_name,
             )
             return
 
@@ -416,7 +497,7 @@ def _run_job(service: CorridorKeyService, job: GPUJob, queue: JobState, clips_di
 
 def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, clips_dir: str) -> None:
     """Inner job execution logic."""
-    manager.send_job_status(job.id, JobStatus.RUNNING.value, org_id=job.org_id)
+    manager.send_job_status(job.id, JobStatus.RUNNING.value, org_id=job.org_id, clip_name=job.clip_name)
 
     # Use org-scoped clips dir if the job has an org_id
     job_clips_dir = clips_dir
@@ -439,13 +520,13 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
             _execute_gpu_job(service, job, job_clips_dir)
 
         queue.complete_job(job)
-        manager.send_job_status(job.id, JobStatus.COMPLETED.value, org_id=job.org_id)
+        manager.send_job_status(job.id, JobStatus.COMPLETED.value, org_id=job.org_id, clip_name=job.clip_name)
 
         # Auto-chain next pipeline step
         _chain_next_pipeline_step(job, queue, job_clips_dir, service)
     except JobCancelledError:
         queue.mark_cancelled(job)
-        manager.send_job_status(job.id, JobStatus.CANCELLED.value, org_id=job.org_id)
+        manager.send_job_status(job.id, JobStatus.CANCELLED.value, org_id=job.org_id, clip_name=job.clip_name)
         # Credit partial GPU time consumed before cancellation
         if job.started_at > 0 and job.org_id:
             import time as _t
@@ -465,7 +546,9 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         # Map common errors to actionable user-facing messages
         client_msg = _friendly_error(e)
         queue.fail_job(job, error_msg)  # full detail in server-side history
-        manager.send_job_status(job.id, JobStatus.FAILED.value, error=client_msg, org_id=job.org_id)
+        manager.send_job_status(
+            job.id, JobStatus.FAILED.value, error=client_msg, org_id=job.org_id, clip_name=job.clip_name
+        )
 
 
 # Track running GPU jobs
@@ -501,8 +584,19 @@ def worker_loop(
     """
     global _running_gpu_count
 
-    if max_gpu_workers <= 0:
-        max_gpu_workers = _detect_local_gpu_count()
+    gpu_allowed = local_gpu_allowed()
+    if not gpu_allowed:
+        logger.warning(
+            "Local GPU worker not started: CK_API_REPLICAS=%d. Every replica would compete for the "
+            "same GPU, so GPU jobs are left for remote nodes. CPU jobs still run here.",
+            api_replicas(),
+        )
+        max_gpu_workers = 0
+    else:
+        capable, reason = local_gpu_capable(force=True)
+        _log_capability_state(capable, reason)
+        if max_gpu_workers <= 0:
+            max_gpu_workers = _detect_local_gpu_count() if capable else 1
 
     cpu_pool = ThreadPoolExecutor(max_workers=max_cpu_workers, thread_name_prefix="cpu-worker")
 
@@ -552,14 +646,14 @@ def worker_loop(
         def _on_sp_warning(job_id, message):
             job = queue.find_job_by_id(job_id)
             oid = job.org_id if job else None
-            manager.send_job_warning(job_id, message, org_id=oid)
+            manager.send_job_warning(job_id, message, org_id=oid, clip_name=job.clip_name if job else None)
 
         def _on_sp_completed(job_id, clip_name, clip_state):
             job = queue.find_job_by_id(job_id)
             if job:
                 oid = job.org_id
                 queue.complete_job(job)
-                manager.send_job_status(job_id, JobStatus.COMPLETED.value, org_id=oid)
+                manager.send_job_status(job_id, JobStatus.COMPLETED.value, org_id=oid, clip_name=clip_name)
                 manager.send_clip_state_changed(clip_name, clip_state, org_id=oid)
                 # Use org-scoped clips dir for pipeline chaining
                 sp_clips_dir = clips_dir
@@ -579,7 +673,13 @@ def worker_loop(
             if job:
                 oid = job.org_id
                 queue.fail_job(job, error)  # full detail in server-side history
-                manager.send_job_status(job_id, JobStatus.FAILED.value, error="Internal processing error", org_id=oid)
+                manager.send_job_status(
+                    job_id,
+                    JobStatus.FAILED.value,
+                    error="Internal processing error",
+                    org_id=oid,
+                    clip_name=job.clip_name,
+                )
             else:
                 logger.error(f"Subprocess failed job {job_id} but job not found in queue: {error}")
 
@@ -593,9 +693,11 @@ def worker_loop(
         logger.info(
             f"Worker pool started (GPU subprocesses: {gpu_subprocess_pool.gpu_count}, CPU workers: {max_cpu_workers})"
         )
-    else:
+    elif gpu_allowed:
         gpu_thread_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-worker")
         logger.info(f"Worker pool started (GPU workers: 1, CPU workers: {max_cpu_workers})")
+    else:
+        logger.info(f"Worker pool started (GPU workers: 0, CPU workers: {max_cpu_workers})")
 
     def _on_gpu_done(future, job=None):
         global _running_gpu_count
@@ -606,6 +708,10 @@ def worker_loop(
     _gpu_types = [t.value for t in JobType if t not in _CPU_JOB_TYPES]
 
     while not stop_event.is_set():
+        if is_draining():  # a job claimed now would die with the process
+            stop_event.wait(0.5)
+            continue
+
         # Always try CPU jobs first — they never block on GPU availability
         cpu_job = queue.claim_job("local", accepted_types=_cpu_types)
         if cpu_job:
@@ -623,7 +729,13 @@ def worker_loop(
             stop_event.wait(0.5)
             continue
 
-        if not _local_gpu_enabled:
+        if not (gpu_allowed and _local_gpu_enabled):
+            stop_event.wait(1.0)
+            continue
+
+        capable, reason = local_gpu_capable()
+        _log_capability_state(capable, reason)
+        if not capable:
             stop_event.wait(1.0)
             continue
 

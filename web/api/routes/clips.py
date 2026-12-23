@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, Upload
 from backend.project import compute_clip_preview_rev
 
 from ..deps import get_service
+from ..distributed import SharedLock
 from ..org_isolation import resolve_clips_dir
 from ..schemas import AlphaHintInfo, ClipAssetSchema, ClipListResponse, ClipSchema
 from ..tier_guard import require_member
@@ -35,8 +37,6 @@ _MAX_ZIP_MEMBERS = 20_000
 _MAX_ZIP_UNCOMPRESSED = 20 * 1024**3
 _MAX_HINT_FRAMES = 100_000
 _MAX_IMAGE_PIXELS = 100_000_000
-_lock_guard = threading.Lock()
-_clip_locks: dict[str, threading.RLock] = {}
 
 
 def _validate_image_magic(data: bytes, ext: str) -> None:
@@ -52,10 +52,10 @@ def _validate_image_magic(data: bytes, ext: str) -> None:
         raise HTTPException(400, "Alpha hint content does not match its image type")
 
 
-def _clip_lock(root: str) -> threading.RLock:
-    key = os.path.realpath(root)
-    with _lock_guard:
-        return _clip_locks.setdefault(key, threading.RLock())
+def _clip_lock(root: str) -> SharedLock:
+    """Per-clip lock shared by all replicas. Callers must not nest it."""
+    digest = hashlib.sha256(os.fsencode(os.path.realpath(root))).hexdigest()[:32]
+    return SharedLock(f"clip:{digest}")
 
 
 def _atomic_replace_directory(staged: str, target: str, backup: str) -> None:

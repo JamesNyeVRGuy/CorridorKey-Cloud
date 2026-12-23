@@ -7,16 +7,10 @@ from web.api.orgs import Org, OrgMember, OrgStore
 
 @pytest.fixture
 def org_store(tmp_path):
-    """Create an OrgStore backed by a temp JSON file."""
-    from web.api import database as db_mod
-    from web.api import persist
+    """Create an OrgStore backed by in-memory storage."""
 
-    persist.init(str(tmp_path))
-    # Reset singleton to ensure fresh JSONBackend
-    db_mod._backend = None
     store = OrgStore()
     yield store
-    db_mod._backend = None
 
 
 class TestOrgCRUD:

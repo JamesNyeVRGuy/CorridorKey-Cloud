@@ -7,15 +7,10 @@ from web.api.users import UserRecord, UserStore
 
 @pytest.fixture
 def user_store(tmp_path):
-    """Create a UserStore backed by a temp JSON file."""
-    from web.api import database as db_mod
-    from web.api import persist
+    """Create a UserStore backed by in-memory storage."""
 
-    persist.init(str(tmp_path))
-    db_mod._backend = None
     store = UserStore()
     yield store
-    db_mod._backend = None
 
 
 class TestUserRecord:

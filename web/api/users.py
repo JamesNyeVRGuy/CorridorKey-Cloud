@@ -16,8 +16,8 @@ atomic statement, eliminating the race. On first use, `_ensure_migrated`
 copies any legacy blob into ck.users and backfills missing users from
 auth.users so nothing is lost.
 
-When Postgres is not available (JSONBackend, no-auth local mode) the
-store falls back to the legacy blob layout — single-process, no race.
+A storage backend other than Postgres (the in-memory one used by tests)
+gets the single-process blob layout instead.
 """
 
 from __future__ import annotations
@@ -438,7 +438,7 @@ class UserStore:
         return {uid for uid, legacy_tier in cur.fetchall() if legacy_tier == "rejected"}
 
     # ------------------------------------------------------------------
-    # Blob fallback (JSONBackend / no-Postgres mode)
+    # Blob layout (non-Postgres storage backends, i.e. tests)
     # ------------------------------------------------------------------
 
     def _blob_snapshot_legacy(self, users: dict[str, dict]) -> None:

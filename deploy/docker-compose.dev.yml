@@ -148,6 +148,8 @@ services:
     build:
       context: ..
       dockerfile: web/Dockerfile.api
+    # Must exceed CK_SHUTDOWN_DRAIN_SECONDS plus about 15s for thread joins.
+    stop_grace_period: ${CK_STOP_GRACE_PERIOD:-45s}
     restart: unless-stopped
     depends_on:
       supabase-db:
@@ -199,6 +201,8 @@ services:
       - CK_S3_ACCESS_KEY_ID=${CK_S3_ACCESS_KEY_ID:-}
       - CK_S3_SECRET_ACCESS_KEY=${CK_S3_SECRET_ACCESS_KEY:-}
       - CK_REDIS_URL=${CK_REDIS_URL:-redis://redis:6379/0}
+      - CK_API_REPLICAS=${CK_API_REPLICAS:-1}
+      - CK_SHUTDOWN_DRAIN_SECONDS=${CK_SHUTDOWN_DRAIN_SECONDS:-25}
       - CK_SMTP_HOST=${SMTP_HOST:-}
       - CK_SMTP_PORT=${SMTP_PORT:-587}
       - CK_SMTP_USER=${SMTP_USER:-}
@@ -263,7 +267,8 @@ services:
       - "${CK_BIND_ADDR:-0.0.0.0}:${CK_PORT:-3000}:80"
     environment:
       - CK_SITE_ADDRESS=${CK_SITE_ADDRESS:-:80}
-      - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
+      # Caddy's {$CKWEB_FILE_BASE:default} only applies when unset; an empty value would leave a site block with no address.
+      - CKWEB_FILE_BASE=${CKWEB_FILE_BASE:-http://files.disabled.invalid}
       - CK_API_UPSTREAM_HOST=${CK_API_UPSTREAM_HOST:-corridorkey-api}
       - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
       - CK_WEB_UPSTREAM=${CK_WEB_UPSTREAM:-corridorkey-web:3000}

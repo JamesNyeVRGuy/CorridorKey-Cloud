@@ -3,6 +3,7 @@
 import { getToken, refreshToken, logout, getActiveOrgId } from './auth';
 import { getFileTransferBase } from './fileTransfer';
 export { getFileTransferBase } from './fileTransfer';
+import type { CacheJob, CacheRun, CacheStats, ClearMode } from './previewCache';
 
 const BASE = '';
 
@@ -62,6 +63,17 @@ async function handle401(method: string, path: string, opts: RequestInit): Promi
 	return fetch(`${BASE}${path}`, { ...opts, headers: retryHeaders });
 }
 
+/** Request failure that keeps the HTTP status and any Retry-After (seconds). */
+export class ApiError extends Error {
+	constructor(
+		message: string,
+		readonly status: number,
+		readonly retryAfter: number | null = null,
+	) {
+		super(message);
+	}
+}
+
 async function request<T>(method: string, path: string, body?: unknown, noContent?: boolean): Promise<T> {
 	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
 	await attachAuth(headers);
@@ -81,7 +93,8 @@ async function request<T>(method: string, path: string, body?: unknown, noConten
 
 	if (!res.ok) {
 		const detail = await res.json().catch(() => ({ detail: res.statusText }));
-		throw new Error(detail.detail || res.statusText);
+		const retryAfter = Number(res.headers.get('Retry-After')) || null;
+		throw new ApiError(detail.detail || res.statusText, res.status, retryAfter);
 	}
 	if (noContent || res.status === 204) return undefined as T;
 	return res.json();
@@ -187,7 +200,7 @@ export interface ClipListResponse {
 	clips_dir: string;
 }
 
-export type JobPhase = '' | 'first_pass' | 'keying' | 'uploading';
+export type JobPhase = '' | 'downloading' | 'first_pass' | 'keying' | 'uploading';
 
 export interface Job {
 	id: string;
@@ -502,6 +515,15 @@ export const api = {
 				}[];
 			}>('GET', `/api/farm/${encodeURIComponent(nodeId)}/metrics`)
 	},
+	previewCache: {
+		stats: () => request<CacheStats>('GET', '/api/admin/preview-cache'),
+		runs: (job: CacheJob, limit = 200) =>
+			request<{ runs: CacheRun[] }>('GET', `/api/admin/preview-cache/runs?job=${job}&limit=${limit}`),
+		updateSettings: (cap_gb: number, ttl_days: number) =>
+			request<{ cap_gb: number; ttl_days: number }>('PUT', '/api/admin/preview-cache/settings', { cap_gb, ttl_days }),
+		clear: (mode: ClearMode) =>
+			request<{ run_id: string }>('POST', '/api/admin/preview-cache/clear', { mode }),
+	},
 	system2: {
 		localGpus: () =>
 			request<{ index: number; name: string; vram_total_gb: number; vram_free_gb: number }[]>(
@@ -513,7 +535,8 @@ export const api = {
 				'GET',
 				'/api/system/cpu'
 			),
-		getLocalGpu: () => request<{ enabled: boolean }>('GET', '/api/system/local-gpu'),
+		getLocalGpu: () =>
+			request<{ enabled: boolean; capable?: boolean; reason?: string | null }>('GET', '/api/system/local-gpu'),
 		setLocalGpu: (enabled: boolean) =>
 			request<unknown>('POST', `/api/system/local-gpu?enabled=${enabled}`),
 		getClaimDelay: () => request<{ seconds: number }>('GET', '/api/system/claim-delay'),

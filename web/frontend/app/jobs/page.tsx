@@ -7,6 +7,7 @@ import type { Job } from '@/lib/api';
 import { getStoredUser } from '@/lib/auth';
 import { useJobs, refreshJobs, clearDismissed } from '@/lib/stores/jobs';
 import { toast } from '@/lib/stores/toasts';
+import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import JobRow from '@/components/JobRow';
@@ -104,6 +105,7 @@ function isShardGroup(item: Job | ShardGroup): item is ShardGroup {
 }
 
 export default function JobsPage() {
+	useLiveUpdates(['jobs']);
 	const runningJobs = useJobs((s) => s.runningJobs);
 	const queuedJobs = useJobs((s) => s.queuedJobs);
 	const jobHistory = useJobs((s) => s.jobHistory);
