@@ -6,7 +6,6 @@ import InferenceForm from '@/components/InferenceForm';
 import { getActiveOrgId, getStoredUser } from '@/lib/auth';
 import {
 	useAutoExtractFrames,
-	useAutoShard,
 	useDefaultOutputConfig,
 	useDefaultParams,
 } from '@/lib/stores/settings';
@@ -29,7 +28,6 @@ export default function SettingsPage() {
 	const [activeOrgId, setActiveOrgId] = useState('');
 
 	const autoExtractFrames = useAutoExtractFrames((s) => s);
-	const autoShard = useAutoShard((s) => s);
 	const defaultParams = useDefaultParams((s) => s);
 	const defaultOutputConfig = useDefaultOutputConfig((s) => s);
 
@@ -122,18 +120,6 @@ export default function SettingsPage() {
 								<div className={styles['toggle-label']}>
 									<span>Auto-extract frames on video upload</span>
 									<span className={styles['toggle-hint']}>Uploading a video automatically queues frame extraction.</span>
-								</div>
-							</label>
-							<label className={styles['toggle-field']}>
-								<input
-									type="checkbox"
-									checked={autoShard}
-									onChange={(e) => useAutoShard.setState(e.target.checked)}
-									className={styles.toggle}
-								/>
-								<div className={styles['toggle-label']}>
-									<span>Auto-shard inference across GPUs</span>
-									<span className={styles['toggle-hint']}>Inference jobs automatically split across all available GPUs and nodes.</span>
 								</div>
 							</label>
 							<label className={styles['toggle-field']}>
