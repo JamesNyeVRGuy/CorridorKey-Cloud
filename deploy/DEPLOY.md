@@ -6,6 +6,10 @@
 > the update; follow [Breaking change: Postgres-only storage](#breaking-change-postgres-only-storage)
 > before starting the new version.
 
+> **Breaking change: per-node tokens required.** With `CK_AUTH_ENABLED=true` the server no longer accepts
+> the shared `CK_AUTH_TOKEN` from nodes. If any node still uses it, follow
+> [Breaking change: per-node tokens required](#breaking-change-per-node-tokens-required) **before** upgrading.
+
 Email confirmation is **on by default in production** (`docker-compose.web.yml`)
 and off in the dev and reload stacks. With it on, new accounts stay `pending`
 until the user opens the emailed link (`/auth/confirm`). It requires
@@ -372,6 +376,26 @@ How the migration treats existing data: data already in Postgres is never overwr
 **If the migration stops on a conflict** it exits 1, keeps the file in place and names the key, table and constraint (keys before it may already be imported; rerunning is safe): fix the clashing rows in Postgres and run it again. For `orgs` / `orgs_one_personal_per_owner`, Postgres already has a personal org for an owner whose personal org in the file has a different ID; list them with `SELECT org_id, owner_id, created_at FROM ck.orgs WHERE personal`, check that nothing is stored under `<projects-dir>/<org_id>` for the database's one, then delete that row so the file's org (which owns the existing clips) can be imported.
 
 Fresh installs with no JSON file skip step 1 (apart from having Postgres).
+
+## Breaking change: per-node tokens required
+
+With `CK_AUTH_ENABLED=true`, every node request needs a per-node token. The server rejects the shared `CK_AUTH_TOKEN` secret and requests without a token with a 401, and logs a warning at startup if `CK_AUTH_TOKEN` is still set on the API. With auth disabled nothing changes.
+
+Before upgrading a deployment whose nodes use the shared secret:
+
+1. For each node, open **Nodes → Add Node** in the web UI and generate a token (one token per node).
+2. Set it as `CK_AUTH_TOKEN` in that node's own environment (`node.env`, compose file or `.env`) and restart the node. The current server already accepts per-node tokens, so this can be done one node at a time.
+3. Remove `CK_AUTH_TOKEN` from the server's `.env`, then upgrade.
+
+If a node was registered with the shared secret, stop it for a minute before switching it to its new token: the server does not let a token take over a node ID that is still online under the shared secret.
+
+**Tokens are now stored as hashes.** Migration 017 replaces each stored token with its SHA-256 hash and an 8-character preview. Existing tokens keep working, but:
+
+- Stop all API replicas before upgrading. Replicas running the old code cannot read the new table, so they reject nodes once the migration has run.
+- The migration cannot be reversed while any token exists. To roll back, restore a database backup taken before the upgrade.
+- Database backups and WAL archives from before the upgrade still contain raw tokens, as do any `corridorkey_server_state.json.imported*` files. Delete them when you no longer need them, or revoke and reissue the tokens.
+
+**New-address alerts.** The server records the address each token was last used from. A change writes a `node_token.ip_changed` audit entry and shows a warning on the token in **Nodes → Add Node**. Nodes on dynamic addresses will trigger it occasionally. The address is only the node's real one when the API can see client addresses (the mTLS edge listener, or nodes connecting directly); behind any other proxy it is the proxy's address and copied tokens are not detected.
 
 ## Upgrading from the `server.js` layout
 

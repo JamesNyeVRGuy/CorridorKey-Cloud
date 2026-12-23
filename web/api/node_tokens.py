@@ -16,6 +16,7 @@ JSON storage backend (non-atomic, dev/test only).
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import secrets
 import time
@@ -24,12 +25,20 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+PREVIEW_LENGTH = 8
+IP_CHANGE_WARNING_SECONDS = 7 * 24 * 3600
+
+
+def hash_token(token: str) -> str:
+    """The stored form of a node token."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
 
 @dataclass
 class NodeToken:
     """A per-node authentication token."""
 
-    token: str
+    token_hash: str
     org_id: str
     label: str  # human-readable name like "Render-Box-A"
     created_by: str  # user_id of who generated it
@@ -37,11 +46,17 @@ class NodeToken:
     last_used_at: float = 0.0
     node_id: str | None = None  # set when a node registers with this token
     revoked: bool = False
+    token_preview: str = ""  # first characters of the raw token
+    last_ip: str | None = None  # client address of the last successful use
+    last_ip_changed_at: float = 0.0  # 0 until the token is used from a second address
+    token: str = ""  # raw token; only set on the record returned by generate()
 
     def _storage_dict(self) -> dict[str, Any]:
-        """Dict for storage — only dataclass fields, no computed values."""
+        """Dict for storage. Never includes the raw token."""
+        return {name: getattr(self, name) for name in _COLUMNS}
+
+    def _public_dict(self) -> dict[str, Any]:
         return {
-            "token": self.token,
             "org_id": self.org_id,
             "label": self.label,
             "created_by": self.created_by,
@@ -49,24 +64,26 @@ class NodeToken:
             "last_used_at": self.last_used_at,
             "node_id": self.node_id,
             "revoked": self.revoked,
+            "token_preview": self.token_preview + "...",
         }
 
     def to_dict(self) -> dict[str, Any]:
-        """Full dict including computed token_preview — for API responses."""
-        d = self._storage_dict()
-        d["token_preview"] = self.token[:8] + "..."
-        return d
+        """Creation response: the only place the raw token is returned."""
+        return {"token": self.token, **self._public_dict()}
 
-    def to_safe_dict(self) -> dict[str, Any]:
-        """Dict without the full token — for listing."""
-        d = self.to_dict()
-        del d["token"]
+    def to_safe_dict(self, *, include_ips: bool = False) -> dict[str, Any]:
+        """Dict for listing. Node IPs are for platform admins only."""
+        d = self._public_dict()
+        d["ip_changed_recently"] = time.time() - self.last_ip_changed_at < IP_CHANGE_WARNING_SECONDS
+        if include_ips:
+            d["last_ip"] = self.last_ip
+            d["last_ip_changed_at"] = self.last_ip_changed_at
         return d
 
 
 # Column order used by every SELECT so we can build NodeToken from a row tuple.
 _COLUMNS = (
-    "token",
+    "token_hash",
     "org_id",
     "label",
     "created_by",
@@ -74,20 +91,41 @@ _COLUMNS = (
     "last_used_at",
     "node_id",
     "revoked",
+    "token_preview",
+    "last_ip",
+    "last_ip_changed_at",
 )
 _SELECT_COLS = ", ".join(_COLUMNS)
 
 
 def _row_to_token(row: tuple) -> NodeToken:
-    return NodeToken(
-        token=row[0],
-        org_id=row[1],
-        label=row[2],
-        created_by=row[3],
-        created_at=float(row[4] or 0),
-        last_used_at=float(row[5] or 0),
-        node_id=row[6],
-        revoked=bool(row[7]),
+    data = dict(zip(_COLUMNS, row, strict=True))
+    for name in ("created_at", "last_used_at", "last_ip_changed_at"):
+        data[name] = float(data[name] or 0)
+    data["revoked"] = bool(data["revoked"])
+    data["token_preview"] = data["token_preview"] or ""
+    return NodeToken(**data)
+
+
+def _report_ip_change(record: NodeToken, old_ip: str) -> None:
+    """A token seen from a new address may have been copied to another machine."""
+    from .audit import audit_log
+
+    logger.warning(
+        f"Node token {record.token_preview}... used from a new address: {old_ip} -> {record.last_ip} "
+        f"(node {record.node_id or 'unregistered'})"
+    )
+    audit_log(
+        "node_token.ip_changed",
+        target_type="node_token",
+        target_id=record.token_preview,
+        details={
+            "old_ip": old_ip,
+            "new_ip": record.last_ip,
+            "node_id": record.node_id,
+            "token_preview": record.token_preview,
+        },
+        ip_address=record.last_ip or "",
     )
 
 
@@ -102,6 +140,7 @@ class NodeTokenStore:
     # -- JSON fallback helpers -------------------------------------------------
 
     def _load(self) -> dict[str, dict]:
+        """Tokens keyed by hash."""
         return self._storage.get_setting("node_tokens", {})
 
     def _save(self, tokens: dict[str, dict]) -> None:
@@ -121,6 +160,8 @@ class NodeTokenStore:
         token = secrets.token_urlsafe(32)
         record = NodeToken(
             token=token,
+            token_hash=hash_token(token),
+            token_preview=token[:PREVIEW_LENGTH],
             org_id=org_id,
             label=label,
             created_by=created_by,
@@ -132,55 +173,83 @@ class NodeTokenStore:
                 cur = conn.cursor()
                 cur.execute(
                     """INSERT INTO ck.node_tokens
-                       (token, org_id, label, created_by, created_at,
+                       (token_hash, token_preview, org_id, label, created_by, created_at,
                         last_used_at, node_id, revoked)
-                       VALUES (%s, %s, %s, %s, %s, 0, NULL, FALSE)""",
-                    (token, org_id, label, created_by, record.created_at),
+                       VALUES (%s, %s, %s, %s, %s, %s, 0, NULL, FALSE)""",
+                    (record.token_hash, record.token_preview, org_id, label, created_by, record.created_at),
                 )
                 cur.close()
                 return record
 
         tokens = self._load()
-        tokens[token] = record._storage_dict()
+        tokens[record.token_hash] = record._storage_dict()
         self._save(tokens)
         return record
 
-    def validate(self, token: str) -> NodeToken | None:
-        """Validate a token. Returns the token record or None.
+    def validate(self, token: str, client_ip: str | None = None) -> NodeToken | None:
+        """Validate a raw token. Returns the token record or None.
 
         Uses an atomic UPDATE ... WHERE revoked = FALSE RETURNING so a
         concurrent revoke() cannot be overwritten: if the row was
         revoked between fetch and update, no row is updated and the
         caller sees the token as invalid.
+
+        The same statement records ``client_ip``. The row is locked while the
+        previous address is read, so each change is reported exactly once
+        even with concurrent requests or several API replicas.
         """
         from .database import get_pg_conn
 
         if not token:
             return None
+        token_hash = hash_token(token)
+        now = time.time()
 
         with get_pg_conn() as conn:
             if conn is not None:
                 cur = conn.cursor()
+                returning = ", ".join(f"t.{c}" for c in _COLUMNS)
                 cur.execute(
-                    f"""UPDATE ck.node_tokens
-                        SET last_used_at = %s
-                        WHERE token = %s AND revoked = FALSE
-                        RETURNING {_SELECT_COLS}""",
-                    (time.time(), token),
+                    f"""UPDATE ck.node_tokens t
+                        SET last_used_at = %(now)s,
+                            last_ip = COALESCE(%(ip)s, t.last_ip),
+                            last_ip_changed_at = CASE
+                                WHEN old.last_ip <> %(ip)s THEN %(now)s
+                                ELSE t.last_ip_changed_at
+                            END
+                        FROM (
+                            SELECT token_hash, last_ip FROM ck.node_tokens
+                            WHERE token_hash = %(hash)s FOR UPDATE
+                        ) old
+                        WHERE t.token_hash = old.token_hash AND t.revoked = FALSE
+                        RETURNING {returning}, old.last_ip""",
+                    {"now": now, "ip": client_ip, "hash": token_hash},
                 )
                 row = cur.fetchone()
                 cur.close()
-                return _row_to_token(row) if row else None
+                if not row:
+                    return None
+                record, old_ip = _row_to_token(row[:-1]), row[-1]
+            else:
+                tokens = self._load()
+                data = tokens.get(token_hash)
+                if not data or data.get("revoked"):
+                    return None
+                old_ip = data.get("last_ip")
+                data["last_used_at"] = now
+                if client_ip:
+                    data["last_ip"] = client_ip
+                    if old_ip and old_ip != client_ip:
+                        data["last_ip_changed_at"] = now
+                self._save(tokens)
+                record = NodeToken(**self._clean(data))
 
-        tokens = self._load()
-        data = tokens.get(token)
-        if not data or data.get("revoked"):
-            return None
-        data["last_used_at"] = time.time()
-        self._save(tokens)
-        return NodeToken(**self._clean(data))
+        # Outside the block above so the audit write does not hold a second connection.
+        if client_ip and old_ip and old_ip != client_ip:
+            _report_ip_change(record, old_ip)
+        return record
 
-    def mark_used_by_node(self, token: str, node_id: str) -> None:
+    def mark_used_by_node(self, token_hash: str, node_id: str) -> None:
         """Associate a token with a specific node after registration."""
         from .database import get_pg_conn
 
@@ -190,16 +259,16 @@ class NodeTokenStore:
                 cur.execute(
                     """UPDATE ck.node_tokens
                        SET node_id = %s, last_used_at = %s
-                       WHERE token = %s""",
-                    (node_id, time.time(), token),
+                       WHERE token_hash = %s""",
+                    (node_id, time.time(), token_hash),
                 )
                 cur.close()
                 return
 
         tokens = self._load()
-        if token in tokens:
-            tokens[token]["node_id"] = node_id
-            tokens[token]["last_used_at"] = time.time()
+        if token_hash in tokens:
+            tokens[token_hash]["node_id"] = node_id
+            tokens[token_hash]["last_used_at"] = time.time()
             self._save(tokens)
 
     def list_for_org(self, org_id: str) -> list[NodeToken]:
@@ -235,7 +304,7 @@ class NodeTokenStore:
         tokens = self._load()
         return [NodeToken(**self._clean(v)) for v in tokens.values()]
 
-    def revoke(self, token: str) -> bool:
+    def revoke(self, token_hash: str) -> bool:
         """Revoke a token. Returns True if found."""
         from .database import get_pg_conn
 
@@ -243,36 +312,36 @@ class NodeTokenStore:
             if conn is not None:
                 cur = conn.cursor()
                 cur.execute(
-                    "UPDATE ck.node_tokens SET revoked = TRUE WHERE token = %s",
-                    (token,),
+                    "UPDATE ck.node_tokens SET revoked = TRUE WHERE token_hash = %s",
+                    (token_hash,),
                 )
                 found = cur.rowcount > 0
                 cur.close()
                 return found
 
         tokens = self._load()
-        if token not in tokens:
+        if token_hash not in tokens:
             return False
-        tokens[token]["revoked"] = True
+        tokens[token_hash]["revoked"] = True
         self._save(tokens)
         return True
 
-    def delete(self, token: str) -> bool:
+    def delete(self, token_hash: str) -> bool:
         """Delete a token entirely."""
         from .database import get_pg_conn
 
         with get_pg_conn() as conn:
             if conn is not None:
                 cur = conn.cursor()
-                cur.execute("DELETE FROM ck.node_tokens WHERE token = %s", (token,))
+                cur.execute("DELETE FROM ck.node_tokens WHERE token_hash = %s", (token_hash,))
                 found = cur.rowcount > 0
                 cur.close()
                 return found
 
         tokens = self._load()
-        if token not in tokens:
+        if token_hash not in tokens:
             return False
-        del tokens[token]
+        del tokens[token_hash]
         self._save(tokens)
         return True
 

@@ -13,6 +13,7 @@ import pytest
 
 from web.api import legacy_state_import as legacy
 from web.api.legacy_state_import import STATE_FILE, import_legacy_state
+from web.api.node_tokens import hash_token
 
 
 def _write(tmp_path, state, *, age: float = -60) -> None:
@@ -21,6 +22,11 @@ def _write(tmp_path, state, *, age: float = -60) -> None:
     path.write_text(state if isinstance(state, str) else json.dumps(state), encoding="utf-8")
     mtime = time.time() - age
     os.utime(path, (mtime, mtime))
+
+
+def _hashed(token: str) -> dict:
+    """How an empty node-token entry reaches the table copy."""
+    return {hash_token(token): {"token_preview": token[:8]}}
 
 
 def _job(job_id: str) -> dict:
@@ -186,7 +192,7 @@ def test_table_is_merged_even_when_setting_exists(tmp_path, memory_storage, monk
 
     assert import_legacy_state(str(tmp_path), memory_storage) == expected
 
-    assert executed == [("ck.node_tokens", {"new": {}})]
+    assert executed == [("ck.node_tokens", _hashed("new"))]
     assert memory_storage.settings == {"node_tokens": {"old": {}}}
 
 
@@ -267,7 +273,7 @@ def test_old_file_is_live_when_no_setting_was_ever_written(tmp_path, memory_stor
     _write(tmp_path, {"node_tokens": {"t": {}}}, age=3600)
 
     assert import_legacy_state(str(tmp_path), memory_storage) == ["node_tokens"]
-    assert executed == [("ck.node_tokens", {"t": {}})]
+    assert executed == [("ck.node_tokens", _hashed("t"))]
 
 
 def test_retry_after_partial_import_has_already_merged_every_table(tmp_path, memory_storage, monkeypatch):
@@ -309,7 +315,7 @@ def test_live_file_merges_into_tables_that_have_rows(tmp_path, memory_storage, m
     _write(tmp_path, {"node_tokens": {"t": {}}})
 
     assert import_legacy_state(str(tmp_path), memory_storage) == ["node_tokens"]
-    assert executed == [("ck.node_tokens", {"t": {}})]
+    assert executed == [("ck.node_tokens", _hashed("t"))]
 
 
 # --- Startup guard and the manual migration command ---

@@ -14,6 +14,7 @@ from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import database
 from web.api.legacy_state_import import STATE_FILE, MigrationConflict, import_legacy_state, main
 from web.api.migrate import run_migrations
+from web.api.node_tokens import hash_token
 
 
 @pytest.fixture
@@ -37,6 +38,15 @@ def _rows(sql: str) -> list[tuple]:
     with database.get_pg_conn() as conn, conn.cursor() as cur:
         cur.execute(sql)
         return cur.fetchall()
+
+
+def _tokens() -> list[str]:
+    """Stored token hashes, in order."""
+    return [row[0] for row in _rows("SELECT token_hash FROM ck.node_tokens ORDER BY token_hash")]
+
+
+def _hashes(*tokens: str) -> list[str]:
+    return sorted(hash_token(t) for t in tokens)
 
 
 def _run_import(tmp_path, backend, state, *, age: float = -60) -> list[str]:
@@ -80,14 +90,16 @@ def test_every_table_copy_runs(tmp_path, backend):
 def test_existing_setting_still_merges_missing_rows(tmp_path, backend):
     backend.set_setting("node_tokens", {"kept": {"label": "old blob"}})
     with database.get_pg_conn() as conn, conn.cursor() as cur:
-        cur.execute("INSERT INTO ck.node_tokens (token, org_id, label) VALUES ('kept', 'o1', 'current')")
+        cur.execute(
+            "INSERT INTO ck.node_tokens (token_hash, org_id, label) VALUES (%s, 'o1', 'current')", (hash_token("kept"),)
+        )
 
     state = {"node_tokens": {"kept": {"org_id": "o2", "label": "file"}, "added": {"org_id": "o1", "label": "file"}}}
     assert _run_import(tmp_path, backend, state) == ["node_tokens"]
 
-    assert _rows("SELECT token, org_id, label FROM ck.node_tokens ORDER BY token") == [
+    assert _rows("SELECT token_preview, org_id, label FROM ck.node_tokens ORDER BY label") == [
+        ("", "o1", "current"),
         ("added", "o1", "file"),
-        ("kept", "o1", "current"),
     ]
     assert backend.get_setting("node_tokens") == {"kept": {"label": "old blob"}}
 
@@ -124,7 +136,7 @@ def test_stale_file_does_not_restore_a_token_when_no_settings_blob_exists(tmp_pa
     # A deployment that has only ever run on Postgres: rows, but no node_tokens blob.
     backend.set_setting("vram_limit_gb", 12)
     with database.get_pg_conn() as conn, conn.cursor() as cur:
-        cur.execute("INSERT INTO ck.node_tokens (token, org_id) VALUES ('current', 'o1')")
+        cur.execute("INSERT INTO ck.node_tokens (token_hash, org_id) VALUES (%s, 'o1')", (hash_token("current"),))
         cur.execute("INSERT INTO ck.invite_tokens (token, data) VALUES ('current', '{}')")
 
     state = {
@@ -134,7 +146,7 @@ def test_stale_file_does_not_restore_a_token_when_no_settings_blob_exists(tmp_pa
     }
     assert _run_import(tmp_path, backend, state, age=3600) == ["node_configs"]
 
-    assert _rows("SELECT token FROM ck.node_tokens") == [("current",)]
+    assert _tokens() == _hashes("current")
     assert _rows("SELECT token FROM ck.invite_tokens") == [("current",)]
     assert not backend.has_setting("node_tokens")
 
@@ -200,7 +212,7 @@ def test_counts_orphaned_memberships_and_allowlist_entries(tmp_path, backend, ca
 def test_cli_summarizes_held_keys_and_a_touched_file_merges(tmp_path, backend, caplog):
     backend.set_setting("vram_limit_gb", 24)
     with database.get_pg_conn() as conn, conn.cursor() as cur:
-        cur.execute("INSERT INTO ck.node_tokens (token, org_id) VALUES ('current', 'o1')")
+        cur.execute("INSERT INTO ck.node_tokens (token_hash, org_id) VALUES (%s, 'o1')", (hash_token("current"),))
     path = tmp_path / STATE_FILE
     path.write_text(json.dumps({"node_tokens": {"older": {"org_id": "o1"}}, "vram_limit_gb": 12}), encoding="utf-8")
     os.utime(path, (time.time() - 3600,) * 2)
@@ -211,7 +223,7 @@ def test_cli_summarizes_held_keys_and_a_touched_file_merges(tmp_path, backend, c
     summary = caplog.records[-1].getMessage()
     assert "NOT imported" in summary and "node_tokens, vram_limit_gb" in summary
     assert f"{STATE_FILE}.imported back to {STATE_FILE}, `touch` it" in summary
-    assert _rows("SELECT token FROM ck.node_tokens") == [("current",)]
+    assert _tokens() == _hashes("current")
 
     # Following the instructions treats the file as live.
     (tmp_path / f"{STATE_FILE}.imported").rename(path)
@@ -221,5 +233,5 @@ def test_cli_summarizes_held_keys_and_a_touched_file_merges(tmp_path, backend, c
         assert main(["--clips-dir", str(tmp_path)]) == 0
 
     assert "NOT imported" not in caplog.text
-    assert _rows("SELECT token FROM ck.node_tokens ORDER BY token") == [("current",), ("older",)]
+    assert _tokens() == _hashes("current", "older")
     assert backend.get_setting("vram_limit_gb") == 24

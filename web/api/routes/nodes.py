@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import io
 import logging
 import os
@@ -19,23 +20,37 @@ from ..deps import get_node_state, get_queue, get_service
 from ..nodes import GPUSlot, NodeInfo, NodeSchedule
 from ..org_isolation import resolve_node_clips_dir
 from ..path_security import safe_join
+from ..rate_limit import _client_ip
 from ..routes import clips as _clips_mod
 from ..ws import manager
 
 logger = logging.getLogger(__name__)
 
 
-# Legacy shared secret — set CK_AUTH_TOKEN for backward compatibility
+# Legacy shared secret. Only honoured when CK_AUTH_ENABLED is off (dev and single-user).
 _AUTH_TOKEN = os.environ.get("CK_AUTH_TOKEN", "").strip()
 
 # Max upload size for node file transfers (default 10GB)
 _MAX_UPLOAD_BYTES = int(os.environ.get("CK_MAX_NODE_UPLOAD_BYTES", str(10 * 1024**3)))
 
 
-def _check_node_auth(request: Request) -> None:
-    """Verify node auth via per-node token or legacy shared secret.
+_PER_NODE_TOKEN_REQUIRED = "Create a per-node token under Nodes → Add Node and set it as CK_AUTH_TOKEN on the node."
 
-    Checks in order:
+
+def _set_node_identity(request: Request, record=None) -> None:
+    """Attach the authenticated token to the request (all None without a per-node token)."""
+    request.state.node_org_id = record.org_id if record else None
+    request.state.node_token_hash = record.token_hash if record else None
+    request.state.node_token_owner_id = record.created_by if record else None
+    request.state.node_token_node_id = record.node_id if record else None  # None before registration
+
+
+def _check_node_auth(request: Request) -> None:
+    """Verify node auth.
+
+    With CK_AUTH_ENABLED every request needs a valid per-node token.
+
+    With auth disabled, checks in order:
     1. Per-node token (from node_tokens store) — sets request.state.node_org_id
     2. Legacy CK_AUTH_TOKEN shared secret
     3. If neither is configured, allow all (backward compat)
@@ -44,69 +59,69 @@ def _check_node_auth(request: Request) -> None:
     even if no auth is configured. This prevents revoked tokens from
     granting access.
     """
-    auth = request.headers.get("Authorization", "")
-    bearer = auth[7:] if auth.startswith("Bearer ") else ""
+    from .. import auth as server_auth
+
+    header = request.headers.get("Authorization", "")
+    bearer = header[7:] if header.startswith("Bearer ") else ""
 
     if bearer:
         # Check per-node tokens first
         from ..node_tokens import get_node_token_store
 
-        store = get_node_token_store()
-        node_token = store.validate(bearer)
+        node_token = get_node_token_store().validate(bearer, client_ip=_node_client_ip(request))
         if node_token:
             # A banned owner cannot run nodes. The ban is read live on every
             # request, so unbanning restores the same token without re-issue.
-            from ..auth import is_banned
-
-            if node_token.created_by and is_banned(node_token.created_by):
+            if node_token.created_by and server_auth.is_banned(node_token.created_by):
                 raise HTTPException(
                     status_code=403,
                     detail="Node token owner is suspended",
                 )
-            # Valid per-node token — store org_id and bound node_id
-            request.state.node_org_id = node_token.org_id
-            request.state.node_token = bearer
-            request.state.node_token_owner_id = node_token.created_by
-            request.state.node_token_node_id = node_token.node_id  # may be None before registration
+            _set_node_identity(request, node_token)
             return
 
         # Check legacy shared secret
-        if _AUTH_TOKEN and bearer == _AUTH_TOKEN:
-            request.state.node_org_id = None
-            request.state.node_token = None
-            request.state.node_token_owner_id = None
-            request.state.node_token_node_id = None
+        if _AUTH_TOKEN and hmac.compare_digest(bearer.encode(), _AUTH_TOKEN.encode()):
+            if server_auth.AUTH_ENABLED:
+                raise HTTPException(
+                    status_code=401,
+                    detail=f"The shared node secret is not accepted when login is enabled. {_PER_NODE_TOKEN_REQUIRED}",
+                )
+            _set_node_identity(request)
             return
 
         # Token was provided but didn't match anything — always reject
         raise HTTPException(status_code=401, detail="Invalid or revoked node auth token")
 
     # No bearer token at all
+    if server_auth.AUTH_ENABLED:
+        raise HTTPException(status_code=401, detail=f"Authentication required. {_PER_NODE_TOKEN_REQUIRED}")
     if not _AUTH_TOKEN:
         # Check if per-node tokens have been created — if so, require auth
         from ..node_tokens import get_node_token_store
 
-        store = get_node_token_store()
-        if store.list_all():
+        if get_node_token_store().list_all():
             raise HTTPException(status_code=401, detail="Authentication required")
-        request.state.node_org_id = None
-        request.state.node_token = None
-        request.state.node_token_owner_id = None
-        request.state.node_token_node_id = None
+        _set_node_identity(request)
         return  # no auth configured, allow all
 
     raise HTTPException(status_code=401, detail="Invalid or missing node auth token")
 
 
+def _node_client_ip(request: Request) -> str | None:
+    ip = _client_ip(request)
+    return None if ip == "unknown" else ip
+
+
 def _check_node_identity(request: Request, node_id: str) -> None:
     """Verify the authenticated token is bound to this node_id.
 
-    Skipped for legacy shared-secret auth and no-auth mode (node_token is None).
+    Skipped for legacy shared-secret auth and no-auth mode (node_token_hash is None).
     Registration binds the token to the node, so this check runs on all
     subsequent requests (heartbeat, job dispatch, file transfer, etc.).
     """
     bound_node_id = getattr(request.state, "node_token_node_id", None)
-    if getattr(request.state, "node_token", None) is not None and bound_node_id is None:
+    if getattr(request.state, "node_token_hash", None) is not None and bound_node_id is None:
         # A per-node token is only bound by /register; until then it can't act as any node.
         raise HTTPException(status_code=403, detail="Register this node before using its token")
     if bound_node_id is not None and bound_node_id != node_id:
@@ -122,12 +137,15 @@ def _reject_node_takeover(request: Request, node_id: str) -> None:
     Registration overwrites the node's org and owner, so without this any user
     with a fresh token could claim another org's node id and receive its jobs.
     """
-    node_token = getattr(request.state, "node_token", None)
-    if node_token is None:
+    token_hash = getattr(request.state, "node_token_hash", None)
+    if token_hash is None:
         return  # legacy shared secret / no-auth mode: operator-controlled
     from ..node_tokens import get_node_token_store
 
-    if any(t.node_id == node_id and t.token != node_token and not t.revoked for t in get_node_token_store().list_all()):
+    if any(
+        t.node_id == node_id and not t.revoked and not hmac.compare_digest(t.token_hash, token_hash)
+        for t in get_node_token_store().list_all()
+    ):
         raise HTTPException(
             status_code=403,
             detail="This node id is registered with another token. Revoke that token first.",
@@ -317,7 +335,7 @@ def register_node(req: NodeRegisterRequest, request: Request):
     require_hardened = _os.environ.get("CK_REQUIRE_HARDENED", "").strip().lower() in ("true", "1", "yes")
 
     # Server-verifiable: is the node using a per-node token (not legacy shared secret)?
-    has_per_node_token = getattr(request.state, "node_token", None) is not None
+    has_per_node_token = getattr(request.state, "node_token_hash", None) is not None
     if not has_per_node_token:
         security_warnings.append("using legacy shared secret instead of per-node token")
 
@@ -397,17 +415,17 @@ def register_node(req: NodeRegisterRequest, request: Request):
         build_number=req.security.build_number,
     )
     # Bind per-node token to this node_id (reject if already bound to different node)
-    node_token = getattr(request.state, "node_token", None)
+    token_hash = getattr(request.state, "node_token_hash", None)
     bound_node_id = getattr(request.state, "node_token_node_id", None)
-    if node_token and bound_node_id and bound_node_id != req.node_id:
+    if token_hash and bound_node_id and bound_node_id != req.node_id:
         raise HTTPException(status_code=403, detail="This token is already bound to a different node")
 
     get_node_state().register(info)
     # Associate the per-node token with this node_id
-    if node_token:
+    if token_hash:
         from ..node_tokens import get_node_token_store
 
-        get_node_token_store().mark_used_by_node(node_token, req.node_id)
+        get_node_token_store().mark_used_by_node(token_hash, req.node_id)
     # Re-fetch to get the merged state (register preserves UI-set fields on re-register)
     node = get_node_state().get_node(req.node_id)
     if node:

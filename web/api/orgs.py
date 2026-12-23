@@ -610,7 +610,7 @@ def heal_missing_personal_orgs() -> int:
                 UPDATE ck.node_tokens t
                 SET org_id = new_org.org_id
                 FROM (
-                    SELECT t2.token, o.org_id
+                    SELECT t2.token_hash, o.org_id
                     FROM ck.node_tokens t2
                     JOIN ck.orgs o
                       ON o.owner_id = t2.created_by AND o.personal = TRUE
@@ -618,7 +618,7 @@ def heal_missing_personal_orgs() -> int:
                         SELECT 1 FROM ck.orgs o2 WHERE o2.org_id = t2.org_id
                     )
                 ) new_org
-                WHERE t.token = new_org.token
+                WHERE t.token_hash = new_org.token_hash
                 """
             )
             token_fixes = cur.rowcount

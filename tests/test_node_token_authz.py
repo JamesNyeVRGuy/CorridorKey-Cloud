@@ -65,16 +65,16 @@ def env(tmp_path, monkeypatch):
 
     tokens = {
         TOKEN_A: SimpleNamespace(
-            token=TOKEN_A, org_id="org-a", created_by="user-a", node_id="node-a", revoked=False, label="a"
+            token_hash=TOKEN_A, org_id="org-a", created_by="user-a", node_id="node-a", revoked=False, label="a"
         ),
         TOKEN_B: SimpleNamespace(
-            token=TOKEN_B, org_id="org-b", created_by="user-b", node_id="node-b", revoked=False, label="b"
+            token_hash=TOKEN_B, org_id="org-b", created_by="user-b", node_id="node-b", revoked=False, label="b"
         ),
     }
     store = SimpleNamespace(
-        validate=lambda t: tokens.get(t),
+        validate=lambda t, client_ip=None: tokens.get(t),
         list_all=lambda: list(tokens.values()),
-        mark_used_by_node=lambda token, node_id: setattr(tokens[token], "node_id", node_id),
+        mark_used_by_node=lambda token_hash, node_id: setattr(tokens[token_hash], "node_id", node_id),
     )
     monkeypatch.setattr(node_tokens, "get_node_token_store", lambda: store)
     monkeypatch.setattr(nodes_routes, "_AUTH_TOKEN", "")

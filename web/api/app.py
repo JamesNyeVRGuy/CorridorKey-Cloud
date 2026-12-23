@@ -458,6 +458,11 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
 
     if AUTH_ENABLED:
         logger.info("Auth enabled — JWT validation active on API routes")
+        if os.environ.get("CK_AUTH_TOKEN", "").strip():
+            logger.warning(
+                "CK_AUTH_TOKEN is set on the server but ignored because CK_AUTH_ENABLED is on: "
+                "every node needs its own per-node token (Nodes → Add Node)."
+            )
 
     # API version header middleware (CRKY-32)
     from .api_version import APIVersionMiddleware
@@ -573,7 +578,7 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
     app.include_router(clips.router)
     app.include_router(jobs.router)
     app.include_router(system.router)
-    app.include_router(system.weights_router)  # No auth — nodes use CK_AUTH_TOKEN
+    app.include_router(system.weights_router)  # No auth on purpose: public model weights
     app.include_router(preview.router)
     app.include_router(projects.router)
     app.include_router(nodes.router)

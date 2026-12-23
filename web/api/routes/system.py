@@ -300,7 +300,7 @@ def get_weights(engine: str | None = None):
     return info
 
 
-# --- Weight sync for nodes (no auth — nodes use CK_AUTH_TOKEN, not JWT) ---
+# --- Weight sync for nodes (no auth on purpose: public model weights) ---
 # Separate router without require_member so nodes can access weights.
 weights_router = APIRouter(prefix="/api/system", tags=["system"])
 

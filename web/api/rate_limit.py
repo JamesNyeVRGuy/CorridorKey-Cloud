@@ -96,7 +96,7 @@ EXEMPT_PREFIXES = (
     "/api/health",
     "/api/auth/status",
     "/api/auth/me",
-    "/api/nodes/",  # Node agent endpoints (auth via CK_AUTH_TOKEN, not JWT)
+    "/api/nodes/",  # Node agent endpoints (auth via per-node tokens, not JWT)
     "/api/system/vram",  # VRAM polling (every 10s)
     "/api/farm",  # Node list refresh on WS events
     "/api/status",  # Public status page (CRKY-51)

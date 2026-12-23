@@ -30,6 +30,7 @@ import psycopg2
 from backend.job_queue import JobStatus, JobType
 
 from .database import StorageBackend, get_pg_conn
+from .node_tokens import PREVIEW_LENGTH, hash_token
 
 logger = logging.getLogger(__name__)
 
@@ -73,13 +74,14 @@ _TABLE_COPIES: dict[str, str] = {
         ON CONFLICT (org_id, user_id) DO NOTHING""",
     "node_tokens": """
         INSERT INTO ck.node_tokens
-            (token, org_id, label, created_by, created_at, last_used_at, node_id, revoked)
-        SELECT key, COALESCE(value->>'org_id', ''), COALESCE(value->>'label', ''),
+            (token_hash, token_preview, org_id, label, created_by, created_at, last_used_at, node_id, revoked)
+        SELECT key, COALESCE(value->>'token_preview', ''),
+               COALESCE(value->>'org_id', ''), COALESCE(value->>'label', ''),
                COALESCE(value->>'created_by', ''), COALESCE((value->>'created_at')::float8, 0),
                COALESCE((value->>'last_used_at')::float8, 0), NULLIF(value->>'node_id', ''),
                COALESCE((value->>'revoked')::boolean, FALSE)
         FROM jsonb_each(%s::jsonb)
-        ON CONFLICT (token) DO NOTHING""",
+        ON CONFLICT (token_hash) DO NOTHING""",
     "verification_jobs": """
         INSERT INTO ck.verification_jobs (original_job_id, verification_job_id, status, org_id, details)
         SELECT key, NULLIF(value->>'verification_job_id', ''), COALESCE(value->>'status', 'pending'),
@@ -226,7 +228,17 @@ def _clean(key: str, value: object) -> object:
         cleaned = {name: entry for name, entry in value.items() if isinstance(entry, entry_type)}
     if len(cleaned) != len(value):
         logger.warning(f"Skipping {len(value) - len(cleaned)} malformed entries in legacy key {key!r}")
+    if key == "node_tokens":
+        return _hash_node_tokens(cleaned)
     return cleaned
+
+
+def _hash_node_tokens(value: dict) -> dict:
+    """Re-key node tokens by hash so no raw token reaches the database."""
+    return {
+        hash_token(token): {**{k: v for k, v in entry.items() if k != "token"}, "token_preview": token[:PREVIEW_LENGTH]}
+        for token, entry in value.items()
+    }
 
 
 def _table_has_rows(table: str) -> bool:

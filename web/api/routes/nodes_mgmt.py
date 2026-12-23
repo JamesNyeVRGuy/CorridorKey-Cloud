@@ -2,7 +2,7 @@
 
 Org-scoped node visibility with role-based management actions.
 Uses JWT auth (via middleware). Separate from the node agent endpoints
-in nodes.py which use CK_AUTH_TOKEN.
+in nodes.py, which use per-node tokens.
 
 - Members see nodes belonging to their org (read-only)
 - Org admins can manage nodes (pause, schedule, remove, accepted types)
@@ -11,6 +11,7 @@ in nodes.py which use CK_AUTH_TOKEN.
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import re
@@ -446,7 +447,7 @@ def list_node_tokens(request: Request, org_id: str | None = None):
         for o in user_orgs:
             if org_store.is_org_admin(o.org_id, user.user_id) or (o.personal and o.owner_id == user.user_id):
                 tokens.extend(token_store.list_for_org(o.org_id))
-    return {"tokens": [t.to_safe_dict() for t in tokens]}
+    return {"tokens": [t.to_safe_dict(include_ips=user.is_admin) for t in tokens]}
 
 
 @router.delete("/tokens/{token_preview}")
@@ -456,9 +457,10 @@ def revoke_node_token(token_preview: str, request: Request):
     if not user:
         raise HTTPException(status_code=401, detail="Authentication required")
     token_store = get_node_token_store()
-    # Find the full token by preview
-    all_tokens = token_store.list_all()
-    target = next((t for t in all_tokens if t.token[:8] == token_preview), None)
+    wanted = token_preview.encode()
+    matches = [t for t in token_store.list_all() if hmac.compare_digest(t.token_preview.encode(), wanted)]
+    # Prefer a live token over an already revoked one with the same preview.
+    target = next((t for t in matches if not t.revoked), matches[0] if matches else None)
     if not target:
         raise HTTPException(status_code=404, detail="Token not found")
     # Check permission: org admin, platform admin, or personal org owner
@@ -469,7 +471,7 @@ def revoke_node_token(token_preview: str, request: Request):
         is_personal_owner = org and org.personal and org.owner_id == user.user_id
         if not org_store.is_org_admin(target.org_id, user.user_id) and not is_personal_owner:
             raise HTTPException(status_code=404, detail="Token not found")
-    token_store.revoke(target.token)
+    token_store.revoke(target.token_hash)
     return {"status": "revoked"}
 
 
@@ -494,7 +496,7 @@ def get_node_setup_info(request: Request):
         "compose_template": "docker-compose.node-hardened.yml",
         "env_vars": {
             "CK_MAIN_URL": {"required": True, "desc": "Main server URL", "default": main_url},
-            "CK_AUTH_TOKEN": {"required": True, "desc": "Node auth token (generate above)"},
+            "CK_AUTH_TOKEN": {"required": True, "desc": "Per-node token (generate above)"},
             "CK_NODE_NAME": {"required": False, "desc": "Display name for this node"},
             "CK_NODE_GPUS": {"required": False, "desc": "'auto', '0', or '0,1'"},
             "CK_SHARED_STORAGE": {"required": False, "desc": "Shared mount path (skip HTTP transfer)"},
