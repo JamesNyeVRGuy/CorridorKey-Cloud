@@ -619,7 +619,7 @@ class TestReviewFixes:
 class TestSixteenBitFrames:
     """16-bit PNG frames (e.g. extracted from 10-bit ProRes) must not preview as white."""
 
-    @pytest.mark.parametrize("fmt", ["webp", "jpeg", "png"])
+    @pytest.mark.parametrize("fmt", ["webp", "jpg", "png"])
     @pytest.mark.parametrize("max_edge", [None, 128])
     def test_16bit_color_frame_keeps_its_brightness(self, tmp_path: Path, fmt, max_edge):
         from web.api.routes.preview import _render_frame_bytes
