@@ -571,3 +571,28 @@ class TestMTLSLiveHandshake:
                 thread.join(timeout=5)
                 # Ensure env isn't dirtied
                 assert os.environ.get("CK_API_MTLS") != "bogus"
+
+
+def test_middleware_trusts_nothing_unless_launcher_enables_it(monkeypatch):
+    """An app built without the mTLS launcher must ignore forwarded headers even on the TLS port."""
+    import asyncio
+
+    from web.api.proxy_headers import TrustedEdgeHeadersMiddleware
+
+    monkeypatch.setenv("CK_API_MTLS", "on")
+    seen = {}
+
+    async def inner(scope, receive, send):
+        seen.update(scope)
+
+    mw = TrustedEdgeHeadersMiddleware(inner, tls_port=3443)
+    scope = {
+        "type": "http",
+        "scheme": "https",
+        "server": ("127.0.0.1", 3443),
+        "client": ("10.0.0.5", 1234),
+        "headers": [(b"x-forwarded-for", b"203.0.113.7"), (b"host", b"api")],
+    }
+    asyncio.run(mw(scope, None, None))
+    assert seen["client"] == ("10.0.0.5", 1234)
+    assert all(not k.startswith(b"x-forwarded-") for k, _ in seen["headers"])

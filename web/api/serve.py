@@ -47,6 +47,7 @@ DEFAULT_TLS_CERT = "/certs/api-server.crt"
 DEFAULT_TLS_KEY = "/certs/api-server.key"
 DEFAULT_TLS_CA = "/certs/ca.crt"
 DEFAULT_KEEP_ALIVE = 300
+_GRACEFUL_SHUTDOWN_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -237,11 +238,15 @@ async def run_dual_servers(
         if pending:
             await asyncio.gather(*pending)
     except asyncio.CancelledError:
+        # Ask both servers to stop gracefully (finishing lifespan shutdown) and
+        # only hard-cancel them if that does not complete in time.
         _request_shutdown()
-        for t in tasks:
-            if not t.done():
+        pending_tasks = [t for t in tasks if not t.done()]
+        if pending_tasks:
+            _, still_running = await asyncio.wait(pending_tasks, timeout=_GRACEFUL_SHUTDOWN_SECONDS)
+            for t in still_running:
                 t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*still_running, return_exceptions=True)
         raise
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM):

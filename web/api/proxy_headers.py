@@ -108,7 +108,10 @@ class TrustedEdgeHeadersMiddleware:
         tls_port: int | None = None,
     ) -> None:
         self.app = app
-        self.mtls_enabled = is_mtls_enabled() if mtls_enabled is None else mtls_enabled
+        # Trust is opt-in: only the mTLS launcher (web/api/serve.py) passes
+        # mtls_enabled=True after building a CERT_REQUIRED listener. An app created
+        # any other way (plain uvicorn, tests) never honours forwarded headers.
+        self.mtls_enabled = bool(mtls_enabled)
         self.tls_port = parse_port("CK_API_TLS_PORT", DEFAULT_TLS_PORT) if tls_port is None else tls_port
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
