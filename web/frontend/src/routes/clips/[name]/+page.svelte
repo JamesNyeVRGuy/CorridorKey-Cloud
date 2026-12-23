@@ -2,9 +2,8 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
-	import { api, getFileTransferBase } from '$lib/api';
+	import { api } from '$lib/api';
 	import type { Clip, InferenceParams, OutputConfig } from '$lib/api';
-	import { getActiveOrgId } from '$lib/auth';
 	import { defaultParams, defaultOutputConfig, autoShard } from '$lib/stores/settings';
 	import { refreshJobs, runningJobs, queuedJobs } from '$lib/stores/jobs';
 	import { refreshClips, clips } from '$lib/stores/clips';
@@ -18,12 +17,7 @@
 	let submitting = $state(false);
 
 	function downloadUrl(clipName: string, pass: string): string {
-		const params = new URLSearchParams();
-		const token = localStorage.getItem('ck:auth_token');
-		if (token) params.set('token', token);
-		const orgId = getActiveOrgId();
-		if (orgId) params.set('org', orgId);
-		return `${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${pass}/download?${params.toString()}`;
+		return api.preview.downloadUrl(clipName, pass);
 	}
 
 	let params = $state<InferenceParams>({ ...$defaultParams });

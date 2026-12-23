@@ -1,10 +1,14 @@
-"""Authentication endpoints: signup, login, email confirmation, password reset.
+"""Authentication endpoints: signup, login, email confirmation, password reset,
+and the scoped media cookie.
 
 These routes are public (no JWT required, /confirmed validates its own bearer
 token). Signup is open and goes through this API (GoTrue's own /signup stays
 disabled). With CK_REQUIRE_EMAIL_CONFIRMATION=true accounts start unconfirmed
 in tier ``pending`` and become ``member`` once the emailed link is used; with
 it off they are members immediately. Invite tokens are optional.
+
+Media-cookie issuance requires a valid session bearer token; clearing it is
+safe to call during logout without authentication.
 """
 
 from __future__ import annotations
@@ -19,12 +23,22 @@ import time
 import uuid
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr
 
 from .. import gotrue_admin
-from ..auth import AUTH_ENABLED, effective_tier, is_banned
+from ..auth import (
+    AUTH_ENABLED,
+    MEDIA_COOKIE_NAME,
+    MEDIA_COOKIE_PATH,
+    MEDIA_COOKIE_TTL,
+    UserContext,
+    _encode_media_token,
+    effective_tier,
+    is_banned,
+    require_user,
+)
 from ..database import get_storage
 from ..email import email_confirmation_required, is_smtp_configured, site_url
 from ..gotrue_admin import GoTrueError
@@ -64,6 +78,57 @@ def _auth_errors(fn):
 
 def _user_dict(rec) -> dict:
     return {**rec.to_dict(), "banned": is_banned(rec)}
+
+
+def _media_cookie_secure(request: Request) -> bool:
+    """Use HTTPS automatically, with an override for local/proxy setups."""
+    setting = os.environ.get("CK_MEDIA_COOKIE_SECURE", "auto").strip().lower()
+    if setting in {"1", "true", "yes", "on"}:
+        return True
+    if setting in {"0", "false", "no", "off"}:
+        return False
+    return request.url.scheme == "https"
+
+
+@router.post("/media-cookie")
+def issue_media_cookie(request: Request):
+    """Mint a short-lived HttpOnly token for browser-only media requests."""
+    if not AUTH_ENABLED:
+        return {"enabled": False}
+    user = require_user(request)
+    token = _encode_media_token(
+        UserContext(
+            user_id=user.user_id,
+            email=user.email,
+            tier=user.tier,
+            org_ids=list(user.org_ids),
+        )
+    )
+    response = Response(status_code=204, headers={"Cache-Control": "private, no-store"})
+    response.set_cookie(
+        key=MEDIA_COOKIE_NAME,
+        value=token,
+        max_age=MEDIA_COOKIE_TTL,
+        path=MEDIA_COOKIE_PATH,
+        secure=_media_cookie_secure(request),
+        httponly=True,
+        samesite="lax",
+    )
+    return response
+
+
+@router.post("/media-cookie/clear")
+def clear_media_cookie(request: Request):
+    """Clear the media cookie on logout; it carries no session authority."""
+    response = Response(status_code=204, headers={"Cache-Control": "private, no-store"})
+    response.delete_cookie(
+        key=MEDIA_COOKIE_NAME,
+        path=MEDIA_COOKIE_PATH,
+        secure=_media_cookie_secure(request),
+        httponly=True,
+        samesite="lax",
+    )
+    return response
 
 
 class LoginRequest(BaseModel):

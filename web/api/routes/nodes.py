@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFil
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
+from backend.frame_ranges import inclusive_frame_slice
 from backend.job_queue import JobStatus
 from backend.natural_sort import natsorted
 
@@ -22,6 +23,7 @@ from ..routes import clips as _clips_mod
 from ..ws import manager
 
 logger = logging.getLogger(__name__)
+
 
 # Legacy shared secret — set CK_AUTH_TOKEN for backward compatibility
 _AUTH_TOKEN = os.environ.get("CK_AUTH_TOKEN", "").strip()
@@ -181,6 +183,7 @@ class NodeRegisterRequest(BaseModel):
     vram_total_gb: float = 0.0
     vram_free_gb: float = 0.0
     capabilities: list[str] = []
+    engines: list[str] | None = None
     model_compiled: bool = False
     shared_storage: str | None = None
     org_id: str | None = None
@@ -193,6 +196,7 @@ class NodeHeartbeatRequest(BaseModel):
     status: str = "online"
     logs: list[str] = []
     cpu_stats: dict = {}
+    engines: list[str] | None = None
 
 
 class JobResultRequest(BaseModel):
@@ -201,6 +205,11 @@ class JobResultRequest(BaseModel):
     error_message: str | None = None
     download_mbps: float | None = None
     upload_mbps: float | None = None
+
+
+class JobWarningRequest(BaseModel):
+    job_id: str
+    message: str
 
 
 # --- Registration ---
@@ -548,7 +557,10 @@ async def get_next_job(node_id: str, request: Request):
 
     claim_org = node.org_id if node.visibility != "shared" else None
     job = queue.claim_job(
-        node_id, accepted_types=node.accepted_types or None, org_id=claim_org, exclude_orgs=exclude_orgs or None
+        node_id,
+        accepted_types=node.accepted_types or None,
+        org_id=claim_org,
+        exclude_orgs=exclude_orgs or None,
     )
     if job is None:
         return {"job": None}
@@ -582,22 +594,50 @@ async def get_next_job(node_id: str, request: Request):
     }
 
 
+_VALID_JOB_PHASES = {"", "first_pass", "keying", "uploading"}
+
+
 @router.post("/{node_id}/job-progress")
-def report_job_progress(node_id: str, job_id: str, current: int, total: int, request: Request):
+def report_job_progress(
+    node_id: str,
+    job_id: str,
+    current: int,
+    total: int,
+    request: Request,
+    phase: str | None = None,
+    phase_current: int | None = None,
+    phase_total: int | None = None,
+):
     """Node reports job progress."""
     _check_node_identity(request, node_id)
+    if phase is not None and phase not in _VALID_JOB_PHASES:
+        raise HTTPException(status_code=422, detail=f"Invalid phase: {phase!r}")
+    if phase_current is not None and phase_current < 0:
+        raise HTTPException(status_code=422, detail="phase_current must be non-negative")
+    if phase_total is not None and phase_total < 0:
+        raise HTTPException(status_code=422, detail="phase_total must be non-negative")
+    if phase_current is not None and phase_total is not None and phase_current > phase_total:
+        raise HTTPException(status_code=422, detail="phase_current cannot exceed phase_total")
     queue = get_queue()
     job = queue.find_job_by_id(job_id)
+    has_phase = phase is not None or phase_current is not None or phase_total is not None
     if job:
         # Verify this node is assigned to the job
         if job.claimed_by and job.claimed_by != node_id:
             raise HTTPException(status_code=403, detail="Job is assigned to a different node")
         # Don't overwrite real frame counts with zeros (cancel check sends 0,0)
-        if current > 0 or total > 0:
+        if current > 0 or total > 0 or has_phase:
             import time as _time
 
-            job.current_frame = current
-            job.total_frames = total
+            if current > 0 or total > 0:
+                job.current_frame = current
+                job.total_frames = total
+            if phase is not None:
+                job.phase = phase
+            if phase_current is not None:
+                job.phase_current = phase_current
+            if phase_total is not None:
+                job.phase_total = phase_total
             job.last_progress_at = _time.time()
             # Persist the mutation — on Redis-backed state, find_job_by_id
             # returns a deserialized copy, so mutating the local variable
@@ -605,9 +645,37 @@ def report_job_progress(node_id: str, job_id: str, current: int, total: int, req
             queue.update_job(job)
     oid = job.org_id if job else None
     cancelled = job.status.value == "cancelled" if job else False
-    if current > 0 or total > 0:
-        manager.send_job_progress(job_id, "", current, total, org_id=oid)
+    if current > 0 or total > 0 or has_phase:
+        ws_current = job.current_frame if job else current
+        ws_total = job.total_frames if job else total
+        ws_phase = job.phase if (job and has_phase) else phase
+        ws_phase_current = job.phase_current if (job and has_phase) else phase_current
+        ws_phase_total = job.phase_total if (job and has_phase) else phase_total
+        manager.send_job_progress(
+            job_id,
+            "",
+            ws_current,
+            ws_total,
+            org_id=oid,
+            phase=ws_phase,
+            phase_current=ws_phase_current,
+            phase_total=ws_phase_total,
+        )
     return {"status": "cancelled" if cancelled else "ok"}
+
+
+@router.post("/{node_id}/job-warning")
+def report_job_warning(node_id: str, req: JobWarningRequest, request: Request):
+    """Forward a remote node warning to the job's subscribers and server log."""
+    _check_node_identity(request, node_id)
+    job = get_queue().find_job_by_id(req.job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.claimed_by and job.claimed_by != node_id:
+        raise HTTPException(status_code=403, detail="Job is assigned to a different node")
+    logger.warning("Job %s warning from node %s: %s", req.job_id, node_id, req.message)
+    manager.send_job_warning(req.job_id, req.message, org_id=job.org_id)
+    return {"status": "ok"}
 
 
 @router.post("/{node_id}/job-result")
@@ -761,10 +829,7 @@ def download_clip_bundle(
         raise HTTPException(status_code=404, detail=f"No files for pass {pass_name}")
 
     files = natsorted(os.listdir(target_dir))
-    if end > 0:
-        files = files[start:end]
-    elif start > 0:
-        files = files[start:]
+    files = inclusive_frame_slice(files, (start, end) if end >= 0 else None)
 
     def generate_tar():
         buf = io.BytesIO()

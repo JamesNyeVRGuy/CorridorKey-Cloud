@@ -1,0 +1,561 @@
+.viewer {
+	display: flex;
+	flex-direction: column;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-lg);
+	overflow: hidden;
+	background: var(--surface-1);
+	box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+}
+
+.viewer-viewport {
+	position: relative;
+	width: 100%;
+	height: auto;
+	aspect-ratio: var(--frame-aspect-ratio, 16 / 9);
+	max-width: var(--frame-max-width, 100%);
+	max-height: 70svh;
+	margin-inline: auto;
+	background: var(--bg, repeating-conic-gradient(var(--surface-3) 0% 25%, var(--surface-2) 0% 50%) 0 0 / 16px 16px);
+	overflow: hidden;
+}
+
+/*
+ * Fill mode: the viewer takes the parent's remaining height. The stage is a
+ * size container, so the viewport can be the largest box with the media's
+ * aspect ratio that fits (zoom, wipe and split stay aligned to the media).
+ */
+.viewer.fill {
+	flex: 1;
+	min-height: 0;
+}
+
+.stage {
+	display: flex;
+	flex: 1;
+	align-items: center;
+	justify-content: center;
+	min-height: 0;
+	container-type: size;
+	background: var(--surface-0);
+}
+
+.fill .viewer-viewport {
+	width: min(100cqw, calc(100cqh * var(--frame-aspect-ratio, 1.7778)));
+	max-width: none;
+	max-height: none;
+	margin: 0;
+}
+
+/* Phones scroll the page, so there is no height to fill: size by width. */
+@media (max-width: 767px) {
+	.viewer.fill {
+		flex: none;
+	}
+
+	.stage {
+		container-type: normal;
+	}
+
+	.fill .viewer-viewport {
+		width: 100%;
+		max-height: 70svh;
+	}
+}
+
+.viewer-viewport img {
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	transition: opacity 0.1s;
+	transform: var(--zoom-transform, none);
+	transform-origin: 0 0;
+}
+
+.viewer-viewport.zoomed {
+	cursor: grab;
+}
+
+.viewer-viewport.zoomed:active {
+	cursor: grabbing;
+}
+
+.viewer-viewport img.loading {
+	opacity: 0.4;
+}
+
+.onion-prev, .onion-next {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	pointer-events: none;
+	z-index: 1;
+	mix-blend-mode: screen;
+	transform: var(--zoom-transform, none);
+	transform-origin: 0 0;
+}
+
+.onion-prev {
+	opacity: 0.2;
+	filter: hue-rotate(180deg) saturate(0.3);
+}
+
+.onion-next {
+	opacity: 0.15;
+	filter: hue-rotate(90deg) saturate(0.3);
+}
+
+.video-player {
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	background: #000;
+}
+
+.viewer-viewport.split {
+	display: flex;
+}
+
+.compare-side {
+	flex: 1;
+	position: relative;
+	overflow: hidden;
+}
+
+.compare-side img {
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	transform: var(--zoom-transform, none);
+	transform-origin: 0 0;
+}
+
+.compare-label {
+	position: absolute;
+	top: 8px;
+	left: 8px;
+	padding: 2px 8px;
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--text-primary);
+	background: rgba(0, 0, 0, 0.75);
+	border-radius: var(--radius-sm);
+	letter-spacing: 0.04em;
+}
+
+.compare-divider {
+	width: 2px;
+	background: var(--accent);
+	flex-shrink: 0;
+	box-shadow: 0 0 8px rgba(255, 242, 3, 0.3);
+}
+
+/* Wipe mode */
+.viewer-viewport.wipe {
+	position: relative;
+	cursor: ew-resize;
+}
+
+.wipe-layer {
+	position: absolute;
+	inset: 0;
+}
+
+.wipe-layer img {
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	transform: var(--zoom-transform, none);
+	transform-origin: 0 0;
+}
+
+.wipe-a {
+	z-index: 2;
+}
+
+.wipe-b {
+	z-index: 1;
+}
+
+.wipe-divider {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	width: 20px;
+	transform: translateX(-50%);
+	z-index: 3;
+	cursor: ew-resize;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	touch-action: none;
+}
+
+.wipe-divider::before {
+	content: '';
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: 50%;
+	width: 2px;
+	transform: translateX(-50%);
+	background: var(--accent);
+	box-shadow: 0 0 8px rgba(255, 242, 3, 0.4);
+}
+
+.wipe-handle {
+	width: 16px;
+	height: 28px;
+	background: var(--accent);
+	border-radius: 4px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: #000;
+	z-index: 1;
+	box-shadow: 0 0 10px rgba(255, 242, 3, 0.3);
+}
+
+.wipe-label-a, .wipe-label-b {
+	position: absolute;
+	top: 8px;
+	z-index: 4;
+	padding: 2px 8px;
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--text-primary);
+	background: rgba(0, 0, 0, 0.75);
+	border-radius: var(--radius-sm);
+	letter-spacing: 0.04em;
+}
+
+.wipe-label-b {
+	left: auto;
+}
+
+.overlay {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	color: var(--text-tertiary);
+	font-size: 13px;
+}
+
+.spinner {
+	width: 20px;
+	height: 20px;
+	border: 2px solid var(--surface-4);
+	border-top-color: var(--accent);
+	border-radius: 50%;
+	animation: spin 0.6s linear infinite;
+}
+
+.histogram-overlay {
+	position: absolute;
+	bottom: 28px;
+	left: var(--sp-2);
+	width: 256px;
+	height: 80px;
+	background: rgba(0, 0, 0, 0.7);
+	border-radius: var(--radius-sm);
+	pointer-events: none;
+	z-index: 5;
+}
+
+.zoom-badge {
+	position: absolute;
+	top: var(--sp-2);
+	right: var(--sp-2);
+	padding: 3px 8px;
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--accent);
+	background: rgba(0, 0, 0, 0.75);
+	border: 1px solid var(--accent-muted);
+	border-radius: var(--radius-sm);
+	cursor: pointer;
+	z-index: 5;
+	transition: all 0.15s;
+}
+
+.zoom-badge:hover {
+	background: var(--accent);
+	color: #000;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.encode-progress {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: var(--sp-2);
+	background: rgba(0, 0, 0, 0.6);
+}
+
+.encode-label {
+	font-size: 12px;
+	color: var(--text-secondary);
+}
+
+.encode-bar {
+	width: 200px;
+	height: 4px;
+	background: var(--surface-4);
+	border-radius: 2px;
+	overflow: hidden;
+}
+
+.encode-fill {
+	height: 100%;
+	background: var(--accent);
+	border-radius: 2px;
+	transition: width 0.3s ease-out;
+}
+
+.encode-pct {
+	font-size: 12px;
+	color: var(--accent);
+	font-weight: 600;
+}
+
+.not-ready-overlay {
+	position: absolute;
+	inset: 0;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 4px;
+	color: var(--text-tertiary);
+	font-size: 13px;
+	background: rgba(0, 0, 0, 0.5);
+}
+
+.not-ready-hint {
+	font-size: 12px;
+	color: var(--text-tertiary);
+}
+
+.scrub-wrap {
+	flex: 1;
+	min-width: 0;
+	position: relative;
+	height: 16px;
+	display: flex;
+	align-items: center;
+	overflow: hidden;
+}
+
+.scrub-wrap::before {
+	content: '';
+	position: absolute;
+	left: 0;
+	right: 0;
+	top: 50%;
+	height: 4px;
+	transform: translateY(-50%);
+	background: var(--surface-4);
+	border-radius: 2px;
+	pointer-events: none;
+}
+
+.scrub-progress {
+	position: absolute;
+	left: 0;
+	top: 50%;
+	transform: translateY(-50%);
+	height: 4px;
+	background: var(--accent-dim);
+	border-radius: 2px;
+	opacity: 0.4;
+	pointer-events: none;
+	transition: width 0.3s ease-out;
+	z-index: 0;
+}
+
+.scrub-slider {
+	position: relative;
+	z-index: 2;
+	flex: 1;
+	min-width: 0;
+	width: 100%;
+	-webkit-appearance: none;
+	appearance: none;
+	height: 4px;
+	background: transparent;
+	border-radius: 2px;
+	cursor: pointer;
+}
+
+.scrub-slider::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	width: 12px;
+	height: 12px;
+	border-radius: 50%;
+	background: var(--accent);
+	cursor: pointer;
+	border: 2px solid var(--surface-2);
+}
+
+.scrub-slider::-moz-range-thumb {
+	width: 12px;
+	height: 12px;
+	border-radius: 50%;
+	background: var(--accent);
+	cursor: pointer;
+	border: 2px solid var(--surface-2);
+}
+
+.viewer {
+	width: 100%;
+	max-width: 100%;
+	min-width: 0;
+	box-sizing: border-box;
+}
+
+.viewer-viewport {
+	width: 100%;
+	max-width: var(--frame-max-width, 100%);
+	box-sizing: border-box;
+}
+
+.viewer-viewport img,
+.viewer-viewport video,
+.compare-side img,
+.wipe-layer img {
+	max-width: 100%;
+	height: auto;
+	max-height: 100%;
+}
+
+.viewer-viewport canvas {
+	max-width: 100%;
+}
+
+.histogram-overlay {
+	max-width: calc(100% - 16px);
+	box-sizing: border-box;
+}
+
+@media (max-width: 899px) {
+
+	.viewer-viewport {
+		max-height: 70vh;
+	}
+}
+
+.encode-bar {
+	max-width: calc(100% - 32px);
+}
+
+@supports (height: 70svh) {
+	.viewer-viewport { max-height: 70svh; }
+}
+
+/*
+ * One-row viewer bar: transport + scrubber on the left, view tools on the
+ * right. When the viewer is narrow the tools wrap under the transport.
+ */
+.viewer-bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 12px;
+	padding: 6px 8px;
+	border-top: 1px solid var(--border);
+	background: var(--surface-2);
+}
+
+.transport {
+	display: flex;
+	flex: 1 1 320px;
+	align-items: center;
+	gap: 2px;
+	min-width: 0;
+}
+
+.transport .scrub-wrap {
+	margin: 0 8px;
+}
+
+.tools {
+	display: flex;
+	flex: 0 1 auto;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 6px;
+	margin-left: auto;
+}
+
+.counter {
+	flex-shrink: 0;
+	min-width: 64px;
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+	color: var(--text-primary);
+	text-align: right;
+}
+
+.counter-total {
+	color: var(--text-tertiary);
+}
+
+.bar-label {
+	font-size: 11px;
+	color: var(--text-tertiary);
+	white-space: nowrap;
+}
+
+@media (max-width: 767px) {
+	.transport {
+		flex-basis: 100%;
+		flex-wrap: wrap;
+		row-gap: 4px;
+	}
+
+	.transport .scrub-wrap {
+		order: 10;
+		flex: 1 1 calc(100% - 88px);
+		min-width: 120px;
+		margin: 0 8px 0 0;
+	}
+
+	.tools {
+		flex-wrap: wrap;
+		justify-content: flex-start;
+		width: 100%;
+		margin-left: 0;
+	}
+
+	.counter {
+		order: 11;
+		min-width: 0;
+	}
+}
+
+/*
+ * In/out range on the scrubber. Positions follow the thumb centre: a 12px
+ * thumb travels across (100% - 12px), offset by half its width.
+ */
+.scrub-range {
+	position: absolute;
+	top: 50%;
+	left: calc(6px + var(--range-start) * (100% - 12px));
+	width: calc((var(--range-end) - var(--range-start)) * (100% - 12px));
+	height: 10px;
+	background: color-mix(in srgb, var(--accent) 22%, transparent);
+	border-inline: 2px solid var(--accent);
+	border-radius: 2px;
+	transform: translate(-2px, -50%);
+	pointer-events: none;
+	z-index: 1;
+}

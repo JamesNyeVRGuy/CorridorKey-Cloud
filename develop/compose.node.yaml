@@ -1,0 +1,58 @@
+# CorridorKey node agent — GPU worker that connects to the main server.
+# Enable with: ./scripts/up.sh --node (or COMPOSE_PROFILES=node in .env)
+#
+# The node registers with the API over CK_MAIN_URL and pulls inference jobs
+# from it. By default it uses the published GHCR image. To build from source
+# instead, replace the image: line with:
+#
+#   build:
+#     context: ..
+#     dockerfile: web/Dockerfile.node
+#     args:
+#       GPU_VENDOR: nvidia   # nvidia | amd | nvidia-ngc
+#
+# AMD nodes need /dev/kfd and /dev/dri instead of the NVIDIA GPU reservation.
+# The image runs as uid 1000 and refuses to run as root.
+
+services:
+  corridorkey-node:
+    profiles: [node]
+    image: ghcr.io/jamesnyevrguy/corridorkey-node:latest
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - OPENCV_IO_ENABLE_OPENEXR=1
+      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+      # Where the node registers. Default is the local API container
+      # (compose network only) — override for a remote main server.
+      - CK_MAIN_URL=${CK_MAIN_URL:-http://api:3000}
+      - CK_NODE_NAME=${CK_NODE_NAME:-docker-node}
+      - CK_NODE_GPUS=${CK_NODE_GPUS:-auto}
+      # Only set for shared-storage setups; otherwise files move over HTTP.
+      - CK_SHARED_STORAGE=${CK_SHARED_STORAGE:-}
+      - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
+      - HF_HOME=/app/.cache/huggingface
+    volumes:
+      # Shared projects directory — only needed with CK_SHARED_STORAGE.
+      - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
+      # Persist v2 model weights, foundation models, and offline HF cache.
+      - node-weights-v2:/app/weights
+      - node-weights-foundation:/app/vfms
+      - node-hf-cache:/app/.cache/huggingface
+      # Source mounts when building the node image from this checkout.
+      - ../backend:/app/backend
+      - ../corridorkey:/app/corridorkey
+      - ../third_party:/app/third_party
+      - ../device_utils.py:/app/device_utils.py
+
+volumes:
+  node-weights-v2:
+  node-weights-foundation:
+  node-hf-cache:

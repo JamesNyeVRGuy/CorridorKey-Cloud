@@ -15,7 +15,7 @@ services:
     image: supabase/postgres:15.6.1.143
     restart: unless-stopped
     ports:
-      - "${POSTGRES_PORT:-54322}:5432"
+      - "${POSTGRES_HOST_PORT:-${POSTGRES_PORT:-54322}}:5432"
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.supabase}
       POSTGRES_DB: ${POSTGRES_DB:-corridorkey}
