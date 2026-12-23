@@ -15,6 +15,7 @@ from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import is_video_file
 from backend.service import CorridorKeyService, InferenceParams, OutputConfig
 
+from . import media_sandbox
 from .distributed import api_replicas
 from .shutdown import is_draining
 from .state import JobState
@@ -282,9 +283,13 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
         if job.is_cancelled:
             cancel_event.set()
 
+    # Rejects a mislabelled file or an oversized stream before anything is decoded.
+    info = media_sandbox.probe_video(video_path)
     count = extract_frames(
         video_path,
         frames_dir,
+        input_format=media_sandbox.validate_video(video_path),
+        total_frames=info.get("frame_count", 0),
         on_progress=on_progress,
         cancel_event=cancel_event,
     )

@@ -58,6 +58,24 @@ def find_ffprobe() -> str | None:
     return None
 
 
+# (command, readable paths, writable dirs) -> (command, environment or None).
+# The API installs one so that ffmpeg parses user media in a sandbox.
+_command_hook: Callable[[list[str], list[str], list[str]], tuple[list[str], dict[str, str] | None]] | None = None
+
+
+def set_command_hook(hook) -> None:
+    global _command_hook
+    _command_hook = hook
+
+
+def _prepare(cmd: list[str], read: list[str], write: list[str]) -> tuple[list[str], dict]:
+    """Apply the hook; returns the command and extra subprocess arguments."""
+    if _command_hook is None:
+        return cmd, {}
+    command, env = _command_hook(cmd, read, write)
+    return command, {} if env is None else {"env": env}
+
+
 @lru_cache(maxsize=8)
 def _supports_fps_mode(ffmpeg: str) -> bool:
     """Check once whether this FFmpeg accepts the modern frame sync option."""
@@ -116,8 +134,10 @@ def probe_video(
         ]
     )
 
+    cmd, extra = _prepare(cmd, [path], [])
     result = subprocess.run(
         cmd,
+        **extra,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -175,8 +195,10 @@ def probe_video(
                 "-i",
                 _local_file_url(path),
             ]
+            count_cmd, extra = _prepare(count_cmd, [path], [])
             count_result = subprocess.run(
                 count_cmd,
+                **extra,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -240,7 +262,7 @@ def extract_frames(
     video_info = None
     if total_frames <= 0:
         try:
-            video_info = probe_video(video_path)
+            video_info = probe_video(video_path, input_format=input_format, protocol_whitelist=protocol_whitelist)
             total_frames = video_info.get("frame_count", 0)
         except Exception:
             total_frames = 0
@@ -265,7 +287,7 @@ def extract_frames(
     if start_frame > 0 and total_frames > 0:
         # Seek to the resume point
         if video_info is None:
-            video_info = probe_video(video_path)
+            video_info = probe_video(video_path, input_format=input_format, protocol_whitelist=protocol_whitelist)
         fps = video_info.get("fps", 24.0)
         seek_sec = start_frame / fps
         cmd = [
@@ -302,8 +324,10 @@ def extract_frames(
 
     logger.info(f"Extracting frames: {video_path} -> {out_dir} (start_frame={start_frame})")
 
+    cmd, extra = _prepare(cmd, [video_path], [out_dir])
     proc = subprocess.Popen(
         cmd,
+        **extra,
         stdin=subprocess.PIPE,
         stderr=subprocess.PIPE,
         stdout=subprocess.DEVNULL,

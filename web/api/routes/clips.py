@@ -22,6 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, Upload
 
 from backend.project import compute_clip_preview_rev
 
+from .. import media_sandbox
 from ..deps import get_service
 from ..distributed import SharedLock
 from ..org_isolation import resolve_clips_dir
@@ -161,9 +162,7 @@ def _clip_to_schema(clip) -> ClipSchema:
     if clip.input_asset:
         try:
             if clip.input_asset.asset_type == "video":
-                from backend.ffmpeg_tools import probe_video
-
-                video_info = probe_video(clip.input_asset.path)
+                video_info = media_sandbox.cached_probe_video(clip.input_asset.path)
                 width, height, fps = video_info.get("width"), video_info.get("height"), video_info.get("fps")
             elif os.path.isdir(clip.input_asset.path):
                 frame_files = sorted(
@@ -179,9 +178,7 @@ def _clip_to_schema(clip) -> ClipSchema:
                 ]
                 linear_capable = bool(sequence) and all(f.lower().endswith(".exr") for f in sequence)
                 if frame_files:
-                    image = cv2.imread(os.path.join(clip.input_asset.path, frame_files[0]), cv2.IMREAD_UNCHANGED)
-                    if image is not None:
-                        height, width = image.shape[:2]
+                    width, height = media_sandbox.image_size(os.path.join(clip.input_asset.path, frame_files[0]))
         except Exception:
             logger.debug("Could not probe clip dimensions for %s", clip.name, exc_info=True)
 
@@ -234,8 +231,10 @@ def _alpha_info_unlocked(root: str) -> AlphaHintInfo:
     )
     if not files:
         return AlphaHintInfo()
-    image = cv2.imread(os.path.join(path, files[0]), cv2.IMREAD_UNCHANGED)
-    h, w = image.shape[:2] if image is not None else (0, 0)
+    try:
+        w, h = media_sandbox.image_size(os.path.join(path, files[0]))
+    except media_sandbox.MediaError:
+        w, h = 0, 0
     try:
         stamp = os.path.getmtime(os.path.join(path, files[0]))
     except OSError:
@@ -298,19 +297,54 @@ def _clip_dimensions(clip) -> tuple[int, int] | None:
         return None
     try:
         if asset.asset_type == "video":
-            from backend.ffmpeg_tools import probe_video
-
-            info = probe_video(asset.path)
+            info = media_sandbox.cached_probe_video(asset.path)
             return (int(info.get("width", 0)), int(info.get("height", 0)))
         if asset.asset_type == "sequence":
             names = asset.get_frame_files() if hasattr(asset, "get_frame_files") else sorted(os.listdir(asset.path))
             if names:
-                image = cv2.imread(os.path.join(asset.path, names[0]), cv2.IMREAD_UNCHANGED)
-                if image is not None:
-                    return (int(image.shape[1]), int(image.shape[0]))
+                return media_sandbox.image_size(os.path.join(asset.path, names[0]))
     except Exception:
         logger.debug("Could not determine clip dimensions", exc_info=True)
     return None
+
+
+def _check_exr_windows(path: str) -> None:
+    try:
+        with open(path, "rb") as source:
+            source.seek(8)
+            boxes = {}
+            while True:
+                name = bytearray()
+                while byte := source.read(1):
+                    if byte == b"\x00":
+                        break
+                    name.extend(byte)
+                if not name:
+                    break
+                attr_type = bytearray()
+                while byte := source.read(1):
+                    if byte == b"\x00":
+                        break
+                    attr_type.extend(byte)
+                size_bytes = source.read(4)
+                if not size_bytes:
+                    break
+                attr_size = struct.unpack("<I", size_bytes)[0]
+                value = source.read(attr_size)
+                if attr_type == b"box2i" and bytes(name) in {b"dataWindow", b"displayWindow"} and attr_size == 16:
+                    xmin, ymin, xmax, ymax = struct.unpack("<iiii", value)
+                    if xmin < 0 or ymin < 0 or xmax < xmin or ymax < ymin:
+                        raise HTTPException(400, "Alpha hint EXR has a negative or inverted image window")
+                    boxes[bytes(name)] = (xmin, ymin, xmax, ymax)
+                if attr_size > 16 * 1024 * 1024:
+                    break
+            for xmin, ymin, xmax, ymax in boxes.values():
+                if (xmax - xmin + 1) * (ymax - ymin + 1) > _MAX_IMAGE_PIXELS:
+                    raise HTTPException(413, "Alpha hint image dimensions exceed the maximum pixel count")
+    except HTTPException:
+        raise
+    except (OSError, struct.error):
+        pass
 
 
 def _decode_alpha_frame(path: str, ext: str) -> np.ndarray:
@@ -318,72 +352,8 @@ def _decode_alpha_frame(path: str, ext: str) -> np.ndarray:
         header = source.read(32)
     _validate_image_magic(header, ext)
     if ext == ".exr":
-        try:
-            with open(path, "rb") as source:
-                source.seek(8)
-                boxes = {}
-                while True:
-                    name = bytearray()
-                    while byte := source.read(1):
-                        if byte == b"\x00":
-                            break
-                        name.extend(byte)
-                    if not name:
-                        break
-                    attr_type = bytearray()
-                    while byte := source.read(1):
-                        if byte == b"\x00":
-                            break
-                        attr_type.extend(byte)
-                    size_bytes = source.read(4)
-                    if not size_bytes:
-                        break
-                    attr_size = struct.unpack("<I", size_bytes)[0]
-                    value = source.read(attr_size)
-                    if attr_type == b"box2i" and bytes(name) in {b"dataWindow", b"displayWindow"} and attr_size == 16:
-                        xmin, ymin, xmax, ymax = struct.unpack("<iiii", value)
-                        if xmin < 0 or ymin < 0 or xmax < xmin or ymax < ymin:
-                            raise HTTPException(400, "Alpha hint EXR has a negative or inverted image window")
-                        boxes[bytes(name)] = (xmin, ymin, xmax, ymax)
-                    if attr_size > 16 * 1024 * 1024:
-                        break
-                for xmin, ymin, xmax, ymax in boxes.values():
-                    if (xmax - xmin + 1) * (ymax - ymin + 1) > _MAX_IMAGE_PIXELS:
-                        raise HTTPException(413, "Alpha hint image dimensions exceed the maximum pixel count")
-        except HTTPException:
-            raise
-        except (OSError, struct.error):
-            pass
-    else:
-        try:
-            from PIL import Image
-
-            with Image.open(path) as image:
-                if image.width * image.height > _MAX_IMAGE_PIXELS:
-                    raise HTTPException(413, "Alpha hint image dimensions exceed the maximum pixel count")
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(400, "Alpha hint content is not a supported image") from exc
-    image = cv2.imread(path, cv2.IMREAD_UNCHANGED)
-    if image is None:
-        raise HTTPException(400, "Alpha hint content is not a supported image")
-    if image.shape[0] * image.shape[1] > _MAX_IMAGE_PIXELS:
-        raise HTTPException(413, "Alpha hint image dimensions exceed the maximum pixel count")
-    if image.ndim == 3:
-        image = image[:, :, 3] if image.shape[2] == 4 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    if image.ndim != 2:
-        raise HTTPException(400, "Alpha hint must contain grayscale or color images")
-    if image.dtype != np.uint8:
-        if image.dtype == np.uint16:
-            image = image.astype(np.float32) / 65535.0
-        else:
-            image = image.astype(np.float32)
-            if np.nanmax(image) > 1.0:
-                image /= np.nanmax(image)
-        image = np.clip(image, 0, 1).astype(np.float32) * 255
-        image = image.astype(np.uint8)
-    return image
+        _check_exr_windows(path)
+    return media_sandbox.alpha_frame(path, ext, _MAX_IMAGE_PIXELS)
 
 
 @router.post("/{name}/alpha-hint", response_model=AlphaHintInfo)
@@ -413,6 +383,8 @@ def upload_alpha_hint(name: str, request: Request, file: UploadFile):
                 if len(header) < 12 or header[4:8] != b"ftyp":
                     raise HTTPException(400, "Alpha hint video content must be an MP4 or MOV file")
                 from backend.ffmpeg_tools import extract_frames, probe_video
+
+                media_sandbox.validate_video(source)
 
                 clip_asset = getattr(clip, "input_asset", None)
                 frame_limit = clip_asset.frame_count if clip_asset and clip_asset.frame_count > 0 else _MAX_HINT_FRAMES

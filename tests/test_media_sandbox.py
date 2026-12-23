@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from web.api.media_validate import InvalidMedia, Limits
 
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sandbox needs Linux")
 needs_landlock = pytest.mark.skipif(not media_confine.landlock_abi(), reason="kernel has no Landlock")
+needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
 
 _SECRETS = (
     "CK_JWT_SECRET",
@@ -262,18 +265,30 @@ def test_preview_output_is_unchanged(tmp_path, monkeypatch, name, dtype, channel
 
 @linux_only
 @pytest.mark.parametrize(("name", "dtype"), [("a.png", np.uint8), ("b.png", np.uint16), ("c.exr", np.float32)])
-def test_alpha_and_comparison_results_are_unchanged(tmp_path, monkeypatch, name, dtype):
-    path = _write(tmp_path / name, _gradient(dtype))
+def test_thumbnail_alpha_verification_and_dimensions_are_unchanged(tmp_path, monkeypatch, name, dtype):
+    from web.api.result_verification import compare_frames
+    from web.api.routes import preview
+
+    clip = tmp_path / "clip"
+    (clip / "Frames").mkdir(parents=True)
+    path = _write(clip / "Frames" / name, _gradient(dtype))
     other = _write(tmp_path / f"other_{name}", _gradient(dtype)[::-1].copy())
+
+    def thumbnail() -> bytes:
+        shutil.rmtree(clip / ".preview_cache", ignore_errors=True)
+        return Path(preview.generate_clip_thumbnail(str(clip))).read_bytes()
+
+    sandboxed, direct = _both(monkeypatch, thumbnail)
+    assert sandboxed == direct
 
     ext = os.path.splitext(name)[1]
     sandboxed, direct = _both(monkeypatch, lambda: media_sandbox.alpha_frame(path, ext, 10**8))
     assert sandboxed.dtype == direct.dtype == np.uint8 and np.array_equal(sandboxed, direct)
 
     for second in (path, other):
-        sandboxed, direct = _both(monkeypatch, lambda second=second: media_sandbox.frame_psnr(path, second))
+        sandboxed, direct = _both(monkeypatch, lambda second=second: compare_frames(path, second))
         assert sandboxed == direct
-    assert media_sandbox.frame_psnr(path, path) == float("inf")
+    assert compare_frames(path, path) == (True, float("inf"))
 
     decoded = cv2.imread(path, cv2.IMREAD_UNCHANGED)
     assert media_sandbox.image_size(path) == (decoded.shape[1], decoded.shape[0])
@@ -296,10 +311,119 @@ def test_corrupt_body_is_a_clean_error(tmp_path):
     assert error.value.status_code == 500
 
 
+# --- Video ---
+
+_WS_CALLS = ("send_job_progress", "send_clip_state_changed")
+
+
+@pytest.fixture
+def installed():
+    media_sandbox.install()
+    yield
+    media_sandbox.uninstall()
+
+
+@pytest.fixture
+def video(tmp_path) -> str:
+    path = str(tmp_path / "clip.mp4")
+    source = "testsrc=size=160x120:rate=10:duration=1"
+    command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p", path]
+    subprocess.run(command, check=True)
+    return path
+
+
+@linux_only
+@needs_ffmpeg
+def test_video_probe_extract_and_frame_count_run_sandboxed(video, tmp_path, installed, monkeypatch):
+    from backend.clip_state import ClipAsset
+    from backend.ffmpeg_tools import extract_frames
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cv2, "VideoCapture", lambda *_: pytest.fail("video opened in the API process"))
+        assert ClipAsset(video, "video").frame_count == 10
+        info = media_sandbox.probe_video(video)
+        assert (info["width"], info["height"], info["frame_count"]) == (160, 120, 10)
+        out = tmp_path / "frames"
+        assert extract_frames(video, str(out), input_format="mov", total_frames=10) == 10
+
+    monkeypatch.setenv("CK_MEDIA_MAX_DIMENSION", "100")
+    with pytest.raises(media_sandbox.MediaError) as error:
+        media_sandbox.probe_video(video)
+    assert error.value.status_code == 413
+
+
+@linux_only
+@needs_ffmpeg
+def test_ffmpeg_has_no_network_secrets_or_other_files(video, tmp_path, monkeypatch):
+    def run(source: str, read: list[str]):
+        command = ["ffmpeg", "-v", "error", "-i", source, "-f", "null", "-"]
+        return media_sandbox.run_ffmpeg(command, read=read, write=[], timeout=20)
+
+    assert run(video, [video]).returncode == 0
+    network = run("http://127.0.0.1:9/x.mp4", [])
+    assert network.returncode != 0 and b"Operation not permitted" in network.stderr
+    if media_confine.landlock_abi():
+        unlisted = run(video, [])
+        assert unlisted.returncode != 0 and b"Permission denied" in unlisted.stderr
+    for name in _SECRETS:
+        monkeypatch.setenv(name, "secret-value")
+    _, env = media_sandbox.confine_command(["ffmpeg"], [], [])
+    assert not set(_SECRETS) & set(env)
+
+
+@linux_only
+@needs_ffmpeg
+@pytest.mark.parametrize(("name", "dtype"), [("png", np.uint8), ("exr", np.float32)])
+def test_preview_video_encodes_in_the_sandbox(tmp_path, monkeypatch, name, dtype):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from web.api.routes import preview
+
+    clip = tmp_path / "shot"
+    (clip / "Frames").mkdir(parents=True)
+    for index in range(3):
+        _write(clip / "Frames" / f"{index:04d}.{name}", _gradient(dtype))
+    preview.set_clips_dir(str(tmp_path))
+    monkeypatch.setattr(preview, "_find_clip_root", lambda *_: str(clip))
+    monkeypatch.setattr(preview, "resolve_clips_dir", lambda _request: str(tmp_path))
+    app = FastAPI()
+    app.include_router(preview.router)
+    response = TestClient(app).get("/api/preview/shot/input/video")
+    assert response.status_code == 200, response.text
+    assert response.content[4:8] == b"ftyp"
+
+
+@linux_only
+@needs_ffmpeg
+def test_worker_extraction_runs_sandboxed_and_rejects_a_disguised_video(video, tmp_path, installed, monkeypatch):
+    from types import SimpleNamespace
+
+    from web.api import worker
+
+    monkeypatch.setattr(worker, "manager", SimpleNamespace(**{n: lambda *a, **k: None for n in _WS_CALLS}))
+
+    def clip(source: str, root: Path):
+        root.mkdir()
+        asset = SimpleNamespace(asset_type="video", path=source)
+        return SimpleNamespace(name="shot", root_path=str(root), input_asset=asset, transition_to=lambda _s: None)
+
+    job = SimpleNamespace(id="job", org_id=None, is_cancelled=False)
+    worker._execute_extraction(job, clip(video, tmp_path / "good"), str(tmp_path))
+    assert len(os.listdir(tmp_path / "good" / "Frames")) == 10
+
+    playlist = tmp_path / "evil.mp4"
+    playlist.write_text("#EXTM3U\n#EXTINF:1,\nhttp://example.invalid/a.ts\n")
+    with pytest.raises(media_sandbox.MediaError):
+        worker._execute_extraction(job, clip(str(playlist), tmp_path / "bad"), str(tmp_path))
+    assert not (tmp_path / "bad" / "Frames").exists()
+
+
 def test_disabled_sandbox_still_validates(tmp_path, monkeypatch):
     monkeypatch.setenv("CK_MEDIA_SANDBOX", "off")
     path = tmp_path / "bad.png"
     path.write_bytes(b"not an image")
     with pytest.raises(media_sandbox.MediaError):
         media_sandbox.render_preview(str(path), matte=False, max_edge=None, fmt="png")
+    assert media_sandbox.confine_command(["ffmpeg"], [], []) == (["ffmpeg"], None)
     assert media_ops.OPS

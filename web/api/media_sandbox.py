@@ -3,7 +3,8 @@
 Node results and user uploads are validated from their headers, then decoded
 in a separate confined process: scrubbed environment, no network, memory, CPU
 and time limits, and read access to nothing but the file in question (see
-``media_worker`` and ``media_confine``).
+``media_worker`` and ``media_confine``). ffmpeg and ffprobe run under the same
+confinement.
 
 ``CK_MEDIA_SANDBOX=off`` decodes in-process. It exists for local development
 and tests; header validation still applies.
@@ -17,6 +18,7 @@ import logging
 import os
 import queue
 import select
+import shutil
 import signal
 import struct
 import subprocess
@@ -24,9 +26,12 @@ import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 
 import numpy as np
 from fastapi import HTTPException
+
+from backend import clip_state, ffmpeg_tools
 
 from . import media_confine, media_validate
 from .media_validate import InvalidMedia, Limits
@@ -35,9 +40,13 @@ logger = logging.getLogger(__name__)
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _WORKER_SCRIPT = os.path.join(_HERE, "media_worker.py")
+_EXEC_SCRIPT = os.path.join(_HERE, "media_exec.py")
 
 _ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "TZ")
 _MAX_REPLY_HEADER = 1 << 20
+_FFMPEG_CPU_SECONDS = 3600
+_FFMPEG_FILE_BYTES = 20 * 1024**3
+_PROBE_CACHE_SIZE = 1024
 
 
 class MediaError(HTTPException):
@@ -311,3 +320,92 @@ def alpha_frame(path: str, ext: str, max_pixels: int) -> np.ndarray:
 
 def frame_psnr(path_a: str, path_b: str) -> float | None:
     return _call("frame_psnr", [_validated_image(path_a), _validated_image(path_b)])
+
+
+# --- ffmpeg / ffprobe ---
+
+
+def confine_command(cmd: list[str], read: list[str], write: list[str]) -> tuple[list[str], dict[str, str] | None]:
+    """Wrap an ffmpeg/ffprobe command so it runs confined. Returns (command, env)."""
+    if not enabled():
+        return cmd, None
+    binary = cmd[0] if os.path.isabs(cmd[0]) else shutil.which(cmd[0])
+    if not binary:
+        raise FileNotFoundError(cmd[0])
+    policy = {
+        "read": [os.path.realpath(p) for p in read],
+        "write": [os.path.realpath(p) for p in write],
+        "memory_bytes": _memory_bytes(),
+        "cpu_seconds": _FFMPEG_CPU_SECONDS,
+        "file_bytes": _FFMPEG_FILE_BYTES,
+    }
+    wrapper = [sys.executable, "-I", "-S", _EXEC_SCRIPT, json.dumps(policy), binary, *cmd[1:]]
+    return wrapper, _scrubbed_env()
+
+
+def run_ffmpeg(cmd: list[str], *, read: list[str], write: list[str], timeout: float) -> subprocess.CompletedProcess:
+    command, env = confine_command(cmd, read, write)
+    return subprocess.run(command, capture_output=True, timeout=timeout, env=env)
+
+
+_probe_cache: OrderedDict[tuple, object] = OrderedDict()
+_probe_lock = threading.Lock()
+
+
+def _cached_by_file(kind: str, path: str, compute):
+    """Clip scans ask about the same videos on nearly every request."""
+    st = os.stat(path)
+    key = (kind, os.path.realpath(path), st.st_size, st.st_mtime_ns)
+    with _probe_lock:
+        if key in _probe_cache:
+            _probe_cache.move_to_end(key)
+            return _probe_cache[key]
+    value = compute()
+    with _probe_lock:
+        _probe_cache[key] = value
+        while len(_probe_cache) > _PROBE_CACHE_SIZE:
+            _probe_cache.popitem(last=False)
+    return value
+
+
+def probe_video(path: str) -> dict:
+    """ffprobe metadata for a validated video within the dimension limits."""
+    demuxer = validate_video(path)
+    info = ffmpeg_tools.probe_video(path, input_format=demuxer, protocol_whitelist="file")
+    width, height = int(info.get("width", 0) or 0), int(info.get("height", 0) or 0)
+    if width or height:
+        try:
+            Limits.from_env().check_dimensions(width, height)
+        except InvalidMedia as exc:
+            raise _rejected(exc, path) from exc
+    return info
+
+
+def cached_probe_video(path: str) -> dict:
+    if not os.path.isfile(path):
+        return probe_video(path)
+    return dict(_cached_by_file("probe", path, lambda: probe_video(path)))
+
+
+def video_frame_count(path: str) -> int:
+    def count() -> int:
+        try:
+            validate_video(path)
+            return _call("video_frame_count", [path])
+        except MediaError as exc:
+            if exc.status_code >= 500:
+                raise
+            return 0  # cached, so a bad file is not re-checked on every scan
+
+    return _cached_by_file("frames", path, count)
+
+
+def install() -> None:
+    """Route the backend's decoding of user media through the sandbox."""
+    ffmpeg_tools.set_command_hook(confine_command)
+    clip_state.set_video_frame_counter(video_frame_count)
+
+
+def uninstall() -> None:
+    ffmpeg_tools.set_command_hook(None)
+    clip_state.set_video_frame_counter(None)

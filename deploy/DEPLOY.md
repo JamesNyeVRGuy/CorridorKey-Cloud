@@ -555,6 +555,45 @@ Both are forwarded into the `corridorkey-api` container by
 `docker-compose.web.yml` and read at import time by
 `web/api/routes/upload.py`.
 
+## Untrusted Media Sandbox
+
+Node owners can run modified agents and users can upload anything, so the API
+never decodes their files itself. Before any decoder runs, the file's magic
+bytes must match its extension and the dimensions in its header must be within
+limits. Decoding, preview rendering, ffmpeg and ffprobe then run in a confined
+child process:
+
+- an environment with no database, Redis, JWT, GoTrue, SMTP or storage secrets;
+- a seccomp filter that denies sockets (no network), new processes, ptrace and
+  signals to other processes;
+- Landlock rules that allow reading only the system libraries and the files of
+  that job, and writing only an ffmpeg job's own output directory;
+- limits on memory, CPU time, wall-clock time, file size and open files.
+
+No extra container privileges are needed. `unshare(CLONE_NEWNET)` is refused
+under Docker's default seccomp profile, which is why the network is blocked
+with a seccomp filter instead. Landlock needs Linux 5.13 or newer; on an older
+kernel the API logs a warning and the file restriction is absent (the API
+process is then made non-dumpable so the child cannot read its environment).
+
+**Not covered:** GPU jobs that run inside the API container (local processing)
+still decode their input frames in the API process. On a deployment that
+accepts uploads from people you do not trust, turn local GPU processing off and
+use render nodes.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CK_MEDIA_SANDBOX` | `on` | `off` decodes in the API process. Local development and tests only. |
+| `CK_MEDIA_SANDBOX_WORKERS` | `4` | Concurrent decode workers per API process. |
+| `CK_MEDIA_SANDBOX_MEMORY_MB` | `8192` | Address space limit per decode or ffmpeg run. |
+| `CK_MEDIA_SANDBOX_TIMEOUT` | `60` | Seconds allowed per image. |
+| `CK_MEDIA_MAX_FILE_MB` | `1024` | Largest image file that is decoded. |
+| `CK_MEDIA_MAX_DIMENSION` | `16384` | Largest width or height, images and video. |
+| `CK_MEDIA_MAX_PIXELS` | `200000000` | Largest pixel count. |
+
+A file whose content does not match its extension (for example a JPEG saved as
+`.png`) is now rejected, even though OpenCV used to open it.
+
 ## Custom Domain and CORS
 
 `CK_SITE_URL` drives most of the "what is my site's URL" logic (password
