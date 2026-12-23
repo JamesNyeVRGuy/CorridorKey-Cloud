@@ -38,6 +38,9 @@
 # Keep TLS/mTLS or replica pool settings here so they apply everywhere.
 (api_proxy) {
 	reverse_proxy {$CK_API_UPSTREAM:corridorkey-api:3000} {
+		# Send only the client IP Caddy resolved (honouring trusted_proxies), so the
+		# API never mistakes an outer proxy hop for the client.
+		header_up X-Forwarded-For {client_ip}
 		flush_interval -1
 		transport http {
 			dial_timeout {$CK_EDGE_DIAL_TIMEOUT:10s}
