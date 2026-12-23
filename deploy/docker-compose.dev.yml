@@ -66,20 +66,17 @@ services:
       GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${POSTGRES_PASSWORD}@supabase-db:5432/${POSTGRES_DB:-corridorkey}?sslmode=disable
       GOTRUE_SITE_URL: ${SITE_URL:-http://localhost:3000}
       GOTRUE_URI_ALLOW_LIST: ${ADDITIONAL_REDIRECT_URLS:-}
-      GOTRUE_DISABLE_SIGNUP: ${DISABLE_SIGNUP:-true}
+      # This only disables GoTrue's own public /signup endpoint. CorridorKey signup stays open: all signups go through the CorridorKey API (/api/auth/signup), which applies captcha, rate limiting and email confirmation. Do not set this to false.
+      GOTRUE_DISABLE_SIGNUP: "true"
       GOTRUE_JWT_ADMIN_ROLES: service_role
       GOTRUE_JWT_AUD: authenticated
       GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
       GOTRUE_JWT_EXP: ${JWT_EXPIRY:-3600}
       GOTRUE_JWT_SECRET: ${GOTRUE_JWT_SECRET:-${JWT_SECRET:?Set JWT_SECRET in .env}}
       GOTRUE_EXTERNAL_EMAIL_ENABLED: true
-      GOTRUE_MAILER_AUTOCONFIRM: ${MAILER_AUTOCONFIRM:-true}
-      GOTRUE_SMTP_HOST: ${SMTP_HOST:-}
-      GOTRUE_SMTP_PORT: ${SMTP_PORT:-587}
-      GOTRUE_SMTP_USER: ${SMTP_USER:-}
-      GOTRUE_SMTP_PASS: ${SMTP_PASS:-}
-      GOTRUE_SMTP_ADMIN_EMAIL: ${SMTP_ADMIN_EMAIL:-noreply@corridorkey.local}
-      GOTRUE_SMTP_SENDER_NAME: ${SMTP_SENDER_NAME:-CorridorKey}
+      # GoTrue sends no mail. The API asks it for links (/admin/generate_link) and mails them
+      # itself with the CK_SMTP_* settings, so accounts must stay unconfirmed until the link is used.
+      GOTRUE_MAILER_AUTOCONFIRM: "false"
     ports:
       - "${GOTRUE_PORT:-54324}:9999"
 
@@ -181,6 +178,7 @@ services:
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
       - CK_CLIPS_DIR=/app/Projects
       - CK_AUTH_ENABLED=${CK_AUTH_ENABLED:-false}
+      - CK_AUTH_RATE_LIMIT=${CK_AUTH_RATE_LIMIT:-10}
       - CK_JWT_SECRET=${JWT_SECRET:-}
       - CK_SUPABASE_URL=http://supabase-rest:3000
       - CK_SUPABASE_SERVICE_KEY=${SERVICE_ROLE_KEY:-}
@@ -210,6 +208,8 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-noreply@corridorkey.cloud}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
+      # Off by default in dev so local sign-ups work without SMTP. Set true (with SMTP_*) to test confirmation.
+      - CK_REQUIRE_EMAIL_CONFIRMATION=${CK_REQUIRE_EMAIL_CONFIRMATION:-false}
       - HF_HOME=/app/.cache/huggingface
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
