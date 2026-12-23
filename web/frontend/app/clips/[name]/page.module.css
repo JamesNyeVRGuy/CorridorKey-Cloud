@@ -16,6 +16,7 @@
 /* One line: back, title, meta, state. */
 .header {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 10px;
   min-width: 0;
@@ -24,6 +25,7 @@
 
 .back-link {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   width: 24px;
@@ -134,8 +136,10 @@
   border-top: 1px solid var(--border);
 }
 
-@media (max-width: 767px) {
+@media (max-width: 768px) {
   .page {
+    flex: none;
+    gap: 12px;
     padding: var(--sp-4);
     overflow: visible;
   }
@@ -158,16 +162,20 @@
 
   .header {
     flex-wrap: wrap;
-    row-gap: 2px;
+    gap: 6px 10px;
   }
 
   .page-title {
     flex: 1;
+    line-height: 1.3;
   }
 
   .clip-meta {
-    flex-basis: 100%;
+    flex: 1 0 100%;
     order: 1;
+    line-height: 1.4;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   /* Keep Run reachable while scrolling the stacked page. */

@@ -248,6 +248,13 @@ class PostgresBackend(StorageBackend):
                                 id TEXT PRIMARY KEY,
                                 policy JSONB NOT NULL DEFAULT '{}'::jsonb,
                                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+                            CREATE TABLE IF NOT EXISTS ck.cache_runs (
+                                id TEXT PRIMARY KEY,
+                                job TEXT NOT NULL,
+                                started_at DOUBLE PRECISION NOT NULL,
+                                record JSONB NOT NULL);
+                            CREATE INDEX IF NOT EXISTS idx_ck_cache_runs_job
+                                ON ck.cache_runs (job, started_at DESC);
                             CREATE TABLE IF NOT EXISTS ck.credit_grants (
                                 org_id TEXT NOT NULL,
                                 grant_type TEXT NOT NULL,

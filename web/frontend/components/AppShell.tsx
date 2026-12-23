@@ -18,6 +18,13 @@ import VramMeter from '@/components/VramMeter';
 import ToastContainer from '@/components/ToastContainer';
 import KeyboardHelp from '@/components/KeyboardHelp';
 import { useNavDrawer } from '@/components/nav/useNavDrawer';
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from '@/components/ui/select';
 import styles from './AppShell.module.css';
 
 const publicPaths = [
@@ -136,6 +143,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const userOrgs = useOrgs((s) => s.userOrgs);
 	const userOrgIds = new Set(userOrgs.map((org) => org.org_id));
 	const activeOrgId = useOrgs((s) => s.activeOrgId);
+	const activeOrg = userOrgs.find((org) => org.org_id === activeOrgId);
 	const runningJobs = useJobs((s) => s.runningJobs);
 	const activeJobCount = useJobs((s) => s.runningJobs.length + s.queuedJobs.length);
 	const nodes = useNodes((s) => s.nodes);
@@ -217,7 +225,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 					clip_name: string;
 					current: number;
 					total: number;
-					phase?: '' | 'first_pass' | 'keying' | 'uploading';
+					phase?: '' | 'downloading' | 'first_pass' | 'keying' | 'uploading';
 					phase_current?: number;
 					phase_total?: number;
 				};
@@ -452,18 +460,30 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 								{authEnabled && userOrgs.length > 1 ? (
 									<div className={styles['org-switcher']}>
-										<select
-											className={`${styles['org-select']} mono`}
-											value={activeOrgId}
-											onChange={(e) => handleOrgSwitch(e.currentTarget.value)}
-											aria-label="Switch workspace"
-										>
-											{userOrgs.map((org) => (
-												<option key={org.org_id} value={org.org_id}>
-													{org.name}
-												</option>
-											))}
-										</select>
+										<Select value={activeOrgId} onValueChange={handleOrgSwitch}>
+											<SelectTrigger
+												className="mono w-full min-w-0 rounded-(--radius-sm) border-(--border-control) bg-(--surface-3) px-2.5 text-xs text-(--text-primary) transition-[border-color,background-color,box-shadow] hover:border-(--text-secondary) hover:bg-(--surface-4) data-[size=default]:h-(--control-h) *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:truncate [&>svg]:transition-transform data-[state=open]:[&>svg]:rotate-180"
+												aria-label="Switch workspace"
+												title={activeOrg?.name}
+											>
+												<SelectValue placeholder="Switch workspace" />
+											</SelectTrigger>
+											<SelectContent
+												sideOffset={4}
+												className="z-[600] max-h-[min(18rem,var(--radix-select-content-available-height))] w-(--radix-select-trigger-width) max-w-[calc(100vw-2rem)] rounded-(--radius-sm) border-(--border-control)/50 bg-popover shadow-xl"
+											>
+												{userOrgs.map((org) => (
+													<SelectItem
+														key={org.org_id}
+														value={org.org_id}
+														title={org.name}
+														className="mono min-h-(--control-h) cursor-pointer py-1.5 pr-8 pl-2.5 text-xs text-(--text-secondary) focus:bg-accent focus:text-(--text-primary) data-[state=checked]:text-(--text-primary) [&>span:last-child]:min-w-0 [&>span:last-child]:overflow-hidden [&_svg]:text-primary"
+													>
+														<span className="block truncate">{org.name}</span>
+													</SelectItem>
+												))}
+											</SelectContent>
+										</Select>
 									</div>
 								) : (
 									authEnabled &&

@@ -131,6 +131,31 @@ def set_password(access_token: str, new_password: str) -> None:
         raise GoTrueError(0, str(e)) from e
 
 
+_LOGOUT_SCOPES = frozenset({"global", "local", "others"})
+
+
+def logout(access_token: str, *, scope: str = "others") -> None:
+    """Revoke sessions via GoTrue ``POST /logout?scope=<scope>``."""
+    if scope not in _LOGOUT_SCOPES:
+        raise ValueError(f"Unsupported logout scope: {scope!r}")
+    req = urllib.request.Request(
+        f"{gotrue_url()}/logout?scope={scope}",
+        headers={"Authorization": f"Bearer {access_token}"},
+        method="POST",
+    )
+    try:
+        with _urlopen(req, timeout=_TIMEOUT) as resp:
+            resp.read()
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        raise GoTrueError(e.code, body) from e
+    except Exception as e:
+        raise GoTrueError(0, str(e)) from e
+
+
 def get_user(uid: str) -> dict:
     return _request("GET", f"/admin/users/{uid}", admin=True)
 

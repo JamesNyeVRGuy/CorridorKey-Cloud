@@ -264,7 +264,8 @@ services:
       - "${CK_BIND_ADDR:-0.0.0.0}:${CK_PORT:-3000}:80"
     environment:
       - CK_SITE_ADDRESS=${CK_SITE_ADDRESS:-:80}
-      - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
+      # Caddy's {$CKWEB_FILE_BASE:default} only applies when unset; an empty value would leave a site block with no address.
+      - CKWEB_FILE_BASE=${CKWEB_FILE_BASE:-http://files.disabled.invalid}
       - CK_API_UPSTREAM_HOST=${CK_API_UPSTREAM_HOST:-corridorkey-api}
       - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
       - CK_WEB_UPSTREAM=${CK_WEB_UPSTREAM:-corridorkey-web:3000}
