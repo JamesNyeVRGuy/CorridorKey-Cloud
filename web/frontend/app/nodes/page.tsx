@@ -91,6 +91,8 @@ export default function NodesPage() {
 	const [localGpus, setLocalGpus] = useState<LocalGpu[]>([]);
 	const [localCpu, setLocalCpu] = useState<LocalCpu | null>(null);
 	const [localGpuEnabled, setLocalGpuEnabled] = useState(true);
+	const [localGpuCapable, setLocalGpuCapable] = useState(true);
+	const [localGpuReason, setLocalGpuReason] = useState<string | null>(null);
 	const [scheduleTz, setScheduleTz] = useState<{ timezone: string; abbreviation: string; server_time: string } | null>(null);
 
 	const [expandedNode, setExpandedNode] = useState<string | null>(null);
@@ -125,7 +127,14 @@ export default function NodesPage() {
 		if (isAdmin) {
 			api.system2.localGpus().then(setLocalGpus).catch(() => {});
 			api.system2.localCpu().then(setLocalCpu).catch(() => {});
-			api.system2.getLocalGpu().then((r) => setLocalGpuEnabled(r.enabled)).catch(() => {});
+			api.system2
+				.getLocalGpu()
+				.then((r) => {
+					setLocalGpuEnabled(r.enabled);
+					setLocalGpuCapable(r.capable ?? true);
+					setLocalGpuReason(r.reason ?? null);
+				})
+				.catch(() => {});
 			api.system2.getClaimDelay().catch(() => {});
 			intervals.push(setInterval(() => api.system2.localCpu().then(setLocalCpu).catch(() => {}), 5000));
 		}
@@ -305,6 +314,11 @@ export default function NodesPage() {
 		try {
 			await api.system2.setLocalGpu(next);
 			setLocalGpuEnabled(next);
+			const status = await api.system2.getLocalGpu().catch(() => null);
+			if (status) {
+				setLocalGpuCapable(status.capable ?? true);
+				setLocalGpuReason(status.reason ?? null);
+			}
 		} catch (e: unknown) {
 			toast.error(errMsg(e));
 		}
@@ -609,6 +623,11 @@ export default function NodesPage() {
 							<span className={`${styles.toggleText} mono`}>{localGpuEnabled ? 'ENABLED' : 'DISABLED'}</span>
 						</label>
 					</div>
+					{!localGpuCapable && localGpuReason && (
+						<div className={`${styles.localCpu} mono`}>
+							Local GPU unavailable: {localGpuReason}
+						</div>
+					)}
 					<div className={styles.localGpus}>
 						{localGpus.map((gpu, i) => (
 							<div className={styles.localGpu} key={i}>

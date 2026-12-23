@@ -174,9 +174,14 @@ def set_vram_limit_setting(vram_limit_gb: float):
 
 @router.get("/local-gpu")
 def get_local_gpu_setting():
-    from ..worker import get_local_gpu_enabled
+    from ..worker import get_local_gpu_enabled, local_gpu_capable
 
-    return {"enabled": get_local_gpu_enabled()}
+    capable, reason = local_gpu_capable()
+    return {
+        "enabled": get_local_gpu_enabled(),
+        "capable": capable,
+        "reason": reason,
+    }
 
 
 @router.post("/local-gpu", dependencies=[Depends(require_admin)])
@@ -340,6 +345,9 @@ def _run_download(name: str, cmd: list[str], target_dir: str) -> None:
                 _download_status[name] = {"status": "failed", "error": error}
         else:
             logger.info(f"Weight download complete: {name}")
+            from ..worker import invalidate_local_gpu_capability
+
+            invalidate_local_gpu_capability()
             with _download_lock:
                 _download_status[name] = {"status": "complete", "error": None}
 

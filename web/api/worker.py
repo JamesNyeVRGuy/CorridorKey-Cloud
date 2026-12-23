@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from backend.clip_state import ClipAsset, ClipState
@@ -47,9 +48,81 @@ _vram_lock = threading.Lock()
 # GPU jobs stay in the queue for remote nodes to claim.
 _local_gpu_enabled: bool = True
 
+# Cached local GPU capability probe (avoids importing torch on every poll).
+_CAPABILITY_TTL_SECONDS = 300.0
+_capability_lock = threading.Lock()
+_capability_cache: tuple[bool, str | None, float] | None = None
+_logged_gpu_unavailable_reason: str | None = None
+
 # Claim delay: local worker waits this many seconds before claiming a GPU job,
 # giving remote nodes a head start. 0 = no delay (claim immediately).
 _local_claim_delay: float = 0.0
+
+
+def _probe_local_gpu_capability() -> tuple[bool, str | None]:
+    """Check whether this host can execute local GPU jobs."""
+    try:
+        import torch
+    except Exception as exc:
+        return False, f"PyTorch is not available ({exc.__class__.__name__})"
+
+    try:
+        if not torch.cuda.is_available():
+            return False, "CUDA is not available"
+    except Exception as exc:
+        return False, f"CUDA check failed ({exc})"
+
+    try:
+        from backend.v2_engine import build_runtime_paths
+
+        build_runtime_paths().validate()
+    except FileNotFoundError as exc:
+        first_line = str(exc).splitlines()[0].strip()
+        return False, first_line or "missing runtime asset(s)"
+    except Exception as exc:
+        return False, f"runtime asset check failed ({exc})"
+
+    return True, None
+
+
+def invalidate_local_gpu_capability() -> None:
+    """Clear cached local GPU capability so the next check re-probes."""
+    global _capability_cache
+    with _capability_lock:
+        _capability_cache = None
+
+
+def local_gpu_capable(force: bool = False) -> tuple[bool, str | None]:
+    """Return cached ``(capable, reason)`` for running GPU jobs locally.
+
+    Re-probes on first call, when ``force=True``, after invalidation, or
+    once the cached result is older than ``_CAPABILITY_TTL_SECONDS``.
+    """
+    global _capability_cache
+    now = time.monotonic()
+    with _capability_lock:
+        if (
+            not force
+            and _capability_cache is not None
+            and (now - _capability_cache[2]) < _CAPABILITY_TTL_SECONDS
+        ):
+            return _capability_cache[0], _capability_cache[1]
+        capable, reason = _probe_local_gpu_capability()
+        _capability_cache = (capable, reason, time.monotonic())
+        return capable, reason
+
+
+def _log_capability_state(capable: bool, reason: str | None) -> None:
+    """Log transitions into/out of local GPU unavailability once."""
+    global _logged_gpu_unavailable_reason
+    if capable:
+        if _logged_gpu_unavailable_reason is not None:
+            logger.info("Local GPU processing is now available")
+            _logged_gpu_unavailable_reason = None
+        return
+    if reason != _logged_gpu_unavailable_reason:
+        logger.warning("Local GPU unavailable: %s", reason)
+        _logged_gpu_unavailable_reason = reason
 
 
 def _wait_for_job_claim(stop_event: threading.Event) -> None:
@@ -60,6 +133,7 @@ def _wait_for_job_claim(stop_event: threading.Event) -> None:
 def set_local_gpu_enabled(enabled: bool) -> None:
     global _local_gpu_enabled
     _local_gpu_enabled = enabled
+    invalidate_local_gpu_capability()
     logger.info(f"Local GPU processing {'enabled' if enabled else 'disabled (remote-only)'}")
     from .database import get_storage
 
@@ -86,6 +160,7 @@ def get_local_claim_delay() -> float:
 def set_vram_limit(gb: float) -> None:
     global _vram_limit_gb
     _vram_limit_gb = max(0.0, gb)
+    invalidate_local_gpu_capability()
     logger.info(f"VRAM limit set to {_vram_limit_gb:.1f} GB")
     from .database import get_storage
 
@@ -100,6 +175,7 @@ def restore_settings() -> None:
     storage = get_storage()
     _local_gpu_enabled = storage.get_setting("local_gpu_enabled", True)
     _vram_limit_gb = storage.get_setting("vram_limit_gb", 0.0)
+    invalidate_local_gpu_capability()
     if not _local_gpu_enabled:
         logger.info("Restored setting: local GPU processing disabled (remote-only)")
     if _vram_limit_gb > 0:
@@ -501,8 +577,11 @@ def worker_loop(
     """
     global _running_gpu_count
 
+    capable, reason = local_gpu_capable(force=True)
+    _log_capability_state(capable, reason)
+
     if max_gpu_workers <= 0:
-        max_gpu_workers = _detect_local_gpu_count()
+        max_gpu_workers = _detect_local_gpu_count() if capable else 1
 
     cpu_pool = ThreadPoolExecutor(max_workers=max_cpu_workers, thread_name_prefix="cpu-worker")
 
@@ -624,6 +703,12 @@ def worker_loop(
             continue
 
         if not _local_gpu_enabled:
+            stop_event.wait(1.0)
+            continue
+
+        capable, reason = local_gpu_capable()
+        _log_capability_state(capable, reason)
+        if not capable:
             stop_event.wait(1.0)
             continue
 

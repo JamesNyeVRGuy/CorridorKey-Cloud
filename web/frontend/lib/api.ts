@@ -513,7 +513,8 @@ export const api = {
 				'GET',
 				'/api/system/cpu'
 			),
-		getLocalGpu: () => request<{ enabled: boolean }>('GET', '/api/system/local-gpu'),
+		getLocalGpu: () =>
+			request<{ enabled: boolean; capable?: boolean; reason?: string | null }>('GET', '/api/system/local-gpu'),
 		setLocalGpu: (enabled: boolean) =>
 			request<unknown>('POST', `/api/system/local-gpu?enabled=${enabled}`),
 		getClaimDelay: () => request<{ seconds: number }>('GET', '/api/system/claim-delay'),
