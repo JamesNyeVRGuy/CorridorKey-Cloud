@@ -1,6 +1,7 @@
 """Tests for effective_tier() and its use by AuthMiddleware, WebSocket and rate limiting."""
 
 import asyncio
+import json
 import time
 from types import SimpleNamespace
 
@@ -153,8 +154,11 @@ class TestMiddleware:
 
 class _FakeWS:
     def __init__(self, token):
-        self.query_params = {"token": token}
+        self.token = token
         self.closed = None
+
+    async def receive_text(self):
+        return json.dumps({"type": "auth", "token": self.token})
 
     async def close(self, code=1000, reason=""):
         self.closed = (code, reason)
