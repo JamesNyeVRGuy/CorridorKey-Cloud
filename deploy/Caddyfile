@@ -16,7 +16,7 @@
 # Routing:
 #   - /metrics, /metrics/*        -> 404 (scrape API internally only)
 #   - /api*, /ws*, /docs*,
-#     /redoc, /openapi.json       -> {$CK_API_UPSTREAM:corridorkey-api:3000}
+#     /redoc, /openapi.json       -> https://{$CK_API_UPSTREAM_HOST:corridorkey-api}:{$CK_API_TLS_PORT:3443} (mTLS)
 #   - /_next/static/*             -> /srv/static (immutable) when CK_EDGE_STATIC=true,
 #                                    else proxied to web (for next dev)
 #   - Brand assets in public/     -> /srv/static (1d + 7d SWR) when CK_EDGE_STATIC=true,
@@ -35,11 +35,16 @@
 }
 
 # Single edge -> API hop definition (reused by the main site and files host).
-# Keep TLS/mTLS or replica pool settings here so they apply everywhere.
+# Authenticates caddy-edge with its client cert over mTLS so the API trusts
+# forwarded headers from this listener without relying on container IP ranges.
 (api_proxy) {
-	reverse_proxy {$CK_API_UPSTREAM:corridorkey-api:3000} {
+	reverse_proxy https://{$CK_API_UPSTREAM_HOST:corridorkey-api}:{$CK_API_TLS_PORT:3443} {
 		flush_interval -1
 		transport http {
+			tls
+			tls_client_auth /certs/edge-client.crt /certs/edge-client.key
+			tls_trust_pool file /certs/ca.crt
+			tls_server_name corridorkey-api
 			dial_timeout {$CK_EDGE_DIAL_TIMEOUT:10s}
 			read_timeout {$CK_EDGE_READ_TIMEOUT:0}
 			write_timeout {$CK_EDGE_WRITE_TIMEOUT:0}

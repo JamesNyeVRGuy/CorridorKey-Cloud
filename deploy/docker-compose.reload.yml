@@ -159,16 +159,14 @@ services:
               count: all
               capabilities: [gpu]
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:3000/api/health', timeout=5)"]
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"CK_API_INTERNAL_PORT\", \"3001\")}/api/health', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 60s
     networks:
-      default: {}
-      api-proxy:
-        aliases:
-          - corridorkey-api-proxy
+      - default
+      - api-proxy
     environment:
       - OPENCV_IO_ENABLE_OPENEXR=1
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
@@ -205,12 +203,21 @@ services:
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
       - HF_HOME=/app/.cache/huggingface
-      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-${CK_EDGE_API_IP:-10.213.249.2}}
+      - CK_API_MTLS=${CK_API_MTLS:-on}
+      - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
+      - CK_API_INTERNAL_BIND=${CK_API_INTERNAL_BIND:-127.0.0.1}
+      - CK_API_INTERNAL_PORT=${CK_API_INTERNAL_PORT:-3001}
+      - CK_API_TLS_CERT=/certs/api-server.crt
+      - CK_API_TLS_KEY=/certs/api-server.key
+      - CK_API_TLS_CA=/certs/ca.crt
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
       - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
       - ${CK_VMS_DIR:-./vfms}:/app/vfms
       - hf-cache:/app/.cache/huggingface
+      - ${CK_EDGE_CERT_DIR:-./certs}/ca.crt:/certs/ca.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/api-server.crt:/certs/api-server.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/api-server.key:/certs/api-server.key:ro
 
   corridorkey-web:
     build:
@@ -239,10 +246,14 @@ services:
       - "${CK_BIND_ADDR:-0.0.0.0}:${CK_PORT:-3000}:80"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/ca.crt:/certs/ca.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.crt:/certs/edge-client.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.key:/certs/edge-client.key:ro
     environment:
       - CK_SITE_ADDRESS=${CK_SITE_ADDRESS:-:80}
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
-      - CK_API_UPSTREAM=${CK_API_UPSTREAM:-corridorkey-api-proxy:3000}
+      - CK_API_UPSTREAM_HOST=${CK_API_UPSTREAM_HOST:-corridorkey-api}
+      - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
       - CK_WEB_UPSTREAM=${CK_WEB_UPSTREAM:-corridorkey-web:3000}
       - CK_EDGE_STATIC=false
       - CK_EDGE_TRUSTED_PROXIES=${CK_EDGE_TRUSTED_PROXIES:-}
@@ -251,9 +262,8 @@ services:
       - CK_EDGE_WRITE_TIMEOUT=${CK_EDGE_WRITE_TIMEOUT:-0}
       - CK_EDGE_RESPONSE_HEADER_TIMEOUT=${CK_EDGE_RESPONSE_HEADER_TIMEOUT:-0}
     networks:
-      default: {}
-      api-proxy:
-        ipv4_address: ${CK_EDGE_API_IP:-10.213.249.2}
+      - default
+      - api-proxy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
       interval: 30s
@@ -271,7 +281,3 @@ networks:
   api-proxy:
     driver: bridge
     internal: true
-    ipam:
-      config:
-        - subnet: ${CK_API_PROXY_SUBNET:-10.213.249.0/24}
-          ip_range: ${CK_API_PROXY_IP_RANGE:-10.213.249.128/25}

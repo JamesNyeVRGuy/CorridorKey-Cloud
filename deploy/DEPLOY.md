@@ -68,22 +68,91 @@ duration strings:
 - `CK_EDGE_WRITE_TIMEOUT` (default `0`): write timeout (`0` disables it for large uploads).
 - `CK_EDGE_RESPONSE_HEADER_TIMEOUT` (default `0`): wait time for API response headers (`0` disables it).
 
-### Trusted proxies
+### Edge-to-API mTLS and trusted proxies
 
-`CK_EDGE_TRUSTED_PROXIES` lists space-separated IP addresses or CIDRs allowed
-to supply `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` to
-`caddy-edge` (for example, an outer Traefik proxy). The default is empty
-(trust no upstream proxy): Caddy overwrites forwarded headers with the real
-peer address and scheme so clients cannot spoof the address the API uses for
-rate limits, org IP allowlists, and audit logs.
+The API no longer trusts forwarded headers by source IP. Instead, `caddy-edge`
+and `corridorkey-api` authenticate with mutual TLS (mTLS) over the internal
+`api-proxy` network:
 
-The split Compose files connect only `caddy-edge` and `corridorkey-api` to an
-internal `api-proxy` network. `caddy-edge` uses fixed address `CK_EDGE_API_IP`
-(default `10.213.249.2`) and dials the `api-proxy`-only alias
-`corridorkey-api-proxy:3000`, so Uvicorn's `FORWARDED_ALLOW_IPS` trusts only
-that single address. `corridorkey-web` does not attach to `api-proxy` and
-never proxies API traffic. If you change `CK_EDGE_API_IP`, update
-`FORWARDED_ALLOW_IPS` to match.
+- **Edge listener** (`0.0.0.0:${CK_API_TLS_PORT:-3443}`): TLS 1.2+ with
+  `ssl.CERT_REQUIRED` against `ca.crt` and an allowlist check on the peer
+  certificate CN (`CK_EDGE_CLIENT_CN`, default `caddy-edge`). Only `caddy-edge`
+  (holding `edge-client.crt` / `edge-client.key`, `extendedKeyUsage=clientAuth`)
+  can complete the handshake. The API's `TrustedEdgeHeadersMiddleware` applies
+  `X-Forwarded-For` (rightmost valid IP), `X-Forwarded-Proto`, and
+  `X-Forwarded-Host` **only** on this listener, then strips all `X-Forwarded-*`
+  headers so downstream code (rate limits, org IP allowlists, audit logs, node
+  setup URLs) only reads `request.client.host`, `request.url.scheme`, and
+  `request.url.netloc`.
+- **Internal listener** (`${CK_API_INTERNAL_BIND:-127.0.0.1}:${CK_API_INTERNAL_PORT:-3001}`):
+  plain HTTP for the container healthcheck and Prometheus `/metrics`. Forwarded
+  headers arriving here are ignored and stripped. To let Prometheus scrape it
+  over the private Docker network, set `CK_API_INTERNAL_BIND=0.0.0.0` and never
+  publish port `3001`.
+- **Dev escape hatch**: `CK_API_MTLS=off` runs the edge listener over plain
+  HTTP, but then **no** forwarded headers are trusted (socket IP only).
+
+#### Generating certificates
+
+`deploy/dev-up.sh`, `deploy/prod-up.sh`, and `develop/scripts/up.sh` call
+`scripts/gen-edge-certs.sh` automatically when any deployed certificate file is
+missing. To generate them manually (writes to `${CK_EDGE_CERT_DIR:-deploy/certs}`,
+gitignored and dockerignored, with keys `chmod 600`):
+
+```sh
+./scripts/gen-edge-certs.sh
+```
+
+Files produced:
+
+- `ca.key` / `ca.crt` — private EC P-256 CA (~10 years). Keep `ca.key` offline
+  in production after issuing leaf certs; it is never mounted into any
+  container. `prod-up.sh` only checks for the five deployed files so removing
+  `ca.key` from the host will not trigger regeneration.
+- `edge-client.key` / `edge-client.crt` — `CN=caddy-edge`,
+  `extendedKeyUsage=clientAuth` only (~1 year). Mounted read-only with
+  `ca.crt` into `caddy-edge`.
+- `api-server.key` / `api-server.crt` — `CN=corridorkey-api`,
+  `SAN=DNS:corridorkey-api`, `extendedKeyUsage=serverAuth` only (~1 year).
+  Mounted read-only with `ca.crt` into `corridorkey-api`.
+
+Each container receives only the three files it needs — `corridorkey-api` never
+gets `ca.key` or `edge-client.key`, and `caddy-edge` never gets `ca.key` or
+`api-server.key`.
+
+#### Rotating certificates
+
+- **Leaf certs (yearly, or after suspected compromise):** bring `ca.key` back
+  temporarily, run `./scripts/gen-edge-certs.sh --force` (reuses the existing
+  CA), remove `ca.key` from the host again, then restart `corridorkey-api` and
+  `caddy-edge` (`docker compose restart corridorkey-api caddy-edge`).
+- **CA rotation:**
+  1. Generate a new CA and leaf certs in a staging directory (`./scripts/gen-edge-certs.sh --dir deploy/certs-next --force-ca`).
+  2. Temporarily concatenate old and new `ca.crt` into a combined trust bundle so both CAs are accepted during rollout, and restart `corridorkey-api` and `caddy-edge`.
+  3. Swap in the new `api-server.{crt,key}` and `edge-client.{crt,key}` and restart both services.
+  4. Replace the combined `ca.crt` with the new `ca.crt` alone, restart both services, and delete the old CA material.
+
+#### Docker Swarm secrets
+
+In Swarm, store each deployed file as a `docker secret` (never store `ca.key`
+in Swarm) and map it to `/certs/...` via `secrets:` with `target:` so each
+service receives only its three files:
+
+```sh
+docker secret create ck_edge_ca_crt deploy/certs/ca.crt
+docker secret create ck_edge_client_crt deploy/certs/edge-client.crt
+docker secret create ck_edge_client_key deploy/certs/edge-client.key
+docker secret create ck_api_server_crt deploy/certs/api-server.crt
+docker secret create ck_api_server_key deploy/certs/api-server.key
+```
+
+#### Outer reverse proxies in front of Caddy
+
+`CK_EDGE_TRUSTED_PROXIES` is configured on **`caddy-edge` only** (space-separated
+IPs or CIDRs allowed to supply `X-Forwarded-For`, `X-Forwarded-Proto`, and
+`X-Forwarded-Host` to Caddy). The default is empty (trust no upstream proxy):
+Caddy overwrites forwarded headers with the real peer address and scheme so
+clients cannot spoof them.
 
 `docker-compose.caddy.yml` is the public TLS overlay for `caddy-edge`: it sets
 `CK_SITE_ADDRESS=${CK_DOMAIN}` (enabling automatic Let's Encrypt HTTPS for
@@ -201,18 +270,18 @@ logged per clip ("Auto VRAM: ...") — no operator action is required.
                       │corridorkey │ │corridorkey  │
                       │    -api    │ │    -web     │
                       │  FastAPI   │ │ Next.js     │
-                      │   :3000    │ │ standalone  │
-                      └─────┬──────┘ │   :3000     │
-                            │        └─────────────┘
+                      │ :3443 mTLS │ │ standalone  │
+                      │ :3001 int. │ │   :3000     │
+                      └─────┬──────┘ └─────────────┘
                 ┌───────────▼──────────┐
                 │ supabase-db  (:5432) │
                 │ supabase-auth(:9999) │
                 └──────────────────────┘
 ```
 
-- **caddy-edge**: Caddy 2 reverse proxy built from `web/Dockerfile.web` (`target: edge`) with `deploy/Caddyfile`, `.next/static`, and `public/` baked in. It serves `/_next/static/*` (immutable cache) and brand assets (1d + 7d SWR) directly, returns `404` for `/metrics`, and routes API/WebSocket traffic directly to `corridorkey-api` over the internal `api-proxy` network.
+- **caddy-edge**: Caddy 2 reverse proxy built from `web/Dockerfile.web` (`target: edge`) with `deploy/Caddyfile`, `.next/static`, and `public/` baked in. It serves `/_next/static/*` (immutable cache) and brand assets (1d + 7d SWR) directly, returns `404` for `/metrics`, and authenticates to `corridorkey-api:3443` with mTLS over the internal `api-proxy` network.
 - **corridorkey-web**: Next.js standalone server on internal port 3000 (no published ports, no full `node_modules`). Renders pages only; API calls, uploads, WebSockets, and static assets never pass through Node.
-- **corridorkey-api**: FastAPI + uvicorn on internal port 3000. Owns GPU access, Projects and model-weight mounts, and API environment settings.
+- **corridorkey-api**: FastAPI served by `web/api/serve.py` with an mTLS edge listener on `:3443` and a plain-HTTP internal listener on `:3001` (healthcheck and Prometheus `/metrics`). Owns GPU access, Projects and model-weight mounts, and API environment settings.
 - **supabase-db**: Postgres 15 with Supabase extensions. Stores auth users and CK app state.
 - **supabase-auth**: GoTrue — handles login, signup, JWT issuance.
 
@@ -248,7 +317,7 @@ docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml \
 
 1. Back up: `deploy/backup.sh` and `deploy/backup-db.sh`.
 2. Update your compose files to the current `deploy/docker-compose.web.yml` (and `deploy/docker-compose.caddy.yml` if using public TLS). Remove any `ports:` published by `corridorkey-web` and remove the old `caddy` service / `ck-edge` network.
-3. Update `.env` from `deploy/.env.example`: remove `CK_API_PROXY`, `CK_TRUSTED_PROXIES`, `CK_API_PROXY_TIMEOUT_MS`, `CK_PROXY_TIMEOUT_MS`, `CK_REQUEST_TIMEOUT_MS`, `CK_HEADERS_TIMEOUT_MS`, `CK_CADDY_IP`, `CK_WEB_EDGE_IP`, `CK_API_WEB_IP`, and `CK_EDGE_SUBNET`. Set `CK_EDGE_TRUSTED_PROXIES` only if an outer proxy (e.g. Traefik) sits in front of `caddy-edge`. Leave `FORWARDED_ALLOW_IPS` unset unless overriding `CK_EDGE_API_IP`.
+3. Update `.env` from `deploy/.env.example`: remove `CK_API_PROXY`, `CK_TRUSTED_PROXIES`, `CK_API_PROXY_TIMEOUT_MS`, `CK_PROXY_TIMEOUT_MS`, `CK_REQUEST_TIMEOUT_MS`, `CK_HEADERS_TIMEOUT_MS`, `CK_CADDY_IP`, `CK_WEB_EDGE_IP`, `CK_API_WEB_IP`, `CK_EDGE_SUBNET`, `CK_API_UPSTREAM`, `FORWARDED_ALLOW_IPS`, `CK_EDGE_API_IP`, `CK_API_PROXY_SUBNET`, and `CK_API_PROXY_IP_RANGE`. Set `CK_EDGE_TRUSTED_PROXIES` only if an outer proxy (e.g. Traefik) sits in front of `caddy-edge`. Generate edge mTLS certs with `./scripts/gen-edge-certs.sh` (or let `prod-up.sh` create them on first start).
 4. Pull all three images: `docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env pull`.
 5. `docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env up -d --remove-orphans`.
 6. Verify: `curl -fsS http://localhost:${CK_PORT:-3000}/api/health` and confirm `/metrics` returns `404` at the edge.
@@ -662,8 +731,21 @@ services:
       CK_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
       CK_MIGRATION_URL: postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
       CK_REDIS_URL: redis://redis:6379/0
-      FORWARDED_ALLOW_IPS: 10.31.240.0/24
+      CK_API_MTLS: "on"
+      CK_API_TLS_PORT: "3443"
+      CK_API_INTERNAL_BIND: "127.0.0.1"
+      CK_API_INTERNAL_PORT: "3001"
+      CK_API_TLS_CERT: /certs/api-server.crt
+      CK_API_TLS_KEY: /certs/api-server.key
+      CK_API_TLS_CA: /certs/ca.crt
       CK_PUBLIC_URL: ${CK_PUBLIC_URL:-${SITE_URL:-http://localhost:3000}}
+    secrets:
+      - source: ck_edge_ca_crt
+        target: /certs/ca.crt
+      - source: ck_api_server_crt
+        target: /certs/api-server.crt
+      - source: ck_api_server_key
+        target: /certs/api-server.key
     volumes:
       - projects:/app/Projects
     deploy:
@@ -676,10 +758,8 @@ services:
               count: all
               capabilities: [gpu]
     networks:
-      default: {}
-      api-proxy:
-        aliases:
-          - corridorkey-api-proxy
+      - default
+      - api-proxy
 
   corridorkey-web:
     image: ghcr.io/jamesnyevrguy/corridorkey-web:cloud
@@ -697,10 +777,18 @@ services:
     image: ghcr.io/jamesnyevrguy/corridorkey-edge:cloud
     environment:
       CK_SITE_ADDRESS: ":80"
-      CK_API_UPSTREAM: corridorkey-api-proxy:3000
+      CK_API_UPSTREAM_HOST: corridorkey-api
+      CK_API_TLS_PORT: "3443"
       CK_WEB_UPSTREAM: corridorkey-web:3000
       CK_EDGE_STATIC: "true"
       CK_EDGE_TRUSTED_PROXIES: ""
+    secrets:
+      - source: ck_edge_ca_crt
+        target: /certs/ca.crt
+      - source: ck_edge_client_crt
+        target: /certs/edge-client.crt
+      - source: ck_edge_client_key
+        target: /certs/edge-client.key
     ports:
       - "3000:80"
     networks:
@@ -709,6 +797,18 @@ services:
     deploy:
       restart_policy:
         condition: any
+
+secrets:
+  ck_edge_ca_crt:
+    external: true
+  ck_edge_client_crt:
+    external: true
+  ck_edge_client_key:
+    external: true
+  ck_api_server_crt:
+    external: true
+  ck_api_server_key:
+    external: true
 
 volumes:
   supabase-db-data:
@@ -722,9 +822,6 @@ networks:
   api-proxy:
     driver: overlay
     internal: true
-    ipam:
-      config:
-        - subnet: 10.31.240.0/24
 ```
 
 ## Monitoring Setup
@@ -735,7 +832,7 @@ networks:
 docker compose -f docker-compose.dev.yml -f docker-compose.monitoring.yml --env-file .env up -d
 ```
 
-Set `CK_METRICS_ENABLED=true` in `.env`. Access:
+Set `CK_METRICS_ENABLED=true` and `CK_API_INTERNAL_BIND=0.0.0.0` in `.env` (keep port `3001` unpublished so only Prometheus on the internal network can scrape it). Access:
 
 - Grafana: `http://localhost:3001` (admin/admin — change in `.env`)
 - Prometheus: `http://localhost:9090`
@@ -749,7 +846,7 @@ Add to your existing `prometheus.yml`:
   metrics_path: /metrics
   scrape_interval: 15s
   static_configs:
-    - targets: ["YOUR_CK_IP:3000"]
+    - targets: ["YOUR_CK_IP:3001"]
 ```
 
 Import dashboards from `deploy/monitoring/grafana/dashboards/` into your Grafana.

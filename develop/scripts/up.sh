@@ -64,6 +64,13 @@ for p in auth node gpu; do
     esac
 done
 
+# Ensure edge <-> API mTLS certificates exist.
+cert_dir="${CK_EDGE_CERT_DIR:-$(awk -F= '/^CK_EDGE_CERT_DIR=/{v=substr($0,index($0,"=")+1); sub(/\r$/,"",v); last=v} END{print last}' .env 2>/dev/null)}"
+cert_dir="${cert_dir:-../deploy/certs}"
+if [[ ! -f "$cert_dir/ca.crt" || ! -f "$cert_dir/edge-client.crt" || ! -f "$cert_dir/edge-client.key" || ! -f "$cert_dir/api-server.crt" || ! -f "$cert_dir/api-server.key" ]]; then
+    ../scripts/gen-edge-certs.sh --dir "$cert_dir"
+fi
+
 echo "Starting CorridorKey dev stack (profiles: ${active:-none})..."
 docker compose "${files[@]}" up -d --remove-orphans \
     ${extra[@]+"${extra[@]}"} ${services[@]+"${services[@]}"}

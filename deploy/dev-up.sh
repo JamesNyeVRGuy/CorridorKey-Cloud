@@ -57,6 +57,13 @@ while IFS= read -r d; do
   [ -w "$d" ] || echo "WARNING: $d is not writable by $(id -un); run: sudo chown -R $(id -u):$(id -g) \"$d\"" >&2
 done < <(printf '%s\n' "$BIND_SOURCES")
 
+# Ensure edge <-> API mTLS certificates exist (keeps ca.key out of containers).
+cert_dir="${CK_EDGE_CERT_DIR:-$(awk -F= '/^CK_EDGE_CERT_DIR=/{v=substr($0,index($0,"=")+1); sub(/\r$/,"",v); last=v} END{print last}' .env 2>/dev/null)}"
+cert_dir="${cert_dir:-./certs}"
+if [ ! -f "$cert_dir/ca.crt" ] || [ ! -f "$cert_dir/edge-client.crt" ] || [ ! -f "$cert_dir/edge-client.key" ] || [ ! -f "$cert_dir/api-server.crt" ] || [ ! -f "$cert_dir/api-server.key" ]; then
+  ../scripts/gen-edge-certs.sh --dir "$cert_dir"
+fi
+
 # Bring down existing containers first
 $COMPOSE down --remove-orphans 2>/dev/null || true
 

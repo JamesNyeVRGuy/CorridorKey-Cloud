@@ -30,10 +30,8 @@ services:
               count: all
               capabilities: [gpu]
     networks:
-      default: {}
-      api-proxy:
-        aliases:
-          - corridorkey-api-proxy
+      - default
+      - api-proxy
     environment:
       - TZ=${TZ:-UTC}
       - CK_SCHEDULE_TIMEZONE=${CK_SCHEDULE_TIMEZONE:-UTC}
@@ -73,8 +71,14 @@ services:
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
-      # Only caddy-edge attaches to api-proxy at CK_EDGE_API_IP.
-      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-${CK_EDGE_API_IP:-10.213.249.2}}
+      # mTLS edge listener + plain HTTP internal listener (healthcheck/metrics).
+      - CK_API_MTLS=${CK_API_MTLS:-on}
+      - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
+      - CK_API_INTERNAL_BIND=${CK_API_INTERNAL_BIND:-127.0.0.1}
+      - CK_API_INTERNAL_PORT=${CK_API_INTERNAL_PORT:-3001}
+      - CK_API_TLS_CERT=/certs/api-server.crt
+      - CK_API_TLS_KEY=/certs/api-server.key
+      - CK_API_TLS_CA=/certs/ca.crt
       - CK_PUBLIC_URL=${CK_PUBLIC_URL:-${SITE_URL:-http://localhost:3000}}
       # CKC-8 / PR-3 handles enabling CK_REQUIRE_EMAIL_CONFIRMATION after auth v2 and SMTP are live.
     volumes:
@@ -82,6 +86,9 @@ services:
       - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
       - ${CK_VMS_DIR:-./vfms}:/app/vfms
       - hf-cache:/app/.cache/huggingface
+      - ${CK_EDGE_CERT_DIR:-./certs}/ca.crt:/certs/ca.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/api-server.crt:/certs/api-server.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/api-server.key:/certs/api-server.key:ro
 
   corridorkey-web:
     image: ghcr.io/jamesnyevrguy/corridorkey-web:latest
@@ -121,7 +128,8 @@ services:
     environment:
       - CK_SITE_ADDRESS=${CK_SITE_ADDRESS:-:80}
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
-      - CK_API_UPSTREAM=${CK_API_UPSTREAM:-corridorkey-api-proxy:3000}
+      - CK_API_UPSTREAM_HOST=${CK_API_UPSTREAM_HOST:-corridorkey-api}
+      - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
       - CK_WEB_UPSTREAM=${CK_WEB_UPSTREAM:-corridorkey-web:3000}
       - CK_EDGE_STATIC=true
       - CK_EDGE_TRUSTED_PROXIES=${CK_EDGE_TRUSTED_PROXIES:-}
@@ -129,10 +137,13 @@ services:
       - CK_EDGE_READ_TIMEOUT=${CK_EDGE_READ_TIMEOUT:-0}
       - CK_EDGE_WRITE_TIMEOUT=${CK_EDGE_WRITE_TIMEOUT:-0}
       - CK_EDGE_RESPONSE_HEADER_TIMEOUT=${CK_EDGE_RESPONSE_HEADER_TIMEOUT:-0}
+    volumes:
+      - ${CK_EDGE_CERT_DIR:-./certs}/ca.crt:/certs/ca.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.crt:/certs/edge-client.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.key:/certs/edge-client.key:ro
     networks:
-      default: {}
-      api-proxy:
-        ipv4_address: ${CK_EDGE_API_IP:-10.213.249.2}
+      - default
+      - api-proxy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
       interval: 30s
@@ -145,13 +156,7 @@ volumes:
 
 networks:
   default: {}
-  # Internal network isolating the edge -> API hop so FORWARDED_ALLOW_IPS can
-  # trust only the fixed caddy-edge address. Dynamic container IPs are kept in
-  # the upper half so API replicas can never claim CK_EDGE_API_IP.
+  # Internal network isolating the edge -> API hop (trust is enforced by mTLS).
   api-proxy:
     driver: bridge
     internal: true
-    ipam:
-      config:
-        - subnet: ${CK_API_PROXY_SUBNET:-10.213.249.0/24}
-          ip_range: ${CK_API_PROXY_IP_RANGE:-10.213.249.128/25}

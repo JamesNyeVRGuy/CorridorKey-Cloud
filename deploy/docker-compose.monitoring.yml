@@ -7,7 +7,8 @@
 #   docker compose -f docker-compose.monitoring.yml up -d
 #
 # Prerequisites:
-#   Set CK_METRICS_ENABLED=true on the web server
+#   Set CK_METRICS_ENABLED=true on the API server
+#   Set CK_API_INTERNAL_BIND=0.0.0.0 on the API server so Prometheus can reach :3001
 #   Set CK_LOG_FORMAT=json for structured log ingestion
 #
 # Access:
