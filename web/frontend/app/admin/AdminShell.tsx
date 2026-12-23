@@ -10,6 +10,7 @@ const navItems = [
 	{ href: '/admin', label: 'Overview', icon: 'grid' },
 	{ href: '/admin/users', label: 'Users', icon: 'users' },
 	{ href: '/admin/system', label: 'System', icon: 'settings' },
+	{ href: '/admin/storage', label: 'Storage', icon: 'database' },
 	{ href: '/admin/audit', label: 'Audit Log', icon: 'scroll' },
 ];
 

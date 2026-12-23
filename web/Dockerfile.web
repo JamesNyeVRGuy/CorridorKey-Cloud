@@ -2,6 +2,9 @@ FROM node:20-slim AS build
 WORKDIR /app
 ARG NEXT_PUBLIC_CKWEB_FILE_BASE=""
 ENV NEXT_PUBLIC_CKWEB_FILE_BASE=${NEXT_PUBLIC_CKWEB_FILE_BASE}
+# Preview-only: "1" enables the /nodes?demo=1 fixtures in a production build. Leave empty in production.
+ARG NEXT_PUBLIC_CK_NODE_DEMO=""
+ENV NEXT_PUBLIC_CK_NODE_DEMO=${NEXT_PUBLIC_CK_NODE_DEMO}
 ENV NEXT_TELEMETRY_DISABLED=1
 COPY web/frontend/package.json web/frontend/package-lock.json ./
 RUN npm ci

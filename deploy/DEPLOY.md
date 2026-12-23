@@ -67,7 +67,7 @@ Everything lives in a single `.env` file. Key rules:
 | `CK_WEIGHTS_DIR`     | `./weights` | Host directory for CorridorKey 2.0 model weights |
 | `CK_VMS_DIR`         | `./vfms` | Host directory for C-RADIO, MoGe, and RVM foundation models |
 | `CK_PREVIEW_CACHE_TTL_DAYS` | `7` | Evict unused preview caches after N days (`<=0` disables) |
-| `CK_PREVIEW_CACHE_MAX_GB` | `20` | Cap preview cache + MP4 size in GiB (`<=0` disables) |
+| `CK_PREVIEW_CACHE_MAX_GB` | `20` | Cap preview cache + MP4 size in GiB (`<=0` disables). Platform admins can override this and the TTL at runtime via `PUT /api/admin/preview-cache/settings`. Sweep run history is kept in Postgres only (`ck.cache_runs`); without it the jobs still run but are not recorded |
 
 `caddy-edge` streams requests directly to `corridorkey-api` without buffering
 request bodies (`flush_interval -1`). Transport timeouts are controlled by Caddy

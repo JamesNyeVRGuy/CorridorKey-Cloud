@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { api } from '@/lib/api';
 
+export type NodePhase = 'downloading' | 'processing' | 'uploading' | null;
+
 export interface GPUSlot {
 	index: number;
 	name: string;
@@ -8,6 +10,7 @@ export interface GPUSlot {
 	vram_free_gb: number;
 	status: string;
 	current_job_id: string | null;
+	phase?: NodePhase;
 }
 
 export interface NodeSchedule {
@@ -59,6 +62,7 @@ export interface NodeInfo {
 	vram_free_gb: number;
 	status: string;
 	current_job_id: string | null;
+	phase?: NodePhase;
 	last_heartbeat: number;
 	capabilities: string[];
 	shared_storage: string | null;

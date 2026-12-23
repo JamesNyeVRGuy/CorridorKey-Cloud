@@ -22,7 +22,6 @@ from websockets.exceptions import ConnectionClosed
 from backend.job_queue import GPUJob, JobType
 from web.api import (
     auth,
-    clip_retention,
     credit_scheduler,
     distributed,
     gpu_credits,
@@ -101,12 +100,6 @@ def _drive_reaper(monkeypatch, ran):
     reaper.reaper_loop(None, None, _Ticks(2))
 
 
-def _drive_cleanup(monkeypatch, ran):
-    monkeypatch.setattr(clip_retention, "get_retention_policy", lambda: clip_retention.RetentionPolicy())
-    monkeypatch.setattr(clip_retention, "_run_cleanup", lambda base: ran.append(1))
-    clip_retention.cleanup_loop("/nonexistent", _Ticks(2))
-
-
 def _drive_grants(monkeypatch, ran):
     monkeypatch.setattr(gpu_credits, "MONTHLY_CREDITS", 100)
     monkeypatch.setattr(
@@ -139,7 +132,6 @@ def _drive_sampler(monkeypatch, ran):
     ("name", "drive"),
     [
         ("reaper", _drive_reaper),
-        ("cleanup", _drive_cleanup),
         ("credit-grant", _drive_grants),
         ("status-sampler", _drive_sampler),
     ],
@@ -265,6 +257,7 @@ class TestLocalGpuWorker:
         monkeypatch.setattr(worker, "_local_claim_delay", 0.0)
         monkeypatch.setattr(worker, "_detect_local_gpu_count", lambda: 1)
         monkeypatch.setattr(worker, "_can_start_gpu_job", lambda: True)
+        monkeypatch.setattr(worker, "local_gpu_capable", lambda force=False: (True, None))
         ran: list[JobType] = []
         monkeypatch.setattr(worker, "_run_job", lambda service, job, queue, clips: ran.append(job.job_type))
 
