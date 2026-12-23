@@ -317,32 +317,35 @@ make that explicit and to protect the API.
 
 ### Why the API must bypass
 
-- Preview and download URLs embed the user's auth token as a `?token=` query
-  parameter (the frontend builds them with `preview.url()` in
-  `web/frontend/lib/api.ts` because `<img>`/`<video>` cannot send an
-  `Authorization` header). WebSocket handshakes (`/ws`) carry the token in
-  the query string as well. Access logs and shared caches therefore see
-  credentials.
-- A shared cache that ignores or drops the query string would collapse every
-  preview request onto a single cache key — one user's clip served to
-  another, a cross-org leak. Never enable **Cache Everything** on
-  `/api/preview/*`, and never set "Ignore query string" on any `/api` rule.
-- Authenticated API responses are `Cache-Control: private` and must not be
-  stored on a shared cache. Bypassing `/api/*` at the edge guarantees this
-  even if origin headers change later. When preview URLs move to HttpOnly
-  cookies or signed URLs (planned), keep the bypass rule in place.
+- Every `/api` response is per-user. Authenticated responses are sent with
+  `Cache-Control: private` and must never be stored on a shared cache.
+  Bypassing `/api/*` at the edge guarantees this even if an origin header is
+  wrong or changes later.
+- Previews and downloads (`/api/preview/*`) authenticate with the `ck_media`
+  cookie: a short-lived (15 minutes by default, `CK_MEDIA_COOKIE_TTL_SECONDS`),
+  HttpOnly, `SameSite=Lax` token scoped to `Path=/api/preview`, issued by
+  `POST /api/auth/media-cookie`. The URL itself carries no credential, so a
+  cache that keys only on the URL would serve one user's clip to anyone who
+  requests the same path, including users in other orgs. Never enable
+  **Cache Everything** on `/api/preview/*`, and never strip cookies or ignore
+  the query string on any `/api` rule.
+- WebSocket handshakes (`/ws`) still carry the session token in the `token`
+  query parameter, because browsers cannot set headers on a WebSocket
+  upgrade. WebSockets are never cached, but the URL appears in logs (below).
 
 ### Redact `token` from logs
 
-Preview/download URLs and `/ws` handshakes carry the auth token in the
-`token` query parameter, so Cloudflare edge logs, Caddy access logs, and
-backend logs all contain credentials. When reviewing, sharing, or archiving
-logs:
+The `/ws` handshake carries the session token in the `token` query parameter,
+so Cloudflare edge logs, Caddy access logs and backend logs can contain
+credentials. Preview and download URLs no longer do (they use the `ck_media`
+cookie), but older log files from before the cookie change may. When
+reviewing, sharing or archiving logs:
 
 - Scrub `token=` values (replace with `***`) before pasting logs anywhere
   outside the ops team.
 - Cloudflare edge log exports include the full query string by default;
-  filter or redact `token` parameters before storing exports.
+  filter or redact `token` parameters before storing exports. Do not log the
+  `Cookie` request header.
 - Treat backend logs as secret-bearing. If a token value appears in a log
   that leaves your control, treat it as compromised.
 
