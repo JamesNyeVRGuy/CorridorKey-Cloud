@@ -1,9 +1,11 @@
 # CorridorKey Cloud Deployment Guide
 
-Email confirmation defaults to off while the Svelte UI is in use. Set
-`CK_REQUIRE_EMAIL_CONFIRMATION=true` once the Next.js frontend ships its
-`/auth/confirm` route; confirmation also requires `SMTP_HOST` and
-`SMTP_ADMIN_EMAIL`.
+Email confirmation is **on by default in production** (`docker-compose.web.yml`)
+and off in the dev and reload stacks. With it on, new accounts stay `pending`
+until the user opens the emailed link (`/auth/confirm`). It requires
+`SMTP_HOST` and `SMTP_ADMIN_EMAIL`: the API refuses to start without them.
+Set `CK_REQUIRE_EMAIL_CONFIRMATION=false` in `.env` to let sign-ups log in
+immediately (for example on a private instance without mail).
 
 ## Quick Start
 

@@ -203,7 +203,7 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-noreply@corridorkey.cloud}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
-      # Set true once the Next.js frontend ships its /auth/confirm route.
+      # Off by default in dev so local sign-ups work without SMTP. Set true (with SMTP_*) to test confirmation.
       - CK_REQUIRE_EMAIL_CONFIRMATION=${CK_REQUIRE_EMAIL_CONFIRMATION:-false}
       - HF_HOME=/app/.cache/huggingface
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
