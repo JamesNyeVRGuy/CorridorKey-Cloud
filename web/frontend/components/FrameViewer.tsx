@@ -3,6 +3,12 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ChangeEvent, CSSProperties, PointerEvent, SyntheticEvent } from 'react';
 import { api, getFileTransferBase } from '@/lib/api';
+import {
+	formatFrameCounter,
+	formatNotReadyHint,
+	formatScrubberValueText,
+	lastFrameIndex,
+} from '@/lib/frames';
 import { clampViewerPasses, PASS_LABELS } from '@/lib/passes';
 import type { ViewerMode as Mode } from '@/lib/passes';
 import {
@@ -569,8 +575,9 @@ export default function FrameViewer({
 		completedFrames >= 0 && OUTPUT_PASSES.has(comparePass) && currentFrame >= completedFrames;
 	const progressPct =
 		completedFrames >= 0 && frameCount > 0 ? Math.max(0, Math.min(100, (completedFrames / frameCount) * 100)) : -1;
-	const lastFrame = Math.max(0, frameCount - 1);
+	const lastFrame = lastFrameIndex(frameCount);
 	const clampedFrame = Math.min(lastFrame, Math.max(0, currentFrame));
+	const counter = formatFrameCounter(currentFrame, frameCount);
 	const rawRangeStart = inPoint ?? 0;
 	const rawRangeEnd = outPoint ?? lastFrame;
 	const showRange =
@@ -717,7 +724,7 @@ export default function FrameViewer({
 			) : frameNotReady ? (
 				<div className={styles['not-ready-overlay']}>
 					<span className="mono">Not yet rendered</span>
-					<span className={cx(styles['not-ready-hint'], 'mono')}>Frame {currentFrame} — processing up to {completedFrames}</span>
+					<span className={cx(styles['not-ready-hint'], 'mono')}>{formatNotReadyHint(currentFrame, completedFrames)}</span>
 				</div>
 			) : imgUrl && !error ? (
 				<>
@@ -816,11 +823,12 @@ export default function FrameViewer({
 								onChange={onFrameChange}
 								className={styles['scrub-slider']}
 								aria-label="Frame"
+								aria-valuetext={formatScrubberValueText(currentFrame, frameCount)}
 							/>
 						</div>
 						<span className={cx(styles.counter, 'mono')} title="Current frame / last frame (frame numbers start at 0)">
-							{currentFrame}
-							<span className={styles['counter-total']}> / {frameCount - 1}</span>
+							{counter.current}
+							<span className={styles['counter-total']}> / {counter.total}</span>
 						</span>
 					</div>
 				)}
