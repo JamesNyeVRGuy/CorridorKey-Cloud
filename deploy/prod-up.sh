@@ -28,7 +28,7 @@ fi
 # Optional TLS/HTTPS via Caddy
 if [[ " $* " == *" --with-tls "* ]]; then
     COMPOSE_FILES="$COMPOSE_FILES -f docker-compose.caddy.yml"
-    echo "Including Caddy TLS (set CK_DOMAIN in .env)"
+    echo "Including Caddy public TLS (set CK_DOMAIN in .env; binds ports 80 and 443)"
 fi
 
 COMPOSE="docker compose $COMPOSE_FILES --env-file .env"
@@ -91,6 +91,14 @@ while IFS= read -r d; do
     echo "WARNING: $d is owned by uid $owner but the web container runs as uid 1000; run: sudo chown -R 1000:1000 \"$d\"" >&2
   fi
 done < <(printf '%s\n' "$BIND_SOURCES")
+
+# Ensure edge <-> API mTLS certificates exist. Only checks deployed files so
+# production hosts can keep ca.key offline after issuing certs.
+cert_dir="${CK_EDGE_CERT_DIR:-$(awk -F= '/^CK_EDGE_CERT_DIR=/{v=substr($0,index($0,"=")+1); sub(/\r$/,"",v); last=v} END{print last}' .env 2>/dev/null)}"
+cert_dir="${cert_dir:-./certs}"
+if [ ! -f "$cert_dir/ca.crt" ] || [ ! -f "$cert_dir/edge-client.crt" ] || [ ! -f "$cert_dir/edge-client.key" ] || [ ! -f "$cert_dir/api-server.crt" ] || [ ! -f "$cert_dir/api-server.key" ]; then
+    ../scripts/gen-edge-certs.sh --dir "$cert_dir"
+fi
 
 # Pull latest images
 echo "Pulling images..."

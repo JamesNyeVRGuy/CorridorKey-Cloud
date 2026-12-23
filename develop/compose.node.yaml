@@ -30,9 +30,9 @@ services:
       - OPENCV_IO_ENABLE_OPENEXR=1
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
-      # Where the node registers. Default is the local API container
+      # Where the node registers. Default goes through the local caddy-edge
       # (compose network only) — override for a remote main server.
-      - CK_MAIN_URL=${CK_MAIN_URL:-http://api:3000}
+      - CK_MAIN_URL=${CK_MAIN_URL:-http://caddy-edge}
       - CK_NODE_NAME=${CK_NODE_NAME:-docker-node}
       - CK_NODE_GPUS=${CK_NODE_GPUS:-auto}
       # Only set for shared-storage setups; otherwise files move over HTTP.

@@ -414,9 +414,8 @@ def get_node_setup_info(request: Request):
     if public_url:
         main_url = public_url.rstrip("/")
     else:
-        forwarded_proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-        forwarded_host = request.headers.get("x-forwarded-host", request.url.netloc)
-        main_url = f"{forwarded_proto}://{forwarded_host}"
+        # TrustedEdgeHeadersMiddleware rewrites scheme/host on verified edge requests.
+        main_url = f"{request.url.scheme}://{request.url.netloc}"
 
     return {
         "main_url": main_url,

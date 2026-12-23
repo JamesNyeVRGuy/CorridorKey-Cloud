@@ -1,71 +1,154 @@
-# CorridorKey reverse proxy with automatic HTTPS.
+# CorridorKey unified edge proxy.
 #
-# Caddy auto-provisions Let's Encrypt certificates.
-# Proxies to the CorridorKey web server on port 3000.
-# WebSocket upgrade handled automatically.
-
-{$CK_DOMAIN} {
-	# CorridorKey WebUI and API
-	reverse_proxy localhost:3000 {
-		# WebSocket support for real-time updates
-		header_up X-Forwarded-Proto {scheme}
-		header_up X-Real-IP {remote_host}
+# One Caddyfile serves local dev, self-hosted HTTP, self-hosted TLS, and
+# deployments behind an outer reverse proxy (e.g. Traefik):
+#
+#   - Plain HTTP (default): leave CK_SITE_ADDRESS unset (:80). No automatic
+#     HTTPS is attempted when listening only on :80.
+#   - Public TLS (self-host): set CK_SITE_ADDRESS to your domain (the
+#     docker-compose.caddy.yml overlay sets CK_SITE_ADDRESS=${CK_DOMAIN}).
+#     Caddy provisions Let's Encrypt certificates and redirects HTTP -> HTTPS.
+#   - Behind an outer proxy: leave CK_SITE_ADDRESS=:80 and set
+#     CK_EDGE_TRUSTED_PROXIES to the outer proxy's IP/CIDR (space-separated).
+#     When empty (default), Caddy trusts no upstream proxy and overwrites
+#     X-Forwarded-For / X-Forwarded-Proto with the real peer and scheme.
+#
+# Routing:
+#   - /metrics, /metrics/*        -> 404 (scrape API internally only)
+#   - /api*, /ws*, /docs*,
+#     /redoc, /openapi.json       -> https://{$CK_API_UPSTREAM_HOST:corridorkey-api}:{$CK_API_TLS_PORT:3443} (mTLS)
+#   - /_next/static/*             -> /srv/static (immutable) when CK_EDGE_STATIC=true,
+#                                    else proxied to web (for next dev)
+#   - Brand assets in public/     -> /srv/static (1d + 7d SWR) when CK_EDGE_STATIC=true,
+#                                    else proxied to web
+#   - Everything else (incl. HMR) -> {$CK_WEB_UPSTREAM:corridorkey-web:3000}
+#
+# Files host ({$CKWEB_FILE_BASE}):
+#   - /api/upload/*, /api/preview/* -> API upstream (same snippet)
+#   - Everything else               -> 404
+#   Defaults to http://files.disabled.invalid so unset CKWEB_FILE_BASE stays
+#   on :80 and never triggers ACME.
+{
+	servers {
+		trusted_proxies static {$CK_EDGE_TRUSTED_PROXIES:}
 	}
+}
 
-	# Supabase Auth API (if running on same machine)
-	handle_path /auth/* {
-		reverse_proxy localhost:54324
+# Single edge -> API hop definition (reused by the main site and files host).
+# Authenticates caddy-edge with its client cert over mTLS so the API trusts
+# forwarded headers from this listener without relying on container IP ranges.
+(api_proxy) {
+	reverse_proxy https://{$CK_API_UPSTREAM_HOST:corridorkey-api}:{$CK_API_TLS_PORT:3443} {
+		# Send only the client IP Caddy resolved (honouring trusted_proxies), so the
+		# API never mistakes an outer proxy hop for the client.
+		header_up X-Forwarded-For {client_ip}
+		flush_interval -1
+		transport http {
+			tls
+			tls_client_auth /certs/edge-client.crt /certs/edge-client.key
+			tls_trust_pool file /certs/ca.crt
+			tls_server_name corridorkey-api
+			dial_timeout {$CK_EDGE_DIAL_TIMEOUT:10s}
+			read_timeout {$CK_EDGE_READ_TIMEOUT:0}
+			write_timeout {$CK_EDGE_WRITE_TIMEOUT:0}
+			response_header_timeout {$CK_EDGE_RESPONSE_HEADER_TIMEOUT:0}
+		}
 	}
+}
 
-	# Supabase REST API (if running on same machine)
-	handle_path /rest/* {
-		reverse_proxy localhost:54321
-	}
-
-	# Security headers
+(security_headers) {
 	header {
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 		Referrer-Policy strict-origin-when-cross-origin
 		-Server
 	}
+}
 
-	# Compress responses
+{$CK_SITE_ADDRESS::80} {
+	@static_enabled expression `"{$CK_EDGE_STATIC:true}" == "true"`
+
+	# Never expose Prometheus metrics at the edge.
+	@metrics path /metrics /metrics/*
+	respond @metrics "Not Found" 404
+
+	# API, WebSocket, and OpenAPI routes go directly to FastAPI.
+	handle /api {
+		import api_proxy
+	}
+	handle /api/* {
+		import api_proxy
+	}
+	handle /ws {
+		import api_proxy
+	}
+	handle /ws/* {
+		import api_proxy
+	}
+	handle /docs {
+		import api_proxy
+	}
+	handle /docs/* {
+		import api_proxy
+	}
+	handle /redoc {
+		import api_proxy
+	}
+	handle /openapi.json {
+		import api_proxy
+	}
+
+	# Hashed Next.js build output: cache permanently in production, proxy in dev.
+	handle /_next/static/* {
+		handle @static_enabled {
+			root * /srv/static
+			header Cache-Control "public, max-age=31536000, immutable"
+			file_server
+		}
+		reverse_proxy {$CK_WEB_UPSTREAM:corridorkey-web:3000}
+	}
+
+	# Unversioned public brand assets: 1 day freshness + 7 days stale-while-revalidate.
+	@brand_assets path /Corridor_Digital_Logo.svg /favicon.svg /og-image.png
+	handle @brand_assets {
+		handle @static_enabled {
+			root * /srv/static
+			header Cache-Control "public, max-age=86400, stale-while-revalidate=604800"
+			file_server
+		}
+		reverse_proxy {$CK_WEB_UPSTREAM:corridorkey-web:3000}
+	}
+
+	handle /robots.txt {
+		handle @static_enabled {
+			root * /srv/static
+			file_server
+		}
+		reverse_proxy {$CK_WEB_UPSTREAM:corridorkey-web:3000}
+	}
+
+	# Next.js standalone pages and dev HMR (/_next/webpack-hmr).
+	handle {
+		reverse_proxy {$CK_WEB_UPSTREAM:corridorkey-web:3000}
+	}
+
+	import security_headers
 	encode gzip zstd
 }
 
-# Dedicated file transfer hosts (uploads + previews/downloads).
+# Dedicated file transfer host (uploads + previews/downloads).
 # Example: CKWEB_FILE_BASE=files.corridorkey.cloud
 #
 # Use `handle` (not `handle_path`) so the /api/... prefix is preserved.
-# `handle_path` would strip the literal matcher prefix and the FastAPI
-# routes would stop matching.
-{$CKWEB_FILE_BASE} {
+{$CKWEB_FILE_BASE:http://files.disabled.invalid} {
 	handle /api/upload/* {
-		reverse_proxy localhost:3000 {
-			header_up X-Forwarded-Proto {scheme}
-			header_up X-Real-IP {remote_host}
-		}
+		import api_proxy
 	}
-
 	handle /api/preview/* {
-		reverse_proxy localhost:3000 {
-			header_up X-Forwarded-Proto {scheme}
-			header_up X-Real-IP {remote_host}
-		}
+		import api_proxy
 	}
-
-	# Reject other paths on the files host
 	respond "Not Found" 404
 
-	# Security headers
-	header {
-		X-Content-Type-Options nosniff
-		X-Frame-Options DENY
-		Referrer-Policy strict-origin-when-cross-origin
-		-Server
-	}
-
-	# Compress responses
+	import security_headers
 	encode gzip zstd
 }

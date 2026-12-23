@@ -2,21 +2,31 @@ FROM node:20-slim AS build
 WORKDIR /app
 ARG NEXT_PUBLIC_CKWEB_FILE_BASE=""
 ENV NEXT_PUBLIC_CKWEB_FILE_BASE=${NEXT_PUBLIC_CKWEB_FILE_BASE}
+ENV NEXT_TELEMETRY_DISABLED=1
 COPY web/frontend/package.json web/frontend/package-lock.json ./
 RUN npm ci
 COPY web/frontend/ ./
 RUN npm run build
 
+# Caddy edge image with the matching static assets and unified Caddyfile baked in.
+FROM caddy:2-alpine AS edge
+COPY deploy/Caddyfile /etc/caddy/Caddyfile
+COPY --from=build /app/public /srv/static
+COPY --from=build /app/.next/static /srv/static/_next/static
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["wget", "-qO-", "http://127.0.0.1:2019/config/"]
+
+# Standalone Next.js runtime (default target). Serves page renders only;
+# Caddy serves /_next/static, public/, and proxies /api and /ws to FastAPI.
 FROM node:20-slim AS runtime
-ENV NODE_ENV=production PORT=5173 HOST=0.0.0.0
+ENV NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1
 WORKDIR /app
-COPY web/frontend/package.json web/frontend/package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
-COPY --from=build --chown=node:node /app/.next ./.next
+COPY --from=build --chown=node:node /app/.next/standalone ./
+# public/ is small; keeping it here lets Next serve any public file the edge
+# does not list explicitly (the edge serves the listed brand assets itself).
 COPY --from=build --chown=node:node /app/public ./public
-COPY --from=build --chown=node:node /app/server.js ./server.js
 USER node
-EXPOSE 5173
+EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD ["node", "-e", "fetch('http://127.0.0.1:5173/').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+    CMD ["node", "-e", "fetch('http://127.0.0.1:3000/').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
 CMD ["node", "server.js"]

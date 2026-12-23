@@ -48,6 +48,7 @@ CorridorKeyModule/checkpoints/
 gvm_core/weights/
 VideoMaMaInferenceModule/checkpoints/
 deploy/weights/
+deploy/certs/
 
 # Playwright MCP logs/screenshots
 .playwright-mcp/

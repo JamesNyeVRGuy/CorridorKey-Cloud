@@ -1,4 +1,4 @@
-# CorridorKey split web and API deployment
+# CorridorKey split web, API, and Caddy edge deployment.
 # Copy deploy/.env.example to deploy/.env before starting.
 services:
   redis:
@@ -29,6 +29,9 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    networks:
+      - default
+      - api-proxy
     environment:
       - TZ=${TZ:-UTC}
       - CK_SCHEDULE_TIMEZONE=${CK_SCHEDULE_TIMEZONE:-UTC}
@@ -64,12 +67,20 @@ services:
       - CK_SMTP_PASS=${SMTP_PASS:-}
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
-      - CK_SITE_URL=${SITE_URL:-https://corridorkey.cloud}
+      - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
       - HF_HOME=/app/.cache/huggingface
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
-      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1,::1,172.16.0.0/12}
+      # mTLS edge listener + plain HTTP internal listener (healthcheck/metrics).
+      - CK_API_MTLS=${CK_API_MTLS:-on}
+      - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
+      - CK_API_INTERNAL_BIND=${CK_API_INTERNAL_BIND:-127.0.0.1}
+      - CK_API_INTERNAL_PORT=${CK_API_INTERNAL_PORT:-3001}
+      - CK_API_TLS_CERT=/certs/api-server.crt
+      - CK_API_TLS_KEY=/certs/api-server.key
+      - CK_API_TLS_CA=/certs/ca.crt
+      - CK_PUBLIC_URL=${CK_PUBLIC_URL:-${SITE_URL:-http://localhost:3000}}
       # Production default: new accounts must confirm their email before logging in.
       # Needs SMTP_HOST and SMTP_ADMIN_EMAIL; the API refuses to start without them.
       # Set CK_REQUIRE_EMAIL_CONFIRMATION=false in .env to skip confirmation.
@@ -79,32 +90,66 @@ services:
       - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
       - ${CK_VMS_DIR:-./vfms}:/app/vfms
       - hf-cache:/app/.cache/huggingface
+      - ${CK_EDGE_CERT_DIR:-./certs}/ca.crt:/certs/ca.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/api-server.crt:/certs/api-server.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/api-server.key:/certs/api-server.key:ro
 
   corridorkey-web:
     image: ghcr.io/jamesnyevrguy/corridorkey-web:latest
     build:
       context: ..
       dockerfile: web/Dockerfile.web
+      target: runtime
+      args:
+        NEXT_PUBLIC_CKWEB_FILE_BASE: ${CKWEB_FILE_BASE-}
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - HOSTNAME=0.0.0.0
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy-edge:
+    image: ghcr.io/jamesnyevrguy/corridorkey-edge:latest
+    build:
+      context: ..
+      dockerfile: web/Dockerfile.web
+      target: edge
       args:
         NEXT_PUBLIC_CKWEB_FILE_BASE: ${CKWEB_FILE_BASE-}
     restart: unless-stopped
     depends_on:
       corridorkey-api:
         condition: service_healthy
+      corridorkey-web:
+        condition: service_healthy
     ports:
-      - "${CK_PORT:-3000}:5173"
+      - "${CK_BIND_ADDR:-0.0.0.0}:${CK_PORT:-3000}:80"
     environment:
-      - NODE_ENV=production
-      - PORT=5173
-      - HOST=0.0.0.0
-      - CK_API_PROXY=${CK_API_PROXY:-http://corridorkey-api:3000}
-      - CK_TRUSTED_PROXIES=${CK_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}
-      - CK_API_PROXY_TIMEOUT_MS=${CK_API_PROXY_TIMEOUT_MS:-300000}
-      - CK_PROXY_TIMEOUT_MS=${CK_PROXY_TIMEOUT_MS:-300000}
-      - CK_REQUEST_TIMEOUT_MS=${CK_REQUEST_TIMEOUT_MS:-0}
-      - CK_HEADERS_TIMEOUT_MS=${CK_HEADERS_TIMEOUT_MS:-60000}
+      - CK_SITE_ADDRESS=${CK_SITE_ADDRESS:-:80}
+      - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
+      - CK_API_UPSTREAM_HOST=${CK_API_UPSTREAM_HOST:-corridorkey-api}
+      - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
+      - CK_WEB_UPSTREAM=${CK_WEB_UPSTREAM:-corridorkey-web:3000}
+      - CK_EDGE_STATIC=true
+      - CK_EDGE_TRUSTED_PROXIES=${CK_EDGE_TRUSTED_PROXIES:-}
+      - CK_EDGE_DIAL_TIMEOUT=${CK_EDGE_DIAL_TIMEOUT:-10s}
+      - CK_EDGE_READ_TIMEOUT=${CK_EDGE_READ_TIMEOUT:-0}
+      - CK_EDGE_WRITE_TIMEOUT=${CK_EDGE_WRITE_TIMEOUT:-0}
+      - CK_EDGE_RESPONSE_HEADER_TIMEOUT=${CK_EDGE_RESPONSE_HEADER_TIMEOUT:-0}
+    volumes:
+      - ${CK_EDGE_CERT_DIR:-./certs}/ca.crt:/certs/ca.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.crt:/certs/edge-client.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.key:/certs/edge-client.key:ro
+    networks:
+      - default
+      - api-proxy
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173/').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -112,3 +157,10 @@ services:
 volumes:
   redis-data:
   hf-cache:
+
+networks:
+  default: {}
+  # Internal network isolating the edge -> API hop (trust is enforced by mTLS).
+  api-proxy:
+    driver: bridge
+    internal: true

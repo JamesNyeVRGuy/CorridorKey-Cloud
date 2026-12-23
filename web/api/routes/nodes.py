@@ -271,9 +271,9 @@ def register_node(req: NodeRegisterRequest, request: Request):
     if not has_per_node_token:
         security_warnings.append("using legacy shared secret instead of per-node token")
 
-    # Server-verifiable: is the connection over HTTPS?
-    forwarded_proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-    if forwarded_proto != "https" and request.url.hostname not in ("localhost", "127.0.0.1"):
+    # Server-verifiable: is the connection over HTTPS? (TrustedEdgeHeadersMiddleware
+    # rewrites request.url.scheme from verified edge headers and strips X-Forwarded-*.)
+    if request.url.scheme != "https" and request.url.hostname not in ("localhost", "127.0.0.1"):
         security_warnings.append("connecting over plain HTTP (tokens in cleartext)")
 
     # Self-reported: running as root?

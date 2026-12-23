@@ -1,7 +1,8 @@
 # Prometheus configuration for CorridorKey (CRKY-27)
 #
-# Scrapes the /metrics endpoint from the CorridorKey API server.
-# Requires CK_METRICS_ENABLED=true on the API server.
+# Scrapes /metrics from the API's plain-HTTP internal listener (port 3001).
+# Requires CK_METRICS_ENABLED=true and CK_API_INTERNAL_BIND=0.0.0.0 on the API
+# container (keep port 3001 unpublished on the host).
 
 global:
   scrape_interval: 15s
@@ -19,6 +20,6 @@ scrape_configs:
     #   credentials: "your-metrics-token-here"
     static_configs:
       - targets:
-          - corridorkey-api:3000
+          - corridorkey-api:3001
         labels:
           instance: corridorkey-main
