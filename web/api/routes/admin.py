@@ -7,8 +7,10 @@ tier management (approve/reject), and user deletion.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from .. import gotrue_admin
@@ -515,20 +517,71 @@ def get_server_logs(lines: int = 200):
 # --- Audit log ---
 
 
-@router.get("/audit")
-def get_audit_log(limit: int = 100, offset: int = 0, action: str | None = None):
-    """Query the audit log. Platform admin only. Paginated."""
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+_MAX_AUDIT_ACTORS = 50
+
+
+@router.get("/audit/actions")
+def get_audit_actions():
+    """Distinct actions present in the audit log, sorted. Platform admin only."""
     from ..database import get_pg_conn
+
+    with get_pg_conn() as conn:
+        if conn is None:
+            return {"actions": []}
+        cur = conn.cursor()
+        cur.execute("SELECT DISTINCT action FROM ck.audit_log ORDER BY action")
+        actions = sorted(row[0] for row in cur.fetchall() if row[0])
+        cur.close()
+        return {"actions": actions}
+
+
+@router.get("/audit")
+def get_audit_log(
+    limit: int = 100,
+    offset: int = 0,
+    action: str | None = None,
+    actor: Annotated[list[str] | None, Query()] = None,
+    q: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+):
+    """Query the audit log. Platform admin only. Paginated, filters combine with AND."""
+    from ..database import get_pg_conn
+
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
 
     with get_pg_conn() as conn:
         if conn is None:
             return {"entries": [], "total": 0}
         cur = conn.cursor()
-        where = ""
+        clauses: list[str] = []
         params: list = []
         if action:
-            where = "WHERE action = %s"
+            clauses.append("action = %s")
             params.append(action)
+        if actor:
+            clauses.append("actor_user_id = ANY(%s)")
+            params.append(actor[:_MAX_AUDIT_ACTORS])
+        if q:
+            like = f"%{_escape_like(q)}%"
+            clauses.append(
+                "(action ILIKE %s ESCAPE '\\' OR target_type ILIKE %s ESCAPE '\\'"
+                " OR target_id ILIKE %s ESCAPE '\\' OR details::text ILIKE %s ESCAPE '\\'"
+                " OR ip_address ILIKE %s ESCAPE '\\')"
+            )
+            params.extend([like] * 5)
+        if since:
+            clauses.append("timestamp >= %s")
+            params.append(since)
+        if until:
+            clauses.append("timestamp < %s")
+            params.append(until)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
         cur.execute(f"SELECT COUNT(*) FROM ck.audit_log {where}", params)
         total = cur.fetchone()[0]
