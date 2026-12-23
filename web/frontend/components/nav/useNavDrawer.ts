@@ -22,7 +22,9 @@ export function useNavDrawer(pathname: string) {
 			wasOpen.current = true;
 			navRef.current?.querySelector<HTMLElement>('a')?.focus();
 			const onKey = (e: KeyboardEvent) => {
-				if (e.key === 'Escape') setOpen(false);
+				if (e.key !== 'Escape') return;
+				if (document.querySelector('[role="listbox"][data-state="open"], [role="menu"][data-state="open"]')) return;
+				setOpen(false);
 			};
 			document.addEventListener('keydown', onKey);
 			return () => document.removeEventListener('keydown', onKey);

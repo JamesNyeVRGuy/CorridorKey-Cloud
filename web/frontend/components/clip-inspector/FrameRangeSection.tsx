@@ -3,6 +3,11 @@
 import { useId } from "react";
 import { LocateFixed } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import {
+  formatFrameLabel,
+  formatFrameRangeSummary,
+  lastFrameIndex,
+} from "@/lib/frames";
 import { FieldHint, FieldRow, NumberInput, SwitchField } from "./fields";
 import InspectorSection from "./InspectorSection";
 import type { ParamsSectionProps } from "./types";
@@ -37,10 +42,10 @@ function FrameInput({
         size="sm"
         className="h-7 px-2 text-[11px]"
         onClick={() => onChange(currentFrame)}
-        title={`Set ${label.toLowerCase()} to the viewer's current frame`}
+        title={`Set ${label.toLowerCase()} to frame ${currentFrame}`}
       >
         <LocateFixed aria-hidden="true" />
-        Frame {currentFrame}
+        {formatFrameLabel(currentFrame)}
       </Button>
     </FieldRow>
   );
@@ -52,7 +57,7 @@ export default function FrameRangeSection({
   frameCount,
   currentFrame,
 }: ParamsSectionProps & { frameCount: number; currentFrame: number }) {
-  const last = Math.max(0, frameCount - 1);
+  const last = lastFrameIndex(frameCount);
   const allFrames = params.frame_start == null && params.frame_end == null;
   const start = params.frame_start ?? 0;
   const end = params.frame_end ?? last;
@@ -63,7 +68,11 @@ export default function FrameRangeSection({
     <InspectorSection
       value="frames"
       title="Frame range"
-      summary={allFrames ? "All frames" : `${start}–${end}`}
+      summary={formatFrameRangeSummary(
+        params.frame_start,
+        params.frame_end,
+        frameCount,
+      )}
     >
       <SwitchField
         label="All frames"
