@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -226,9 +227,8 @@ def submit_inference(req: InferenceJobRequest, request: Request):
     if req.frame_range is not None:
         raise HTTPException(
             status_code=422,
-            detail="CorridorKey v2 processes whole clips and does not support frame_range",
+            detail="v2 does not support frame_range here; use params.frame_start and params.frame_end",
         )
-
     queue = get_queue()
     service = get_service()
     clips = service.scan_clips(resolve_clips_dir(request))
@@ -238,7 +238,11 @@ def submit_inference(req: InferenceJobRequest, request: Request):
     for clip_name in req.clip_names:
         clip = clip_map.get(clip_name)
         frame_count = clip.input_asset.frame_count if clip and clip.input_asset else 0
-        est = estimate_gpu_seconds("inference", frame_count)
+        if clip:
+            _validate_linear_source(params, clip)
+        frame_range = _validated_frame_range(params, frame_count)
+        selected_frames = _selected_count(frame_count, frame_range)
+        est = estimate_gpu_seconds("inference", selected_frames)
 
         job = GPUJob(
             job_type=JobType.INFERENCE,
@@ -246,10 +250,10 @@ def submit_inference(req: InferenceJobRequest, request: Request):
             params={
                 "inference_params": _inference_params_dict(params, req.engine),
                 "output_config": output_config.model_dump(),
-                "frame_range": list(req.frame_range) if req.frame_range else None,
+                "frame_range": list(frame_range) if frame_range else None,
             },
         )
-        _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
+        _stamp_job(job, request, estimated_seconds=est, frame_count=selected_frames)
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
     if not submitted:
@@ -262,6 +266,41 @@ def _inference_params_dict(params: InferenceParamsSchema, engine: str | None) ->
     d = params.model_dump()
     d.pop("engine", None)
     return d
+
+
+def _validated_frame_range(params: InferenceParamsSchema, frame_count: int) -> tuple[int, int] | None:
+    start, end = params.frame_start, params.frame_end
+    if start is None and end is None:
+        return None
+    start = 0 if start is None else start
+    end = frame_count - 1 if end is None else end
+    if frame_count <= 0 or start > end or end >= frame_count:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid frame range {start}..{end} for clip with {frame_count} frames",
+        )
+    return start, end
+
+
+def _validate_linear_source(params: InferenceParamsSchema, clip) -> None:
+    if not params.input_is_linear or not clip.input_asset:
+        return
+    asset = clip.input_asset
+    if asset.asset_type == "video":
+        raise HTTPException(
+            status_code=422,
+            detail="Linear controls require a linear EXR frame sequence; video input is display-coded",
+        )
+    frame_files = asset.get_frame_files() if hasattr(asset, "get_frame_files") else []
+    if frame_files and any(Path(filename).suffix.lower() != ".exr" for filename in frame_files):
+        raise HTTPException(
+            status_code=422,
+            detail="Linear controls require a linear EXR frame sequence; PNG and JPEG frames are display-coded",
+        )
+
+
+def _selected_count(frame_count: int, frame_range: tuple[int, int] | None) -> int:
+    return frame_count if frame_range is None else frame_range[1] - frame_range[0] + 1
 
 
 class ShardedInferenceRequest(BaseModel):
@@ -294,6 +333,8 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
         frame_count = clip.input_asset.frame_count if clip.input_asset else 0
         if frame_count == 0:
             continue
+        _validate_linear_source(req.params, clip)
+        frame_range = _validated_frame_range(req.params, frame_count)
 
         job = GPUJob(
             job_type=JobType.INFERENCE,
@@ -301,9 +342,10 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
             params={
                 "inference_params": _inference_params_dict(req.params, req.engine),
                 "output_config": req.output_config.model_dump(),
+                "frame_range": list(frame_range) if frame_range else None,
             },
         )
-        _stamp_job(job, request)
+        _stamp_job(job, request, frame_count=_selected_count(frame_count, frame_range))
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
 
@@ -479,22 +521,25 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
             continue
 
         state = clip.state.value
+        frame_count = clip.input_asset.frame_count if clip.input_asset else 0
+        _validate_linear_source(params, clip)
+        frame_range = None if state == "EXTRACTING" else _validated_frame_range(params, frame_count)
+        clip_pipeline_params = {**pipeline_params, "frame_range": list(frame_range) if frame_range else None}
 
         if state == "EXTRACTING":
-            jobs = [GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, params=pipeline_params)]
+            jobs = [GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, params=clip_pipeline_params)]
         elif state in ("RAW", "MASKED", "READY", "COMPLETE"):
-            jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=clip_name, params=pipeline_params)]
+            jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=clip_name, params=clip_pipeline_params)]
         else:
             continue
 
         # Estimate the FULL remaining pipeline cost, not just this step.
         # The pipeline auto-chains, so we need to project the total.
-        frame_count = clip.input_asset.frame_count if clip.input_asset else 0
         est = 0.0
-        est += estimate_gpu_seconds("inference", frame_count)
+        est += estimate_gpu_seconds("inference", _selected_count(frame_count, frame_range))
 
         for job in jobs:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
+            _stamp_job(job, request, estimated_seconds=est, frame_count=_selected_count(frame_count, frame_range))
             est = 0  # only charge once for the whole pipeline
             if queue.submit(job):
                 submitted.append(_job_to_schema(job))

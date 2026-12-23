@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFil
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
+from backend.frame_ranges import inclusive_frame_slice
 from backend.job_queue import JobStatus
 from backend.natural_sort import natsorted
 
@@ -204,6 +205,11 @@ class JobResultRequest(BaseModel):
     error_message: str | None = None
     download_mbps: float | None = None
     upload_mbps: float | None = None
+
+
+class JobWarningRequest(BaseModel):
+    job_id: str
+    message: str
 
 
 # --- Registration ---
@@ -616,6 +622,20 @@ def report_job_progress(node_id: str, job_id: str, current: int, total: int, req
     return {"status": "cancelled" if cancelled else "ok"}
 
 
+@router.post("/{node_id}/job-warning")
+def report_job_warning(node_id: str, req: JobWarningRequest, request: Request):
+    """Forward a remote node warning to the job's subscribers and server log."""
+    _check_node_identity(request, node_id)
+    job = get_queue().find_job_by_id(req.job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.claimed_by and job.claimed_by != node_id:
+        raise HTTPException(status_code=403, detail="Job is assigned to a different node")
+    logger.warning("Job %s warning from node %s: %s", req.job_id, node_id, req.message)
+    manager.send_job_warning(req.job_id, req.message, org_id=job.org_id)
+    return {"status": "ok"}
+
+
 @router.post("/{node_id}/job-result")
 def report_job_result(node_id: str, req: JobResultRequest, request: Request):
     """Node reports job completion or failure."""
@@ -767,10 +787,7 @@ def download_clip_bundle(
         raise HTTPException(status_code=404, detail=f"No files for pass {pass_name}")
 
     files = natsorted(os.listdir(target_dir))
-    if end > 0:
-        files = files[start:end]
-    elif start > 0:
-        files = files[start:]
+    files = inclusive_frame_slice(files, (start, end) if end >= 0 else None)
 
     def generate_tar():
         buf = io.BytesIO()

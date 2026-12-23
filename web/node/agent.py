@@ -339,6 +339,16 @@ class NodeAgent:
             pass
         return False
 
+    def _report_warning(self, job_id: str, message: str) -> None:
+        try:
+            self._api(
+                "post",
+                f"/api/nodes/{self.node_id}/job-warning",
+                json={"job_id": job_id, "message": message},
+            )
+        except Exception as e:
+            logger.debug("Failed to report warning for job %s: %s", job_id, e)
+
     def _report_result(
         self,
         job_id: str,
@@ -425,10 +435,9 @@ class NodeAgent:
             clips_dir, dl_stats = self._download_job_files(job_data)
             if dl_stats.mbps > 0:
                 logger.info(f"Download complete: {dl_stats.mbps:.1f} MB/s")
-            # Downloaded files ARE the frame range -- strip it so inference
-            # processes all local files instead of re-indexing into the subset
+            # Keep the requested range so inference can preserve source numbering.
             if job_data.get("params", {}).get("frame_range"):
-                job_data = {**job_data, "params": {**job_data["params"], "frame_range": None}}
+                job_data = {**job_data, "params": {**job_data["params"], "_frame_range_subset": True}}
 
         if len(self._gpu_indices) == 1:
             self._run_single_gpu(job_data, clips_dir)
@@ -643,6 +652,7 @@ class NodeAgent:
 
         def on_warning(message: str) -> None:
             logger.warning(f"Job {job_id}: {message}")
+            self._report_warning(job_id, message)
 
         try:
             if job_type == JobType.INFERENCE:
@@ -733,6 +743,8 @@ class NodeAgent:
                     status = msg.get("status")
                     if status == "progress":
                         self._report_progress(job_id, msg.get("current", 0), msg.get("total", 0))
+                    elif status == "warning":
+                        self._report_warning(job_id, msg.get("message", ""))
                     elif status == "completed":
                         # Don't report completed here — _process_job reports after upload
                         break

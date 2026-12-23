@@ -54,6 +54,13 @@ class InferenceParams:
 
     input_is_linear: bool = False
     despill_strength: float = 1.0  # 0.0 to 1.0
+    time_awareness: str = "auto"
+    frame_start: int | None = None
+    frame_end: int | None = None
+    linear_brightness: float = 1.0
+    linear_contrast: float = 1.0
+    linear_contrast_pivot: float = 0.18
+    exr_depth: str = "half"
     auto_despeckle: bool = True
     despeckle_size: int = 400
     refiner_scale: float = 1.0
@@ -311,7 +318,7 @@ class CorridorKeyService:
             on_warning: Called with warning messages for non-fatal issues.
             skip_stems: Frame stems to skip (currently ignored by v2).
             output_config: Which outputs to write and their formats.
-            frame_range: Accepted for compatibility and ignored by v2.
+            frame_range: Optional inclusive, zero-based frame range to process.
 
         Returns:
             List of FrameResult for each frame.
