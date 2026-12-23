@@ -1,0 +1,23 @@
+[
+	"/",
+	"/admin",
+	"/admin/audit",
+	"/admin/system",
+	"/admin/users",
+	"/auth/confirm",
+	"/clips",
+	"/clips/[name]",
+	"/jobs",
+	"/login",
+	"/nodes",
+	"/nodes/setup",
+	"/orgs",
+	"/orgs/[id]",
+	"/pending",
+	"/privacy",
+	"/profile",
+	"/settings",
+	"/signup",
+	"/status",
+	"/terms"
+]
