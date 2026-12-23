@@ -315,6 +315,7 @@ export default function ClipDetailPage() {
 					<div className={styles['detail-main']}>
 						<FrameViewer
 							clipName={clip.name}
+							previewRev={clip.preview_rev}
 							frameCount={clip.frame_count}
 							availablePasses={availablePasses}
 							completedFrames={completedFrames}

@@ -30,12 +30,12 @@ export default function ClipCard({ clip }: ClipCardProps) {
 	useEffect(() => {
 		setThumbUrl(
 			clip.has_outputs
-				? api.preview.url(clip.name, 'comp', 0, 512)
+				? api.preview.url(clip.name, 'comp', 0, { max: 512, fmt: 'webp', rev: clip.preview_rev })
 				: clip.frame_count > 0
-					? api.preview.url(clip.name, 'input', 0, 512)
+					? api.preview.url(clip.name, 'input', 0, { max: 512, fmt: 'webp', rev: clip.preview_rev })
 					: null
 		);
-	}, [clip.has_outputs, clip.name, clip.frame_count]);
+	}, [clip.has_outputs, clip.name, clip.frame_count, clip.preview_rev]);
 
 	return (
 		<Link href={`/clips/${encodeURIComponent(clip.name)}`} className={styles.card}>

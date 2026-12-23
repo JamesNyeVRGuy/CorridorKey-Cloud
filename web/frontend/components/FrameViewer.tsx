@@ -101,6 +101,7 @@ function drawHistogram(histCanvas: HTMLCanvasElement | null, imgEl: HTMLImageEle
 
 interface FrameViewerProps {
 	clipName: string;
+	previewRev?: string;
 	frameCount?: number;
 	availablePasses?: string[];
 	completedFrames?: number;
@@ -108,6 +109,7 @@ interface FrameViewerProps {
 
 export default function FrameViewer({
 	clipName,
+	previewRev,
 	frameCount = 0,
 	availablePasses = ['input'],
 	completedFrames = -1,
@@ -115,6 +117,10 @@ export default function FrameViewer({
 	const [currentFrame, setCurrentFrame] = useState(0);
 	const [frameAspectRatio, setFrameAspectRatio] = useState(16 / 9);
 	const [viewportHeight, setViewportHeight] = useState(0);
+	const [viewerWidth, setViewerWidth] = useState(0);
+	const [zoomFullRes, setZoomFullRes] = useState(false);
+	const [fullResToggled, setFullResToggled] = useState(false);
+	const [loadedFullResUrls, setLoadedFullResUrls] = useState<Set<string>>(() => new Set());
 	const [selectedPass, setSelectedPass] = useState('input');
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState(false);
@@ -140,6 +146,8 @@ export default function FrameViewer({
 	const histCanvasRef = useRef<HTMLCanvasElement>(null);
 	const mainImgRef = useRef<HTMLImageElement>(null);
 	const viewportRef = useRef<HTMLDivElement>(null);
+	const previousFrame = useRef(currentFrame);
+	const navigationDirection = useRef<-1 | 0 | 1>(0);
 
 	const isZoomed = view.zoom > 1.05;
 
@@ -275,6 +283,31 @@ export default function FrameViewer({
 		return () => window.removeEventListener('resize', updateViewportHeight);
 	}, [mounted]);
 
+	useEffect(() => {
+		const el = viewportRef.current;
+		if (!mounted || !el) return;
+		const updateWidth = () => setViewerWidth(el.getBoundingClientRect().width);
+		updateWidth();
+		const observer = new ResizeObserver(updateWidth);
+		observer.observe(el);
+		return () => observer.disconnect();
+	}, [mounted]);
+
+	useEffect(() => {
+		if (view.zoom <= 1.05) {
+			setZoomFullRes(false);
+			return;
+		}
+		const timer = window.setTimeout(() => setZoomFullRes(true), 200);
+		return () => window.clearTimeout(timer);
+	}, [view.zoom]);
+
+	useEffect(() => {
+		const difference = currentFrame - previousFrame.current;
+		if (difference) navigationDirection.current = difference > 0 ? 1 : -1;
+		previousFrame.current = currentFrame;
+	}, [currentFrame]);
+
 	// svelte:window onkeydown — active even while the component renders null.
 	useEffect(() => {
 		if (mode === 'video') return;
@@ -298,6 +331,7 @@ export default function FrameViewer({
 				case 'b': e.preventDefault(); setBgMode((m) => BG_MODES[(BG_MODES.indexOf(m) + 1) % BG_MODES.length]); break;
 				case 'h': e.preventDefault(); setShowHistogram((h) => !h); break;
 				case 'o': e.preventDefault(); setOnionSkin((o) => !o); break;
+				case 'f': e.preventDefault(); setFullResToggled((enabled) => !enabled); break;
 			}
 		};
 		window.addEventListener('keydown', handler);
@@ -353,6 +387,42 @@ export default function FrameViewer({
 		};
 	}, [mode, clipName, selectedPass, playbackFps]);
 
+	const previewTier: 720 | 1280 = viewerWidth > 0 && mounted && viewerWidth * window.devicePixelRatio <= 720 ? 720 : 1280;
+	const fullRes = zoomFullRes || fullResToggled;
+	const imgUrl = mounted && viewerWidth > 0 && frameCount > 0
+		? api.preview.url(clipName, selectedPass, currentFrame, { max: previewTier, fmt: 'webp', rev: previewRev })
+		: null;
+	const fullResImgUrl = mounted && frameCount > 0
+		? api.preview.url(clipName, selectedPass, currentFrame, { rev: previewRev })
+		: null;
+	const compareUrl = mounted && viewerWidth > 0 && frameCount > 0
+		? api.preview.url(clipName, comparePass, currentFrame, { max: previewTier, fmt: 'webp', rev: previewRev })
+		: null;
+	const fullResCompareUrl = mounted && frameCount > 0
+		? api.preview.url(clipName, comparePass, currentFrame, { rev: previewRev })
+		: null;
+	useEffect(() => {
+		setLoadedFullResUrls(new Set());
+	}, [fullResImgUrl, fullResCompareUrl]);
+
+	useEffect(() => {
+		if (!mounted || viewerWidth <= 0 || mode === 'video' || frameCount < 2) return;
+		const direction = navigationDirection.current;
+		const offsets = direction > 0 ? [-2, -1, 1, 2, 3, 4] : direction < 0 ? [-4, -3, -2, -1, 1, 2] : [-2, -1, 1, 2];
+		const passes = mode === 'compare' ? [...new Set([selectedPass, comparePass])] : [selectedPass];
+		const requests = passes.flatMap((pass) => offsets
+			.map((offset) => currentFrame + offset)
+			.filter((frame) => frame >= 0 && frame < frameCount)
+			.filter((frame) => !OUTPUT_PASSES.has(pass) || completedFrames < 0 || frame < completedFrames)
+			.map((frame) => {
+				const image = new Image();
+				image.decoding = 'async';
+				image.src = api.preview.url(clipName, pass, frame, { max: previewTier, fmt: 'webp', rev: previewRev });
+				return image;
+			}));
+		return () => requests.forEach((image) => image.removeAttribute('src'));
+	}, [mounted, viewerWidth, mode, frameCount, currentFrame, selectedPass, comparePass, completedFrames, clipName, previewRev, previewTier]);
+
 	if (!mounted) return null;
 
 	const frameNotReady =
@@ -370,15 +440,13 @@ export default function FrameViewer({
 	} as CSSProperties;
 
 	const prevFrameUrl =
-		onionSkin && currentFrame > 0 && frameCount > 0
-			? api.preview.url(clipName, selectedPass, currentFrame - 1)
+		mounted && viewerWidth > 0 && onionSkin && currentFrame > 0 && frameCount > 0
+			? api.preview.url(clipName, selectedPass, currentFrame - 1, { max: previewTier, fmt: 'webp', rev: previewRev })
 			: null;
 	const nextFrameUrl =
-		onionSkin && currentFrame < frameCount - 1 && frameCount > 0
-			? api.preview.url(clipName, selectedPass, currentFrame + 1)
+		mounted && viewerWidth > 0 && onionSkin && currentFrame < frameCount - 1 && frameCount > 0
+			? api.preview.url(clipName, selectedPass, currentFrame + 1, { max: previewTier, fmt: 'webp', rev: previewRev })
 			: null;
-	const compareUrl = frameCount > 0 ? api.preview.url(clipName, comparePass, currentFrame) : null;
-	const imgUrl = frameCount > 0 ? api.preview.url(clipName, selectedPass, currentFrame) : null;
 	const videoUrl =
 		frameCount > 0
 			? authUrl(`${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${selectedPass}/video?fps=${playbackFps}`)
@@ -390,6 +458,11 @@ export default function FrameViewer({
 
 	const passLabel = PASS_LABELS[selectedPass] ?? selectedPass;
 	const zoomIs = (z: number) => view.zoom >= z - 0.05 && view.zoom <= z + 0.05;
+	const mainFullResLoaded = Boolean(fullRes && fullResImgUrl && loadedFullResUrls.has(fullResImgUrl));
+	const compareFullResLoaded = Boolean(fullRes && fullResCompareUrl && loadedFullResUrls.has(fullResCompareUrl));
+	const markFullResLoaded = (url: string) => {
+		setLoadedFullResUrls((loaded) => new Set(loaded).add(url));
+	};
 
 	const viewport = (
 		<div
@@ -412,7 +485,10 @@ export default function FrameViewer({
 						{compareNotReady ? (
 							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
 						) : compareUrl ? (
-							<img src={compareUrl} alt={`Compare — ${comparePass}`} />
+							<>
+								<img src={compareUrl} alt={`Compare — ${comparePass}`} onLoad={onImgLoad} style={{ opacity: compareFullResLoaded ? 0 : undefined }} />
+								{fullRes && fullResCompareUrl && <img src={fullResCompareUrl} alt={`Compare — ${comparePass} full resolution`} onLoad={() => markFullResLoaded(fullResCompareUrl)} style={{ opacity: compareFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
+							</>
 						) : null}
 						<span className={cx(styles['compare-label'], 'mono')}>{PASS_LABELS[comparePass] ?? comparePass}</span>
 					</div>
@@ -421,7 +497,10 @@ export default function FrameViewer({
 						{frameNotReady ? (
 							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
 						) : imgUrl ? (
-							<img src={imgUrl} alt={`Frame ${currentFrame} — ${selectedPass}`} />
+							<>
+								<img src={imgUrl} alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
+								{fullRes && fullResImgUrl && <img src={fullResImgUrl} alt={`Frame ${currentFrame} — ${selectedPass} full resolution`} onLoad={() => markFullResLoaded(fullResImgUrl)} style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
+							</>
 						) : null}
 						<span className={cx(styles['compare-label'], 'mono')}>{PASS_LABELS[selectedPass] ?? selectedPass}</span>
 					</div>
@@ -433,7 +512,10 @@ export default function FrameViewer({
 						{frameNotReady ? (
 							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
 						) : imgUrl ? (
-							<img src={imgUrl} alt={`Frame ${currentFrame} — ${selectedPass}`} />
+							<>
+								<img src={imgUrl} alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
+								{fullRes && fullResImgUrl && <img src={fullResImgUrl} alt={`Frame ${currentFrame} — ${selectedPass} full resolution`} onLoad={() => markFullResLoaded(fullResImgUrl)} style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
+							</>
 						) : null}
 					</div>
 					{/* Wipe: A layer (clipped) */}
@@ -441,7 +523,10 @@ export default function FrameViewer({
 						{compareNotReady ? (
 							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
 						) : compareUrl ? (
-							<img src={compareUrl} alt={`Compare — ${comparePass}`} />
+							<>
+								<img src={compareUrl} alt={`Compare — ${comparePass}`} onLoad={onImgLoad} style={{ opacity: compareFullResLoaded ? 0 : undefined }} />
+								{fullRes && fullResCompareUrl && <img src={fullResCompareUrl} alt={`Compare — ${comparePass} full resolution`} onLoad={() => markFullResLoaded(fullResCompareUrl)} style={{ opacity: compareFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
+							</>
 						) : null}
 					</div>
 					{/* Wipe divider */}
@@ -497,6 +582,15 @@ export default function FrameViewer({
 						onLoad={onImgLoad}
 						onError={onImgError}
 					/>
+					{fullRes && fullResImgUrl && (
+						<img
+							src={fullResImgUrl}
+							alt={`Frame ${currentFrame} — ${selectedPass} full resolution`}
+							crossOrigin="anonymous"
+							onLoad={() => markFullResLoaded(fullResImgUrl)}
+							style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }}
+						/>
+					)}
 				</>
 			) : null}
 			{loading && mode === 'frame' && (
@@ -505,7 +599,7 @@ export default function FrameViewer({
 			{error && mode === 'frame' && (
 				<div className={styles.overlay}><span className="mono">Frame unavailable</span></div>
 			)}
-			{!imgUrl && !videoUrl && (
+			{frameCount === 0 && !videoUrl && (
 				<div className={styles.overlay}><span className="mono">No frames</span></div>
 			)}
 			{mode !== 'video' && frameCount > 0 && (
@@ -573,6 +667,15 @@ export default function FrameViewer({
 							<button type="button" className={cx(styles['mode-btn'], 'mono', zoomIs(2) && styles.active)} onClick={() => setView((v) => ({ ...v, zoom: 2 }))} title="200% (2)">2x</button>
 							<button type="button" className={cx(styles['mode-btn'], 'mono', zoomIs(4) && styles.active)} onClick={() => setView((v) => ({ ...v, zoom: 4 }))} title="400% (4)">4x</button>
 						</div>
+						<button
+							type="button"
+							className={cx(styles['mode-btn'], styles['full-res-toggle'], 'mono', (fullRes || fullResToggled) && styles.active)}
+							aria-pressed={fullRes || fullResToggled}
+							onClick={() => setFullResToggled((enabled) => !enabled)}
+							title="Full resolution (F)"
+						>
+							Full res
+						</button>
 						<button
 							type="button"
 							className={cx(styles['mode-btn'], 'mono', styles['bg-toggle'])}
