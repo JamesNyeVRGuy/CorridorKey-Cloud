@@ -128,3 +128,93 @@ def test_ensure_migrated_commits_and_releases_user_locks(postgres_dsn, monkeypat
                 assert cur.fetchone() == (0,)
     finally:
         app_conn.close()
+
+
+def _fresh_schema(conn, *, gotrue_ban_column: bool) -> str:
+    banned_until = ", banned_until timestamptz" if gotrue_ban_column else ""
+    with conn.cursor() as cur:
+        cur.execute("DROP SCHEMA IF EXISTS ck CASCADE; DROP SCHEMA IF EXISTS auth CASCADE")
+        cur.execute("CREATE SCHEMA ck; CREATE SCHEMA auth")
+        cur.execute(f"CREATE TABLE auth.users (id uuid PRIMARY KEY, email text, raw_app_meta_data jsonb{banned_until})")
+        cur.execute(
+            """CREATE TABLE ck.users (
+                user_id text PRIMARY KEY, email text NOT NULL, tier text NOT NULL DEFAULT 'pending',
+                name text NOT NULL DEFAULT '', company text NOT NULL DEFAULT '', role text NOT NULL DEFAULT '',
+                use_case text NOT NULL DEFAULT '', signed_up_at double precision NOT NULL DEFAULT 0,
+                approved_at double precision NOT NULL DEFAULT 0, approved_by text NOT NULL DEFAULT '',
+                banned_at double precision, banned_by text, ban_reason text
+            )"""
+        )
+        user_id = str(uuid.uuid4())
+        cur.execute("INSERT INTO auth.users(id, email) VALUES (%s, 'ban@example.test')", (user_id,))
+        cur.execute("INSERT INTO ck.users(user_id, email, tier) VALUES (%s, 'ban@example.test', 'member')", (user_id,))
+    return user_id
+
+
+def _pg_store(conn, monkeypatch) -> UserStore:
+    @contextmanager
+    def get_test_pg_conn():
+        yield conn
+
+    monkeypatch.setattr(database, "get_pg_conn", get_test_pg_conn)
+    store = UserStore()
+    store._use_pg = True
+    store._migrated = True
+    return store
+
+
+def test_ban_and_unban_mirror_gotrue_banned_until(postgres_dsn, monkeypatch):
+    conn = psycopg2.connect(postgres_dsn)
+    conn.autocommit = True
+    try:
+        user_id = _fresh_schema(conn, gotrue_ban_column=True)
+        store = _pg_store(conn, monkeypatch)
+
+        banned = store.ban_user(user_id, "admin-1", "spam")
+        assert banned is not None and banned.banned and banned.ban_reason == "spam"
+        with conn.cursor() as cur:
+            cur.execute("SELECT banned_until > now() + interval '99 years' FROM auth.users WHERE id = %s", (user_id,))
+            assert cur.fetchone() == (True,)
+
+        unbanned = store.unban_user(user_id)
+        assert unbanned is not None and not unbanned.banned
+        with conn.cursor() as cur:
+            cur.execute("SELECT banned_until FROM auth.users WHERE id = %s", (user_id,))
+            assert cur.fetchone() == (None,)
+
+        assert store.ban_user(str(uuid.uuid4()), "admin-1") is None
+        with conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM auth.users WHERE banned_until IS NOT NULL")
+            assert cur.fetchone() == (0,)
+    finally:
+        conn.close()
+
+
+def test_ban_without_gotrue_column_still_bans_locally(postgres_dsn, monkeypatch):
+    conn = psycopg2.connect(postgres_dsn)
+    conn.autocommit = True
+    try:
+        user_id = _fresh_schema(conn, gotrue_ban_column=False)
+        store = _pg_store(conn, monkeypatch)
+        banned = store.ban_user(user_id, "admin-1", "spam")
+        assert banned is not None and banned.banned
+    finally:
+        conn.close()
+
+
+def test_mirror_gotrue_ban_used_by_legacy_migration(postgres_dsn):
+    from web.api.users import _mirror_gotrue_ban
+
+    conn = psycopg2.connect(postgres_dsn)
+    conn.autocommit = True
+    try:
+        user_id = _fresh_schema(conn, gotrue_ban_column=True)
+        with conn.cursor() as cur:
+            assert _mirror_gotrue_ban(cur, [user_id], True) == 1
+            cur.execute("SELECT banned_until IS NOT NULL FROM auth.users WHERE id = %s", (user_id,))
+            assert cur.fetchone() == (True,)
+        user_id = _fresh_schema(conn, gotrue_ban_column=False)
+        with conn.cursor() as cur:
+            assert _mirror_gotrue_ban(cur, [user_id], True) == 0
+    finally:
+        conn.close()

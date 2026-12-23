@@ -79,6 +79,36 @@ _COLS = _BASE_COLS + ", banned_at, banned_by, ban_reason"
 _STATUSES = ("all", "pending", "active", "banned")
 _BANNED_SQL = "(banned_at IS NOT NULL AND banned_at > 0)"
 LEGACY_REJECTED_REASON = "Rejected in legacy approval queue"
+
+# GoTrue has no "forever" ban; its own ban_duration API takes a duration too.
+# 100 years matches what Supabase Studio's "ban forever" writes.
+_GOTRUE_BAN_INTERVAL = "100 years"
+_GOTRUE_BAN_SET = f"CASE WHEN %s THEN now() + interval '{_GOTRUE_BAN_INTERVAL}' ELSE NULL END"
+
+
+def _gotrue_has_banned_until(cur) -> bool:
+    """True when auth.users exists and has GoTrue's banned_until column."""
+    cur.execute(
+        """SELECT 1 FROM information_schema.columns
+           WHERE table_schema = 'auth' AND table_name = 'users' AND column_name = 'banned_until'"""
+    )
+    return cur.fetchone() is not None
+
+
+def _mirror_gotrue_ban(cur, user_ids: list[str], banned: bool) -> int:
+    """Set (or clear) auth.users.banned_until so GoTrue refuses sign-in and token refresh.
+
+    Skipped when the database has no GoTrue schema. Returns the rows updated.
+    """
+    if not user_ids or not _gotrue_has_banned_until(cur):
+        return 0
+    cur.execute(
+        f"UPDATE auth.users SET banned_until = {_GOTRUE_BAN_SET} WHERE id::text = ANY(%s)",
+        (banned, list(user_ids)),
+    )
+    return cur.rowcount
+
+
 LEGACY_BLOB_KEY = "users_legacy_approvals"
 MIGRATION_MARKER_KEY = "auth_v2_migrated"
 
@@ -349,6 +379,7 @@ class UserStore:
                             )
                             banned_ids = [r[0] for r in cur.fetchall()]
                             if banned_ids:
+                                _mirror_gotrue_ban(cur, banned_ids, True)
                                 logger.info(f"Migrated {len(banned_ids)} rejected users to banned")
 
                     # A row left at tier 'rejected' (written by an older build)
@@ -831,7 +862,11 @@ class UserStore:
         return result
 
     def _set_ban(self, user_id: str, banned_at: float | None, banned_by: str, reason: str) -> UserRecord | None:
-        """Write the three ban columns. ``banned_at=None`` clears them. Tier is untouched."""
+        """Write the three ban columns. ``banned_at=None`` clears them. Tier is untouched.
+
+        On Postgres the same statement sets or clears GoTrue's auth.users.banned_until,
+        so a banned user is refused at sign-in and token refresh as well as by this API.
+        """
         self._ensure_migrated()
         if self._use_pg:
             from .database import get_pg_conn
@@ -839,13 +874,24 @@ class UserStore:
             with get_pg_conn() as conn:
                 if conn is not None:
                     cur = conn.cursor()
-                    cur.execute(
-                        f"""UPDATE ck.users
+                    params = (banned_at, banned_by if banned_at else None, reason if banned_at else None, user_id)
+                    update_ck = f"""UPDATE ck.users
                             SET banned_at = %s, banned_by = %s, ban_reason = %s
                             WHERE user_id = %s
-                            RETURNING {_COLS}""",
-                        (banned_at, banned_by if banned_at else None, reason if banned_at else None, user_id),
-                    )
+                            RETURNING {_COLS}"""
+                    if _gotrue_has_banned_until(cur):
+                        # One statement, so the two tables cannot disagree.
+                        cur.execute(
+                            f"""WITH u AS ({update_ck}),
+                                g AS (
+                                    UPDATE auth.users SET banned_until = {_GOTRUE_BAN_SET}
+                                    WHERE id::text IN (SELECT user_id FROM u)
+                                )
+                                SELECT {_COLS} FROM u""",
+                            (*params, banned_at is not None),
+                        )
+                    else:
+                        cur.execute(update_ck, params)
                     row = cur.fetchone()
                     cur.close()
                     return _row_to_record(row) if row else None
