@@ -187,3 +187,37 @@ def send_password_reset_email(to: str, link: str) -> bool:
         "If you did not request this, you can ignore this message.",
     )
     return send_email(to, "Reset your CorridorKey password", html, text)
+
+
+def send_password_changed_email(to: str, *, sessions_revoked: bool = True) -> bool:
+    """Notify the account owner that their password was changed.
+
+    Intentionally includes no reset or action links.
+    """
+    sessions = (
+        "and your other active sessions were signed out."
+        if sessions_revoked
+        else "but your other active sessions could not be signed out automatically. Sign out on your other devices."
+    )
+    subject = "Your CorridorKey password was changed"
+    html = f"""
+    <div style="font-family: -apple-system, sans-serif; max-width: 480px; margin: 0 auto; padding: 32px;">
+        <h2 style="color: #f0efe8; margin-bottom: 16px;">Password changed</h2>
+        <p style="color: #9d9c93; line-height: 1.6;">
+            The password for your CorridorKey account was just changed, {sessions}
+        </p>
+        <p style="color: #9d9c93; line-height: 1.6;">
+            If you did not make this change, use the Forgot Password option on the login page to regain access
+            and contact your administrator.
+        </p>
+        <p style="color: #605f56; font-size: 12px; margin-top: 24px;">
+            — The CorridorKey Team
+        </p>
+    </div>
+    """
+    text = (
+        f"The password for your CorridorKey account was just changed, {sessions} "
+        "If you did not make this change, use the Forgot Password option on the "
+        "login page to regain access and contact your administrator."
+    )
+    return send_email(to, subject, html, text)
