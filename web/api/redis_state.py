@@ -63,7 +63,6 @@ local exclude_orgs = {}
 if exclude_orgs_json ~= nil and exclude_orgs_json ~= "" then
     exclude_orgs = cjson.decode(exclude_orgs_json)
 end
-
 local function contains(arr, val)
     for _, v in ipairs(arr) do
         if v == val then return true end
@@ -99,6 +98,11 @@ for _, job_id in ipairs(job_ids) do
         if not skip then
             redis.call('ZREM', queue_key, job_id)
             redis.call('SADD', running_key, job_id)
+            local waiting_prefix = "Waiting for a node with "
+            if not is_null(job.error_message)
+                and string.sub(job.error_message, 1, string.len(waiting_prefix)) == waiting_prefix then
+                job.error_message = cjson.null
+            end
             job.status = "running"
             job.claimed_by = claimer_id
             job.started_at = now
@@ -409,6 +413,8 @@ class RedisJobState:
         accepted_types: list[str] | None = None,
         org_id: str | None = None,
         exclude_orgs: set[str] | None = None,
+        engines: list[str] | None = None,
+        default_engine: str | None = None,
     ) -> GPUJob | None:
         job_id = run_script(
             "claim_job",
@@ -508,6 +514,9 @@ class RedisJobState:
         job.claimed_by = None
         job.current_frame = 0
         job.total_frames = 0
+        job.phase = ""
+        job.phase_current = 0
+        job.phase_total = 0
         # Score puts it at front (lowest possible)
         score = -(job.priority * 1_000_000_000_000 + time.time_ns() + 1_000_000_000_000)
         pipe = r.pipeline()

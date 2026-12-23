@@ -152,7 +152,15 @@ class GPUWorkerPool:
             job_id = msg.get("job_id")
 
             if status == "progress" and self._on_progress:
-                self._on_progress(job_id, msg.get("clip_name", ""), msg.get("current", 0), msg.get("total", 0))
+                self._on_progress(
+                    job_id,
+                    msg.get("clip_name", ""),
+                    msg.get("current", 0),
+                    msg.get("total", 0),
+                    msg.get("phase"),
+                    msg.get("phase_current"),
+                    msg.get("phase_total"),
+                )
             elif status == "warning" and self._on_warning:
                 self._on_warning(job_id, msg.get("message", ""))
             elif status == "completed":

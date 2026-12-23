@@ -66,13 +66,13 @@ curl -X POST /api/auth/refresh \\
   -H "X-Refresh-Token: <refresh_token>"
 ```
 
-### Query Parameter Token
+### Browser Media Authentication
 
-For HTML elements that can't set headers (`<img>`, `<video>`), append `?token=<jwt>`:
-
-```
-/api/preview/clip_name/input/0?token=eyJhbG...
-```
+After an authenticated login, call `POST /api/auth/media-cookie` with the session's
+Bearer token. The API sets a short-lived HttpOnly cookie scoped to `/api/preview`;
+browser image/video requests then use that cookie automatically. API clients may
+continue using `Authorization: Bearer <access_token>`. Query-string token auth is
+not supported.
 
 ### Node Authentication
 
@@ -251,6 +251,7 @@ TAG_METADATA = [
         "name": "jobs",
         "description": "GPU job submission and management — inference, GVM alpha, VideoMaMa, "
         "full pipeline, sharded inference, job cancellation and priority. "
+        "Inference and pipeline requests accept a legacy optional `engine` field, but all jobs run CorridorKey 2.0. "
         "Requires `member` tier. Job submissions are rate-limited per tier.",
     },
     {
@@ -274,6 +275,7 @@ TAG_METADATA = [
         "name": "system",
         "description": "System information — GPU/CPU stats, VRAM monitoring, model weight management, "
         "local GPU toggle, VRAM limits, and claim delay configuration. "
+        "The weights endpoints report/download only CorridorKey 2.0 model weights. "
         "Read endpoints require `member` tier; write endpoints require `platform_admin`.",
     },
     {

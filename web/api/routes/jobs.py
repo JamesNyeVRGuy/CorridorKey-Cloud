@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import logging
-import os
-import uuid
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -15,6 +14,7 @@ from ..auth import get_current_user
 from ..credit_guard import check_credit_balance, estimate_gpu_seconds
 from ..deps import get_node_state, get_queue, get_service
 from ..schemas import (
+    EngineChoice,
     ExtractJobRequest,
     GVMJobRequest,
     InferenceJobRequest,
@@ -31,7 +31,6 @@ logger = logging.getLogger(__name__)
 
 # Max shards created by auto-sharding (when num_shards=0 / pipeline chaining).
 # Explicit num_shards requests from users are still capped at 64 by the Pydantic field.
-MAX_AUTO_SHARDS = int(os.environ.get("CK_MAX_AUTO_SHARDS", "10"))
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"], dependencies=[Depends(require_member)])
 
@@ -119,6 +118,9 @@ def _job_to_schema(job: GPUJob, is_admin: bool = False) -> JobSchema:
         status=job.status.value,
         current_frame=job.current_frame,
         total_frames=job.total_frames,
+        phase=job.phase,
+        phase_current=job.phase_current,
+        phase_total=job.phase_total,
         error_message=job.error_message,
         claimed_by=claimed,
         started_at=job.started_at,
@@ -225,7 +227,11 @@ def submit_inference(req: InferenceJobRequest, request: Request):
     resolved = _resolve_preset(req.preset_id, request)
     params = resolved[0] if resolved else req.params
     output_config = resolved[1] if resolved else req.output_config
-
+    if req.frame_range is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="v2 does not support frame_range here; use params.frame_start and params.frame_end",
+        )
     queue = get_queue()
     service = get_service()
     clips = service.scan_clips(resolve_clips_dir(request))
@@ -235,18 +241,24 @@ def submit_inference(req: InferenceJobRequest, request: Request):
     for clip_name in req.clip_names:
         clip = clip_map.get(clip_name)
         frame_count = clip.input_asset.frame_count if clip and clip.input_asset else 0
-        est = estimate_gpu_seconds("inference", frame_count)
+        if clip:
+            _validate_linear_source(params, clip)
+        frame_range = _validated_frame_range(params, frame_count)
+        if clip is not None:
+            _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
+        selected_frames = _selected_count(frame_count, frame_range)
+        est = estimate_gpu_seconds("inference", selected_frames)
 
         job = GPUJob(
             job_type=JobType.INFERENCE,
             clip_name=clip_name,
             params={
-                "inference_params": params.model_dump(),
+                "inference_params": _inference_params_dict(params, req.engine),
                 "output_config": output_config.model_dump(),
-                "frame_range": list(req.frame_range) if req.frame_range else None,
+                "frame_range": list(frame_range) if frame_range else None,
             },
         )
-        _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
+        _stamp_job(job, request, estimated_seconds=est, frame_count=selected_frames)
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
     if not submitted:
@@ -254,9 +266,73 @@ def submit_inference(req: InferenceJobRequest, request: Request):
     return submitted
 
 
+def _inference_params_dict(params: InferenceParamsSchema, engine: str | None) -> dict:
+    """Serialize inference params while ignoring the legacy engine override."""
+    d = params.model_dump()
+    d.pop("engine", None)
+    return d
+
+
+def _validated_frame_range(params: InferenceParamsSchema, frame_count: int) -> tuple[int, int] | None:
+    start, end = params.frame_start, params.frame_end
+    if start is None and end is None:
+        return None
+    start = 0 if start is None else start
+    end = frame_count - 1 if end is None else end
+    if frame_count <= 0 or start > end or end >= frame_count:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid frame range {start}..{end} for clip with {frame_count} frames",
+        )
+    return start, end
+
+
+def _validate_alpha_hint_for_clip(
+    clip_name: str, clip_root: str, params: InferenceParamsSchema, frame_count: int, frame_range
+):
+    alpha = params.alpha_hint
+    if not alpha or not alpha.enabled:
+        return
+    from .clips import _alpha_info
+
+    info = _alpha_info(clip_root)
+    if not info.present:
+        raise HTTPException(422, f"Clip '{clip_name}' has alpha hint enabled but no uploaded hint")
+    start = frame_range[0] if frame_range else 0
+    if info.kind == "image" and alpha.reference_frame != start:
+        raise HTTPException(422, f"Single-image alpha hints must reference the first processed frame ({start})")
+    if info.kind == "sequence" and info.frames not in {
+        frame_count,
+        (frame_range[1] - start + 1) if frame_range else frame_count,
+    }:
+        raise HTTPException(422, "Alpha hint sequence frame count must match the clip or selected frame range")
+
+
+def _validate_linear_source(params: InferenceParamsSchema, clip) -> None:
+    if not params.input_is_linear or not clip.input_asset:
+        return
+    asset = clip.input_asset
+    if asset.asset_type == "video":
+        raise HTTPException(
+            status_code=422,
+            detail="Linear controls require a linear EXR frame sequence; video input is display-coded",
+        )
+    frame_files = asset.get_frame_files() if hasattr(asset, "get_frame_files") else []
+    if frame_files and any(Path(filename).suffix.lower() != ".exr" for filename in frame_files):
+        raise HTTPException(
+            status_code=422,
+            detail="Linear controls require a linear EXR frame sequence; PNG and JPEG frames are display-coded",
+        )
+
+
+def _selected_count(frame_count: int, frame_range: tuple[int, int] | None) -> int:
+    return frame_count if frame_range is None else frame_range[1] - frame_range[0] + 1
+
+
 class ShardedInferenceRequest(BaseModel):
     clip_names: list[str] = Field(max_length=100)
     params: InferenceParamsSchema = InferenceParamsSchema()
+    engine: EngineChoice | None = None
     output_config: OutputConfigSchema = OutputConfigSchema()
     num_shards: int = Field(0, ge=0, le=64)
     min_shard_size: int = Field(50, ge=1)
@@ -264,50 +340,11 @@ class ShardedInferenceRequest(BaseModel):
 
 @router.post("/inference/sharded", response_model=list[JobSchema])
 def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
-    """Submit inference split across multiple GPUs/nodes.
-
-    Each shard processes a frame range independently. Only works for
-    inference (GVM/VideoMaMa have temporal dependencies).
-    """
+    """Legacy endpoint; v2 submits one whole-clip inference job per clip."""
     _check_maintenance()
     queue = get_queue()
     service = get_service()
     submitted = []
-
-    # Count ACTUALLY available GPU slots — only free GPUs that can accept work
-    from ..worker import get_local_gpu_enabled
-
-    gpu_weights: list[float] = []
-
-    # Local GPUs — only if local GPU processing is enabled
-    if get_local_gpu_enabled():
-        try:
-            from device_utils import enumerate_gpus
-
-            for g in enumerate_gpus():
-                gpu_weights.append(max(1.0, g.vram_total_gb))
-        except Exception:
-            gpu_weights.append(1.0)
-
-    # Remote nodes — only online, not busy, not paused, accepting inference, visible to this org
-    active_org = request.headers.get("X-Org-Id", "").strip() or None
-    online_nodes = [
-        n
-        for n in get_node_state().list_nodes()
-        if n.can_accept_jobs
-        and n.accepts_job_type("inference")
-        and n.status != "busy"
-        and (not active_org or n.visibility == "shared" or n.org_id == active_org)
-    ]
-    for node in online_nodes:
-        if node.gpus:
-            for g in node.gpus:
-                if g.status != "busy":
-                    gpu_weights.append(max(1.0, g.vram_total_gb))
-        else:
-            gpu_weights.append(max(1.0, node.vram_total_gb))
-
-    available_gpus = len(gpu_weights)
 
     from ..org_isolation import resolve_clips_dir
 
@@ -322,69 +359,23 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
         frame_count = clip.input_asset.frame_count if clip.input_asset else 0
         if frame_count == 0:
             continue
+        _validate_linear_source(req.params, clip)
+        frame_range = _validated_frame_range(req.params, frame_count)
+        if req.params.alpha_hint and req.params.alpha_hint.enabled:
+            _validate_alpha_hint_for_clip(clip_name, clip.root_path, req.params, frame_count, frame_range)
 
-        # Determine shard count. On auto (num_shards=0), cap by MAX_AUTO_SHARDS
-        # and the submitter's tier concurrent-job cap so we don't build shards
-        # that would get rejected at submit time (CRKY-191).
-        if req.num_shards > 0:
-            num_shards = req.num_shards
-        else:
-            from ..tier_limits import get_user_concurrent_limit
-
-            tier_cap = get_user_concurrent_limit(request=request)
-            caps = [available_gpus, MAX_AUTO_SHARDS]
-            if tier_cap > 0:
-                caps.append(tier_cap)
-            num_shards = min(caps)
-        # Don't create shards smaller than min_shard_size
-        max_shards = max(1, frame_count // req.min_shard_size)
-        num_shards = min(num_shards, max_shards)
-
-        if num_shards <= 1:
-            # Not worth sharding — submit as single job
-            job = GPUJob(
-                job_type=JobType.INFERENCE,
-                clip_name=clip_name,
-                params={
-                    "inference_params": req.params.model_dump(),
-                    "output_config": req.output_config.model_dump(),
-                },
-            )
-            _stamp_job(job, request)
-            if queue.submit(job):
-                submitted.append(_job_to_schema(job))
-            continue
-
-        # Create shard group with proportional frame distribution
-        group_id = uuid.uuid4().hex[:8]
-        # Distribute frames evenly — inference is compute-bound, not VRAM-bound.
-        # A 24GB card and a 96GB card process at the same speed per frame.
-        shard_ranges = []
-        base = frame_count // num_shards
-        remainder = frame_count % num_shards
-        cursor = 0
-        for i in range(num_shards):
-            # Spread remainder across first N shards (each gets +1 frame)
-            size = base + (1 if i < remainder else 0)
-            shard_ranges.append((cursor, cursor + size))
-            cursor += size
-
-        for i, (start, end) in enumerate(shard_ranges):
-            job = GPUJob(
-                job_type=JobType.INFERENCE,
-                clip_name=clip_name,
-                params={
-                    "inference_params": req.params.model_dump(),
-                    "output_config": req.output_config.model_dump(),
-                    "frame_range": [start, end],
-                },
-                shard_group=group_id,
-                shard_index=i,
-                shard_total=num_shards,
-            )
-            _stamp_job(job, request)
-            if queue.submit(job):
-                submitted.append(_job_to_schema(job))
+        job = GPUJob(
+            job_type=JobType.INFERENCE,
+            clip_name=clip_name,
+            params={
+                "inference_params": _inference_params_dict(req.params, req.engine),
+                "output_config": req.output_config.model_dump(),
+                "frame_range": list(frame_range) if frame_range else None,
+            },
+        )
+        _stamp_job(job, request, frame_count=_selected_count(frame_count, frame_range))
+        if queue.submit(job):
+            submitted.append(_job_to_schema(job))
 
     if not submitted:
         raise HTTPException(status_code=409, detail="No jobs submitted")
@@ -422,102 +413,6 @@ def retry_shard_group(group_id: str, request: Request):
         "resubmitted": len(new_jobs),
         "jobs": [_job_to_schema(j) for j in new_jobs],
     }
-
-
-def _gpu_speed_weights(job_type: str) -> dict[str, float]:
-    """Build GPU speed weights from job history.
-
-    Returns {gpu_name: median_fps}. Only uses local GPU jobs (claimed_by="local")
-    to avoid polluting speed data with HTTP transfer overhead from remote nodes.
-    Falls back to VRAM-based heuristic for GPUs with no history.
-    """
-    queue = get_queue()
-    history = queue.history_snapshot
-
-    # Collect fps per GPU model from completed LOCAL jobs only
-    fps_by_gpu: dict[str, list[float]] = {}
-    for j in history:
-        if (
-            j.status.value == "completed"
-            and j.job_type.value == job_type
-            and j.total_frames > 0
-            and j.started_at > 0
-            and j.completed_at > j.started_at
-            and j.claimed_by == "local"
-        ):
-            duration = j.completed_at - j.started_at
-            fps = j.total_frames / duration
-            if fps > 0 and fps < 100:  # sanity bound
-                # Look up the GPU name from the device (local GPU)
-                try:
-                    import torch
-
-                    if torch.cuda.is_available():
-                        gpu_name = torch.cuda.get_device_name(0)
-                        fps_by_gpu.setdefault(gpu_name, []).append(fps)
-                except Exception:
-                    pass
-
-    # Also collect from remote nodes — but only if they used shared storage
-    # (no HTTP transfer overhead). We can identify this by fast completion times.
-    for j in history:
-        if (
-            j.status.value == "completed"
-            and j.job_type.value == job_type
-            and j.total_frames > 0
-            and j.started_at > 0
-            and j.completed_at > j.started_at
-            and j.claimed_by
-            and j.claimed_by != "local"
-        ):
-            node = get_node_state().get_node(j.claimed_by)
-            if node and node.shared_storage:
-                # Shared storage = no transfer overhead, safe to use
-                duration = j.completed_at - j.started_at
-                fps = j.total_frames / duration
-                if fps > 0 and fps < 100:
-                    gpu_name = node.gpus[0].name if node.gpus else node.gpu_name
-                    if gpu_name:
-                        fps_by_gpu.setdefault(gpu_name, []).append(fps)
-
-    # Compute median fps per GPU
-    result: dict[str, float] = {}
-    for gpu_name, fps_list in fps_by_gpu.items():
-        fps_list.sort()
-        result[gpu_name] = fps_list[len(fps_list) // 2]
-
-    return result
-
-
-def _weighted_shard_sizes(frame_count: int, gpu_names: list[str], speed_map: dict[str, float]) -> list[int]:
-    """Distribute frames proportionally to GPU speed.
-
-    GPUs with known speed get proportional shares. GPUs with unknown speed
-    get the median share (assume average performance).
-    """
-    if not gpu_names:
-        return []
-
-    # Get speed for each GPU, defaulting unknowns to the median known speed
-    known_speeds = [speed_map[g] for g in gpu_names if g in speed_map]
-    default_speed = sorted(known_speeds)[len(known_speeds) // 2] if known_speeds else 1.0
-
-    weights = [speed_map.get(g, default_speed) for g in gpu_names]
-    total_weight = sum(weights)
-
-    # Distribute frames proportionally
-    sizes = []
-    remaining = frame_count
-    for i, w in enumerate(weights):
-        if i == len(weights) - 1:
-            sizes.append(remaining)  # last GPU gets whatever's left
-        else:
-            share = max(1, round(frame_count * w / total_weight))
-            share = min(share, remaining)
-            sizes.append(share)
-            remaining -= share
-
-    return sizes
 
 
 def _get_available_gpus(job_type: str, org_id: str | None = None) -> list[str]:
@@ -560,104 +455,6 @@ def _get_available_gpus(job_type: str, org_id: str | None = None) -> list[str]:
     return gpu_names
 
 
-def _build_gvm_jobs(
-    clip_name: str,
-    frame_count: int,
-    extra_params: dict | None = None,
-    org_id: str | None = None,
-    tier_concurrent_limit: int = 0,
-) -> list[GPUJob]:
-    """Build GVM jobs for a clip, auto-sharding across available GPUs.
-
-    Distributes frames proportionally to GPU speed (from job history).
-    Falls back to even distribution when no history is available.
-
-    `tier_concurrent_limit` caps auto-sharding so we never produce more shards
-    than the submitter's tier allows (CRKY-191). 0 means "no tier cap".
-    """
-    gpu_names = _get_available_gpus("gvm_alpha", org_id=org_id)
-    min_shard = 20
-    params = dict(extra_params) if extra_params else {}
-
-    caps = [len(gpu_names), frame_count // min_shard, MAX_AUTO_SHARDS]
-    if tier_concurrent_limit > 0:
-        caps.append(tier_concurrent_limit)
-    num_shards = min(caps) if gpu_names else 0
-    if num_shards > 1:
-        speed_map = _gpu_speed_weights("gvm_alpha")
-        sizes = _weighted_shard_sizes(frame_count, gpu_names[:num_shards], speed_map)
-        group_id = uuid.uuid4().hex[:8]
-        cursor = 0
-        jobs = []
-        for i, size in enumerate(sizes):
-            job = GPUJob(
-                job_type=JobType.GVM_ALPHA,
-                clip_name=clip_name,
-                params={**params, "frame_range": [cursor, cursor + size]},
-                shard_group=group_id,
-                shard_index=i,
-                shard_total=len(sizes),
-            )
-            jobs.append(job)
-            cursor += size
-        if speed_map:
-            logger.info(
-                f"GVM sharding for '{clip_name}': {sizes} frames across {gpu_names[:num_shards]} (speed-weighted)"
-            )
-        return jobs
-
-    return [GPUJob(job_type=JobType.GVM_ALPHA, clip_name=clip_name, params=params)]
-
-
-def _build_inference_shards(
-    clip_name: str,
-    frame_count: int,
-    extra_params: dict | None = None,
-    org_id: str | None = None,
-    tier_concurrent_limit: int = 0,
-) -> list[GPUJob]:
-    """Build inference jobs for a clip, auto-sharding across available GPUs.
-
-    Distributes frames proportionally to GPU speed (from job history).
-    Uses inclusive frame ranges (run_inference treats end as inclusive).
-
-    `tier_concurrent_limit` caps auto-sharding so we never produce more shards
-    than the submitter's tier allows (CRKY-191). 0 means "no tier cap".
-    """
-    gpu_names = _get_available_gpus("inference", org_id=org_id)
-    min_shard = 50
-    params = dict(extra_params) if extra_params else {}
-
-    caps = [len(gpu_names), frame_count // min_shard, MAX_AUTO_SHARDS]
-    if tier_concurrent_limit > 0:
-        caps.append(tier_concurrent_limit)
-    num_shards = min(caps) if gpu_names else 0
-    if num_shards > 1:
-        speed_map = _gpu_speed_weights("inference")
-        sizes = _weighted_shard_sizes(frame_count, gpu_names[:num_shards], speed_map)
-        group_id = uuid.uuid4().hex[:8]
-        cursor = 0
-        jobs = []
-        for i, size in enumerate(sizes):
-            job = GPUJob(
-                job_type=JobType.INFERENCE,
-                clip_name=clip_name,
-                params={**params, "frame_range": [cursor, cursor + size]},
-                shard_group=group_id,
-                shard_index=i,
-                shard_total=len(sizes),
-            )
-            jobs.append(job)
-            cursor += size
-        if speed_map:
-            logger.info(
-                f"Inference sharding for '{clip_name}': {sizes} frames across {gpu_names[:num_shards]} (speed-weighted)"
-            )
-        return jobs
-
-    return [GPUJob(job_type=JobType.INFERENCE, clip_name=clip_name, params=params)]
-
-
 @router.post("/gvm", response_model=list[JobSchema], summary="Submit GVM alpha generation")
 def submit_gvm(req: GVMJobRequest, request: Request):
     """Generate alpha hints using Generative Video Matting."""
@@ -677,14 +474,10 @@ def submit_gvm(req: GVMJobRequest, request: Request):
             continue
         frame_count = clip.input_asset.frame_count if clip.input_asset else 0
         est = estimate_gpu_seconds("gvm_alpha", frame_count)
-        gvm_org = request.headers.get("X-Org-Id", "").strip() or None
-        from ..tier_limits import get_user_concurrent_limit
-
-        tier_cap = get_user_concurrent_limit(request=request)
-        for job in _build_gvm_jobs(clip_name, frame_count, org_id=gvm_org, tier_concurrent_limit=tier_cap):
-            _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
-            if queue.submit(job):
-                submitted.append(_job_to_schema(job))
+        job = GPUJob(job_type=JobType.GVM_ALPHA, clip_name=clip_name)
+        _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
+        if queue.submit(job):
+            submitted.append(_job_to_schema(job))
 
     if not submitted:
         raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
@@ -746,10 +539,9 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
     pipeline_params = {
         "pipeline": True,
         "alpha_method": req.alpha_method,
-        "inference_params": params.model_dump(),
+        "inference_params": _inference_params_dict(params, req.engine),
         "output_config": output_config.model_dump(),
     }
-
     submitted = []
     for clip_name in req.clip_names:
         clip = clip_map.get(clip_name)
@@ -757,59 +549,27 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
             continue
 
         state = clip.state.value
+        frame_count = clip.input_asset.frame_count if clip.input_asset else 0
+        _validate_linear_source(params, clip)
+        frame_range = None if state == "EXTRACTING" else _validated_frame_range(params, frame_count)
+        if params.alpha_hint and params.alpha_hint.enabled:
+            _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
+        clip_pipeline_params = {**pipeline_params, "frame_range": list(frame_range) if frame_range else None}
 
         if state == "EXTRACTING":
-            jobs = [GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, params=pipeline_params)]
-        elif state == "RAW":
-            if req.alpha_method == "videomama":
-                jobs = [
-                    GPUJob(
-                        job_type=JobType.VIDEOMAMA_ALPHA,
-                        clip_name=clip_name,
-                        params={**pipeline_params, "chunk_size": 50},
-                    )
-                ]
-            else:
-                frame_count = clip.input_asset.frame_count if clip.input_asset else 0
-                pipe_org = request.headers.get("X-Org-Id", "").strip() or None
-                from ..tier_limits import get_user_concurrent_limit
-
-                tier_cap = get_user_concurrent_limit(request=request)
-                jobs = _build_gvm_jobs(
-                    clip_name,
-                    frame_count,
-                    extra_params=pipeline_params,
-                    org_id=pipe_org,
-                    tier_concurrent_limit=tier_cap,
-                )
-        elif state == "MASKED":
-            jobs = [
-                GPUJob(
-                    job_type=JobType.VIDEOMAMA_ALPHA,
-                    clip_name=clip_name,
-                    params={**pipeline_params, "chunk_size": 50},
-                )
-            ]
-        elif state in ("READY", "COMPLETE"):
-            jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=clip_name, params=pipeline_params)]
+            jobs = [GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, params=clip_pipeline_params)]
+        elif state in ("RAW", "MASKED", "READY", "COMPLETE"):
+            jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=clip_name, params=clip_pipeline_params)]
         else:
             continue
 
         # Estimate the FULL remaining pipeline cost, not just this step.
         # The pipeline auto-chains, so we need to project the total.
-        frame_count = clip.input_asset.frame_count if clip.input_asset else 0
         est = 0.0
-        if state in ("EXTRACTING", "RAW"):
-            est += estimate_gpu_seconds("gvm_alpha", frame_count)
-            est += estimate_gpu_seconds("inference", frame_count)
-        elif state in ("MASKED",):
-            est += estimate_gpu_seconds("videomama_alpha", frame_count)
-            est += estimate_gpu_seconds("inference", frame_count)
-        elif state in ("READY", "COMPLETE"):
-            est += estimate_gpu_seconds("inference", frame_count)
+        est += estimate_gpu_seconds("inference", _selected_count(frame_count, frame_range))
 
         for job in jobs:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
+            _stamp_job(job, request, estimated_seconds=est, frame_count=_selected_count(frame_count, frame_range))
             est = 0  # only charge once for the whole pipeline
             if queue.submit(job):
                 submitted.append(_job_to_schema(job))

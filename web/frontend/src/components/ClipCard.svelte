@@ -26,7 +26,7 @@
 <a href="/clips/{encodeURIComponent(clip.name)}" class="card">
 	<div class="card-thumb">
 		{#if thumbUrl}
-			<img src={thumbUrl} alt="{clip.name} preview" loading="lazy" />
+			<img src={thumbUrl} crossorigin="use-credentials" alt="{clip.name} preview" loading="lazy" />
 		{:else}
 			<div class="thumb-empty">
 				<svg width="32" height="32" viewBox="0 0 32 32" fill="none" opacity="0.3">

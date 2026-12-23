@@ -113,7 +113,7 @@ def update_preset(
         if description is not None:
             data["description"] = description
         if params is not None:
-            data["params"] = params.model_dump()
+            data["params"] = params.model_copy(update={"alpha_hint": None}).model_dump()
         if output_config is not None:
             data["output_config"] = output_config.model_dump()
         if is_default is not None:
