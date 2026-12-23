@@ -9,7 +9,9 @@
 		"start": "node .next/standalone/server.js",
 		"lint": "eslint .",
 		"typecheck": "tsc --noEmit",
-		"check": "tsc --noEmit"
+		"check": "tsc --noEmit",
+		"check:static-routes": "node scripts/check-static-routes.mjs",
+		"check:cache-headers": "node scripts/check-cache-headers.mjs"
 	},
 	"dependencies": {
 		"class-variance-authority": "^0.7.1",

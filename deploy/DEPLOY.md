@@ -420,32 +420,38 @@ This creates the first `platform_admin` user via GoTrue's admin API, bypassing G
 3. Share the link with your team
 4. Approve users in the Admin → Users → Pending section
 
-## Cloudflare Cache Rules
+## CDN
 
-The frontend sets its own `Cache-Control` headers in
-`web/frontend/next.config.ts`: build output under `/_next/static/*` gets
-`public, max-age=31536000, immutable`, brand assets
-(`/Corridor_Digital_Logo.svg`, `/favicon.svg`, `/og-image.png`) get one day
-plus `stale-while-revalidate`, and public HTML pages (`/`, `/login`,
-`/signup`, `/pending`, `/status`, `/auth/confirm`, `/terms`, `/privacy`) are
-forced to revalidate. Cloudflare's default caching respects origin headers,
-but configure the following Cache Rules on the primary (proxied) zone to
-make that explicit and to protect the API.
+The origin sends its own `Cache-Control`; a CDN should follow it.
 
-### Rules
+| Path | CDN | Origin `Cache-Control` |
+| ---- | --- | ---------------------- |
+| `/api/*`, `/ws*` | **Bypass** (highest priority) | `private, no-store` unless the route sets its own |
+| `/_next/static/*` | Cache | `public, max-age=31536000, immutable` |
+| Page HTML | Cache | `public, max-age=0, s-maxage=60, stale-while-revalidate=86400` |
+| `/Corridor_Digital_Logo.svg`, `/favicon.svg`, `/og-image.png` | Cache | `public, max-age=86400, stale-while-revalidate=604800` |
 
-1. **Bypass `/api/*`** (highest priority) — action **Bypass**, condition:
-   URI Path starts with `/api/`. Every `/api` response must reach the origin.
-   See "Why the API must bypass" below.
-2. **`/_next/static/*`** — leave to Cloudflare's default caching. The origin
-   sends `public, max-age=31536000, immutable` for these content-addressed
-   files. Do not add an "Override origin" TTL that shortens it, and do not
-   add a custom cache key that ignores the query string.
-3. **Brand assets** — `/Corridor_Digital_Logo.svg`, `/favicon.svg`, and
-   `/og-image.png` get `public, max-age=86400, stale-while-revalidate=604800`
-   from `next.config.ts`. Default caching respects this; if you extend the
-   edge TTL with a page rule, keep it modest — the origin header bounds
-   staleness to one week.
+- Only the pages listed in `CACHED_PAGES` (`web/frontend/cache-policy.ts`) are
+  shared-cacheable. Everything else the web server answers, including
+  `/auth/*`, errors and unknown paths, is `private, no-store`. Add new pages to
+  the list; `npm run check:cache-headers` fails until you do.
+- Page and brand values live in `web/frontend/cache-policy.ts`; the edge's
+  static and brand values are in `deploy/Caddyfile`. Change both together.
+- Cloudflare does not cache HTML by default: add a Cache Rule that makes page
+  paths eligible and respects the origin TTL. Do not override origin TTLs.
+- Keep the query string in the cache key, and **bypass requests carrying an
+  `RSC` header** (client-side navigation). The origin marks those
+  `private, no-store`, but a cache that ignores `Vary` could otherwise answer
+  them with cached HTML.
+- No purge is needed on deploy: shared caches refetch after 60 seconds. A page
+  nobody has requested for a while can be served stale once (up to a day) and
+  point at chunks the new edge image no longer has; reloading fixes it. Purge
+  page HTML after a deploy to avoid that.
+- To use a long `s-maxage` instead, set `PAGE_CACHE_CONTROL` to
+  `public, max-age=0, s-maxage=31536000`, rebuild the web image, and purge
+  page HTML after every deploy.
+- `npm run check:static-routes` (run in CI after the build) fails when a page
+  stops being prerendered, since it would then bypass the CDN.
 
 ### Why the API must bypass
 
