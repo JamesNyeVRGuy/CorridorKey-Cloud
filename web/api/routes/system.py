@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 
-from .. import distributed
+from .. import distributed, gpu_sandbox
 from ..deps import get_service
 from ..schemas import DeviceResponse, VRAMResponse
 from ..tier_guard import require_admin, require_member
@@ -273,6 +273,7 @@ def get_schedule_tz():
 def unload_engines():
     service = get_service()
     service.unload_engines()
+    gpu_sandbox.unload()
     return {"status": "unloaded"}
 
 

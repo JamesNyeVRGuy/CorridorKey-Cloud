@@ -576,14 +576,51 @@ with a seccomp filter instead. Landlock needs Linux 5.13 or newer; on an older
 kernel the API logs a warning and the file restriction is absent (the API
 process is then made non-dumpable so the child cannot read its environment).
 
-**Not covered:** GPU jobs that run inside the API container (local processing)
-still decode their input frames in the API process. On a deployment that
-accepts uploads from people you do not trust, turn local GPU processing off and
-use render nodes.
+### Local GPU jobs
+
+GPU jobs that run inside the API container (local processing) do not decode in
+the API process either. Each GPU has one worker process:
+
+- its environment is an allowlist (system paths, `CUDA_*`, `NVIDIA_*`, ROCm
+  settings, `CK_WEIGHTS_DIR`, `CK_VMS_DIR`, media limits), so it holds no
+  database, Redis, JWT, GoTrue, SMTP, storage, webhook or Hugging Face secret;
+- Landlock limits it to one organization's clips, the model weights, the Python
+  and system libraries, the GPU devices and a private scratch directory. It
+  cannot create symlinks or special files among the clips, and it may execute
+  only `ffmpeg`;
+- a seccomp filter denies every socket family except Unix sockets (which CUDA
+  needs), new namespaces, ptrace and access to other processes' memory;
+- input headers are checked (type, dimensions, size) before the engine opens a
+  file.
+
+The worker keeps the model loaded and serves following jobs of the same
+organization. A job for another organization gets a new process, which loads
+the model again (seconds to tens of seconds, depending on the disk). On a
+server where organizations alternate often, expect that cost per switch. A
+failed job also replaces the worker. A job with no organization on a
+multi-tenant server is limited to its own clip.
+
+Limits of this protection:
+
+- Unix sockets on the filesystem stay reachable. Do not mount the Docker socket
+  or other control sockets into the API container. A bare-metal API shares its
+  user's D-Bus and systemd sockets with the worker.
+- The worker shares the GPU and its driver with the host, and may read `/sys`.
+- There is no memory or CPU time limit on the worker; use container limits.
+- Without Landlock (Linux older than 5.13) the file restrictions are absent and
+  a warning is logged.
+- Clips must be real files below the organization folder. Projects that
+  reference a video elsewhere (`original_path`) cannot run while the sandbox is
+  on.
+- Worker log lines go to the container log, not the admin log viewer.
+
+`CK_LOCAL_GPU_SANDBOX=off` runs GPU jobs as before, with the API's secrets
+within reach of a decoder exploit. A warning is logged.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CK_MEDIA_SANDBOX` | `on` | `off` decodes in the API process. Local development and tests only. |
+| `CK_LOCAL_GPU_SANDBOX` | `on` | `off` runs local GPU jobs unconfined. |
 | `CK_MEDIA_SANDBOX_WORKERS` | `4` | Concurrent decode workers per API process. |
 | `CK_MEDIA_SANDBOX_MEMORY_MB` | `8192` | Address space limit per decode or ffmpeg run. |
 | `CK_MEDIA_SANDBOX_TIMEOUT` | `60` | Seconds allowed per image. |

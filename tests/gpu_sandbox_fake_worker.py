@@ -1,0 +1,102 @@
+"""The real GPU worker with a stand-in engine, for tests without a GPU.
+
+The stand-in is installed after confinement, so the process is restricted
+exactly as in production. ``params["fake"]`` picks the engine's behaviour.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import socket
+import subprocess
+import time
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_spec = importlib.util.spec_from_file_location(
+    "gpu_sandbox_worker", os.path.join(_ROOT, "web", "api", "gpu_sandbox_worker.py")
+)
+worker = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(worker)
+
+
+def _attempt(action) -> str:
+    try:
+        action()
+    except OSError as exc:
+        return type(exc).__name__
+    return "allowed"
+
+
+def _probe(clip_root: str, targets: dict) -> dict:
+    """What a compromised decoder would find."""
+
+    def write(path: str) -> None:
+        with open(path, "wb") as stream:
+            stream.write(b"x")
+
+    return {
+        "env": dict(os.environ),
+        "inet": _attempt(lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM)),
+        "inet6": _attempt(lambda: socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)),
+        "read_parent_environ": _attempt(lambda: open(f"/proc/{os.getppid()}/environ", "rb").read(1)),
+        "read_other_org": _attempt(lambda: open(targets["other_org"], "rb").read(1)),
+        "read_app_secret": _attempt(lambda: open(targets["app_secret"], "rb").read(1)),
+        "write_outside": _attempt(lambda: write(targets["outside"])),
+        "write_clip": _attempt(lambda: write(os.path.join(clip_root, "ok.bin"))),
+        "symlink_in_clip": _attempt(lambda: os.symlink("/etc/passwd", os.path.join(clip_root, "link"))),
+        "fifo_in_clip": _attempt(lambda: os.mkfifo(os.path.join(clip_root, "fifo"))),
+        "exec_shell": _attempt(lambda: subprocess.run(["/bin/sh", "-c", "true"], check=True)),
+    }
+
+
+class FakeService:
+    def detect_device(self) -> str:
+        return "cpu"
+
+    def get_vram_info(self) -> dict:
+        return {"total": 8.0, "free": 6.0, "name": "fake"}
+
+    def run_inference(self, clip, params, *, job, on_progress, on_phase_progress, on_warning, **_kwargs):
+        from backend.clip_state import ClipState
+        from backend.errors import JobCancelledError
+
+        mode = job.params.get("fake", "ok")
+        if mode == "crash":
+            os._exit(7)
+        if mode == "oom":
+            raise RuntimeError("CUDA out of memory")
+        if mode == "probe":
+            report = json.dumps(_probe(clip.root_path, job.params["targets"]))
+            with open(os.path.join(clip.root_path, "probe.json"), "w", encoding="utf-8") as stream:
+                stream.write(report)
+            on_warning("probed " * 1000)
+        on_phase_progress(clip.name, "first_pass", 1, 1)
+        on_progress(clip.name, 0, 20)
+        deadline = time.monotonic() + 30
+        while mode == "wait" and time.monotonic() < deadline:
+            if job.is_cancelled:
+                raise JobCancelledError(clip.name, 0)
+            time.sleep(0.02)
+        on_progress(clip.name, 20, 20)
+        out = os.path.join(clip.root_path, "Output", "Comp")
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, "00000.exr"), "wb") as stream:
+            stream.write(str(os.getpid()).encode())
+        clip.transition_to(ClipState.COMPLETE)
+
+
+_confine = worker.confine
+
+
+def _confine_then_fake(policy: dict) -> dict:
+    applied = _confine(policy)
+    import backend.service
+
+    backend.service.CorridorKeyService = FakeService
+    return applied
+
+
+worker.confine = _confine_then_fake
+worker.main()
