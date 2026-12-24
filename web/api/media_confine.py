@@ -67,8 +67,14 @@ _FS_EXECUTE = 1 << 0
 _FS_WRITE_FILE = 1 << 1
 _FS_READ_FILE = 1 << 2
 _FS_READ_DIR = 1 << 3
+_FS_MAKE_CHAR = 1 << 6
+_FS_MAKE_SOCK = 1 << 9
+_FS_MAKE_FIFO = 1 << 10
+_FS_MAKE_BLOCK = 1 << 11
+_FS_MAKE_SYM = 1 << 12
 _FS_TRUNCATE = 1 << 14
 _FS_IOCTL_DEV = 1 << 15
+_FS_SPECIAL = _FS_MAKE_CHAR | _FS_MAKE_SOCK | _FS_MAKE_FIFO | _FS_MAKE_BLOCK
 _FILE_RIGHTS = _FS_EXECUTE | _FS_WRITE_FILE | _FS_READ_FILE | _FS_TRUNCATE | _FS_IOCTL_DEV
 
 
@@ -82,12 +88,13 @@ def landlock_abi() -> int:
         return 0
 
 
-def restrict_filesystem(read: list[str], write: list[str], execute: list[str]) -> bool:
+def restrict_filesystem(read: list[str], write: list[str], execute: list[str], links: list[str] | None = None) -> bool:
     """Limit this process to the given paths. Returns False if the kernel cannot.
 
     ``read`` entries may be files or directories, ``write`` entries are
     directories the process may create and modify files in, and ``execute``
-    entries may also be executed.
+    entries may also be executed. Symlinks may only be created below ``links``:
+    the unconfined API follows links it finds next to user media.
     """
     abi = landlock_abi()
     if abi < 1:
@@ -110,7 +117,8 @@ def restrict_filesystem(read: list[str], write: list[str], execute: list[str]) -
         for paths, rights in (
             (read, _FS_READ_FILE | _FS_READ_DIR),
             (execute, _FS_READ_FILE | _FS_READ_DIR | _FS_EXECUTE),
-            (write, handled & ~_FS_EXECUTE),
+            (write, handled & ~(_FS_EXECUTE | _FS_SPECIAL | _FS_MAKE_SYM)),
+            (links or [], handled & ~(_FS_EXECUTE | _FS_SPECIAL)),
         ):
             for path in paths:
                 try:
@@ -201,11 +209,18 @@ _LD_ABS, _JEQ, _JGE, _JSET, _RET = 0x20, 0x15, 0x35, 0x45, 0x06
 _ALLOW, _KILL, _ERRNO = 0x7FFF0000, 0x80000000, 0x00050000
 _EPERM, _ENOSYS = 1, 38
 _CLONE_THREAD = 0x00010000
+_CLONE_NEW_NAMESPACES = 0x7E020000
+_AF_UNIX = 1
 _NR, _ARCH, _ARG0 = 0, 4, 16
 
 
-def block_syscalls(*, allow_exec: bool) -> None:
-    """Deny sockets, new processes and cross-process access. Raises if impossible."""
+def block_syscalls(*, allow_exec: bool, allow_processes: bool = False, allow_unix_sockets: bool = False) -> None:
+    """Deny sockets, new processes and cross-process access. Raises if impossible.
+
+    ``allow_processes`` permits child processes (not new namespaces) and
+    socket pairs, for a worker that has to run ffmpeg. ``allow_unix_sockets``
+    permits ``socket(AF_UNIX)``; every other family stays denied.
+    """
     arch = _ARCHES.get(platform.machine())
     if arch is None or _libc is None:
         raise OSError(f"No syscall filter for this platform ({platform.machine()})")
@@ -220,17 +235,38 @@ def block_syscalls(*, allow_exec: bool) -> None:
     ]
     if platform.machine() == "x86_64":
         program += [(_JGE, 0, 1, 0x40000000), deny]  # x32 aliases
-    denied = list(arch["denied"].values()) + list(_DENIED_COMMON.values())
+    skipped = set()
+    if allow_processes:
+        skipped = {"fork", "vfork", "socketpair"}
+    if allow_unix_sockets:
+        skipped.add("socket")
+    denied = [n for name, n in arch["denied"].items() if name not in skipped] + list(_DENIED_COMMON.values())
     if not allow_exec:
         denied += arch["exec"]
     for number in denied:
         program += [(_JEQ, 0, 1, number), deny]
     # clone3 hides its flags in memory; ENOSYS makes libc fall back to clone.
     program += [(_JEQ, 0, 1, arch["clone3"]), (_RET, 0, 0, _ERRNO | _ENOSYS)]
-    # clone: threads only.
-    program += [(_JEQ, 0, 4, arch["clone"]), (_LD_ABS, 0, 0, _ARG0), (_JSET, 0, 1, _CLONE_THREAD), allow, deny]
-    for number in arch["own_pid_only"]:
-        program += [(_JEQ, 0, 4, number), (_LD_ABS, 0, 0, _ARG0), (_JEQ, 0, 1, pid), allow, deny]
+    if allow_unix_sockets:
+        number = arch["denied"]["socket"]
+        program += [(_JEQ, 0, 4, number), (_LD_ABS, 0, 0, _ARG0), (_JEQ, 0, 1, _AF_UNIX), allow, deny]
+    if allow_processes:
+        # Anything but a new namespace.
+        program += [
+            (_JEQ, 0, 4, arch["clone"]),
+            (_LD_ABS, 0, 0, _ARG0),
+            (_JSET, 0, 1, _CLONE_NEW_NAMESPACES),
+            deny,
+            allow,
+        ]
+    else:
+        # clone: threads only.
+        program += [(_JEQ, 0, 4, arch["clone"]), (_LD_ABS, 0, 0, _ARG0), (_JSET, 0, 1, _CLONE_THREAD), allow, deny]
+    # With child processes, Landlock ABI 6 already confines signals to this
+    # process tree, and the worker must be able to stop its own ffmpeg.
+    if not (allow_processes and landlock_abi() >= 6):
+        for number in arch["own_pid_only"]:
+            program += [(_JEQ, 0, 4, number), (_LD_ABS, 0, 0, _ARG0), (_JEQ, 0, 1, pid), allow, deny]
     program += [
         (_JEQ, 0, 5, arch["prlimit64"]),
         (_LD_ABS, 0, 0, _ARG0),
