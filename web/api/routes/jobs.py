@@ -71,16 +71,11 @@ def _stamp_job(job: GPUJob, request: Request | None, estimated_seconds: float = 
     user = get_current_user(request)
     if user:
         job.submitted_by = user.user_id
-        # Use active org from X-Org-Id header, fall back to first org
-        from ..orgs import get_org_store
+        # Same org rules as resolve_clips_dir, so the job's org is the one whose
+        # clips folder the clip was found in.
+        from ..org_isolation import resolve_org_id
 
-        active_org = request.headers.get("X-Org-Id", "").strip()
-        store = get_org_store()
-        if active_org and (user.is_admin or store.is_member(active_org, user.user_id)):
-            job.org_id = active_org
-        else:
-            user_orgs = store.list_user_orgs(user.user_id)
-            job.org_id = user_orgs[0].org_id if user_orgs else None
+        job.org_id = resolve_org_id(request)
     return job
 
 
