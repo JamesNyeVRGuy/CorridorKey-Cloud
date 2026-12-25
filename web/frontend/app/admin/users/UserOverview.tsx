@@ -1,5 +1,8 @@
+import { useState } from 'react';
 import { displayName, timeAgo, type Overview, type UserRecord } from './types';
 import styles from './overview.module.css';
+
+const FLAGGED_PAGE_SIZE = 5;
 
 interface Props {
 	overview: Overview;
@@ -11,6 +14,11 @@ interface Props {
 
 export default function UserOverview({ overview, canBan, onBan, onFocusUser, lookup }: Props) {
 	const { counts, top_users, new_accounts, flagged } = overview;
+	const [flaggedPage, setFlaggedPage] = useState(1);
+	const flaggedPages = Math.max(1, Math.ceil(flagged.length / FLAGGED_PAGE_SIZE));
+	// The list can shrink after a ban or refresh, so clamp instead of showing an empty page.
+	const page = Math.min(flaggedPage, flaggedPages);
+	const visibleFlagged = flagged.slice((page - 1) * FLAGGED_PAGE_SIZE, page * FLAGGED_PAGE_SIZE);
 	const tiles: { label: string; value: number; warn?: boolean }[] = [
 		{ label: 'TOTAL USERS', value: counts.total },
 		{ label: 'PENDING EMAIL CONFIRMATION', value: counts.pending },
@@ -35,7 +43,7 @@ export default function UserOverview({ overview, canBan, onBan, onFocusUser, loo
 					<div className={`${styles.empty} mono`}>No suspicious accounts.</div>
 				) : (
 					<ul className={styles['flag-list']}>
-						{flagged.map(({ user, reasons }) => {
+						{visibleFlagged.map(({ user, reasons }) => {
 							const related = Array.from(new Set(reasons.flatMap((r) => r.related_user_ids)));
 							return (
 								<li key={user.user_id} className={styles['flag-item']}>
@@ -87,6 +95,29 @@ export default function UserOverview({ overview, canBan, onBan, onFocusUser, loo
 							);
 						})}
 					</ul>
+				)}
+				{flaggedPages > 1 && (
+					<nav className={`${styles.pager} mono`} aria-label="Flagged accounts pages">
+						<button
+							type="button"
+							className={styles['btn-page']}
+							disabled={page <= 1}
+							onClick={() => setFlaggedPage(page - 1)}
+						>
+							‹ Prev
+						</button>
+						<span className={styles.muted} aria-live="polite">
+							Page {page} / {flaggedPages}
+						</span>
+						<button
+							type="button"
+							className={styles['btn-page']}
+							disabled={page >= flaggedPages}
+							onClick={() => setFlaggedPage(page + 1)}
+						>
+							Next ›
+						</button>
+					</nav>
 				)}
 			</div>
 
