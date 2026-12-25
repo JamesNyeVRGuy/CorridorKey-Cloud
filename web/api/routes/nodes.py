@@ -725,10 +725,16 @@ def report_job_progress(
     queue = get_queue()
     job = queue.find_job_by_id(job_id)
     has_phase = phase is not None or phase_current is not None or phase_total is not None
+    if job and job.claimed_by != node_id:
+        # Only the claiming node may update a job. A reaped (unclaimed) job
+        # gets no updates; another node's or the local worker's job is refused.
+        if job.claimed_by is None:
+            return {"status": "ok"}
+        raise HTTPException(status_code=403, detail="Job is assigned to a different node")
+    if not job and (current > 0 or total > 0 or has_phase):
+        # Unknown job id: nothing to update and no org to scope a broadcast to.
+        return {"status": "ok"}
     if job:
-        # Verify this node is assigned to the job
-        if job.claimed_by and job.claimed_by != node_id:
-            raise HTTPException(status_code=403, detail="Job is assigned to a different node")
         # Don't overwrite real frame counts with zeros (cancel check sends 0,0)
         if current > 0 or total > 0 or has_phase:
             import time as _time
@@ -775,7 +781,9 @@ def report_job_warning(node_id: str, req: JobWarningRequest, request: Request):
     job = get_queue().find_job_by_id(req.job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
-    if job.claimed_by and job.claimed_by != node_id:
+    if job.claimed_by != node_id:
+        if job.claimed_by is None:
+            return {"status": "ignored"}
         raise HTTPException(status_code=403, detail="Job is assigned to a different node")
     logger.warning("Job %s warning from node %s: %s", req.job_id, node_id, req.message)
     manager.send_job_warning(req.job_id, req.message, org_id=job.org_id, clip_name=job.clip_name)
@@ -795,9 +803,20 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
         get_node_state().set_idle(node_id)
         return {"status": "ok"}
 
-    # Verify this node is the one assigned to the job (prevents credit fraud).
-    # Allow if claimed_by is None (job was reaped but node finished the work).
-    if job.claimed_by and job.claimed_by != node_id and job.claimed_by != "local":
+    # Only the node holding the claim may report on a job. Anything else would
+    # let one node complete, cancel or fail other orgs' queued jobs (or jobs on
+    # the local worker) and move GPU credits between orgs.
+    if job.claimed_by is None or job.status != JobStatus.RUNNING:
+        # Reaped and requeued, or already finished: the result no longer
+        # applies. Don't touch the job or credits; a replay can't double-charge.
+        if job.claimed_by not in (None, node_id):
+            raise HTTPException(status_code=403, detail="Job is assigned to a different node")
+        logger.warning(
+            "Node %s reported %s for job %s which is %s; ignoring", node_id, req.status, req.job_id, job.status.value
+        )
+        get_node_state().set_idle(node_id)
+        return {"status": "ignored"}
+    if job.claimed_by != node_id:
         raise HTTPException(status_code=403, detail="Job is assigned to a different node")
 
     oid = job.org_id

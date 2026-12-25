@@ -270,6 +270,23 @@ def _frame_to_png_bytes(img: np.ndarray) -> bytes:
     return buf.tobytes()
 
 
+def _to_display_uint8(img: np.ndarray) -> np.ndarray:
+    """Scale an integer frame to 8 bits for display (16-bit PNG/TIFF -> uint8).
+
+    Float frames (EXR, 0-1) are left for the callers' clip-and-scale. Without
+    this, 16-bit frames reached the encoders as-is: WebP/JPEG saturate them to
+    white, and the matte path's clip(0, 1) * 255 made every non-zero pixel 255.
+    """
+    if img.dtype == np.uint8 or img.dtype.kind == "f":
+        return img
+    if img.dtype == np.uint16:
+        # 65535 / 257 == 255, rounding like a proper rescale
+        return ((img.astype(np.uint32) + 128) // 257).astype(np.uint8)
+    info = np.iinfo(img.dtype)
+    scaled = (img.astype(np.float64) - info.min) / float(info.max - info.min)
+    return (np.clip(scaled, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+
+
 def _read_preview_image(fpath: str) -> np.ndarray | None:
     """Read an image frame as RGB or RGBA (preserving alpha on 4-channel EXR/PNG)."""
     if fpath.lower().endswith(".exr"):
@@ -286,6 +303,7 @@ def _read_preview_image(fpath: str) -> np.ndarray | None:
         img = cv2.imread(fpath, cv2.IMREAD_UNCHANGED)
         if img is None:
             return None
+        img = _to_display_uint8(img)
         if img.ndim == 3 and img.shape[2] == 4:
             return cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)
         if img.ndim == 3 and img.shape[2] >= 3:
@@ -460,6 +478,7 @@ def _render_frame_bytes(fpath: str, pass_name: str, max_edge: int | None, fmt: s
             raise HTTPException(status_code=500, detail="Failed to read matte frame")
         if img.ndim == 3:
             img = img[:, :, 0]
+        img = _to_display_uint8(img)
         if img.dtype != np.uint8:
             img = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
         img = _resize_max_edge(img, max_edge)

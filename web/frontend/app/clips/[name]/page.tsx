@@ -48,7 +48,6 @@ import {
 import { refreshClips, useClips } from "@/lib/stores/clips";
 import { refreshJobs, useJobs } from "@/lib/stores/jobs";
 import {
-  useAutoShard,
   useDefaultOutputConfig,
   useDefaultParams,
 } from "@/lib/stores/settings";
@@ -99,7 +98,6 @@ export default function ClipDetailPage() {
     }
   }, [routeParams.name]);
 
-  const autoShard = useAutoShard((s) => s);
   const runningJobs = useJobs((s) => s.runningJobs);
   const queuedJobs = useJobs((s) => s.queuedJobs);
   const allClips = useClips((s) => s.clips);
@@ -176,14 +174,14 @@ export default function ClipDetailPage() {
         estimates.inference = await api.jobs.estimate(
           "inference",
           c.frame_count,
-          autoShard ? 0 : 1,
+          1,
         );
       } catch {
         /* the estimate is optional */
       }
     }
     return { clip: c, estimates };
-  }, [clipName, autoShard]);
+  }, [clipName]);
 
   const applyClip = useCallback((next: Clip, estimates: CostEstimates) => {
     setClip(next);
@@ -303,13 +301,7 @@ export default function ClipDetailPage() {
   const runInference = () =>
     submit(
       () =>
-        autoShard
-          ? api.jobs.submitShardedInference(
-              [clip!.name],
-              submitParams,
-              outputConfig,
-            )
-          : api.jobs.submitInference([clip!.name], submitParams, outputConfig),
+        api.jobs.submitInference([clip!.name], submitParams, outputConfig),
       "Inference started",
     );
   const stepActions: Record<StepId, () => Promise<void>> = {
@@ -599,9 +591,7 @@ export default function ClipDetailPage() {
                     <Play aria-hidden="true" />
                     {nextStep.kind === "pipeline"
                       ? "Run pipeline"
-                      : autoShard
-                        ? "Run inference (sharded)"
-                        : "Run inference"}
+                      : "Run inference"}
                   </Button>
                 )}
                 {nextStep.kind === "error" && (
@@ -664,9 +654,7 @@ export default function ClipDetailPage() {
                             <Play aria-hidden="true" className="mt-0.5" />
                             <span className="grid gap-0.5">
                               <span>
-                                {id === "inference" && autoShard
-                                  ? "Run inference (sharded)"
-                                  : STEP_BUTTONS[id]}
+                                {STEP_BUTTONS[id]}
                               </span>
                               <span className="text-[11px] leading-snug text-muted-foreground">
                                 {STEP_DESCRIPTIONS[id]}

@@ -23,13 +23,16 @@ import time
 import uuid
 from urllib.parse import quote
 
+import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr
 
+from .. import auth as auth_core
 from .. import gotrue_admin
 from ..auth import (
     AUTH_ENABLED,
+    JWT_ALGORITHMS,
     MEDIA_COOKIE_NAME,
     MEDIA_COOKIE_PATH,
     MEDIA_COOKIE_TTL,
@@ -1004,8 +1007,8 @@ def verify_link(req: VerifyRequest):
     """Redeem the token hash from a mailed link (the /auth/confirm page calls this).
 
     Calls GoTrue POST /verify over the internal network, activates the user
-    for ``signup`` and returns the session. For ``recovery`` the session's
-    access_token goes to /reset-password.
+    for ``signup`` and returns the session. For ``recovery`` it returns a
+    short-lived, single-use ``reset_token`` for /reset-password and no session.
     """
     invalid = AuthError(401, "This link is invalid or has expired.", "invalid_or_expired_link")
     if req.type not in _VERIFY_TYPES or not req.token_hash:
@@ -1030,6 +1033,17 @@ def verify_link(req: VerifyRequest):
         rec = store.record_signup(uid, email, name=(user.get("user_metadata") or {}).get("name", ""))
     if is_banned(rec):
         raise AuthError(403, "This account has been suspended.", "banned")
+    if req.type == "recovery":
+        # The mailed link only proves control of the inbox for one reset.
+        # Hand back a single-use ticket instead of a full GoTrue session, so
+        # the link can't be used to sign in, and an ordinary session can't
+        # be used to change the password without the current one.
+        _end_recovery_session(data["access_token"])
+        return {
+            "reset_token": _issue_reset_ticket(uid),
+            "expires_in": RESET_TICKET_TTL,
+            "type": req.type,
+        }
     if req.type == "signup":
         activate_user(uid)
         rec = store.get_user(uid) or rec
@@ -1042,27 +1056,125 @@ def verify_link(req: VerifyRequest):
     }
 
 
+RESET_TICKET_TTL = 15 * 60
+_RESET_TICKET_AUD = "ck_password_reset"
+_RESET_TICKET_ISS = "corridorkey-auth"
+_used_reset_tickets: dict[str, float] = {}
+_used_reset_lock = threading.Lock()
+
+
+def _issue_reset_ticket(uid: str) -> str:
+    now = int(time.time())
+    return jwt.encode(
+        {
+            "sub": uid,
+            "aud": _RESET_TICKET_AUD,
+            "iss": _RESET_TICKET_ISS,
+            "scope": "password_reset",
+            "jti": uuid.uuid4().hex,
+            "iat": now,
+            "exp": now + RESET_TICKET_TTL,
+        },
+        auth_core.JWT_SECRET,
+        algorithm="HS256",
+    )
+
+
+def _end_recovery_session(access_token: str) -> None:
+    """Best effort: revoke the GoTrue session that /verify created."""
+    try:
+        gotrue_admin.logout(access_token, scope="local")
+    except Exception as e:  # noqa: BLE001 - the ticket flow works without it
+        logger.warning("Could not end recovery session: %s", e)
+
+
+def _claim_reset_ticket(jti: str, exp: float) -> bool:
+    """Mark a ticket as used. False if it was already used."""
+    ttl = max(1, int(exp - time.time()) + 1)
+    try:
+        from ..redis_client import get_redis
+
+        r = get_redis()
+    except Exception as e:  # noqa: BLE001
+        logger.error("Redis unavailable for reset ticket check: %s", e)
+        raise AuthError(502, "Could not reset the password. Try again later.", "gotrue_unavailable") from e
+    if r is not None:
+        return bool(r.set(f"ck:pwreset:used:{jti}", "1", nx=True, ex=ttl))
+    now = time.time()
+    with _used_reset_lock:
+        for k, v in list(_used_reset_tickets.items()):
+            if v < now:
+                del _used_reset_tickets[k]
+        if jti in _used_reset_tickets:
+            return False
+        _used_reset_tickets[jti] = now + ttl
+        return True
+
+
+def _release_reset_ticket(jti: str) -> None:
+    """Undo a claim when the reset failed for a reason the user can fix."""
+    try:
+        from ..redis_client import get_redis
+
+        r = get_redis()
+        if r is not None:
+            r.delete(f"ck:pwreset:used:{jti}")
+            return
+    except Exception:  # noqa: BLE001
+        return
+    with _used_reset_lock:
+        _used_reset_tickets.pop(jti, None)
+
+
+def _decode_reset_ticket(token: str) -> dict:
+    invalid = AuthError(401, "Reset link is invalid or has expired.", "invalid_or_expired_link")
+    if not token or not auth_core.JWT_SECRET:
+        raise invalid
+    try:
+        claims = jwt.decode(
+            token,
+            auth_core.JWT_SECRET,
+            algorithms=JWT_ALGORITHMS,
+            audience=_RESET_TICKET_AUD,
+            issuer=_RESET_TICKET_ISS,
+            options={"require": ["exp", "sub", "jti"]},
+        )
+    except jwt.InvalidTokenError as e:
+        raise invalid from e
+    if claims.get("scope") != "password_reset":
+        raise invalid
+    return claims
+
+
 class ResetPasswordRequest(BaseModel):
-    access_token: str
+    reset_token: str
     new_password: str
 
 
 @router.post("/reset-password")
 @_auth_errors
 def reset_password(req: ResetPasswordRequest):
-    """Set a new password using the access token from the recovery-link redirect."""
-    if not req.access_token:
-        raise AuthError(401, "Reset link is invalid or has expired.", "invalid_or_expired_link")
+    """Set a new password with the single-use ticket from /verify (type=recovery).
+
+    A normal session token is not accepted here: changing the password while
+    signed in goes through /change-password, which checks the current one.
+    """
     if len(req.new_password) < MIN_PASSWORD_LENGTH:
         raise AuthError(400, f"Password must be at least {MIN_PASSWORD_LENGTH} characters.", "weak_password")
+    claims = _decode_reset_ticket(req.reset_token)
+    uid = claims["sub"]
+    rec = get_user_store().get_user(uid)
+    if rec is not None and is_banned(rec):
+        raise AuthError(403, "This account has been suspended.", "banned")
+    if not _claim_reset_ticket(claims["jti"], claims["exp"]):
+        raise AuthError(401, "Reset link is invalid or has expired.", "invalid_or_expired_link")
     try:
-        gotrue_admin.set_password(req.access_token, req.new_password)
+        gotrue_admin.update_user(uid, password=req.new_password)
     except GoTrueError as e:
-        if e.status in (401, 403):
-            raise AuthError(401, "Reset link is invalid or has expired.", "invalid_or_expired_link") from e
-        if e.status in (400, 422):
-            if _is_weak_password(e) or "password" in e.description:
-                raise AuthError(400, "Password is too weak.", "weak_password") from e
+        if e.status in (400, 422) and (_is_weak_password(e) or "password" in e.description):
+            _release_reset_ticket(claims["jti"])
+            raise AuthError(400, "Password is too weak.", "weak_password") from e
+        if e.status == 404:
             raise AuthError(401, "Reset link is invalid or has expired.", "invalid_or_expired_link") from e
         logger.error("GoTrue reset-password error: %s", e)
         raise AuthError(502, "Could not reset the password. Try again later.", "gotrue_unavailable") from e
