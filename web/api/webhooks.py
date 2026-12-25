@@ -9,13 +9,17 @@ retry (3 attempts, exponential backoff).
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import logging
+import socket
 import threading
 import time
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -74,34 +78,40 @@ def _save_webhooks(hooks: dict[str, dict]) -> None:
     get_storage().set_setting("webhooks", hooks)
 
 
-def _validate_webhook_url(url: str) -> None:
+def _is_public_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True only for globally routable unicast addresses."""
+    if isinstance(addr, ipaddress.IPv6Address):
+        mapped = addr.ipv4_mapped or addr.sixtofour
+        if mapped is not None:
+            addr = mapped
+    return addr.is_global and not (addr.is_multicast or addr.is_unspecified or addr.is_reserved)
+
+
+def _validate_webhook_url(url: str, *, resolve: bool = True) -> None:
     """Validate webhook URL to prevent SSRF attacks.
 
-    Rejects: non-HTTP(S) schemes, localhost, private IP ranges,
-    link-local (169.254.x.x), loopback (127.x.x.x), and
-    common internal Docker hostnames.
+    Rejects non-HTTP(S) schemes, credentials in the URL, internal service
+    names, and any host that is (or resolves to) a non-public address:
+    loopback, private ranges, link-local/metadata (169.254.x.x), CGNAT,
+    multicast, reserved, and IPv4-mapped forms of those. Delivery checks the
+    connected address again, so DNS changes after this check don't help.
     """
-    import ipaddress
-    from urllib.parse import urlparse
-
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"Webhook URL must use http or https (got {parsed.scheme})")
     if not parsed.hostname:
         raise ValueError("Webhook URL must have a hostname")
+    if parsed.username or parsed.password:
+        raise ValueError("Webhook URL must not contain credentials")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as e:
+        raise ValueError("Webhook URL has an invalid port") from e
 
-    hostname = parsed.hostname.lower()
+    hostname = parsed.hostname.lower().rstrip(".")
 
-    # Block common internal hostnames
-    blocked_hosts = {
-        "localhost",
-        "127.0.0.1",
-        "::1",
-        "0.0.0.0",
-        "metadata.google.internal",
-        "metadata",
-    }
-    # Block Docker-internal service names from compose files
+    blocked_hosts = {"localhost", "metadata.google.internal", "metadata", "redis", "caddy", "kong"}
+    # Docker-internal service names from the compose files
     blocked_prefixes = (
         "supabase-",
         "corridorkey-",
@@ -111,16 +121,90 @@ def _validate_webhook_url(url: str) -> None:
         "loki",
         "promtail",
     )
-    if hostname in blocked_hosts or any(hostname.startswith(p) for p in blocked_prefixes):
+    if (
+        hostname in blocked_hosts
+        or hostname.endswith((".localhost", ".internal", ".local"))
+        or any(hostname.startswith(p) for p in blocked_prefixes)
+    ):
         raise ValueError(f"Webhook URL cannot target internal host: {hostname}")
 
-    # Block private/reserved IP ranges
     try:
-        addr = ipaddress.ip_address(hostname)
-        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved:
-            raise ValueError(f"Webhook URL cannot target private/reserved IP: {hostname}")
+        literal = ipaddress.ip_address(hostname)
     except ValueError:
-        pass  # hostname is a domain name, not an IP — OK
+        literal = None
+    if literal is not None:
+        if not _is_public_address(literal):
+            raise ValueError(f"Webhook URL cannot target private/reserved IP: {hostname}")
+        return
+    if "." not in hostname:
+        raise ValueError(f"Webhook URL cannot target internal host: {hostname}")
+    if not resolve:
+        return
+    try:
+        infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
+    except OSError as e:
+        raise ValueError(f"Webhook host does not resolve: {hostname}") from e
+    for info in infos:
+        addr = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        if not _is_public_address(addr):
+            raise ValueError(f"Webhook URL cannot target private/reserved IP: {hostname}")
+
+
+def _checked_create_connection(address, *args, **kwargs):
+    """socket.create_connection that refuses non-public peers."""
+    sock = socket.create_connection(address, *args, **kwargs)
+    try:
+        peer = ipaddress.ip_address(sock.getpeername()[0].split("%", 1)[0])
+    except (OSError, ValueError):
+        sock.close()
+        raise
+    if not _is_public_address(peer):
+        sock.close()
+        raise OSError(f"Webhook delivery blocked: {address[0]} connected to a non-public address")
+    return sock
+
+
+class _SafeHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _checked_create_connection
+
+
+class _SafeHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _checked_create_connection
+
+
+class _SafeHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_SafeHTTPConnection, req)
+
+
+class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_SafeHTTPSConnection, req, context=self._context)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect could point at an internal host, so don't follow any."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_webhook(req: urllib.request.Request, timeout: float):
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler({}),  # env proxies would bypass the peer check
+        _SafeHTTPHandler(),
+        _SafeHTTPSHandler(),
+        _NoRedirect(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener.open(req, timeout=timeout)
 
 
 def create_webhook(org_id: str, url: str, events: list[str], fmt: str, created_by: str) -> Webhook:
@@ -236,10 +320,17 @@ def fire_event(event: str, org_id: str, data: dict[str, Any]) -> None:
         threading.Thread(target=_deliver, args=(hook, event, data), daemon=True).start()
 
 
-def _deliver(hook: Webhook, event: str, data: dict[str, Any], retries: int = 3) -> None:
-    """Deliver a webhook with retry."""
+def _deliver(hook: Webhook, event: str, data: dict[str, Any], retries: int = 3) -> bool:
+    """Deliver a webhook with retry. Returns True once a delivery succeeds."""
     payload = _format_payload(hook.format, event, data)
     headers = {"Content-Type": "application/json"}
+
+    try:
+        # Hooks saved before stricter checks, or whose DNS has changed.
+        _validate_webhook_url(hook.url)
+    except ValueError as e:
+        logger.warning(f"Webhook {hook.id} skipped: {e}")
+        return False
 
     for attempt in range(retries):
         try:
@@ -249,9 +340,9 @@ def _deliver(hook: Webhook, event: str, data: dict[str, Any], retries: int = 3) 
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=10):
+            with _open_webhook(req, timeout=10):
                 logger.debug(f"Webhook delivered: {event} -> {hook.url}")
-                return
+                return True
         except Exception as e:
             if attempt < retries - 1:
                 delay = (attempt + 1) ** 2  # 1s, 4s, 9s
@@ -259,6 +350,7 @@ def _deliver(hook: Webhook, event: str, data: dict[str, Any], retries: int = 3) 
                 time.sleep(delay)
             else:
                 logger.warning(f"Webhook delivery failed after {retries} attempts: {hook.url} — {e}")
+    return False
 
 
 def _format_payload(fmt: str, event: str, data: dict[str, Any]) -> dict:

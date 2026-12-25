@@ -10,12 +10,12 @@ const ERRORS: Record<string, string> = {
 	rate_limited: 'Too many attempts. Please wait a minute and try again.',
 };
 
-/** New-password form for a recovery session. Calls /api/auth/reset-password. */
+/** New-password form for a recovery link (single-use reset ticket). Calls /api/auth/reset-password. */
 export default function ResetPasswordForm({
-	accessToken,
+	resetToken,
 	onSuccess,
 }: {
-	accessToken: string;
+	resetToken: string;
 	onSuccess: () => void;
 }) {
 	const [newPassword, setNewPassword] = useState('');
@@ -40,7 +40,7 @@ export default function ResetPasswordForm({
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
-					access_token: accessToken,
+					reset_token: resetToken,
 					new_password: newPassword,
 				}),
 			});
