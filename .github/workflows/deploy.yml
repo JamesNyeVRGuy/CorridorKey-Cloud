@@ -1,19 +1,14 @@
 name: Deploy
 
-# Existing tag: deploys that tag. New tag: builds the latest commit of the branch, tags it,
-# then deploys it. Nothing is tagged or deployed if a build fails. The deploy itself runs in
+# Existing tag: deploys that tag. New tag: builds the latest commit of main, tags it, then
+# deploys it. Nothing is tagged or deployed if a build fails. The deploy itself runs in
 # the private infra repo, which reports the result. Anyone with write access can run this.
 
 on:
   workflow_dispatch:
     inputs:
-      branch:
-        description: Branch to build from. Ignored if the tag already exists.
-        type: string
-        required: true
-        default: develop
       tag:
-        description: Version tag to deploy, such as v2.0.0-beta.2. Created if it is new.
+        description: Version tag to deploy, such as v2.0.0-beta.2. A new tag is built from main.
         type: string
         required: true
 
@@ -42,13 +37,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # all branches and tags
+          fetch-depth: 0 # includes tags
           filter: blob:none
 
       - name: Find the commit
         id: version
         env:
-          BRANCH: ${{ inputs.branch }}
           TAG: ${{ inputs.tag }}
         run: |
           # Must start with v and a digit: the live site updates itself from image tags such
@@ -59,13 +53,11 @@ jobs:
           fi
           if sha=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}"); then
             new=false
-            echo "Deploying existing tag \`$TAG\` ($sha). The branch was not used." >> "$GITHUB_STEP_SUMMARY"
-          elif sha=$(git rev-parse --verify --quiet "refs/remotes/origin/$BRANCH^{commit}"); then
-            new=true
-            echo "New tag \`$TAG\` from branch \`$BRANCH\` ($sha)." >> "$GITHUB_STEP_SUMMARY"
+            echo "Deploying existing tag \`$TAG\` ($sha)." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::error::Tag '$TAG' is new, and there is no branch '$BRANCH' to build it from."
-            exit 1
+            new=true
+            sha=$GITHUB_SHA # the workflow only runs from main
+            echo "New tag \`$TAG\` from \`main\` ($sha)." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "new=$new" >> "$GITHUB_OUTPUT"
