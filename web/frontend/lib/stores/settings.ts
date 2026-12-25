@@ -42,7 +42,6 @@ function persisted<T>(key: string, defaultValue: T) {
 }
 
 export const useAutoExtractFrames = persisted<boolean>('ck:autoExtractFrames', true);
-export const useAutoShard = persisted<boolean>('ck:autoShard', true);
 
 export const useDefaultParams = persisted<InferenceParams>('ck:defaultParams', {
 	input_is_linear: false,

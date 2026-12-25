@@ -12,7 +12,7 @@ import type { Clip, Project } from '@/lib/api';
 import { refreshClips, useClips } from '@/lib/stores/clips';
 import { refreshJobs } from '@/lib/stores/jobs';
 import { useOrgs } from '@/lib/stores/orgs';
-import { useAutoShard, useDefaultOutputConfig, useDefaultParams } from '@/lib/stores/settings';
+import { useDefaultOutputConfig, useDefaultParams } from '@/lib/stores/settings';
 import { toast } from '@/lib/stores/toasts';
 import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import UploadModal from './UploadModal';
@@ -172,9 +172,7 @@ export default function ClipsPage() {
 				action: run('Inference', () => {
 					const params = useDefaultParams.getState();
 					const outputConfig = useDefaultOutputConfig.getState();
-					return useAutoShard.getState()
-						? api.jobs.submitShardedInference(names, params, outputConfig)
-						: api.jobs.submitInference(names, params, outputConfig);
+					return api.jobs.submitInference(names, params, outputConfig);
 				}),
 			},
 			SEPARATOR,
