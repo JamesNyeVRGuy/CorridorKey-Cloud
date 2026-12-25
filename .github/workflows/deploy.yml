@@ -1,17 +1,16 @@
 name: Deploy
 
-# Builds the chosen version if its images are not published yet, then starts the Deploy
-# workflow in the private infra repo, which updates the server and reports the result there.
-# Nothing is deployed if a build fails. Anyone with write access to this repo can run it.
+# Existing tag: deploys that tag. New tag: builds the latest commit of main, tags it, then
+# deploys it. Nothing is tagged or deployed if a build fails. The deploy itself runs in
+# the private infra repo, which reports the result. Anyone with write access can run this.
 
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: Branch, tag or commit to deploy
+      tag:
+        description: Version tag to deploy, such as v2.0.0-beta.2. A new tag is built from main.
         type: string
         required: true
-        default: develop
 
 permissions: {}
 
@@ -32,33 +31,36 @@ jobs:
       packages: read
     outputs:
       sha: ${{ steps.version.outputs.sha }}
+      new: ${{ steps.version.outputs.new }}
       owner: ${{ steps.images.outputs.owner }}
       build: ${{ steps.images.outputs.build }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # all branches and tags
+          fetch-depth: 0 # includes tags
           filter: blob:none
 
       - name: Find the commit
         id: version
         env:
-          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
         run: |
-          sha=
-          for ref in "refs/tags/$VERSION" "refs/remotes/origin/$VERSION"; do
-            sha=$(git rev-parse --verify --quiet "$ref^{commit}") && break
-          done
-          if [ -z "$sha" ] && [[ "$VERSION" =~ ^[0-9a-f]{7,40}$ ]]; then
-            sha=$(git rev-parse --verify --quiet "$VERSION^{commit}") || true
-          fi
-          # Commits that exist only in a fork's pull request are not accepted.
-          if [ -z "$sha" ] || [ -z "$(git for-each-ref --contains "$sha" refs/remotes/origin refs/tags)" ]; then
-            echo "::error::No branch, tag or commit in this repo matches '$VERSION'."
+          # Must start with v and a digit: the live site updates itself from image tags such
+          # as "cloud", so those must never be created here.
+          if ! [[ "$TAG" =~ ^v[0-9][0-9A-Za-z.-]{0,99}$ ]]; then
+            echo "::error::The tag must look like v2.0.0-beta.2."
             exit 1
           fi
+          if sha=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}"); then
+            new=false
+            echo "Deploying existing tag \`$TAG\` ($sha)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            new=true
+            sha=$GITHUB_SHA # the workflow only runs from main
+            echo "New tag \`$TAG\` from \`main\` ($sha)." >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "Version: \`$VERSION\` ($sha)" >> "$GITHUB_STEP_SUMMARY"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -145,12 +147,46 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  deploy:
+  # After the build, so a failed build leaves no tag and the same name can be tried again.
+  tag:
     needs: [resolve, build]
-    # "skipped" means the images already existed.
+    # A skipped build means the images already existed.
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.new == 'true' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag the images and the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          OWNER: ${{ needs.resolve.outputs.owner }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          for app in web edge api; do
+            image=$REGISTRY/$OWNER/corridorkey-$app
+            docker buildx imagetools create --tag "$image:$TAG" "$image:${SHA:0:7}"
+          done
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" --jq .ref
+
+  deploy:
+    needs: [resolve, build, tag]
+    # The tag job is skipped when the tag already existed.
     if: >-
       !cancelled() && needs.resolve.result == 'success' &&
-      (needs.build.result == 'success' || needs.build.result == 'skipped')
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (needs.tag.result == 'success' || (needs.tag.result == 'skipped' && needs.resolve.outputs.new == 'false'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
