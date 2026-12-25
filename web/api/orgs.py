@@ -578,7 +578,7 @@ def heal_missing_personal_orgs() -> int:
                     TRUE,
                     EXTRACT(EPOCH FROM NOW())
                 FROM ck.users u
-                WHERE u.tier NOT IN ('pending', 'rejected')
+                WHERE u.tier != 'pending'
                   AND NOT EXISTS (
                       SELECT 1 FROM ck.orgs o
                       WHERE o.owner_id = u.user_id AND o.personal = TRUE

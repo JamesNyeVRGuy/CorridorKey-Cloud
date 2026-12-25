@@ -4,18 +4,31 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { connect, disconnect, onMessage, isConnected, type WSMessage } from '@/lib/ws';
+import { liveSocket, pageVisibility, type WSMessage } from '@/lib/ws';
+import { skipResync } from '@/lib/liveSocket';
+import { startPolling } from '@/lib/poller';
+import { announceJobFinish } from '@/lib/stores/jobToasts';
+import { useLiveStatus } from '@/lib/useLiveUpdates';
 import { refreshClips } from '@/lib/stores/clips';
 import { refreshJobs, updateJobFromWS, useJobs } from '@/lib/stores/jobs';
-import { refreshDevice, refreshVRAM, useSystem } from '@/lib/stores/system';
+import { formatUploadPassLabel } from '@/lib/uploadProgress';
+import { refreshDevice, useSystem } from '@/lib/stores/system';
 import { refreshNodes, useNodes } from '@/lib/stores/nodes';
 import { useOrgs, switchOrg, loadUserOrgs } from '@/lib/stores/orgs';
 import { toast } from '@/lib/stores/toasts';
-import { logout, getStoredUser, initAuth, getActiveOrgId } from '@/lib/auth';
+import { logout, getStoredUser, initAuth, getActiveOrgId, syncMediaCookie } from '@/lib/auth';
 import GuidedTour from '@/components/GuidedTour';
 import VramMeter from '@/components/VramMeter';
 import ToastContainer from '@/components/ToastContainer';
 import KeyboardHelp from '@/components/KeyboardHelp';
+import { useNavDrawer } from '@/components/nav/useNavDrawer';
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from '@/components/ui/select';
 import styles from './AppShell.module.css';
 
 const publicPaths = [
@@ -120,16 +133,27 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const [authEnabled, setAuthEnabled] = useState(false);
 	const [creditBalance, setCreditBalance] = useState<{ hours: string; positive: boolean } | null>(null);
 	const [banner, setBanner] = useState<{ message: string; level: string } | null>(null);
-	const [connected, setConnected] = useState(false);
+	const { active: live, connected } = useLiveStatus();
+	const {
+		open: navOpen,
+		close: closeNav,
+		toggle: toggleNav,
+		menuButtonRef,
+		navRef,
+	} = useNavDrawer(pathname);
 
 	const storesInitialized = useRef(false);
+	const storesFetchedAt = useRef(0);
 
 	const userOrgs = useOrgs((s) => s.userOrgs);
+	const userOrgIds = new Set(userOrgs.map((org) => org.org_id));
 	const activeOrgId = useOrgs((s) => s.activeOrgId);
+	const activeOrg = userOrgs.find((org) => org.org_id === activeOrgId);
 	const runningJobs = useJobs((s) => s.runningJobs);
 	const activeJobCount = useJobs((s) => s.runningJobs.length + s.queuedJobs.length);
 	const nodes = useNodes((s) => s.nodes);
 	const device = useSystem((s) => s.device);
+	const vramNodes = authEnabled ? nodes.filter((node) => !!node.org_id && userOrgIds.has(node.org_id)) : nodes;
 
 	// The original app was client-rendered only (adapter-static fallback). In Next.js
 	// "/" is prerendered, so gate every render-path read of localStorage behind
@@ -144,6 +168,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const isPublicPage =
 		(pathname === '/' && !tokenPresent) || publicPaths.some((p) => pathname.startsWith(p));
 
+	useEffect(() => {
+		if (!mounted || isPublicPage || !tokenPresent) return;
+		void syncMediaCookie();
+		const timer = window.setInterval(() => { void syncMediaCookie(); }, 10 * 60 * 1000);
+		return () => window.clearInterval(timer);
+	}, [mounted, isPublicPage, tokenPresent]);
+
 	const navItems: NavItem[] = [
 		{ href: '/clips', label: 'Clips', icon: 'film' },
 		{ href: '/jobs', label: 'Jobs', icon: 'layers' },
@@ -153,6 +184,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	if (authEnabled) navItems.push({ href: '/orgs', label: 'Orgs', icon: 'org' });
 	if (authEnabled && user?.tier === 'platform_admin')
 		navItems.push({ href: '/admin', label: 'Admin', icon: 'shield' });
+
+	// Clip detail needs every pixel for the viewer: the desktop sidebar shrinks
+	// to an icon rail there and expands over the page on hover or focus.
+	const railNav = /^\/clips\/[^/]+/.test(pathname);
 
 	function isActive(href: string): boolean {
 		return pathname === href || pathname.startsWith(href + '/');
@@ -178,7 +213,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			// Use active org (from store or localStorage), not hardcoded first org
 			const orgId = getActiveOrgId();
 			if (orgId) {
-				const credits = await fetch(`/api/orgs/${orgId}/credits`, { headers }).then((r) => r.json());
+				const res = await fetch(`/api/orgs/${orgId}/credits`, { headers });
+				if (!res.ok) return;
+				const credits = await res.json();
 				const hrs = (credits.balance_seconds / 3600).toFixed(1);
 				setCreditBalance({ hours: hrs, positive: credits.balance_seconds >= 0 });
 			}
@@ -187,27 +224,47 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		}
 	}, []);
 
+	// Everything that socket events keep current, refetched over REST. The
+	// `jobs` topic covers jobs, clips and credits; `nodes` covers nodes.
+	const refreshLiveStores = useCallback(
+		(jobs: boolean, nodes: boolean) => {
+			if (jobs) {
+				refreshJobs();
+				refreshClips();
+				refreshCredits();
+			}
+			if (nodes) refreshNodes();
+		},
+		[refreshCredits],
+	);
+
 	const handleMessage = useCallback(
 		(msg: WSMessage) => {
 			if (msg.type === 'job:progress') {
-				const d = msg.data as { job_id: string; clip_name: string; current: number; total: number };
-				const found = updateJobFromWS(d.job_id, {
+				const d = msg.data as {
+					job_id: string;
+					clip_name: string;
+					current: number;
+					total: number;
+					phase?: '' | 'downloading' | 'first_pass' | 'keying' | 'uploading';
+					phase_current?: number;
+					phase_total?: number;
+				};
+				const updates: Partial<import('@/lib/api').Job> = {
 					current_frame: d.current,
 					total_frames: d.total,
 					status: 'running',
-				});
+				};
+				if (d.phase !== undefined) updates.phase = d.phase;
+				if (d.phase_current !== undefined) updates.phase_current = d.phase_current;
+				if (d.phase_total !== undefined) updates.phase_total = d.phase_total;
+				const found = updateJobFromWS(d.job_id, updates);
 				// Job not in stores yet — fetch it
 				if (!found) refreshJobs();
 			} else if (msg.type === 'job:status') {
 				const d = msg.data as { job_id: string; status: string; error?: string };
 				updateJobFromWS(d.job_id, { status: d.status, error_message: d.error ?? null });
-				if (d.status === 'completed') {
-					toast.success(`Job completed: ${d.job_id}`);
-				} else if (d.status === 'failed') {
-					toast.error(`Job failed: ${d.error ?? d.job_id}`);
-				} else if (d.status === 'cancelled') {
-					toast.warning(`Job cancelled: ${d.job_id}`);
-				}
+				announceJobFinish(d.job_id, d.status, d.error);
 				refreshJobs();
 				refreshClips();
 				if (d.status === 'completed' || d.status === 'failed') refreshCredits();
@@ -238,20 +295,42 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	);
 
 	const initAppStores = useCallback(() => {
-		// connect() is idempotent (doConnect() early-returns while OPEN/CONNECTING)
-		// and lives outside the flag guard so the socket is re-established after a
-		// StrictMode remount, whose cleanup called disconnect().
-		connect();
 		if (storesInitialized.current) return;
 		storesInitialized.current = true;
 		refreshDevice();
-		refreshVRAM();
-		refreshClips();
-		refreshJobs();
-		refreshNodes();
 		loadUserOrgs();
-		refreshCredits();
-	}, [refreshCredits]);
+		storesFetchedAt.current = Date.now();
+		refreshLiveStores(true, true);
+	}, [refreshLiveStores]);
+
+	// Listening is free; pages that show live state open the socket (useLiveUpdates).
+	useEffect(() => {
+		const unsubscribeMessage = liveSocket.onMessage(handleMessage);
+		const unsubscribeSync = liveSocket.onSync((gained, first) => {
+			if (!skipResync(first, storesFetchedAt.current)) {
+				refreshLiveStores(gained.has('jobs'), gained.has('nodes'));
+			}
+		});
+		return () => {
+			unsubscribeMessage();
+			unsubscribeSync();
+		};
+	}, [handleMessage, refreshLiveStores]);
+
+	// What the page's socket topics do not cover (everything, on pages without the
+	// socket) is polled, to keep the sidebar, activity bar and toasts current.
+	useEffect(() => {
+		if (!authChecked || isPublicPage) return;
+		const poll = () => {
+			const topics = liveSocket.getTopics();
+			refreshLiveStores(!topics.has('jobs'), !topics.has('nodes'));
+		};
+		return startPolling({ poll, ...pageVisibility });
+	}, [authChecked, isPublicPage, refreshLiveStores]);
+
+	useEffect(() => {
+		useSystem.setState({ wsConnected: connected });
+	}, [connected]);
 
 	// Re-check when navigating from public page (login/signup) to app page
 	useEffect(() => {
@@ -264,9 +343,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 	useEffect(() => {
 		let cancelled = false;
-		let unsubWs: (() => void) | null = null;
-		let connectionCheck: ReturnType<typeof setInterval> | null = null;
-		let vramInterval: ReturnType<typeof setInterval> | null = null;
 
 		const currentPath = window.location.pathname;
 		const token = !!window.localStorage.getItem('ck:auth_token');
@@ -317,34 +393,20 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 			setAuthChecked(true);
 
-			// Only connect and refresh stores on app pages, not login/signup/pending
+			// Only load stores on app pages, not login/signup/pending
 			if (isPublic) return;
 
 			initAppStores();
-
-			unsubWs = onMessage(handleMessage);
-
-			connectionCheck = setInterval(() => {
-				const c = isConnected();
-				setConnected(c);
-				useSystem.setState({ wsConnected: c });
-			}, 1000);
-
-			vramInterval = setInterval(refreshVRAM, 10000);
 		})();
 
 		return () => {
 			cancelled = true;
 			bannerController.abort();
-			unsubWs?.();
-			if (connectionCheck) clearInterval(connectionCheck);
-			if (vramInterval) clearInterval(vramInterval);
-			disconnect();
 		};
-	}, [router, initAppStores, fetchBanner, handleMessage]);
+	}, [router, initAppStores, fetchBanner]);
 
-	function handleLogout() {
-		logout();
+	async function handleLogout() {
+		await logout();
 		// Full reload on purpose: it drops every in-memory store (jobs, clips, orgs) and the websocket.
 		// eslint-disable-next-line @next/next/no-location-assign-relative-destination
 		window.location.href = '/login';
@@ -372,9 +434,24 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		<>
 			{authChecked && (
 				<div className={styles['layout-root']}>
-					<div className={styles['mobile-banner']}>
-						<span>CorridorKey is best experienced on desktop.</span>
-					</div>
+					<header className={styles['mobile-topbar']} inert={navOpen}>
+						<Link href="/clips" className={`${styles['topbar-logo']} mono`}>
+							CORRIDORKEY
+						</Link>
+						<button
+							ref={menuButtonRef}
+							type="button"
+							className={styles['menu-btn']}
+							aria-label={navOpen ? 'Close navigation' : 'Open navigation'}
+							aria-expanded={navOpen}
+							aria-controls="app-nav"
+							onClick={toggleNav}
+						>
+							<svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+								<path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+							</svg>
+						</button>
+					</header>
 					{banner?.message && (
 						<div
 							className={cx(
@@ -386,10 +463,16 @@ export default function AppShell({ children }: { children: ReactNode }) {
 							<span className={styles['banner-text']}>{banner.message}</span>
 						</div>
 					)}
-					<div className={styles.shell}>
-						<nav className={styles.sidebar}>
+					<div className={cx(styles.shell, railNav && styles['has-rail'])}>
+						{navOpen && <div className={styles['nav-backdrop']} onClick={closeNav} aria-hidden="true" />}
+						<nav
+							id="app-nav"
+							ref={navRef}
+							aria-label="Primary"
+							className={cx(styles.sidebar, navOpen && styles.open, railNav && styles.rail)}
+						>
 							<div className={styles['sidebar-top']}>
-								<Link href="/clips" className={styles.logo}>
+								<Link href="/clips" className={styles.logo} onClick={closeNav}>
 									<img
 										className={styles['logo-img']}
 										src="/Corridor_Digital_Logo.svg"
@@ -401,18 +484,30 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
 								{authEnabled && userOrgs.length > 1 ? (
 									<div className={styles['org-switcher']}>
-										<select
-											className={`${styles['org-select']} mono`}
-											value={activeOrgId}
-											onChange={(e) => handleOrgSwitch(e.currentTarget.value)}
-											aria-label="Switch workspace"
-										>
-											{userOrgs.map((org) => (
-												<option key={org.org_id} value={org.org_id}>
-													{org.name}
-												</option>
-											))}
-										</select>
+										<Select value={activeOrgId} onValueChange={handleOrgSwitch}>
+											<SelectTrigger
+												className="mono w-full min-w-0 rounded-(--radius-sm) border-(--border-control) bg-(--surface-3) px-2.5 text-xs text-(--text-primary) transition-[border-color,background-color,box-shadow] hover:border-(--text-secondary) hover:bg-(--surface-4) data-[size=default]:h-(--control-h) *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:truncate [&>svg]:transition-transform data-[state=open]:[&>svg]:rotate-180"
+												aria-label="Switch workspace"
+												title={activeOrg?.name}
+											>
+												<SelectValue placeholder="Switch workspace" />
+											</SelectTrigger>
+											<SelectContent
+												sideOffset={4}
+												className="z-[600] max-h-[min(18rem,var(--radix-select-content-available-height))] w-(--radix-select-trigger-width) max-w-[calc(100vw-2rem)] rounded-(--radius-sm) border-(--border-control)/50 bg-popover shadow-xl"
+											>
+												{userOrgs.map((org) => (
+													<SelectItem
+														key={org.org_id}
+														value={org.org_id}
+														title={org.name}
+														className="mono min-h-(--control-h) cursor-pointer py-1.5 pr-8 pl-2.5 text-xs text-(--text-secondary) focus:bg-accent focus:text-(--text-primary) data-[state=checked]:text-(--text-primary) [&>span:last-child]:min-w-0 [&>span:last-child]:overflow-hidden [&_svg]:text-primary"
+													>
+														<span className="block truncate">{org.name}</span>
+													</SelectItem>
+												))}
+											</SelectContent>
+										</Select>
 									</div>
 								) : (
 									authEnabled &&
@@ -427,7 +522,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											key={item.href}
 											href={item.href}
 											className={cx(styles['nav-link'], isActive(item.href) && styles.active)}
-										>
+										aria-current={isActive(item.href) ? 'page' : undefined}
+															onClick={closeNav}
+									>
 											<span className={styles['nav-icon']}>
 												<NavIcon icon={item.icon} />
 											</span>
@@ -444,23 +541,34 @@ export default function AppShell({ children }: { children: ReactNode }) {
 							</div>
 
 							<div className={styles['sidebar-bottom']}>
+								{vramNodes.length > 0 && <VramMeter nodes={vramNodes} />}
 								{!authEnabled || user?.tier === 'platform_admin' ? (
 									<>
-										<VramMeter />
 										<div className={styles['device-row']}>
-											<span className={cx(styles['device-dot'], connected && styles.online)} />
+											{live && (
+												<span
+													className={cx(styles['device-dot'], connected && styles.online)}
+													title={connected ? 'LIVE' : 'OFFLINE'}
+													aria-label={connected ? 'LIVE' : 'OFFLINE'}
+												/>
+											)}
 											<span className={`${styles['device-label']} mono`}>{device}</span>
-											<span
-												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
-											>
-												{connected ? 'LIVE' : 'OFFLINE'}
-											</span>
+											{live && (
+												<span
+													className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+												>
+													{connected ? 'LIVE' : 'OFFLINE'}
+												</span>
+											)}
 										</div>
 									</>
 								) : (
 									<>
 										{creditBalance && (
 											<div
+												title="GPU credits"
+												aria-label={`GPU credits: ${creditBalance.positive ? '+' : ''}${creditBalance.hours} hours`}
+												role="status"
 												className={cx(
 													styles['credit-indicator'],
 													creditBalance.positive ? styles.positive : '',
@@ -474,14 +582,20 @@ export default function AppShell({ children }: { children: ReactNode }) {
 												</span>
 											</div>
 										)}
-										<div className={styles['device-row']}>
-											<span className={cx(styles['device-dot'], connected && styles.online)} />
-											<span
-												className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
-											>
-												{connected ? 'CONNECTED' : 'OFFLINE'}
-											</span>
-										</div>
+										{live && (
+											<div className={styles['device-row']}>
+												<span
+													className={cx(styles['device-dot'], connected && styles.online)}
+													title={connected ? 'CONNECTED' : 'OFFLINE'}
+													aria-label={connected ? 'CONNECTED' : 'OFFLINE'}
+												/>
+												<span
+													className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+												>
+													{connected ? 'CONNECTED' : 'OFFLINE'}
+												</span>
+											</div>
+										)}
 									</>
 								)}
 								<div className={styles['external-links']}>
@@ -510,49 +624,113 @@ export default function AppShell({ children }: { children: ReactNode }) {
 								</div>
 								{authEnabled && (
 									<div className={styles['user-row']}>
-										<Link href="/profile" className={`${styles['user-email']} mono`}>
-											{user?.name || user?.email || ''}
+										<Link
+											href="/profile"
+											className={`${styles['user-email']} mono`}
+													title="Profile"
+										>
+											<span className={styles.avatar} aria-hidden="true">
+												{(user?.name || user?.email || '?').charAt(0).toUpperCase()}
+											</span>
+											<span className={styles['user-name']}>{user?.name || user?.email || ''}</span>
 										</Link>
-										<button className={`${styles['logout-btn']} mono`} onClick={handleLogout}>
-											LOGOUT
+										<button
+											className={`${styles['logout-btn']} mono`}
+											onClick={handleLogout}
+											aria-label="Log out"
+											title="Log out"
+										>
+											<svg
+												className={styles['logout-icon']}
+												width="16"
+												height="16"
+												viewBox="0 0 16 16"
+												fill="none"
+												aria-hidden="true"
+											>
+												<path
+													d="M6 2.5H3.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1H6M10.5 5l3 3-3 3M13.5 8H6"
+													stroke="currentColor"
+													strokeWidth="1.3"
+													strokeLinecap="round"
+													strokeLinejoin="round"
+												/>
+											</svg>
+											<span className={styles['logout-text']}>LOGOUT</span>
 										</button>
 									</div>
 								)}
 							</div>
 						</nav>
 
-						<main className={styles.content}>
-							{runningJobs.map((rJob) => (
-								<div key={rJob.id} className={styles['activity-bar']}>
-									<div className={`${styles['activity-info']} mono`}>
-										<span className={styles['activity-type']}>
-											{rJob.job_type.replace('_', ' ')}
-										</span>
-										<span className={styles['activity-clip']}>{rJob.clip_name}</span>
-										{rJob.total_frames > 0 && rJob.current_frame >= rJob.total_frames ? (
-											<span className={cx(styles['activity-pct'], styles.uploading)}>
-												Uploading{rJob.upload_pass ? ` ${rJob.upload_pass.toUpperCase()}` : ''}...
+						<main inert={navOpen} className={styles.content}>
+							{runningJobs.map((rJob) => {
+								const isFirstPass = rJob.phase === 'first_pass';
+								const isKeying = rJob.phase === 'keying';
+								const isUploading = rJob.phase === 'uploading';
+								const pCur = rJob.phase_current ?? 0;
+								const pTot = rJob.phase_total ?? 0;
+								const isIndeterminate =
+									(isFirstPass && pTot === 0) ||
+									(isUploading && (pTot === 0 || pCur === 0));
+								const barWidth = isFirstPass
+									? pTot > 0
+										? Math.min(100, (pCur / pTot) * 100)
+										: 30
+									: isUploading
+										? pTot > 0 && pCur > 0
+											? Math.min(100, (pCur / pTot) * 100)
+											: 30
+										: rJob.total_frames > 0
+											? Math.min(100, (rJob.current_frame / rJob.total_frames) * 100)
+											: 0;
+								return (
+									<div key={rJob.id} className={styles['activity-bar']}>
+										<div className={`${styles['activity-info']} mono`}>
+											<span
+												className={cx(
+													styles['activity-type'],
+													isFirstPass && styles['activity-prepass'],
+													isUploading && styles['activity-uploading'],
+												)}
+											>
+												{rJob.job_type.replace('_', ' ')}
 											</span>
-										) : rJob.total_frames > 0 ? (
-											<span className={styles['activity-pct']}>
-												{Math.round((rJob.current_frame / rJob.total_frames) * 100)}%
-											</span>
-										) : null}
+											<span className={styles['activity-clip']}>{rJob.clip_name}</span>
+											{isFirstPass ? (
+												<span className={cx(styles['activity-pct'], styles['activity-prepass'])}>
+													{pTot > 0 ? `First pass · window ${pCur} of ${pTot}` : 'First pass…'}
+												</span>
+											) : isUploading ? (
+												<span className={cx(styles['activity-pct'], styles['activity-uploading'])}>
+													{pTot > 0
+														? pCur === 0
+															? `${formatUploadPassLabel(rJob.upload_pass)} · preparing…`
+															: `${formatUploadPassLabel(rJob.upload_pass)} · ${Math.min(100, Math.round((pCur / pTot) * 100))}%`
+														: `${formatUploadPassLabel(rJob.upload_pass)}…`}
+												</span>
+											) : rJob.total_frames > 0 ? (
+												<span className={styles['activity-pct']}>
+													{isKeying
+														? `Keying · ${rJob.current_frame} of ${rJob.total_frames} frames`
+														: `${Math.round((rJob.current_frame / rJob.total_frames) * 100)}%`}
+												</span>
+											) : null}
+										</div>
+										<div className={styles['activity-track']}>
+											<div
+												className={cx(
+													styles['activity-fill'],
+													isFirstPass && styles['activity-fill-prepass'],
+													isUploading && styles['activity-fill-uploading'],
+													isIndeterminate && styles['activity-fill-indeterminate'],
+												)}
+												style={{ width: `${barWidth}%` }}
+											/>
+										</div>
 									</div>
-									<div className={styles['activity-track']}>
-										<div
-											className={styles['activity-fill']}
-											style={{
-												width: `${
-													rJob.total_frames > 0
-														? (rJob.current_frame / rJob.total_frames) * 100
-														: 0
-												}%`,
-											}}
-										/>
-									</div>
-								</div>
-							))}
+								);
+							})}
 							{children}
 						</main>
 					</div>

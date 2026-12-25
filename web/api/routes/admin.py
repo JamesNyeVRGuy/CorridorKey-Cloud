@@ -7,15 +7,19 @@ tier management (approve/reject), and user deletion.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from .. import gotrue_admin
 from ..audit import audit_from_request
 from ..auth import TIER_HIERARCHY, UserContext, get_current_user
 from ..orgs import get_org_store
 from ..tier_guard import require_admin
-from ..users import get_user_store
+from ..users import activate_user, get_user_store
+from .auth import heal_legacy_user_id
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -31,6 +35,25 @@ def _get_admin(request: Request) -> UserContext:
     if user is None:
         raise HTTPException(status_code=401, detail="Authentication required")
     return user
+
+
+def _confirm_gotrue_email(user_id: str, email: str, warnings: list[str]) -> bool:
+    """Best-effort: mark the GoTrue email confirmed so the user can log in.
+
+    Legacy records keyed by email are first resolved to the GoTrue UUID and
+    re-keyed locally (GoTrue rejects non-UUID ids on its admin endpoints).
+    """
+    gotrue_id = heal_legacy_user_id(user_id, email)
+    if gotrue_id is None:
+        warnings.append("email_confirm_failed")
+        return False
+    try:
+        gotrue_admin.confirm_email(gotrue_id)
+        return True
+    except Exception:
+        logger.exception("confirm_email failed for %s", user_id)
+        warnings.append("email_confirm_failed")
+        return False
 
 
 # --- User management ---
@@ -50,8 +73,11 @@ def _clamp_limit(limit: int | None) -> int:
 def list_users(
     tier: str | None = None,
     q: str | None = None,
+    status: str | None = None,
     limit: int = _DEFAULT_USER_LIMIT,
     offset: int = 0,
+    page: int | None = None,
+    page_size: int | None = None,
 ):
     """List users with server-side filter, search, and pagination.
 
@@ -59,20 +85,26 @@ def list_users(
         tier   - filter by tier (pending, member, contributor, org_admin,
                  platform_admin). Omit for all non-pending users.
         q      - case-insensitive substring match against email, name, company.
+        status - all (default), pending (email not confirmed), active, banned.
         limit  - page size (default 50, max 200).
         offset - page offset (default 0).
 
     Returns {users, total, limit, offset}. ``total`` is the full count of
     matching rows, not the length of ``users``.
     """
-    limit = _clamp_limit(limit)
+    limit = _clamp_limit(page_size if page_size is not None else limit)
+    if page is not None:
+        offset = (max(1, page) - 1) * limit
     offset = max(0, int(offset or 0))
+    if status not in (None, "all", "pending", "active", "banned"):
+        raise HTTPException(status_code=400, detail="status must be one of: all, pending, active, banned")
+    status = None if status == "all" else status
 
     store = get_user_store()
     org_store = get_org_store()
 
-    total = store.count_users(tier_filter=tier, q=q)
-    users = store.list_users(tier_filter=tier, q=q, limit=limit, offset=offset)
+    total = store.count_users(tier_filter=tier, q=q, status=status)
+    users = store.list_users(tier_filter=tier, q=q, status=status, limit=limit, offset=offset)
 
     enriched = []
     for u in users:
@@ -106,85 +138,26 @@ def list_pending_users(
 
 @router.post("/users/{user_id}/approve")
 def approve_user(user_id: str, request: Request):
-    """Approve a pending user — sets tier to 'member' and creates personal org."""
+    """Deprecated alias: activates the user (pending -> member). Kept for the old admin UI."""
     admin = _get_admin(request)
     user_store = get_user_store()
-    user = user_store.get_user(user_id)
-    if not user:
+    if not user_store.get_user(user_id):
         raise HTTPException(status_code=404, detail="User not found")
-    if user.tier != "pending":
-        raise HTTPException(status_code=400, detail=f"User is already {user.tier}, not pending")
-
-    # Set tier to member. Once this succeeds, the user is logically
-    # approved — everything that follows is best-effort bookkeeping
-    # (personal org, starter credits, audit log, notification emails).
-    # Each of those steps gets its own try/except so a single failure
-    # doesn't crash the handler and leave the admin with a 500 for a
-    # user that was in fact approved.
-    updated = user_store.set_tier(user_id, "member", approved_by=admin.user_id)
-
     warnings: list[str] = []
-
-    org_store = get_org_store()
-    personal_org = None
-    try:
-        personal_org = org_store.ensure_personal_org(user_id, user.email, display_name=user.name)
-    except Exception:
-        logger.exception("approve_user: ensure_personal_org failed for %s", user_id)
-        warnings.append("personal_org_failed")
-
-    if personal_org is not None:
-        try:
-            from ..gpu_credits import STARTER_CREDITS, add_contributed
-
-            if STARTER_CREDITS > 0:
-                add_contributed(personal_org.org_id, STARTER_CREDITS)
-        except Exception:
-            logger.exception("approve_user: starter credit grant failed for %s", user_id)
-            warnings.append("starter_credits_failed")
-
-    try:
-        audit_from_request(
-            "user.approved", request, target_type="user", target_id=user_id, details={"email": user.email}
-        )
-    except Exception:
-        logger.exception("approve_user: audit log failed for %s", user_id)
-        warnings.append("audit_failed")
-
-    email_sent = False
-    otp_email_sent = False
-    try:
-        from ..email import send_approval_email, send_approval_otp_email
-
-        email_sent = send_approval_email(user.email, user.name)
-        otp_email_sent = send_approval_otp_email(user.email)
-    except Exception:
-        logger.exception("approve_user: email send failed for %s", user_id)
-        warnings.append("email_failed")
-
-    return {
-        "status": "approved",
-        "email_sent": email_sent,
-        "otp_email_sent": otp_email_sent,
-        "warnings": warnings,
-        "user": updated.to_dict() if updated else None,
-    }
+    updated = activate_user(user_id, actor=admin.user_id, warnings=warnings)
+    target = user_store.get_user(user_id)
+    if target is not None:
+        _confirm_gotrue_email(user_id, target.email, warnings)
+    return {"status": "approved", "warnings": warnings, "user": updated.to_dict() if updated else None}
 
 
 @router.post("/users/{user_id}/reject")
 def reject_user(user_id: str, request: Request):
-    """Reject a pending user — marks as rejected."""
-    admin = _get_admin(request)
-    user_store = get_user_store()
-    user = user_store.get_user(user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    if user.tier != "pending":
-        raise HTTPException(status_code=400, detail=f"User is already {user.tier}, not pending")
+    """Deprecated alias: bans the user with reason "Rejected by admin"."""
+    from .admin_users import ban_user_by_admin
 
-    updated = user_store.set_tier(user_id, "rejected", approved_by=admin.user_id)
-    audit_from_request("user.rejected", request, target_type="user", target_id=user_id, details={"email": user.email})
-    return {"status": "rejected", "user": updated.to_dict() if updated else None}
+    user = ban_user_by_admin(user_id, "Rejected by admin", request)
+    return {"status": "rejected", "user": user}
 
 
 @router.post("/users/{user_id}/tier")
@@ -210,6 +183,7 @@ def set_user_tier(user_id: str, req: SetTierRequest, request: Request):
 
         if STARTER_CREDITS > 0:
             add_contributed(personal_org.org_id, STARTER_CREDITS)
+        _confirm_gotrue_email(user_id, user.email, [])
 
     audit_from_request(
         "user.tier_changed",
@@ -403,7 +377,7 @@ def get_platform_stats():
     # how many tiers we track. Always report every known tier (including
     # zero-count ones) so the dashboard renders a stable list instead of
     # omitting rows silently.
-    _known_tiers = ["pending", "member", "contributor", "org_admin", "platform_admin", "rejected"]
+    _known_tiers = ["pending", "member", "contributor", "org_admin", "platform_admin"]
     by_tier: dict[str, int] = {t: 0 for t in _known_tiers}
     for u in all_users:
         if u.tier in by_tier:
@@ -470,6 +444,7 @@ def get_user_activity(user_id: str):
 
     return {
         "user": user.to_dict(),
+        "legacy_approval": user_store.get_legacy_approval(user_id),
         "orgs": [
             {"org_id": o.org_id, "name": o.name, "role": "owner" if o.owner_id == user_id else "member"}
             for o in user_orgs
@@ -542,20 +517,71 @@ def get_server_logs(lines: int = 200):
 # --- Audit log ---
 
 
-@router.get("/audit")
-def get_audit_log(limit: int = 100, offset: int = 0, action: str | None = None):
-    """Query the audit log. Platform admin only. Paginated."""
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+_MAX_AUDIT_ACTORS = 50
+
+
+@router.get("/audit/actions")
+def get_audit_actions():
+    """Distinct actions present in the audit log, sorted. Platform admin only."""
     from ..database import get_pg_conn
+
+    with get_pg_conn() as conn:
+        if conn is None:
+            return {"actions": []}
+        cur = conn.cursor()
+        cur.execute("SELECT DISTINCT action FROM ck.audit_log ORDER BY action")
+        actions = sorted(row[0] for row in cur.fetchall() if row[0])
+        cur.close()
+        return {"actions": actions}
+
+
+@router.get("/audit")
+def get_audit_log(
+    limit: int = 100,
+    offset: int = 0,
+    action: str | None = None,
+    actor: Annotated[list[str] | None, Query()] = None,
+    q: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+):
+    """Query the audit log. Platform admin only. Paginated, filters combine with AND."""
+    from ..database import get_pg_conn
+
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
 
     with get_pg_conn() as conn:
         if conn is None:
             return {"entries": [], "total": 0}
         cur = conn.cursor()
-        where = ""
+        clauses: list[str] = []
         params: list = []
         if action:
-            where = "WHERE action = %s"
+            clauses.append("action = %s")
             params.append(action)
+        if actor:
+            clauses.append("actor_user_id = ANY(%s)")
+            params.append(actor[:_MAX_AUDIT_ACTORS])
+        if q:
+            like = f"%{_escape_like(q)}%"
+            clauses.append(
+                "(action ILIKE %s ESCAPE '\\' OR target_type ILIKE %s ESCAPE '\\'"
+                " OR target_id ILIKE %s ESCAPE '\\' OR details::text ILIKE %s ESCAPE '\\'"
+                " OR ip_address ILIKE %s ESCAPE '\\')"
+            )
+            params.extend([like] * 5)
+        if since:
+            clauses.append("timestamp >= %s")
+            params.append(since)
+        if until:
+            clauses.append("timestamp < %s")
+            params.append(until)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
         cur.execute(f"SELECT COUNT(*) FROM ck.audit_log {where}", params)
         total = cur.fetchone()[0]
@@ -636,6 +662,91 @@ def update_retention(req: RetentionPolicyUpdate):
         "delete_mode": policy.delete_mode,
         "check_interval": policy.check_interval,
     }
+
+
+# ---------------------------------------------------------------------------
+# Preview cache monitoring (CKC-62)
+# ---------------------------------------------------------------------------
+
+
+class PreviewCacheSettings(BaseModel):
+    cap_gb: float
+    ttl_days: float
+
+
+class PreviewCacheClear(BaseModel):
+    mode: Literal["sweep_now", "clear_previews", "clear_all"]
+
+
+@router.get("/preview-cache")
+def preview_cache_stats():
+    """Sizes, settings, last runs, totals and overflow warning."""
+    from ..cache_runs import cache_stats
+
+    return cache_stats()
+
+
+@router.get("/preview-cache/runs")
+def preview_cache_runs(
+    job: Literal["preview_cache_sweep", "clip_retention"] | None = None,
+    limit: int = 50,
+):
+    """Recorded sweep and retention runs, newest first. 503 when Postgres is unavailable."""
+    from ..cache_runs import RunHistoryUnavailable, list_runs
+
+    try:
+        return {"runs": list_runs(job, _clamp_limit(limit))}
+    except RunHistoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Run history needs Postgres, which is unavailable") from exc
+
+
+@router.put("/preview-cache/settings")
+def update_preview_cache_settings(req: PreviewCacheSettings, request: Request):
+    """Change the cap and TTL; applies from the next sweep."""
+    from ..preview_cache import get_preview_cache_policy, set_preview_cache_policy
+
+    if not 1 <= req.cap_gb <= 10000 or not 0 <= req.ttl_days <= 365:
+        raise HTTPException(status_code=400, detail="cap_gb must be 1-10000 and ttl_days 0-365")
+    old_cap, old_ttl = get_preview_cache_policy()
+    new = {"cap_gb": req.cap_gb, "ttl_days": req.ttl_days}
+    set_preview_cache_policy(req.cap_gb, req.ttl_days)
+    audit_from_request(
+        "preview_cache.settings",
+        request,
+        target_type="preview_cache",
+        target_id="policy",
+        details={"old": {"cap_gb": old_cap, "ttl_days": old_ttl}, "new": new},
+    )
+    return new
+
+
+@router.post("/preview-cache/clear", status_code=202)
+def clear_preview_cache(req: PreviewCacheClear, request: Request):
+    """Start a manual sweep or clear in the background."""
+    from ..cache_runs import CleanupBusy, CleanupCooldown, start_manual_run
+    from ..org_isolation import get_base_clips_dir
+
+    base = get_base_clips_dir()
+    if not base:
+        raise HTTPException(status_code=503, detail="Clips directory is not configured")
+    try:
+        run_id = start_manual_run(base, req.mode)
+    except CleanupBusy:
+        raise HTTPException(status_code=409, detail="A cleanup run is already in progress") from None
+    except CleanupCooldown as e:
+        raise HTTPException(
+            status_code=429,
+            detail="A manual run was just started; try again shortly",
+            headers={"Retry-After": str(e.retry_after)},
+        ) from None
+    audit_from_request(
+        "preview_cache.clear",
+        request,
+        target_type="preview_cache",
+        target_id=run_id,
+        details={"mode": req.mode, "run_id": run_id},
+    )
+    return {"run_id": run_id, "mode": req.mode, "status": "started"}
 
 
 # ---------------------------------------------------------------------------

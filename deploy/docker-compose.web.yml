@@ -1,49 +1,78 @@
-# CorridorKey WebUI — main server
-#
-# Run:  docker compose -f deploy/docker-compose.web.yml up -d
-# Stop: docker compose -f deploy/docker-compose.web.yml down
-#
-# Copy deploy/.env.example to deploy/.env and edit before starting.
-
+# CorridorKey split web, API, and Caddy edge deployment.
+# Copy deploy/.env.example to deploy/.env before starting.
 services:
+  # Postgres is required: the API refuses to start without it. This is the
+  # same service as in docker-compose.supabase.yml (same name, image, volume
+  # and password), so combining both files keeps a single database.
+  supabase-db:
+    image: supabase/postgres:15.6.1.143
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-corridorkey}
+    volumes:
+      - supabase-db-data:/var/lib/postgresql/data
+      - ./scripts/db/init-roles.sql:/docker-entrypoint-initdb.d/00-init-roles.sql:ro
+      - ./scripts/db/init-db.sql:/docker-entrypoint-initdb.d/99-corridorkey.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U supabase_admin"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: redis-server --appendonly yes --appendfsync everysec --maxmemory-policy
-      noeviction
+    command: redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
     volumes:
       - redis-data:/data
     healthcheck:
-      test: [ "CMD", "redis-cli", "ping" ]
+      test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 3s
       retries: 3
 
-  corridorkey-web:
-    image: ghcr.io/jamesnyevrguy/corridorkey-web:latest
+  corridorkey-api:
+    image: ghcr.io/jamesnyevrguy/corridorkey-api:latest
+    build:
+      context: ..
+      dockerfile: web/Dockerfile.api
+    # Must exceed CK_SHUTDOWN_DRAIN_SECONDS plus about 15s for thread joins.
+    stop_grace_period: ${CK_STOP_GRACE_PERIOD:-45s}
     restart: unless-stopped
     depends_on:
       redis:
         condition: service_healthy
-    ports:
-      - "${CK_PORT:-3000}:3000"
+      supabase-db:
+        condition: service_healthy
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
               count: all
-              capabilities: [ gpu ]
+              capabilities: [gpu]
+    networks:
+      - default
+      - api-proxy
     environment:
-      # Pin container time + node schedule TZ so schedules behave consistently
-      # regardless of host system timezone (CRKY-198).
       - TZ=${TZ:-UTC}
       - CK_SCHEDULE_TIMEZONE=${CK_SCHEDULE_TIMEZONE:-UTC}
       - OPENCV_IO_ENABLE_OPENEXR=1
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
       - CK_CLIPS_DIR=/app/Projects
+      - CK_AUTH_ENABLED=${CK_AUTH_ENABLED:-false}
       - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
+      - CK_AUTH_RATE_LIMIT=${CK_AUTH_RATE_LIMIT:-10}
+      - CK_JWT_SECRET=${JWT_SECRET:-}
+      - CK_SUPABASE_URL=${CK_SUPABASE_URL:-}
+      - CK_SUPABASE_SERVICE_KEY=${CK_SUPABASE_SERVICE_KEY:-}
+      - CK_GOTRUE_INTERNAL_URL=${CK_GOTRUE_INTERNAL_URL:-http://supabase-auth:9999}
+      # Required: the API does not start without it. Defaults to the
+      # supabase-db service above; set it in .env to use another server.
+      - CK_DATABASE_URL=${CK_DATABASE_URL:-postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/${POSTGRES_DB:-corridorkey}}
+      - CK_MIGRATION_URL=${CK_MIGRATION_URL:-postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/${POSTGRES_DB:-corridorkey}}
       - CK_METRICS_ENABLED=${CK_METRICS_ENABLED:-false}
       - CK_LOG_FORMAT=${CK_LOG_FORMAT:-text}
       - CK_DOCS_PUBLIC=${CK_DOCS_PUBLIC:-}
@@ -57,21 +86,110 @@ services:
       - CK_S3_ACCESS_KEY_ID=${CK_S3_ACCESS_KEY_ID:-}
       - CK_S3_SECRET_ACCESS_KEY=${CK_S3_SECRET_ACCESS_KEY:-}
       - CK_REDIS_URL=${CK_REDIS_URL:-redis://redis:6379/0}
+      - CK_API_REPLICAS=${CK_API_REPLICAS:-1}
+      - CK_SHUTDOWN_DRAIN_SECONDS=${CK_SHUTDOWN_DRAIN_SECONDS:-25}
       - CK_SMTP_HOST=${SMTP_HOST:-}
       - CK_SMTP_PORT=${SMTP_PORT:-587}
       - CK_SMTP_USER=${SMTP_USER:-}
       - CK_SMTP_PASS=${SMTP_PASS:-}
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
-      - CK_SITE_URL=${SITE_URL:-https://corridorkey.cloud}
+      - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
+      - HF_HOME=/app/.cache/huggingface
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
+      # mTLS edge listener + plain HTTP internal listener (healthcheck/metrics).
+      - CK_API_MTLS=${CK_API_MTLS:-on}
+      - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
+      - CK_API_INTERNAL_BIND=${CK_API_INTERNAL_BIND:-127.0.0.1}
+      - CK_API_INTERNAL_PORT=${CK_API_INTERNAL_PORT:-3001}
+      - CK_API_TLS_CERT=/certs/api-server.crt
+      - CK_API_TLS_KEY=/certs/api-server.key
+      - CK_API_TLS_CA=/certs/ca.crt
+      - CK_PUBLIC_URL=${CK_PUBLIC_URL:-${SITE_URL:-http://localhost:3000}}
+      # Production default: new accounts must confirm their email before logging in.
+      # Needs SMTP_HOST and SMTP_ADMIN_EMAIL; the API refuses to start without them.
+      # Set CK_REQUIRE_EMAIL_CONFIRMATION=false in .env to skip confirmation.
+      - CK_REQUIRE_EMAIL_CONFIRMATION=${CK_REQUIRE_EMAIL_CONFIRMATION:-true}
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
-      - ${CK_WEIGHTS_DIR:-./weights}/corridorkey:/app/CorridorKeyModule/checkpoints
-      - ${CK_WEIGHTS_DIR:-./weights}/gvm:/app/gvm_core/weights
-      - ${CK_WEIGHTS_DIR:-./weights}/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
+      - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
+      - ${CK_VMS_DIR:-./vfms}:/app/vfms
+      - hf-cache:/app/.cache/huggingface
+      - ${CK_EDGE_CERT_DIR:-./certs}/ca.crt:/certs/ca.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/api-server.crt:/certs/api-server.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/api-server.key:/certs/api-server.key:ro
+
+  corridorkey-web:
+    image: ghcr.io/jamesnyevrguy/corridorkey-web:latest
+    build:
+      context: ..
+      dockerfile: web/Dockerfile.web
+      target: runtime
+      args:
+        NEXT_PUBLIC_CKWEB_FILE_BASE: ${CKWEB_FILE_BASE-}
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - HOSTNAME=0.0.0.0
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy-edge:
+    image: ghcr.io/jamesnyevrguy/corridorkey-edge:latest
+    build:
+      context: ..
+      dockerfile: web/Dockerfile.web
+      target: edge
+      args:
+        NEXT_PUBLIC_CKWEB_FILE_BASE: ${CKWEB_FILE_BASE-}
+    restart: unless-stopped
+    depends_on:
+      corridorkey-api:
+        condition: service_healthy
+      corridorkey-web:
+        condition: service_healthy
+    ports:
+      - "${CK_BIND_ADDR:-0.0.0.0}:${CK_PORT:-3000}:80"
+    environment:
+      - CK_SITE_ADDRESS=${CK_SITE_ADDRESS:-:80}
+      # Caddy's {$CKWEB_FILE_BASE:default} only applies when unset; an empty value would leave a site block with no address.
+      - CKWEB_FILE_BASE=${CKWEB_FILE_BASE:-http://files.disabled.invalid}
+      - CK_API_UPSTREAM_HOST=${CK_API_UPSTREAM_HOST:-corridorkey-api}
+      - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
+      - CK_WEB_UPSTREAM=${CK_WEB_UPSTREAM:-corridorkey-web:3000}
+      - CK_EDGE_STATIC=true
+      - CK_EDGE_TRUSTED_PROXIES=${CK_EDGE_TRUSTED_PROXIES:-}
+      - CK_EDGE_DIAL_TIMEOUT=${CK_EDGE_DIAL_TIMEOUT:-10s}
+      - CK_EDGE_READ_TIMEOUT=${CK_EDGE_READ_TIMEOUT:-0}
+      - CK_EDGE_WRITE_TIMEOUT=${CK_EDGE_WRITE_TIMEOUT:-0}
+      - CK_EDGE_RESPONSE_HEADER_TIMEOUT=${CK_EDGE_RESPONSE_HEADER_TIMEOUT:-0}
+    volumes:
+      - ${CK_EDGE_CERT_DIR:-./certs}/ca.crt:/certs/ca.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.crt:/certs/edge-client.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.key:/certs/edge-client.key:ro
+    networks:
+      - default
+      - api-proxy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 volumes:
+  supabase-db-data:
   redis-data:
+  hf-cache:
+
+networks:
+  default: {}
+  # Internal network isolating the edge -> API hop (trust is enforced by mTLS).
+  api-proxy:
+    driver: bridge
+    internal: true

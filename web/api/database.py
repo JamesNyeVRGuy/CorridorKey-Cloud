@@ -1,12 +1,8 @@
 """Database abstraction layer for CorridorKey cloud platform (CRKY-64).
 
-Provides a unified interface for persisting state. Two backends:
-- JSONBackend: the existing JSON file (default, for local/no-auth setups)
-- PostgresBackend: Supabase Postgres with connection pooling
-
-The active backend is selected by CK_AUTH_ENABLED. When auth is disabled,
-the JSON backend is used. When auth is enabled and Supabase is configured,
-Postgres is used.
+Provides a unified interface for persisting state. Postgres is required:
+CK_DATABASE_URL must be set, whether or not authentication is enabled.
+CK_AUTH_ENABLED only controls login, not storage.
 
 Schema (Postgres, in 'ck' schema):
 - ck.settings: key-value store for server settings
@@ -26,16 +22,42 @@ import logging
 import os
 from contextlib import contextmanager
 from typing import Any, Generator
+from urllib.parse import quote, quote_plus, unquote, urlsplit
 
 logger = logging.getLogger(__name__)
 
-# Check if we should use Postgres
-_USE_POSTGRES = os.environ.get("CK_AUTH_ENABLED", "false").strip().lower() in ("true", "1", "yes")
 _PG_URL = os.environ.get("CK_DATABASE_URL", "").strip()
 
 # Connection pool parameters
 _POOL_MIN = int(os.environ.get("CK_DB_POOL_MIN", "2").strip())
 _POOL_MAX = int(os.environ.get("CK_DB_POOL_MAX", "10").strip())
+
+_PG_REQUIRED = "CorridorKey needs Postgres: set CK_DATABASE_URL"
+
+
+def _describe_failure(url: str, error: Exception) -> str:
+    """Explain a connection failure without ever including the password.
+
+    A malformed URL can make libpq quote fragments of the password as a host or
+    port, so error text is only repeated when the URL splits unambiguously.
+    """
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+        stray_at = parts.netloc.count("@") > 1 or "@" in parts.path + parts.fragment
+        if parts.scheme not in ("postgresql", "postgres") or parts.query or stray_at:
+            raise ValueError
+    except ValueError:
+        return "CK_DATABASE_URL is not a plain postgresql://user:password@host/db URL; details withheld"
+    detail = str(error).strip()
+    if parts.password:
+        password = unquote(parts.password)
+        forms = {parts.password, password, quote(password, safe=""), quote_plus(password)}
+        # Longest first, so a shorter form cannot leave part of a longer one.
+        for secret in sorted(forms, key=len, reverse=True):
+            detail = detail.replace(secret, "***")
+    where = f"user={parts.username or '-'} host={parts.hostname or '-'} port={port or 5432}"
+    return f"could not connect or initialize as {where}: {detail}"
 
 
 class StorageBackend:
@@ -62,37 +84,27 @@ class StorageBackend:
     def load_job_history(self) -> list[dict]:
         raise NotImplementedError
 
+    # Used by the one-time legacy state import. Unlike the methods above these
+    # raise on database errors, so a failed import is never mistaken for done.
 
-class JSONBackend(StorageBackend):
-    """JSON file storage — the existing persist.py backend, wrapped."""
+    def has_setting(self, key: str) -> bool:
+        raise NotImplementedError
 
-    def __init__(self):
-        from . import persist
+    def last_settings_write(self) -> float | None:
+        """Epoch seconds of the newest settings write, or None if there are none."""
+        raise NotImplementedError
 
-        self._persist = persist
+    def add_setting(self, key: str, value: Any) -> bool:
+        """Store a setting only if the key is unset. Returns True if stored."""
+        raise NotImplementedError
 
-    def get_setting(self, key: str, default: Any = None) -> Any:
-        return self._persist.load_key(key, default)
+    def add_invite_token(self, token: str, data: dict) -> bool:
+        """Store an invite token only if it is unknown. Returns True if stored."""
+        raise NotImplementedError
 
-    def set_setting(self, key: str, value: Any) -> None:
-        self._persist.save_key(key, value)
-
-    def get_all_settings(self) -> dict[str, Any]:
-        return self._persist.load_all()
-
-    def get_invite_tokens(self) -> dict[str, dict]:
-        return self._persist.load_key("invite_tokens", {})
-
-    def save_invite_token(self, token: str, data: dict) -> None:
-        invites = self.get_invite_tokens()
-        invites[token] = data
-        self._persist.save_key("invite_tokens", invites)
-
-    def save_job_history(self, history: list[dict]) -> None:
-        self._persist.save_job_history(history)
-
-    def load_job_history(self) -> list[dict]:
-        return self._persist.load_job_history()
+    def add_job_history(self, history: list[dict]) -> bool:
+        """Store job history only if none is stored. Returns True if stored."""
+        raise NotImplementedError
 
 
 class PostgresBackend(StorageBackend):
@@ -248,6 +260,13 @@ class PostgresBackend(StorageBackend):
                                 id TEXT PRIMARY KEY,
                                 policy JSONB NOT NULL DEFAULT '{}'::jsonb,
                                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+                            CREATE TABLE IF NOT EXISTS ck.cache_runs (
+                                id TEXT PRIMARY KEY,
+                                job TEXT NOT NULL,
+                                started_at DOUBLE PRECISION NOT NULL,
+                                record JSONB NOT NULL);
+                            CREATE INDEX IF NOT EXISTS idx_ck_cache_runs_job
+                                ON ck.cache_runs (job, started_at DESC);
                             CREATE TABLE IF NOT EXISTS ck.credit_grants (
                                 org_id TEXT NOT NULL,
                                 grant_type TEXT NOT NULL,
@@ -355,6 +374,41 @@ class PostgresBackend(StorageBackend):
         except Exception:
             return []
 
+    def _execute(self, sql: str, params: tuple) -> int:
+        """Run one statement and return the affected row count."""
+        with self._conn() as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute(sql, params)
+                return cur.rowcount
+            finally:
+                cur.close()
+
+    def has_setting(self, key: str) -> bool:
+        return self._execute("SELECT 1 FROM settings WHERE key = %s", (key,)) > 0
+
+    def last_settings_write(self) -> float | None:
+        with self._conn() as conn:
+            cur = conn.cursor()
+            try:
+                cur.execute("SELECT EXTRACT(EPOCH FROM max(updated_at)) FROM settings")
+                (newest,) = cur.fetchone()
+            finally:
+                cur.close()
+        return None if newest is None else float(newest)
+
+    def add_setting(self, key: str, value: Any) -> bool:
+        sql = "INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING"
+        return self._execute(sql, (key, json.dumps(value))) > 0
+
+    def add_invite_token(self, token: str, data: dict) -> bool:
+        sql = "INSERT INTO invite_tokens (token, data) VALUES (%s, %s) ON CONFLICT (token) DO NOTHING"
+        return self._execute(sql, (token, json.dumps(data))) > 0
+
+    def add_job_history(self, history: list[dict]) -> bool:
+        sql = "INSERT INTO job_history (data) SELECT %s::jsonb WHERE NOT EXISTS (SELECT 1 FROM job_history)"
+        return self._execute(sql, (json.dumps(history[-200:]),)) > 0
+
     @property
     def pool_stats(self) -> dict:
         """Return pool usage stats for health checks."""
@@ -372,19 +426,17 @@ _backend: StorageBackend | None = None
 
 
 def get_storage() -> StorageBackend:
-    """Get the active storage backend (singleton)."""
+    """Get the storage backend (singleton). Raises RuntimeError without Postgres."""
     global _backend
     if _backend is None:
-        if _USE_POSTGRES and _PG_URL:
-            try:
-                _backend = PostgresBackend(_PG_URL)
-                logger.info("Using PostgreSQL storage backend")
-            except Exception as e:
-                logger.warning(f"Postgres backend failed, falling back to JSON: {e}")
-                _backend = JSONBackend()
-        else:
-            _backend = JSONBackend()
-            logger.info("Using JSON file storage backend")
+        if not _PG_URL:
+            raise RuntimeError(_PG_REQUIRED)
+        try:
+            _backend = PostgresBackend(_PG_URL)
+        except Exception as e:
+            # "from None": the chained traceback would repeat the unredacted text.
+            raise RuntimeError(f"{_PG_REQUIRED} ({_describe_failure(_PG_URL, e)})") from None
+        logger.info("Using PostgreSQL storage backend")
     return _backend
 
 
@@ -410,7 +462,34 @@ def get_pg_conn() -> Generator:
         conn.autocommit = True
         try:
             yield conn
+        except BaseException:
+            # Explicit transactions (for example UserStore's one-shot
+            # migration) can be left aborted by an exception even though this
+            # connection normally runs in autocommit mode. Clean it before it
+            # returns to the pool.
+            try:
+                conn.rollback()
+            except Exception:
+                logger.exception("Could not roll back pooled Postgres connection; discarding it")
+                backend._pool.putconn(conn, close=True)
+                conn = None
+            raise
         finally:
-            backend._pool.putconn(conn)
+            if conn is not None:
+                # psycopg2's rollback() is a no-op while autocommit is enabled.
+                # A caller may have left an explicit transaction open, so end
+                # it with SQL before returning the connection to the pool.
+                try:
+                    status = getattr(getattr(conn, "info", None), "transaction_status", 0)
+                    if status != 0:  # TRANSACTION_STATUS_IDLE
+                        with conn.cursor() as cur:
+                            cur.execute("ROLLBACK")
+                    conn.autocommit = True
+                except Exception:
+                    logger.exception("Could not clean pooled Postgres connection; discarding it")
+                    backend._pool.putconn(conn, close=True)
+                    conn = None
+                if conn is not None:
+                    backend._pool.putconn(conn)
     else:
         yield None

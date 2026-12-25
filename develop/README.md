@@ -124,7 +124,7 @@ reinstalls torch with CUDA support. Without it the API runs CPU-only.
   host UID/GID (`${UID:-1000}` / `${GID:-1000}`). If they differ, export
   `UID` and `GID` before running `./scripts/up.sh`.
 - **Node can't reach the API** — the node uses `CK_MAIN_URL` (default
-  `http://api:3000`, compose-network only). For a remote main server, set it
+  `http://caddy-edge`, compose-network only). For a remote main server, set it
   to a URL reachable from the node.
 - **Everything is broken** — `./scripts/reset.sh` deletes the database and
   volumes (host-mounted `Projects/` and `weights/` survive), then

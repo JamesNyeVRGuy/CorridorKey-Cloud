@@ -1,0 +1,32 @@
+FROM ghcr.io/astral-sh/uv:0.7-python3.11-bookworm-slim
+
+WORKDIR /app
+RUN useradd --create-home --uid 1000 appuser
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+    git ffmpeg libgl1 libglib2.0-0 && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+COPY --chown=appuser:appuser pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --extra web --extra cuda --no-install-project
+COPY --chown=appuser:appuser . .
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --extra web --extra cuda
+RUN mkdir -p /app/Projects && chown appuser:appuser /app/Projects
+
+USER appuser
+ARG BUILD_COMMIT=dev
+ARG BUILD_NUMBER=0
+ENV OPENCV_IO_ENABLE_OPENEXR=1 \
+    CK_CLIPS_DIR=/app/Projects \
+    CK_BUILD_COMMIT=${BUILD_COMMIT} \
+    CK_BUILD_NUMBER=${BUILD_NUMBER} \
+    CK_API_TLS_PORT=3443 \
+    CK_API_INTERNAL_PORT=3001
+
+EXPOSE 3443 3001
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["/app/.venv/bin/python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"CK_API_INTERNAL_PORT\", \"3001\")}/api/health', timeout=4)"]
+CMD ["/app/.venv/bin/python", "-m", "web.api.serve"]

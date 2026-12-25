@@ -38,6 +38,7 @@ deploy/.env
 deploy/.env.supabase
 deploy/.env.local
 deploy/.env.old
+deploy/certs/
 deploy/weights/
 develop/.env
 develop/weights/
@@ -53,6 +54,12 @@ develop/weights/
 *.safetensors
 *.bin
 *.onnx
+
+# CorridorKey v2 runtime weights (fetched by scripts/download_weights.py or the
+# node weight sync — never commit these)
+weights/
+vfms/
+*.npz
 
 # Checkpoint Directories
 CorridorKeyModule/checkpoints/*

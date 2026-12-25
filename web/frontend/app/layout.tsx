@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import type { Metadata, Viewport } from 'next';
 import AppShell from '@/components/AppShell';
 import './globals.css';
+import './tailwind.css';
 
 export const metadata: Metadata = {
 	// The original app used relative og:image URLs ("/og-image.png"), which

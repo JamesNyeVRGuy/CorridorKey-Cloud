@@ -11,7 +11,7 @@
 }
 
 .vram-title {
-	font-size: 9px;
+	font-size: 12px;
 	letter-spacing: 0.12em;
 	text-transform: uppercase;
 	color: var(--accent);
@@ -19,7 +19,7 @@
 }
 
 .vram-readout {
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--text-primary);
 }
 
@@ -61,7 +61,7 @@
 }
 
 .vram-gpu {
-	font-size: 9px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 	white-space: nowrap;
 	overflow: hidden;

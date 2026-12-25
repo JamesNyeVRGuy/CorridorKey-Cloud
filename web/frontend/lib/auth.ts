@@ -5,6 +5,8 @@
  * page refreshes (CRKY-63).
  */
 
+import { getFileTransferBase } from './fileTransfer';
+
 const TOKEN_KEY = 'ck:auth_token';
 const REFRESH_KEY = 'ck:refresh_token';
 const USER_KEY = 'ck:auth_user';
@@ -63,6 +65,7 @@ export async function login(email: string, password: string): Promise<AuthSessio
 	const data = await res.json();
 	const session = parseSession(data);
 	storeSession(session);
+	await syncMediaCookie(session.access_token);
 	return session;
 }
 
@@ -88,6 +91,7 @@ export async function refreshToken(): Promise<AuthSession | null> {
 		const data = await res.json();
 		const session = parseSession(data);
 		storeSession(session);
+		await syncMediaCookie(session.access_token);
 		return session;
 	} catch {
 		return null;
@@ -128,8 +132,9 @@ export function getStoredUser(): AuthUser | null {
 }
 
 /** Logout — clear stored tokens, active org, and GoTrue URL. */
-export function logout(): void {
-	clearSession();
+export async function logout(): Promise<void> {
+	await clearMediaCookie();
+	clearSession(false);
 	localStorage.removeItem(ORG_KEY);
 }
 
@@ -141,6 +146,7 @@ export function getActiveOrgId(): string | null {
 /** Set the active org_id. */
 export function setActiveOrgId(orgId: string): void {
 	localStorage.setItem(ORG_KEY, orgId);
+	void syncMediaCookie();
 }
 
 /** Check if a session exists (not necessarily valid). */
@@ -161,6 +167,39 @@ export function storeTokens(accessToken: string, refreshTokenValue: string, user
 			org_ids: user.org_ids ?? []
 		};
 		localStorage.setItem(USER_KEY, JSON.stringify(u));
+	}
+	void syncMediaCookie(accessToken);
+}
+
+/** Renew the short-lived media-only cookie using the current session bearer token. */
+export async function syncMediaCookie(tokenOverride?: string): Promise<void> {
+	const token = tokenOverride ?? await getToken();
+	if (!token) return;
+	const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+	const orgId = getActiveOrgId();
+	if (orgId) headers['X-Org-Id'] = orgId;
+	try {
+		await fetch(`${getFileTransferBase()}/api/auth/media-cookie`, {
+			method: 'POST',
+			headers,
+			credentials: 'include',
+			cache: 'no-store',
+		});
+	} catch {
+		// Keep ordinary API authentication available if the media endpoint is temporarily offline.
+	}
+}
+
+async function clearMediaCookie(): Promise<void> {
+	try {
+		await fetch(`${getFileTransferBase()}/api/auth/media-cookie/clear`, {
+			method: 'POST',
+			credentials: 'include',
+			cache: 'no-store',
+			signal: AbortSignal.timeout(2000),
+		});
+	} catch {
+		// Logout still clears all browser-held session state when the API is offline.
 	}
 }
 
@@ -188,7 +227,8 @@ function storeSession(session: AuthSession): void {
 	localStorage.setItem(USER_KEY, JSON.stringify(session.user));
 }
 
-function clearSession(): void {
+function clearSession(clearCookie = true): void {
+	if (clearCookie) void clearMediaCookie();
 	localStorage.removeItem(TOKEN_KEY);
 	localStorage.removeItem(REFRESH_KEY);
 	localStorage.removeItem(USER_KEY);

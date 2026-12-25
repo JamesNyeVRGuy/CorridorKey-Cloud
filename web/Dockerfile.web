@@ -1,66 +1,35 @@
-# Stage 1: Build Svelte SPA
-FROM node:20-slim AS frontend
-WORKDIR /build
-
-# Vite bakes `import.meta.env.CKWEB_FILE_BASE` during `npm run build`, and
-# ARGs do not cross stage boundaries, so Stage 1 needs its own declaration.
-# Empty default falls back to same-origin on the client.
-ARG CKWEB_FILE_BASE=""
-ENV CKWEB_FILE_BASE=${CKWEB_FILE_BASE}
-
-COPY web/frontend/package.json web/frontend/package-lock.json* ./
+FROM node:20-slim AS build
+WORKDIR /app
+ARG NEXT_PUBLIC_CKWEB_FILE_BASE=""
+ENV NEXT_PUBLIC_CKWEB_FILE_BASE=${NEXT_PUBLIC_CKWEB_FILE_BASE}
+# Preview-only: "1" enables the /nodes?demo=1 fixtures in a production build. Leave empty in production.
+ARG NEXT_PUBLIC_CK_NODE_DEMO=""
+ENV NEXT_PUBLIC_CK_NODE_DEMO=${NEXT_PUBLIC_CK_NODE_DEMO}
+ENV NEXT_TELEMETRY_DISABLED=1
+COPY web/frontend/package.json web/frontend/package-lock.json ./
 RUN npm ci
-COPY web/frontend/ .
+COPY web/frontend/ ./
 RUN npm run build
 
-# Stage 2: Python runtime
-FROM ghcr.io/astral-sh/uv:0.7-python3.11-bookworm-slim
+# Caddy edge image with the matching static assets and unified Caddyfile baked in.
+FROM caddy:2-alpine AS edge
+COPY deploy/Caddyfile /etc/caddy/Caddyfile
+COPY --from=build /app/public /srv/static
+COPY --from=build /app/.next/static /srv/static/_next/static
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["wget", "-qO-", "http://127.0.0.1:2019/config/"]
 
+# Standalone Next.js runtime (default target). Serves page renders only;
+# Caddy serves /_next/static, public/, and proxies /api and /ws to FastAPI.
+FROM node:20-slim AS runtime
+ENV NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1
 WORKDIR /app
-
-RUN useradd --create-home --uid 1000 appuser
-
-# Runtime dependencies for OpenCV/video I/O.
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
-    git \
-    ffmpeg \
-    libgl1 \
-    libglib2.0-0 && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
-
-# Install Python dependencies (including web extra).
-COPY --chown=appuser:appuser pyproject.toml uv.lock ./
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --extra web --extra cuda --no-install-project
-
-# Copy project source.
-COPY --chown=appuser:appuser . .
-
-# Install the project itself.
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --extra web --extra cuda
-
-# Copy built frontend from stage 1.
-COPY --from=frontend /build/build /app/web/frontend/build
-
-# Ensure Projects dir exists and is owned by appuser
-RUN mkdir -p /app/Projects && chown appuser:appuser /app/Projects
-
-USER appuser
-
-ARG BUILD_COMMIT=dev
-ARG BUILD_NUMBER=0
-
-# Runtime value for the backend (CORS + Caddy vhost). Must match Stage 1.
-ARG CKWEB_FILE_BASE=""
-ENV OPENCV_IO_ENABLE_OPENEXR=1
-ENV CKWEB_FILE_BASE=${CKWEB_FILE_BASE}
-ENV CK_CLIPS_DIR=/app/Projects
-ENV CK_BUILD_COMMIT=${BUILD_COMMIT}
-ENV CK_BUILD_NUMBER=${BUILD_NUMBER}
-
+COPY --from=build --chown=node:node /app/.next/standalone ./
+# public/ is small; keeping it here lets Next serve any public file the edge
+# does not list explicitly (the edge serves the listed brand assets itself).
+COPY --from=build --chown=node:node /app/public ./public
+USER node
 EXPOSE 3000
-
-CMD ["/app/.venv/bin/uvicorn", "web.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "3000", "--timeout-keep-alive", "300"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["node", "-e", "fetch('http://127.0.0.1:3000/').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+CMD ["node", "server.js"]

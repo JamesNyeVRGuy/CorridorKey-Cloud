@@ -12,6 +12,7 @@ with Redis or a shared database.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import defaultdict
@@ -41,15 +42,53 @@ DEFAULT_LIMIT = (120, 10)
 # down enumeration, credential stuffing, and automated signups.
 # 10 req/min is enough for a human to make a few typos; not enough
 # for bulk probing.
-_AUTH_RATE_LIMIT = 10  # requests per minute per IP
+_AUTH_RATE_LIMIT = 10  # requests per minute per IP (override: CK_AUTH_RATE_LIMIT)
+
+# Password changes require re-authentication and get a tighter sliding window
+# keyed by both user_id and client IP to slow down password guessing with a
+# stolen session token.
+PASSWORD_CHANGE_RATE_LIMIT = 5  # override: CK_PASSWORD_CHANGE_RATE_LIMIT
+PASSWORD_CHANGE_WINDOW_SECONDS = 900  # 15 minutes
+
+
+def _auth_rate_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("CK_AUTH_RATE_LIMIT", "")))
+    except ValueError:
+        return _AUTH_RATE_LIMIT
+
+
+def _password_change_rate_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("CK_PASSWORD_CHANGE_RATE_LIMIT", "")))
+    except ValueError:
+        return PASSWORD_CHANGE_RATE_LIMIT
+
+
 _AUTH_RATE_PREFIXES = (
     "/api/auth/signup",
     "/api/auth/register",
+    "/api/auth/resend-confirmation",
+    "/api/auth/verify",
     "/api/auth/login",
     "/api/auth/invite/consume",
     "/api/auth/invite/validate",
     "/api/auth/reset-password",
+    "/api/auth/forgot-password",
+    "/api/auth/confirmed",
 )
+
+
+def _client_ip(request: Request) -> str:
+    """The client address used as the rate-limit key.
+
+    Forwarded headers are resolved before this runs: ``TrustedEdgeHeadersMiddleware``
+    (web/api/proxy_headers.py) rewrites ``request.client`` from X-Forwarded-For only
+    on the mTLS listener and strips the header everywhere else. Reading the header
+    here again would let a client choose its own rate-limit key.
+    """
+    return request.client.host if request.client else "unknown"
+
 
 # Paths that are never rate-limited (high-frequency or critical)
 EXEMPT_PREFIXES = (
@@ -104,6 +143,32 @@ class _SlidingWindow:
             entries.append(now)
             return True, limit - len(entries)
 
+    def check_and_record_all(self, keys: list[str], limit: int, window_seconds: float) -> bool:
+        """Allow only if every key is under the limit, and record on all of them.
+
+        A denial records nothing, so attempts blocked by one key (e.g. the
+        user) don't use up another key's quota (e.g. a shared IP).
+        """
+        if limit <= 0:
+            return True
+
+        now = time.time()
+        cutoff = now - window_seconds
+
+        with self._lock:
+            if now - self._last_cleanup > _CLEANUP_INTERVAL:
+                self._cleanup_locked(now)
+
+            pruned = {}
+            for key in keys:
+                pruned[key] = [t for t in self._windows[key] if t > cutoff]
+                self._windows[key] = pruned[key]
+            if any(len(entries) >= limit for entries in pruned.values()):
+                return False
+            for entries in pruned.values():
+                entries.append(now)
+            return True
+
     def _cleanup_locked(self, now: float) -> None:
         """Remove keys with no recent entries. Must be called under self._lock."""
         cutoff = now - _STALE_KEY_AGE
@@ -119,6 +184,16 @@ class _SlidingWindow:
 _request_counter = _SlidingWindow()
 _job_counter = _SlidingWindow()
 _auth_counter = _SlidingWindow()
+_password_change_counter = _SlidingWindow()
+
+
+def check_password_change_rate_limit(user_id: str, ip: str) -> bool:
+    """Enforce the per-user and per-IP password-change sliding window."""
+    limit = _password_change_rate_limit()
+    window = PASSWORD_CHANGE_WINDOW_SECONDS
+    return _password_change_counter.check_and_record_all(
+        [f"user:{user_id}:pw_change", f"ip:{ip}:pw_change"], limit, window
+    )
 
 
 def _get_rate_key(request: Request) -> tuple[str, str]:
@@ -129,7 +204,7 @@ def _get_rate_key(request: Request) -> tuple[str, str]:
     user = getattr(request.state, "user", None)
     if user and user.user_id:
         return f"user:{user.user_id}", user.tier
-    ip = request.client.host if request.client else "unknown"
+    ip = _client_ip(request)
     return f"ip:{ip}", ""
 
 
@@ -153,12 +228,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # regardless of tier. This fires BEFORE the general rate check
         # so enumeration bots hit the wall fast.
         if request.method == "POST" and any(path.startswith(p) for p in _AUTH_RATE_PREFIXES):
-            ip = request.client.host if request.client else "unknown"
-            auth_allowed, _ = _auth_counter.check_and_record(f"ip:{ip}:auth", _AUTH_RATE_LIMIT, 60.0)
+            ip = _client_ip(request)
+            bucket = path.rstrip("/") or "/"
+            auth_allowed, _ = _auth_counter.check_and_record(f"ip:{ip}:auth:{bucket}", _auth_rate_limit(), 60.0)
             if not auth_allowed:
                 return JSONResponse(
                     status_code=429,
-                    content={"detail": "Too many attempts. Try again shortly."},
+                    content={"detail": "Too many attempts. Try again shortly.", "code": "rate_limited"},
                     headers={"Retry-After": "60", "X-RateLimit-Remaining": "0"},
                 )
 

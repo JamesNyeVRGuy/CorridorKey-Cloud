@@ -1,4 +1,16 @@
 .git
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+develop/.env
+develop/.env.*
+!develop/.env.example
 .github
 .pytest_cache
 .ruff_cache
@@ -36,6 +48,7 @@ CorridorKeyModule/checkpoints/
 gvm_core/weights/
 VideoMaMaInferenceModule/checkpoints/
 deploy/weights/
+deploy/certs/
 
 # Playwright MCP logs/screenshots
 .playwright-mcp/
@@ -43,3 +56,9 @@ deploy/weights/
 # Frontend build artifacts (node_modules, not the build output)
 web/frontend/node_modules/
 web/frontend/.svelte-kit/
+web/frontend/.next/
+
+CorridorKeyModule/
+BiRefNetModule/
+gvm_core/
+VideoMaMaInferenceModule/

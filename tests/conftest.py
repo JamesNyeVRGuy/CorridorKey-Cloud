@@ -9,6 +9,8 @@ import numpy as np
 import pytest
 import torch
 
+from tests._memory_storage import MemoryStorage
+
 
 def _has_gpu():
     """Check if any GPU backend (CUDA or MPS) is available."""
@@ -235,3 +237,13 @@ def sandbox_clip_manager(tmp_path, monkeypatch):
     monkeypatch.setattr(clip_manager, "organize_clips", MagicMock())
 
     yield sandbox
+
+
+@pytest.fixture(autouse=True)
+def memory_storage(monkeypatch):
+    """Give every test a fresh in-memory storage backend instead of Postgres."""
+    from web.api import database
+
+    storage = MemoryStorage()
+    monkeypatch.setattr(database, "_backend", storage)
+    return storage

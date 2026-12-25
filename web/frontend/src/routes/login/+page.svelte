@@ -20,7 +20,7 @@
 			const session = await login(email, password);
 			if (session.user.tier === 'rejected') {
 				error = 'Your account has been rejected. Contact an administrator.';
-				logout();
+				await logout();
 			} else if (session.user.tier === 'pending') {
 				goto('/pending');
 			} else {

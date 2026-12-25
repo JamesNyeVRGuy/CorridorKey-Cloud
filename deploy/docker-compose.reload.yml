@@ -59,20 +59,17 @@ services:
       GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${POSTGRES_PASSWORD:-change_me}@supabase-db:5432/${POSTGRES_DB:-corridorkey}?sslmode=disable
       GOTRUE_SITE_URL: ${SITE_URL:-http://localhost:3000}
       GOTRUE_URI_ALLOW_LIST: ${ADDITIONAL_REDIRECT_URLS:-}
-      GOTRUE_DISABLE_SIGNUP: ${DISABLE_SIGNUP:-true}
+      # This only disables GoTrue's own public /signup endpoint. CorridorKey signup stays open: all signups go through the CorridorKey API (/api/auth/signup), which applies captcha, rate limiting and email confirmation. Do not set this to false.
+      GOTRUE_DISABLE_SIGNUP: "true"
       GOTRUE_JWT_ADMIN_ROLES: service_role
       GOTRUE_JWT_AUD: authenticated
       GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
       GOTRUE_JWT_EXP: ${JWT_EXPIRY:-3600}
       GOTRUE_JWT_SECRET: ${GOTRUE_JWT_SECRET:-${JWT_SECRET:?Set JWT_SECRET in .env}}
       GOTRUE_EXTERNAL_EMAIL_ENABLED: true
-      GOTRUE_MAILER_AUTOCONFIRM: ${MAILER_AUTOCONFIRM:-true}
-      GOTRUE_SMTP_HOST: ${SMTP_HOST:-}
-      GOTRUE_SMTP_PORT: ${SMTP_PORT:-587}
-      GOTRUE_SMTP_USER: ${SMTP_USER:-}
-      GOTRUE_SMTP_PASS: ${SMTP_PASS:-}
-      GOTRUE_SMTP_ADMIN_EMAIL: ${SMTP_ADMIN_EMAIL:-noreply@corridorkey.local}
-      GOTRUE_SMTP_SENDER_NAME: ${SMTP_SENDER_NAME:-CorridorKey}
+      # GoTrue sends no mail. The API asks it for links (/admin/generate_link) and mails them
+      # itself with the CK_SMTP_* settings, so accounts must stay unconfirmed until the link is used.
+      GOTRUE_MAILER_AUTOCONFIRM: "false"
     ports:
       - "${GOTRUE_PORT:-54324}:9999"
 
@@ -140,24 +137,19 @@ services:
       retries: 5
 
   
-# ─── CorridorKey Web Web Server with reloading ──────────────────────────────────────
-  corridorkey-reload:
+# ─── CorridorKey API + Next.js dev server behind Caddy edge ───────────────
+  corridorkey-api:
     build:
       context: ..
-      dockerfile: web/Dockerfile.dev
-    user: "${UID:-1000}:${GID:-1000}"
+      dockerfile: web/Dockerfile.api
+    # Must exceed CK_SHUTDOWN_DRAIN_SECONDS plus about 15s for thread joins.
+    stop_grace_period: ${CK_STOP_GRACE_PERIOD:-45s}
     restart: unless-stopped
     depends_on:
       supabase-db:
         condition: service_healthy
-    ports:
-      - "3000:5173"
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5173/api/health', timeout=5)"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
+      redis:
+        condition: service_healthy
     deploy:
       resources:
         reservations:
@@ -165,13 +157,22 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
-    command: sh -c "npm ci --no-audit --no-fund && npm run dev -- --host 0.0.0.0 --port 5173"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"CK_API_INTERNAL_PORT\", \"3001\")}/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    networks:
+      - default
+      - api-proxy
     environment:
       - OPENCV_IO_ENABLE_OPENEXR=1
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
       - CK_CLIPS_DIR=/app/Projects
       - CK_AUTH_ENABLED=${CK_AUTH_ENABLED:-false}
+      - CK_AUTH_RATE_LIMIT=${CK_AUTH_RATE_LIMIT:-10}
       - CK_JWT_SECRET=${JWT_SECRET:-}
       - CK_SUPABASE_URL=http://supabase-rest:3000
       - CK_SUPABASE_SERVICE_KEY=${SERVICE_ROLE_KEY:-}
@@ -194,6 +195,8 @@ services:
       - CK_S3_ACCESS_KEY_ID=${CK_S3_ACCESS_KEY_ID:-}
       - CK_S3_SECRET_ACCESS_KEY=${CK_S3_SECRET_ACCESS_KEY:-}
       - CK_REDIS_URL=${CK_REDIS_URL:-redis://redis:6379/0}
+      - CK_API_REPLICAS=${CK_API_REPLICAS:-1}
+      - CK_SHUTDOWN_DRAIN_SECONDS=${CK_SHUTDOWN_DRAIN_SECONDS:-25}
       - CK_SMTP_HOST=${SMTP_HOST:-}
       - CK_SMTP_PORT=${SMTP_PORT:-587}
       - CK_SMTP_USER=${SMTP_USER:-}
@@ -201,14 +204,85 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-noreply@corridorkey.cloud}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
-      - CHOKIDAR_USEPOLLING=true
+      # Off by default in dev so local sign-ups work without SMTP. Set true (with SMTP_*) to test confirmation.
+      - CK_REQUIRE_EMAIL_CONFIRMATION=${CK_REQUIRE_EMAIL_CONFIRMATION:-false}
+      - HF_HOME=/app/.cache/huggingface
+      - CK_API_MTLS=${CK_API_MTLS:-on}
+      - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
+      - CK_API_INTERNAL_BIND=${CK_API_INTERNAL_BIND:-127.0.0.1}
+      - CK_API_INTERNAL_PORT=${CK_API_INTERNAL_PORT:-3001}
+      - CK_API_TLS_CERT=/certs/api-server.crt
+      - CK_API_TLS_KEY=/certs/api-server.key
+      - CK_API_TLS_CA=/certs/ca.crt
+    volumes:
+      - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
+      - ${CK_WEIGHTS_DIR:-./weights}:/app/weights
+      - ${CK_VMS_DIR:-./vfms}:/app/vfms
+      - hf-cache:/app/.cache/huggingface
+      - ${CK_EDGE_CERT_DIR:-./certs}/ca.crt:/certs/ca.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/api-server.crt:/certs/api-server.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/api-server.key:/certs/api-server.key:ro
+
+  corridorkey-web:
+    build:
+      context: ..
+      dockerfile: web/Dockerfile.dev
+    user: "${UID:-1000}:${GID:-1000}"
+    restart: unless-stopped
+    command: npm run dev -- -H 0.0.0.0 -p 3000
+    environment:
+      - PORT=3000
+      - HOSTNAME=0.0.0.0
+      - NEXT_TELEMETRY_DISABLED=1
     volumes:
       - ../web/frontend:/src:cached
-      - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
-      - ${CK_WEIGHTS_DIR:-./weights}/corridorkey:/app/CorridorKeyModule/checkpoints
-      - ${CK_WEIGHTS_DIR:-./weights}/gvm:/app/gvm_core/weights
-      - ${CK_WEIGHTS_DIR:-./weights}/videomama:/app/VideoMaMaInferenceModule/checkpoints/VideoMaMa
+      - web-node-modules:/src/node_modules
+
+  caddy-edge:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      corridorkey-api:
+        condition: service_healthy
+      corridorkey-web:
+        condition: service_started
+    ports:
+      - "${CK_BIND_ADDR:-0.0.0.0}:${CK_PORT:-3000}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/ca.crt:/certs/ca.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.crt:/certs/edge-client.crt:ro
+      - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.key:/certs/edge-client.key:ro
+    environment:
+      - CK_SITE_ADDRESS=${CK_SITE_ADDRESS:-:80}
+      # Caddy's {$CKWEB_FILE_BASE:default} only applies when unset; an empty value would leave a site block with no address.
+      - CKWEB_FILE_BASE=${CKWEB_FILE_BASE:-http://files.disabled.invalid}
+      - CK_API_UPSTREAM_HOST=${CK_API_UPSTREAM_HOST:-corridorkey-api}
+      - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
+      - CK_WEB_UPSTREAM=${CK_WEB_UPSTREAM:-corridorkey-web:3000}
+      - CK_EDGE_STATIC=false
+      - CK_EDGE_TRUSTED_PROXIES=${CK_EDGE_TRUSTED_PROXIES:-}
+      - CK_EDGE_DIAL_TIMEOUT=${CK_EDGE_DIAL_TIMEOUT:-10s}
+      - CK_EDGE_READ_TIMEOUT=${CK_EDGE_READ_TIMEOUT:-0}
+      - CK_EDGE_WRITE_TIMEOUT=${CK_EDGE_WRITE_TIMEOUT:-0}
+      - CK_EDGE_RESPONSE_HEADER_TIMEOUT=${CK_EDGE_RESPONSE_HEADER_TIMEOUT:-0}
+    networks:
+      - default
+      - api-proxy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 volumes:
   supabase-db-data:
   redis-data:
+  web-node-modules:
+  hf-cache:
+
+networks:
+  default: {}
+  api-proxy:
+    driver: bridge
+    internal: true

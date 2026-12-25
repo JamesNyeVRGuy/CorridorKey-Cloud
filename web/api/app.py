@@ -9,23 +9,71 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.middleware.gzip import GZipResponder
+from starlette.types import Message, Receive, Scope, Send
 
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import projects_root
 
-from . import persist
+from . import shutdown
+from .cache_headers import APICacheControlMiddleware
 from .database import get_storage
 from .deps import get_service, get_state
+from .distributed import LockTimeout, SharedLock, api_replicas
+from .legacy_state_import import check_no_legacy_state
 from .metrics import router as metrics_router
 from .reaper import start_reaper
-from .routes import admin, auth, clips, jobs, nodes, nodes_mgmt, orgs, presets, preview, projects, system, upload
+from .routes import (
+    admin,
+    admin_users,
+    auth,
+    clips,
+    jobs,
+    nodes,
+    nodes_mgmt,
+    orgs,
+    presets,
+    preview,
+    projects,
+    system,
+    upload,
+)
 from .status import router as status_router
 from .worker import start_worker
 from .ws import manager, websocket_endpoint
 
 logger = logging.getLogger(__name__)
+
+_NO_GZIP_CONTENT_TYPES = ("text/event-stream", "image/", "video/", "audio/", "application/zip")
+
+
+class _MediaAwareGZipResponder(GZipResponder):
+    """Skip gzip for already-compressed media and ZIP responses."""
+
+    async def send_with_compression(self, message: Message) -> None:
+        if message["type"] == "http.response.start":
+            ct = Headers(raw=message["headers"]).get("content-type", "").lower()
+            await super().send_with_compression(message)
+            if ct.startswith(_NO_GZIP_CONTENT_TYPES):
+                self.content_type_is_excluded = True
+            return
+        await super().send_with_compression(message)
+
+
+class _MediaAwareGZipMiddleware(GZipMiddleware):
+    """Apply gzip only to compressible responses."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and "gzip" in Headers(scope=scope).get("Accept-Encoding", ""):
+            responder = _MediaAwareGZipResponder(self.app, self.minimum_size, compresslevel=self.compresslevel)
+            await responder(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 _app_start_time = 0.0
 
 
@@ -131,10 +179,29 @@ def _resolve_clips_dir() -> str:
     return projects_root()
 
 
+def _check_replica_config() -> None:
+    """Refuse to run several replicas without the shared state they need."""
+    replicas = api_replicas()
+    if replicas > 1:
+        from .redis_client import get_redis, is_redis_configured
+
+        if not is_redis_configured():
+            raise RuntimeError(
+                f"CK_API_REPLICAS is {replicas} but CK_REDIS_URL is not set. "
+                "Multiple API replicas need Redis to share locks and limits."
+            )
+        get_redis()  # fail now if Redis is unreachable
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup: detect device, start worker. Shutdown: stop worker."""
     import time as _time
+
+    from .email import validate_startup_config
+
+    validate_startup_config()
+    shutdown.reset()
 
     global _app_start_time
     _app_start_time = _time.time()
@@ -143,12 +210,27 @@ async def lifespan(app: FastAPI):
 
     clips.set_clips_dir(clips_dir)
     preview.set_clips_dir(clips_dir)
-    persist.init(clips_dir)
 
     # Run database migrations if Postgres is configured (CRKY-49)
     from .migrate import run_migrations
 
-    run_migrations()
+    app.state.migration_error = None
+    migration_configured = bool((os.environ.get("CK_MIGRATION_URL") or os.environ.get("CK_DATABASE_URL", "")).strip())
+    migrated = True
+    if migration_configured:
+        # Replicas start together; Alembic must not run twice at once.
+        with SharedLock("migrations", timeout=600):
+            migrated = run_migrations()
+    if not migrated:
+        app.state.migration_error = (
+            "Database migrations failed; check Alembic revision 015 and CK_MIGRATION_URL configuration."
+        )
+        logger.error(app.state.migration_error)
+
+    # Postgres is required: raises here, at startup, when it is not available.
+    get_storage()
+    # The JSON storage backend is gone; unmigrated state must be imported by hand first.
+    check_no_legacy_state(clips_dir)
 
     # Set base clips dir for org isolation (CRKY-10)
     from .org_isolation import set_base_clips_dir
@@ -258,7 +340,13 @@ async def lifespan(app: FastAPI):
     try:
         from .orgs import heal_missing_personal_orgs
 
-        heal_missing_personal_orgs()
+        # One replica is enough; two at once could create duplicate orgs.
+        heal_lock = SharedLock("heal-personal-orgs")
+        if heal_lock.acquire(blocking=False):
+            try:
+                heal_missing_personal_orgs()
+            finally:
+                heal_lock.release()
     except Exception:
         logger.warning("Personal org heal failed on startup", exc_info=True)
 
@@ -284,6 +372,10 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    # serve.py has already drained and closed sockets; this covers plain uvicorn.
+    shutdown.start_draining()
+    await manager.close_all()
+
     # Stop status sampler
     from .status import stop_status_sampler
 
@@ -297,7 +389,7 @@ async def lifespan(app: FastAPI):
     logger.info("Worker and reaper threads joined")
 
 
-def create_app() -> FastAPI:
+def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None) -> FastAPI:
     """Application factory — call with uvicorn --factory."""
     # Structured logging (CRKY-50): JSON or text based on CK_LOG_FORMAT
     from .logging_config import configure_logging
@@ -323,6 +415,12 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    _check_replica_config()
+
+    @app.exception_handler(LockTimeout)
+    async def _lock_timeout(request, exc):
+        return JSONResponse({"detail": "Resource is busy, try again"}, status_code=503, headers={"Retry-After": "5"})
+
     from .auth import AUTH_ENABLED, JWT_SECRET, AuthMiddleware
 
     if AUTH_ENABLED and not JWT_SECRET:
@@ -333,19 +431,20 @@ def create_app() -> FastAPI:
         )
 
     # Middleware order (Starlette is LIFO: last added runs first on inbound).
-    # Inbound request:  APIVersion -> CORS -> GZip -> Auth -> RateLimit -> Route
+    # Inbound request:  TrustedEdgeHeaders -> APIVersion -> CORS -> GZip -> Auth -> RateLimit -> Route
     # Outbound response: reverse of the above.
     #
     # RateLimit reads user context injected by Auth, so Auth must run before
     # RateLimit on the inbound path. Add RateLimit first (innermost), then
-    # Auth. GZip, CORS, and APIVersion are added afterwards.
+    # Auth. GZip, CORS, APIVersion, and TrustedEdgeHeaders are added afterwards.
     from fastapi.middleware.cors import CORSMiddleware
 
     from .rate_limit import RateLimitMiddleware
 
+    app.add_middleware(shutdown.DrainMiddleware)  # innermost: after auth and CORS
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(AuthMiddleware)
-    app.add_middleware(GZipMiddleware, minimum_size=1000)
+    app.add_middleware(_MediaAwareGZipMiddleware, minimum_size=1000)
 
     cors_origins = _resolve_cors_origins()
     if cors_origins:
@@ -354,6 +453,7 @@ def create_app() -> FastAPI:
             allow_origins=cors_origins,
             allow_methods=["*"],
             allow_headers=["*"],
+            allow_credentials=True,
         )
 
     if AUTH_ENABLED:
@@ -363,6 +463,14 @@ def create_app() -> FastAPI:
     from .api_version import APIVersionMiddleware
 
     app.add_middleware(APIVersionMiddleware)
+
+    # Wraps auth, CORS and rate limiting so their error responses are covered too.
+    app.add_middleware(APICacheControlMiddleware)
+
+    # Outermost: apply X-Forwarded-* only on the mTLS edge listener and strip them always.
+    from .proxy_headers import TrustedEdgeHeadersMiddleware
+
+    app.add_middleware(TrustedEdgeHeadersMiddleware, mtls_enabled=mtls_enabled, tls_port=tls_port)
 
     # Protected API docs — when DOCS_PUBLIC=false, serve docs behind JWT auth (CRKY-32)
     if not DOCS_PUBLIC:
@@ -397,6 +505,11 @@ def create_app() -> FastAPI:
         checks: dict = {}
         healthy = True
 
+        migration_error = getattr(app.state, "migration_error", None)
+        if migration_error:
+            checks["migrations"] = {"status": "error", "detail": migration_error}
+            healthy = False
+
         # Worker thread (instant check)
         worker_thread = getattr(app.state, "worker_thread", None)
         if worker_thread:
@@ -416,13 +529,8 @@ def create_app() -> FastAPI:
             # Database
             try:
                 storage = get_storage()
-                from .database import PostgresBackend
-
-                if isinstance(storage, PostgresBackend):
-                    storage.get_setting("_health_check")
-                    checks["database"] = {"status": "ok", "backend": "postgres", **storage.pool_stats}
-                else:
-                    checks["database"] = {"status": "ok", "backend": "json"}
+                storage.get_setting("_health_check")
+                checks["database"] = {"status": "ok", "backend": "postgres", **getattr(storage, "pool_stats", {})}
             except Exception as e:
                 checks["database"] = {"status": "error", "detail": str(e)}
                 healthy = False
@@ -473,6 +581,7 @@ def create_app() -> FastAPI:
     app.include_router(upload.router)
     app.include_router(orgs.router)
     app.include_router(presets.router)
+    app.include_router(admin_users.router)  # before admin: /users/overview must beat any /users/{id} route
     app.include_router(admin.router)
     app.include_router(status_router)
 

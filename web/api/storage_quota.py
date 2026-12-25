@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 
 from fastapi import HTTPException, Request
 
 from .auth import AUTH_ENABLED, get_current_user
+from .distributed import SharedSemaphore
 from .org_isolation import get_base_clips_dir
 from .orgs import get_org_store
 
@@ -30,9 +30,8 @@ _CACHE_MAX_SIZE = 500  # max org entries before eviction
 _CACHE_EVICT_AGE = 300  # evict entries older than 5 minutes
 # Max concurrent uploads per user
 _MAX_CONCURRENT_UPLOADS = int(os.environ.get("CK_MAX_CONCURRENT_UPLOADS", "3").strip())
-_UPLOAD_SLOT_TIMEOUT = 300  # auto-release slots after 5 minutes
-_active_uploads: dict[str, list[float]] = {}  # {user_id: [start_timestamp, ...]}
-_upload_lock = threading.Lock()
+_UPLOAD_SLOT_TIMEOUT = 300  # without Redis: auto-release slots after 5 minutes
+_upload_semaphore = SharedSemaphore("upload", local_timeout=_UPLOAD_SLOT_TIMEOUT)
 
 
 def _evict_stale_cache() -> None:
@@ -48,6 +47,9 @@ def _evict_stale_cache() -> None:
     while len(_usage_cache) > _CACHE_MAX_SIZE:
         oldest_key = min(_usage_cache, key=lambda k: _usage_cache[k][0])
         del _usage_cache[oldest_key]
+
+
+_QUOTA_EXCLUDED_DIRS = frozenset({".preview_cache", ".cache"})
 
 
 def get_org_disk_usage(org_id: str) -> int:
@@ -70,7 +72,8 @@ def get_org_disk_usage(org_id: str) -> int:
     if not os.path.isdir(org_dir):
         return 0
     total = 0
-    for dirpath, _dirnames, filenames in os.walk(org_dir):
+    for dirpath, dirnames, filenames in os.walk(org_dir):
+        dirnames[:] = [d for d in dirnames if d not in _QUOTA_EXCLUDED_DIRS]
         for f in filenames:
             try:
                 total += os.path.getsize(os.path.join(dirpath, f))
@@ -144,46 +147,41 @@ def check_storage_quota(request: Request, additional_bytes: int = 0) -> None:
 
     # Concurrent upload limit (after org check to avoid slot leak for org-less users)
     if _MAX_CONCURRENT_UPLOADS > 0:
-        import time
+        slot_id = _upload_semaphore.acquire(user.user_id, _MAX_CONCURRENT_UPLOADS)
+        if slot_id is None:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many concurrent uploads (max {_MAX_CONCURRENT_UPLOADS}). "
+                "Wait for current uploads to finish.",
+            )
+        request.state.upload_slot = slot_id
+        _upload_semaphore.keep_alive(user.user_id, slot_id)
 
-        with _upload_lock:
-            slots = _active_uploads.get(user.user_id, [])
-            # Auto-expire stale slots (protects against leaked slots from failed uploads)
-            now = time.time()
-            slots = [t for t in slots if now - t < _UPLOAD_SLOT_TIMEOUT]
-            _active_uploads[user.user_id] = slots
+    # The caller only releases after this returns, so release here on any failure
+    try:
+        org = user_orgs[0]
+        used = get_org_disk_usage(org.org_id)
+        quota = get_org_quota(org.org_id)
 
-            if len(slots) >= _MAX_CONCURRENT_UPLOADS:
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"Too many concurrent uploads (max {_MAX_CONCURRENT_UPLOADS}). "
-                    "Wait for current uploads to finish.",
-                )
-            slots.append(now)
-
-    org = user_orgs[0]
-    used = get_org_disk_usage(org.org_id)
-    quota = get_org_quota(org.org_id)
-
-    if used + additional_bytes > quota:
-        _release_upload_slot(user.user_id)
-        used_gb = round(used / _GB, 1)
-        quota_gb = round(quota / _GB, 1)
-        raise HTTPException(
-            status_code=413,
-            detail=f"Storage quota exceeded: {used_gb} GB used of {quota_gb} GB. "
-            f"Delete clips or contact an admin to increase your quota.",
-        )
+        if used + additional_bytes > quota:
+            used_gb = round(used / _GB, 1)
+            quota_gb = round(quota / _GB, 1)
+            raise HTTPException(
+                status_code=413,
+                detail=f"Storage quota exceeded: {used_gb} GB used of {quota_gb} GB. "
+                f"Delete clips or contact an admin to increase your quota.",
+            )
+    except BaseException:
+        _release_upload_slot(request, user.user_id)
+        raise
 
 
-def _release_upload_slot(user_id: str) -> None:
-    """Release a concurrent upload slot (removes oldest)."""
-    with _upload_lock:
-        slots = _active_uploads.get(user_id, [])
-        if slots:
-            slots.pop(0)  # remove oldest slot
-        if not slots:
-            _active_uploads.pop(user_id, None)
+def _release_upload_slot(request: Request, user_id: str) -> None:
+    """Release the upload slot taken by this request, if any."""
+    slot_id = getattr(request.state, "upload_slot", None)
+    if slot_id:
+        request.state.upload_slot = None
+        _upload_semaphore.release(user_id, slot_id)
 
 
 def finish_upload(request: Request) -> None:
@@ -196,7 +194,7 @@ def finish_upload(request: Request) -> None:
     user = get_current_user(request)
     if not user or user.is_admin:
         return
-    _release_upload_slot(user.user_id)
+    _release_upload_slot(request, user.user_id)
     # Invalidate cached disk usage so next check is fresh
     org_store = get_org_store()
     user_orgs = org_store.list_user_orgs(user.user_id)

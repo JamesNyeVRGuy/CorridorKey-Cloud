@@ -25,6 +25,8 @@ interface JobsState {
 	queuedJobs: Job[];
 	jobHistory: Job[];
 	jobStartedAt: number | null;
+	loaded: boolean;
+	error: string | null;
 }
 
 export const useJobs = create<JobsState>(() => ({
@@ -33,6 +35,8 @@ export const useJobs = create<JobsState>(() => ({
 	queuedJobs: [],
 	jobHistory: [],
 	jobStartedAt: null,
+	loaded: false,
+	error: null,
 }));
 
 /** Dismiss a job from local history (server still keeps it). */
@@ -81,9 +85,13 @@ export async function refreshJobs() {
 			queuedJobs: res.queued,
 			jobHistory: dismissed.size > 0 ? res.history.filter((j: Job) => !dismissed.has(j.id)) : res.history,
 			jobStartedAt,
+			loaded: true,
+			error: null,
 		});
-	} catch {
-		// silently fail
+	} catch (e) {
+		// Keep loaded data on background refresh failures; record error for
+		// pages that have not loaded yet.
+		useJobs.setState({ error: e instanceof Error ? e.message : String(e) });
 	} finally {
 		refreshPending = false;
 	}

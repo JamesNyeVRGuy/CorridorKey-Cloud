@@ -22,11 +22,31 @@
 	box-shadow: inset 0 0 20px rgba(255, 242, 3, 0.02);
 }
 
+.job-row.running.prepass {
+	background: linear-gradient(90deg, rgba(255, 157, 46, 0.08), transparent);
+	border-left: 3px solid var(--progress-prepass);
+	box-shadow: inset 0 0 20px rgba(255, 157, 46, 0.03);
+}
+
+.prepass-text {
+	color: var(--progress-prepass);
+}
+
+.job-row.running.uploading {
+	background: linear-gradient(90deg, rgba(43, 184, 245, 0.08), transparent);
+	border-left: 3px solid var(--progress-uploading);
+	box-shadow: inset 0 0 20px rgba(43, 184, 245, 0.03);
+}
+
+.uploading-text {
+	color: var(--progress-uploading);
+}
+
 .job-type {
 	display: flex;
 	align-items: center;
 	gap: var(--sp-2);
-	font-size: 11px;
+	font-size: 12px;
 	font-weight: 500;
 	color: var(--text-secondary);
 }
@@ -55,7 +75,7 @@
 }
 
 .job-status {
-	font-size: 10px;
+	font-size: 12px;
 	letter-spacing: 0.06em;
 	font-weight: 500;
 }
@@ -68,14 +88,14 @@
 	display: flex;
 	align-items: center;
 	gap: var(--sp-1);
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 	flex-wrap: wrap;
 }
 
 .stat-sep {
 	opacity: 0.3;
-	font-size: 8px;
+	font-size: 12px;
 }
 
 .job-actions {
@@ -85,7 +105,7 @@
 }
 
 .shard-badge {
-	font-size: 8px;
+	font-size: 12px;
 	padding: 1px 4px;
 	background: var(--secondary-muted);
 	color: var(--secondary);
@@ -94,7 +114,7 @@
 }
 
 .job-node {
-	font-size: 9px;
+	font-size: 12px;
 	color: var(--secondary);
 	padding: 1px 5px;
 	border: 1px solid var(--secondary-muted);
@@ -103,7 +123,7 @@
 }
 
 .job-id {
-	font-size: 9px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 }
 
@@ -198,7 +218,7 @@
 
 .job-error {
 	grid-column: 1 / -1;
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--state-error);
 	padding: var(--sp-1) 0 0 calc(110px + var(--sp-3));
 	display: flex;
@@ -207,14 +227,14 @@
 }
 
 .expand-hint {
-	font-size: 9px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 	flex-shrink: 0;
 }
 
 .job-log {
 	grid-column: 1 / -1;
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--text-secondary);
 	background: var(--surface-1);
 	padding: var(--sp-3);
@@ -224,4 +244,34 @@
 	white-space: pre-wrap;
 	word-break: break-all;
 	margin: var(--sp-2) 0 0 calc(110px + var(--sp-3));
+}
+
+@media (max-width: 640px) {
+	.job-row {
+		grid-template-columns: 1fr auto;
+		gap: var(--sp-2);
+		padding: var(--sp-3);
+	}
+
+	.job-info {
+		grid-column: 1 / -1;
+		order: 2;
+	}
+
+	.job-type {
+		order: 0;
+	}
+
+	.job-actions {
+		order: 1;
+		gap: var(--sp-1);
+		flex-wrap: wrap;
+		justify-content: flex-end;
+	}
+
+	.job-error,
+	.job-log {
+		padding-left: 0;
+		margin-left: 0;
+	}
 }

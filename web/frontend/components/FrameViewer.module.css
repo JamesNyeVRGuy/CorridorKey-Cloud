@@ -10,15 +10,64 @@
 
 .viewer-viewport {
 	position: relative;
-	aspect-ratio: 16 / 9;
+	width: 100%;
+	height: auto;
+	aspect-ratio: var(--frame-aspect-ratio, 16 / 9);
+	max-width: var(--frame-max-width, 100%);
+	max-height: 70svh;
+	margin-inline: auto;
 	background: var(--bg, repeating-conic-gradient(var(--surface-3) 0% 25%, var(--surface-2) 0% 50%) 0 0 / 16px 16px);
 	overflow: hidden;
+}
+
+/*
+ * Fill mode: the viewer takes the parent's remaining height. The stage is a
+ * size container, so the viewport can be the largest box with the media's
+ * aspect ratio that fits (zoom, wipe and split stay aligned to the media).
+ */
+.viewer.fill {
+	flex: 1;
+	min-height: 0;
+}
+
+.stage {
+	display: flex;
+	flex: 1;
+	align-items: center;
+	justify-content: center;
+	min-height: 0;
+	container-type: size;
+	background: var(--surface-0);
+}
+
+.fill .viewer-viewport {
+	width: min(100cqw, calc(100cqh * var(--frame-aspect-ratio, 1.7778)));
+	max-width: none;
+	max-height: none;
+	margin: 0;
+}
+
+/* Phones scroll the page, so there is no height to fill: size by width. */
+@media (max-width: 768px) {
+	.viewer.fill {
+		flex: none;
+	}
+
+	.stage {
+		container-type: normal;
+	}
+
+	.fill .viewer-viewport {
+		width: 100%;
+		max-height: 70svh;
+	}
 }
 
 .viewer-viewport img {
 	width: 100%;
 	height: 100%;
 	object-fit: contain;
+	object-position: center;
 	transition: opacity 0.1s;
 	transform: var(--zoom-transform, none);
 	transform-origin: 0 0;
@@ -71,7 +120,12 @@
 }
 
 .compare-side {
+	display: flex;
 	flex: 1;
+	align-items: center;
+	justify-content: center;
+	min-width: 0;
+	min-height: 0;
 	position: relative;
 	overflow: hidden;
 }
@@ -80,6 +134,7 @@
 	width: 100%;
 	height: 100%;
 	object-fit: contain;
+	object-position: center;
 	transform: var(--zoom-transform, none);
 	transform-origin: 0 0;
 }
@@ -89,7 +144,7 @@
 	top: 8px;
 	left: 8px;
 	padding: 2px 8px;
-	font-size: 10px;
+	font-size: 12px;
 	font-weight: 600;
 	color: var(--text-primary);
 	background: rgba(0, 0, 0, 0.75);
@@ -119,6 +174,7 @@
 	width: 100%;
 	height: 100%;
 	object-fit: contain;
+	object-position: center;
 	transform: var(--zoom-transform, none);
 	transform-origin: 0 0;
 }
@@ -175,7 +231,7 @@
 	top: 8px;
 	z-index: 4;
 	padding: 2px 8px;
-	font-size: 10px;
+	font-size: 12px;
 	font-weight: 600;
 	color: var(--text-primary);
 	background: rgba(0, 0, 0, 0.75);
@@ -183,17 +239,8 @@
 	letter-spacing: 0.04em;
 }
 
-.compare-controls {
-	display: flex;
-	align-items: center;
-	gap: var(--sp-3);
-}
-
-.compare-ctrl-label {
-	font-size: 9px;
-	color: var(--text-tertiary);
-	letter-spacing: 0.08em;
-	flex-shrink: 0;
+.wipe-label-b {
+	left: auto;
 }
 
 .overlay {
@@ -232,7 +279,7 @@
 	top: var(--sp-2);
 	right: var(--sp-2);
 	padding: 3px 8px;
-	font-size: 10px;
+	font-size: 12px;
 	font-weight: 600;
 	color: var(--accent);
 	background: rgba(0, 0, 0, 0.75);
@@ -248,107 +295,7 @@
 	color: #000;
 }
 
-.frame-counter {
-	position: absolute;
-	bottom: var(--sp-2);
-	right: var(--sp-2);
-	padding: 2px 6px;
-	font-size: 10px;
-	color: var(--text-primary);
-	background: rgba(0, 0, 0, 0.7);
-	border-radius: var(--radius-sm);
-	pointer-events: none;
-}
-
 @keyframes spin { to { transform: rotate(360deg); } }
-
-.viewer-controls {
-	padding: var(--sp-3);
-	display: flex;
-	flex-direction: column;
-	gap: var(--sp-3);
-	border-top: 1px solid var(--border);
-	background: var(--surface-2);
-}
-
-.controls-row {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	gap: var(--sp-3);
-}
-
-.pass-tabs {
-	display: flex;
-	gap: 4px;
-	flex-wrap: wrap;
-}
-
-.pass-tab {
-	padding: 6px 10px;
-	min-height: 28px;
-	font-size: 10px;
-	font-weight: 500;
-	border: 1px solid var(--border);
-	border-radius: var(--radius-sm);
-	background: var(--surface-3);
-	color: var(--text-secondary);
-	cursor: pointer;
-	transition: all 0.1s;
-}
-
-.pass-tab:hover { color: var(--text-primary); border-color: var(--text-tertiary); }
-.pass-tab.active { color: var(--accent); border-color: var(--accent); background: var(--accent-muted); }
-
-.mode-actions {
-	display: flex;
-	align-items: center;
-	gap: var(--sp-2);
-	flex-shrink: 0;
-}
-
-.mode-toggle {
-	display: flex;
-	border: 1px solid var(--border);
-	border-radius: var(--radius-sm);
-	overflow: hidden;
-}
-
-.mode-btn {
-	padding: 6px 10px;
-	min-height: 28px;
-	font-size: 10px;
-	font-weight: 500;
-	border: none;
-	background: var(--surface-3);
-	color: var(--text-secondary);
-	cursor: pointer;
-	transition: all 0.1s;
-}
-
-.mode-btn:first-child { border-right: 1px solid var(--border); }
-.mode-btn:hover { color: var(--text-primary); }
-.mode-btn.active { color: var(--accent); background: var(--accent-muted); }
-
-.dl-btn {
-	display: flex;
-	align-items: center;
-	gap: 4px;
-	padding: 3px 8px;
-	height: 24px;
-	font-size: 10px;
-	border: 1px solid var(--border);
-	border-radius: var(--radius-sm);
-	color: var(--text-secondary);
-	transition: all 0.1s;
-}
-
-.bg-toggle {
-	border: 1px solid var(--border);
-	border-radius: var(--radius-sm);
-}
-
-.dl-btn:hover { color: var(--accent); border-color: var(--accent); }
 
 .encode-progress {
 	position: absolute;
@@ -382,7 +329,7 @@
 }
 
 .encode-pct {
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--accent);
 	font-weight: 600;
 }
@@ -401,22 +348,31 @@
 }
 
 .not-ready-hint {
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--text-tertiary);
-}
-
-.scrub-row {
-	display: flex;
-	align-items: center;
-	gap: var(--sp-2);
 }
 
 .scrub-wrap {
 	flex: 1;
+	min-width: 0;
 	position: relative;
 	height: 16px;
 	display: flex;
 	align-items: center;
+	overflow: hidden;
+}
+
+.scrub-wrap::before {
+	content: '';
+	position: absolute;
+	left: 0;
+	right: 0;
+	top: 50%;
+	height: 4px;
+	transform: translateY(-50%);
+	background: var(--surface-4);
+	border-radius: 2px;
+	pointer-events: none;
 }
 
 .scrub-progress {
@@ -430,33 +386,20 @@
 	opacity: 0.4;
 	pointer-events: none;
 	transition: width 0.3s ease-out;
+	z-index: 0;
 }
-
-.tbtn {
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	width: 24px;
-	height: 22px;
-	border: 1px solid var(--border);
-	border-radius: var(--radius-sm);
-	background: var(--surface-3);
-	color: var(--text-secondary);
-	cursor: pointer;
-	transition: all 0.1s;
-	flex-shrink: 0;
-}
-
-.tbtn:hover { color: var(--text-primary); background: var(--surface-4); }
 
 .scrub-slider {
+	position: relative;
+	z-index: 2;
 	flex: 1;
+	min-width: 0;
+	width: 100%;
 	-webkit-appearance: none;
 	appearance: none;
 	height: 4px;
-	background: var(--surface-4);
+	background: transparent;
 	border-radius: 2px;
-	outline: none;
 	cursor: pointer;
 }
 
@@ -479,29 +422,147 @@
 	border: 2px solid var(--surface-2);
 }
 
-.fps-row {
+.viewer {
+	width: 100%;
+	max-width: 100%;
+	min-width: 0;
+	box-sizing: border-box;
+}
+
+.viewer-viewport {
+	width: 100%;
+	max-width: var(--frame-max-width, 100%);
+	box-sizing: border-box;
+}
+
+.viewer-viewport img,
+.viewer-viewport video,
+.compare-side img,
+.wipe-layer img {
+	max-width: 100%;
+	max-height: 100%;
+}
+
+.viewer-viewport canvas {
+	max-width: 100%;
+}
+
+.histogram-overlay {
+	max-width: calc(100% - 16px);
+	box-sizing: border-box;
+}
+
+@media (max-width: 899px) {
+
+	.viewer-viewport {
+		max-height: 70vh;
+	}
+}
+
+.encode-bar {
+	max-width: calc(100% - 32px);
+}
+
+@supports (height: 70svh) {
+	.viewer-viewport { max-height: 70svh; }
+}
+
+/*
+ * One-row viewer bar: transport + scrubber on the left, view tools on the
+ * right. When the viewer is narrow the tools wrap under the transport.
+ */
+.viewer-bar {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
-	gap: var(--sp-2);
+	gap: 6px 12px;
+	padding: 6px 8px;
+	border-top: 1px solid var(--border);
+	background: var(--surface-2);
 }
 
-.fps-label {
-	font-size: 10px;
-	color: var(--text-tertiary);
+.transport {
+	display: flex;
+	flex: 1 1 320px;
+	align-items: center;
+	gap: 2px;
+	min-width: 0;
 }
 
-.fps-select {
-	padding: 2px 6px;
-	font-size: 10px;
-	background: var(--surface-3);
-	border: 1px solid var(--border);
-	border-radius: var(--radius-sm);
-	color: var(--text-secondary);
-	cursor: pointer;
+.transport .scrub-wrap {
+	margin: 0 8px;
 }
 
-.fps-hint {
-	font-size: 9px;
-	color: var(--text-tertiary);
+.tools {
+	display: flex;
+	flex: 0 1 auto;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 6px;
 	margin-left: auto;
+}
+
+.counter {
+	flex-shrink: 0;
+	min-width: 64px;
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+	color: var(--text-primary);
+	text-align: right;
+}
+
+.counter-total {
+	color: var(--text-tertiary);
+}
+
+.bar-label {
+	font-size: 11px;
+	color: var(--text-tertiary);
+	white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+	.transport {
+		flex-basis: 100%;
+		flex-wrap: wrap;
+		row-gap: 4px;
+	}
+
+	.transport .scrub-wrap {
+		order: 10;
+		flex: 1 1 calc(100% - 88px);
+		min-width: 120px;
+		margin: 0 8px 0 0;
+	}
+
+	.tools {
+		flex-wrap: wrap;
+		justify-content: flex-start;
+		width: 100%;
+		margin-left: 0;
+	}
+
+	.counter {
+		order: 11;
+		min-width: 0;
+	}
+}
+
+/*
+ * In/out range on the scrubber. Positions follow the thumb centre: a 12px
+ * thumb travels across (100% - 12px), offset by half its width.
+ */
+.scrub-range {
+	position: absolute;
+	top: 50%;
+	left: calc(6px + var(--range-start) * (100% - 12px));
+	width: calc((var(--range-end) - var(--range-start)) * (100% - 12px));
+	height: 10px;
+	background: color-mix(in srgb, var(--accent) 22%, transparent);
+	border-inline: 2px solid var(--accent);
+	border-radius: 2px;
+	transform: translate(-2px, -50%);
+	pointer-events: none;
+	z-index: 1;
 }

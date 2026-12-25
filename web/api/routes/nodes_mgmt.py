@@ -105,12 +105,36 @@ def _broadcast_node_update(node: NodeInfo) -> None:
 # --- Listing ---
 
 
+def _node_phase(raw_phase: str | None) -> str:
+    """Map an internal job phase string to the public node phase enum."""
+    if raw_phase == "downloading":
+        return "downloading"
+    if raw_phase == "uploading":
+        return "uploading"
+    return "processing"
+
+
+def _running_jobs_index() -> tuple[dict[str, object], dict[str, object]]:
+    """Build single-snapshot lookups of running jobs by job id and node id."""
+    from ..deps import get_queue
+
+    queue = get_queue()
+    by_id: dict[str, object] = {}
+    by_node: dict[str, object] = {}
+    for job in queue.running_jobs:
+        by_id[job.id] = job
+        if job.claimed_by and job.claimed_by != "local":
+            by_node.setdefault(job.claimed_by, job)
+    return by_id, by_node
+
+
 @router.get("")
 def list_managed_nodes(request: Request):
     """List nodes visible to the current user, filtered by org membership.
 
-    Sensitive fields (host IP) are redacted for members who can't manage
-    the node. Only org admins/owners and platform admins see full details.
+    Host addresses are shown only to platform admins. Other operational fields
+    are redacted for members who can't manage the node (org admins/owners and
+    platform admins can).
     """
     user = _get_user(request)
     all_nodes = get_node_state().list_nodes()
@@ -123,6 +147,20 @@ def list_managed_nodes(request: Request):
         if n.org_id and n.org_id not in org_names:
             org = org_store.get_org(n.org_id)
             org_names[n.org_id] = org.name if org else ""
+
+    viewer_org_ids: set[str] = set()
+    if AUTH_ENABLED and user is not None and not user.is_admin:
+        viewer_org_ids = {o.org_id for o in org_store.list_user_orgs(user.user_id)}
+
+    def _can_see_job(job: object | None) -> bool:
+        if not AUTH_ENABLED or user is None or user.is_admin:
+            return True
+        if job is None:
+            return False
+        job_org_id = getattr(job, "org_id", None)
+        return bool(job_org_id and job_org_id in viewer_org_ids)
+
+    running_by_id, running_by_node = _running_jobs_index()
 
     # Load reputations (CRKY-30)
     from ..node_reputation import get_all_reputations
@@ -139,6 +177,36 @@ def list_managed_nodes(request: Request):
         data["org_name"] = org_names.get(n.org_id or "", "")
         rep = rep_map.get(n.node_id)
         data["reputation"] = rep.to_dict() if rep else None
+
+        # Derive public phase string from the single running-jobs snapshot.
+        # Never attach clip name, job id, or org metadata for jobs the viewer cannot see.
+        slot_phase: str | None = None
+        for g_data in data.get("gpus") or []:
+            slot_job_id = g_data.get("current_job_id")
+            slot_job = running_by_id.get(slot_job_id) if slot_job_id else None
+            g_phase = _node_phase(getattr(slot_job, "phase", None)) if slot_job is not None else None
+            g_data["phase"] = g_phase
+            if slot_phase is None and g_phase is not None:
+                slot_phase = g_phase
+            if slot_job_id and not _can_see_job(slot_job):
+                g_data["current_job_id"] = None
+
+        # Phase: the node's own current job, else the first busy GPU slot, else any
+        # running job claimed by this node (phase only, never its identity).
+        own_job = running_by_id.get(n.current_job_id) if n.current_job_id else None
+        phase_job = own_job if own_job is not None else (None if slot_phase else running_by_node.get(n.node_id))
+        if own_job is not None:
+            data["phase"] = _node_phase(getattr(own_job, "phase", None))
+        elif slot_phase is not None:
+            data["phase"] = slot_phase
+        elif phase_job is not None:
+            data["phase"] = _node_phase(getattr(phase_job, "phase", None))
+        else:
+            data["phase"] = None
+        # Mask the serialized id based on the exact job it names.
+        if data.get("current_job_id") and not _can_see_job(own_job):
+            data["current_job_id"] = None
+
         # Version comparison — use build_number for proper ordering
         from ..version import BUILD_NUMBER
 
@@ -149,6 +217,9 @@ def list_managed_nodes(request: Request):
         else:
             data["version_match"] = True
         data["server_version"] = server_version
+        if AUTH_ENABLED and user is not None and not user.is_admin:
+            # Node addresses are for platform admins only, even for org admins.
+            data["host"] = "***"
         if not can_manage:
             # Redact infrastructure/operational details for read-only members.
             # Members see: name, status, GPU names, busy state — enough to
@@ -414,9 +485,8 @@ def get_node_setup_info(request: Request):
     if public_url:
         main_url = public_url.rstrip("/")
     else:
-        forwarded_proto = request.headers.get("x-forwarded-proto", request.url.scheme)
-        forwarded_host = request.headers.get("x-forwarded-host", request.url.netloc)
-        main_url = f"{forwarded_proto}://{forwarded_host}"
+        # TrustedEdgeHeadersMiddleware rewrites scheme/host on verified edge requests.
+        main_url = f"{request.url.scheme}://{request.url.netloc}"
 
     return {
         "main_url": main_url,

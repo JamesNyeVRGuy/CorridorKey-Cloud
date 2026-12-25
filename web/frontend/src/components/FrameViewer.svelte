@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { api, getFileTransferBase } from '$lib/api';
-	import { getActiveOrgId } from '$lib/auth';
 	import { onMount } from 'svelte';
 
 	let {
@@ -217,26 +216,15 @@
 		frameCount > 0 ? api.preview.url(clipName, selectedPass, currentFrame) : null
 	);
 
-	function authUrl(path: string): string {
-		const params = new URLSearchParams();
-		const token = localStorage.getItem('ck:auth_token');
-		if (token) params.set('token', token);
-		const orgId = getActiveOrgId();
-		if (orgId) params.set('org', orgId);
-		const qs = params.toString();
-		const sep = path.includes('?') ? '&' : '?';
-		return qs ? `${path}${sep}${qs}` : path;
-	}
-
 	let videoUrl = $derived(
 		frameCount > 0
-			? authUrl(`${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${selectedPass}/video?fps=${playbackFps}`)
+			? api.preview.videoUrl(clipName, selectedPass, playbackFps)
 			: null
 	);
 
 	let downloadUrl = $derived(
 		frameCount > 0
-			? authUrl(`${getFileTransferBase()}/api/preview/${encodeURIComponent(clipName)}/${selectedPass}/download`)
+			? api.preview.downloadUrl(clipName, selectedPass)
 			: null
 	);
 
@@ -388,7 +376,7 @@
 				{#if compareNotReady}
 					<div class="not-ready-overlay"><span class="mono">Not yet rendered</span></div>
 				{:else if compareUrl}
-					<img src={compareUrl} alt="Compare — {comparePass}" />
+					<img src={compareUrl} crossorigin="use-credentials" alt="Compare — {comparePass}" />
 				{/if}
 				<span class="compare-label mono">{passLabels[comparePass] ?? comparePass}</span>
 			</div>
@@ -397,7 +385,7 @@
 				{#if frameNotReady}
 					<div class="not-ready-overlay"><span class="mono">Not yet rendered</span></div>
 				{:else if imgUrl}
-					<img src={imgUrl} alt="Frame {currentFrame} — {selectedPass}" />
+					<img src={imgUrl} crossorigin="use-credentials" alt="Frame {currentFrame} — {selectedPass}" />
 				{/if}
 				<span class="compare-label mono">{passLabels[selectedPass] ?? selectedPass}</span>
 			</div>
@@ -407,7 +395,7 @@
 				{#if frameNotReady}
 					<div class="not-ready-overlay"><span class="mono">Not yet rendered</span></div>
 				{:else if imgUrl}
-					<img src={imgUrl} alt="Frame {currentFrame} — {selectedPass}" />
+					<img src={imgUrl} crossorigin="use-credentials" alt="Frame {currentFrame} — {selectedPass}" />
 				{/if}
 			</div>
 			<!-- Wipe: A layer (clipped) -->
@@ -415,7 +403,7 @@
 				{#if compareNotReady}
 					<div class="not-ready-overlay"><span class="mono">Not yet rendered</span></div>
 				{:else if compareUrl}
-					<img src={compareUrl} alt="Compare — {comparePass}" />
+					<img src={compareUrl} crossorigin="use-credentials" alt="Compare — {comparePass}" />
 				{/if}
 			</div>
 			<!-- Wipe divider -->
@@ -455,6 +443,7 @@
 		{:else if mode === 'video' && videoUrl}
 			<!-- svelte-ignore a11y_media_has_caption -->
 			<video
+				crossorigin="use-credentials"
 				src={videoUrl}
 				controls
 				loop
@@ -468,17 +457,17 @@
 			</div>
 		{:else if imgUrl && !error}
 			{#if prevFrameUrl}
-				<img src={prevFrameUrl} alt="Previous frame" class="onion-prev" />
+				<img src={prevFrameUrl} crossorigin="use-credentials" alt="Previous frame" class="onion-prev" />
 			{/if}
 			{#if nextFrameUrl}
-				<img src={nextFrameUrl} alt="Next frame" class="onion-next" />
+				<img src={nextFrameUrl} crossorigin="use-credentials" alt="Next frame" class="onion-next" />
 			{/if}
 			<img
 				bind:this={mainImgEl}
 				src={imgUrl}
 				alt="Frame {currentFrame} — {selectedPass}"
 				class:loading
-				crossorigin="anonymous"
+				crossorigin="use-credentials"
 				onload={onImgLoad}
 				onerror={onImgError}
 			/>

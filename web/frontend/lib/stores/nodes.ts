@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { api } from '@/lib/api';
 
+export type NodePhase = 'downloading' | 'processing' | 'uploading' | null;
+
 export interface GPUSlot {
 	index: number;
 	name: string;
@@ -8,6 +10,7 @@ export interface GPUSlot {
 	vram_free_gb: number;
 	status: string;
 	current_job_id: string | null;
+	phase?: NodePhase;
 }
 
 export interface NodeSchedule {
@@ -59,6 +62,7 @@ export interface NodeInfo {
 	vram_free_gb: number;
 	status: string;
 	current_job_id: string | null;
+	phase?: NodePhase;
 	last_heartbeat: number;
 	capabilities: string[];
 	shared_storage: string | null;
@@ -85,10 +89,14 @@ export interface NodeInfo {
 
 interface NodesState {
 	nodes: NodeInfo[];
+	loaded: boolean;
+	error: string | null;
 }
 
 export const useNodes = create<NodesState>(() => ({
 	nodes: [],
+	loaded: false,
+	error: null,
 }));
 
 let refreshPending = false;
@@ -103,9 +111,11 @@ export async function refreshNodes() {
 	refreshPending = true;
 	try {
 		const list = await api.nodes.list();
-		useNodes.setState({ nodes: sortNodes(list) });
-	} catch {
-		// silently fail
+		useNodes.setState({ nodes: sortNodes(list), loaded: true, error: null });
+	} catch (e) {
+		// A failed poll keeps any loaded data; record the error so pages that
+		// have no data yet can still surface it.
+		useNodes.setState({ error: e instanceof Error ? e.message : String(e) });
 	} finally {
 		refreshPending = false;
 	}

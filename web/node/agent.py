@@ -13,6 +13,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -118,7 +119,9 @@ class NodeAgent:
         self.shared_storage = config.SHARED_STORAGE or None
         self.poll_interval = config.POLL_INTERVAL
         self.heartbeat_interval = config.HEARTBEAT_INTERVAL
-        self.file_transfer = FileTransfer(self.main_url, self.node_id, auth_token=config.AUTH_TOKEN)
+        # One FileTransfer per job thread: each carries its own job_id, and jobs
+        # on different GPUs run concurrently (see the file_transfer property).
+        self._transfer_local = threading.local()
         self.tray = tray  # Optional TrayApp instance for status updates
 
         self._stop = threading.Event()
@@ -126,9 +129,27 @@ class NodeAgent:
         self._gpu_indices = self._resolve_gpus()
         self._busy_gpus: set[int] = set()  # GPU indices currently processing
         self._busy_lock = threading.Lock()
+        # Engine guard: one service must not run mixed-engine jobs concurrently.
 
         if self.tray:
             self.tray.set_server_url(self.main_url)
+
+    @property
+    def file_transfer(self) -> FileTransfer:
+        override = getattr(self, "_transfer_override", None)
+        if override is not None:
+            return override
+        local = self.__dict__.setdefault("_transfer_local", threading.local())
+        transfer = getattr(local, "transfer", None)
+        if transfer is None:
+            transfer = FileTransfer(self.main_url, self.node_id, auth_token=config.AUTH_TOKEN)
+            local.transfer = transfer
+        return transfer
+
+    @file_transfer.setter
+    def file_transfer(self, value) -> None:
+        # Used by tests to inject a fake shared by every thread.
+        self._transfer_override = value
 
     def _resolve_gpus(self) -> list[int]:
         """Determine which GPUs to use based on config."""
@@ -150,6 +171,7 @@ class NodeAgent:
             svc = CorridorKeyService()
             svc.detect_device()
             # Access the engine to trigger model loading
+            logger.info("Pre-warming CorridorKey 2.0")
             engine = svc._get_engine()
             self._model_compiled = getattr(engine, "compiled", False)
             elapsed = _time.monotonic() - t0
@@ -303,17 +325,34 @@ class NodeAgent:
                 return None
             r.raise_for_status()
             data = r.json()
+            if data.get("reason") == "engine_unavailable":
+                logger.info(data.get("message", "Waiting for a compatible inference engine"))
             return data.get("job")
         except Exception as e:
             logger.debug(f"Poll failed: {e}")
             return None
 
-    def _report_progress(self, job_id: str, current: int, total: int) -> bool:
+    def _report_progress(
+        self,
+        job_id: str,
+        current: int,
+        total: int,
+        *,
+        phase: str | None = None,
+        phase_current: int | None = None,
+        phase_total: int | None = None,
+    ) -> bool:
         """Report progress. Returns False if the job was cancelled server-side."""
-        if self.tray and current > 0:
+        if getattr(self, "tray", None) and current > 0:
             self.tray.set_progress(job_id, current, total)
         try:
-            params = {"job_id": job_id, "current": current, "total": total}
+            params: dict[str, str | int] = {"job_id": job_id, "current": current, "total": total}
+            if phase is not None:
+                params["phase"] = phase
+            if phase_current is not None:
+                params["phase_current"] = phase_current
+            if phase_total is not None:
+                params["phase_total"] = phase_total
             r = self._api("post", f"/api/nodes/{self.node_id}/job-progress", params=params)
             if r.status_code == 200:
                 data = r.json()
@@ -334,6 +373,16 @@ class NodeAgent:
         except Exception:
             pass
         return False
+
+    def _report_warning(self, job_id: str, message: str) -> None:
+        try:
+            self._api(
+                "post",
+                f"/api/nodes/{self.node_id}/job-warning",
+                json={"job_id": job_id, "message": message},
+            )
+        except Exception as e:
+            logger.debug("Failed to report warning for job %s: %s", job_id, e)
 
     def _report_result(
         self,
@@ -385,9 +434,7 @@ class NodeAgent:
         input frames. Without this guard those jobs ride the normal completion
         path and show up as "completed 0 frames" in the user's UI.
         """
-        if job_type in ("gvm_alpha", "videomama_alpha"):
-            out_dir = os.path.join(clip_dir, "AlphaHint")
-        elif job_type == "inference":
+        if job_type == "inference" or job_type in ("gvm_alpha", "videomama_alpha"):
             # Inference writes at least one of FG/Matte/Comp/Processed. Consider
             # the run successful if any of these has content.
             candidates = [os.path.join(clip_dir, "Output", sub) for sub in ("Processed", "Matte", "FG", "Comp")]
@@ -399,20 +446,7 @@ class NodeAgent:
                 f"Output/{{FG,Matte,Comp,Processed}} under '{clip_dir}'. "
                 "Likely a silent failure in the inference path."
             )
-        else:
-            return  # unknown job_type, skip the check
-        if not os.path.isdir(out_dir):
-            raise RuntimeError(
-                f"Job finished but output directory '{out_dir}' was never created. "
-                "Likely a silent failure before any frame was written."
-            )
-        has_files = any(os.path.isfile(os.path.join(out_dir, f)) for f in os.listdir(out_dir))
-        if not has_files:
-            raise RuntimeError(
-                f"Job finished but output directory '{out_dir}' is empty. "
-                "Likely a silent failure (unsupported GPU op, crashed library, "
-                "or empty input shard)."
-            )
+        return  # unknown job_type, skip the check
 
     def _process_job(self, job_data: dict, gpu_index: int = 0) -> None:
         """Process a job -- run inference using a GPU subprocess or in-process."""
@@ -430,62 +464,55 @@ class NodeAgent:
         dl_stats = TransferStats()
         ul_stats = TransferStats()
 
-        if use_shared:
-            clips_dir = str(Path(job_data.get("shared_clip_root", "")).parent)
-        else:
-            clips_dir, dl_stats = self._download_job_files(job_data)
-            if dl_stats.mbps > 0:
-                logger.info(f"Download complete: {dl_stats.mbps:.1f} MB/s")
-            # Downloaded files ARE the frame range -- strip it so inference
-            # processes all local files instead of re-indexing into the subset
-            if job_data.get("params", {}).get("frame_range"):
-                job_data = {**job_data, "params": {**job_data["params"], "frame_range": None}}
+        clips_dir = None
+        try:
+            if use_shared:
+                clips_dir = str(Path(job_data.get("shared_clip_root", "")).parent)
+            else:
+                clips_dir, dl_stats = self._download_job_files(job_data)
+                if dl_stats.mbps > 0:
+                    logger.info(f"Download complete: {dl_stats.mbps:.1f} MB/s")
+                if job_data.get("params", {}).get("frame_range"):
+                    job_data = {**job_data, "params": {**job_data["params"], "_frame_range_subset": True}}
 
-        if len(self._gpu_indices) == 1:
-            self._run_single_gpu(job_data, clips_dir)
-        else:
-            self._run_subprocess_gpu(job_data, clips_dir, gpu_index)
+            if len(self._gpu_indices) == 1:
+                self._run_single_gpu(job_data, clips_dir)
+            else:
+                self._run_subprocess_gpu(job_data, clips_dir, gpu_index)
 
-        # Verify output was actually produced before we report completion.
-        # Catches silent failures (e.g. torch op skipped on unsupported GPU,
-        # libs crash after emitting success, empty input shard).
-        clip_output_dir = os.path.join(clips_dir, clip_name)
-        self._verify_output_produced(job_data.get("job_type", ""), clip_output_dir)
+            clip_output_dir = os.path.join(clips_dir, clip_name)
+            self._verify_output_produced(job_data.get("job_type", ""), clip_output_dir)
+            if self._is_cancelled(job_id):
+                logger.info(f"Job {job_id} cancelled before upload -- skipping result upload")
+                self._report_result(job_id, "cancelled", download_mbps=dl_stats.mbps)
+                return
 
-        # Check cancellation before uploading (avoid wasting bandwidth)
-        if self._is_cancelled(job_id):
-            logger.info(f"Job {job_id} cancelled before upload -- skipping result upload")
+            if not use_shared and clips_dir:
+                out_cfg = job_data.get("params", {}).get("output_config", {})
+                enabled_outputs = [
+                    k
+                    for k, enabled in [
+                        ("fg", out_cfg.get("fg_enabled", False)),
+                        ("matte", out_cfg.get("matte_enabled", False)),
+                        ("comp", out_cfg.get("comp_enabled", True)),
+                        ("processed", out_cfg.get("processed_enabled", True)),
+                    ]
+                    if enabled
+                ] or None
+                ul_stats = self._upload_results(
+                    clip_name,
+                    clips_dir,
+                    job_type=job_data.get("job_type", ""),
+                    job_id=job_id,
+                    enabled_outputs=enabled_outputs,
+                )
+                if ul_stats.mbps > 0:
+                    logger.info(f"Upload complete: {ul_stats.mbps:.1f} MB/s")
+
+            self._report_result(job_id, "completed", download_mbps=dl_stats.mbps, upload_mbps=ul_stats.mbps)
+        finally:
             if not use_shared and clips_dir:
                 self._cleanup_temp(clips_dir)
-            self._report_result(job_id, "cancelled", download_mbps=dl_stats.mbps)
-            return
-
-        # Upload results BEFORE reporting completion
-        if not use_shared and clips_dir:
-            out_cfg = job_data.get("params", {}).get("output_config", {})
-            enabled_outputs = [
-                k
-                for k, enabled in [
-                    ("fg", out_cfg.get("fg_enabled", False)),
-                    ("matte", out_cfg.get("matte_enabled", False)),
-                    ("comp", out_cfg.get("comp_enabled", True)),
-                    ("processed", out_cfg.get("processed_enabled", True)),
-                ]
-                if enabled
-            ] or None
-            ul_stats = self._upload_results(
-                clip_name,
-                clips_dir,
-                job_type=job_data.get("job_type", ""),
-                job_id=job_id,
-                enabled_outputs=enabled_outputs,
-            )
-            if ul_stats.mbps > 0:
-                logger.info(f"Upload complete: {ul_stats.mbps:.1f} MB/s")
-            self._cleanup_temp(clips_dir)
-
-        # Only report completed after results are uploaded to the server
-        self._report_result(job_id, "completed", download_mbps=dl_stats.mbps, upload_mbps=ul_stats.mbps)
 
     def _download_job_files(self, job_data: dict) -> tuple:
         """Download input files for a job. Returns (clips_dir, TransferStats).
@@ -512,7 +539,9 @@ class NodeAgent:
         # Build list of passes to download
         passes: list[tuple[str, tuple[int, int] | None]] = []
         if job_type == "inference":
-            passes = [("input", fr), ("alpha", fr)]
+            # AlphaHint is clip-scoped: transfer all hint files so a single image
+            # remains available for non-zero frame ranges and sequences are complete.
+            passes = [("input", fr), ("alpha", None)]
         elif job_type == "gvm_alpha":
             passes = [("input", fr)]
         elif job_type == "videomama_alpha":
@@ -523,37 +552,55 @@ class NodeAgent:
         def cancel_fn() -> bool:
             return self._is_cancelled(job_id)
 
-        # Collect per-thread stats
-        thread_stats: list[TransferStats] = []
-        stats_lock = threading.Lock()
-
-        def _download_with_stats(pass_name: str, pass_fr: tuple[int, int] | None) -> None:
-            _count, stats = self.file_transfer.download_pass(
-                clip_name, pass_name, clip_dir, frame_range=pass_fr, is_cancelled=cancel_fn
+        max_input_bytes = int(os.environ.get("CK_MAX_NODE_INPUT_BYTES", str(10 * 1024**3)))
+        total_bytes = 0
+        last_report = time.monotonic()
+        t0 = time.monotonic()
+        if job_id:
+            self._report_progress(
+                job_id,
+                0,
+                0,
+                phase="downloading",
+                phase_current=0,
+                phase_total=0,
             )
-            with stats_lock:
-                thread_stats.append(stats)
-
-        # Download passes in parallel -- use wall-clock time for effective throughput
-        import time as _time
-
-        t0 = _time.monotonic()
-        if len(passes) > 1:
-            threads = []
-            for pass_name, pass_fr in passes:
-                t = threading.Thread(target=_download_with_stats, args=(pass_name, pass_fr), daemon=True)
-                t.start()
-                threads.append(t)
-            for t in threads:
-                t.join()
-        elif passes:
-            _download_with_stats(passes[0][0], passes[0][1])
-        wall_elapsed = _time.monotonic() - t0
-
-        # Combine: sum bytes across threads, use wall-clock for elapsed
-        total_bytes = sum(s.bytes_transferred for s in thread_stats)
-        combined = TransferStats(bytes_transferred=total_bytes, elapsed_seconds=wall_elapsed)
-
+        try:
+            for i, (pass_name, pass_fr) in enumerate(passes):
+                remaining = max_input_bytes - total_bytes
+                if remaining < 0:
+                    raise RuntimeError(
+                        f"Job input transfer including alpha hints exceeds limit ({max_input_bytes} bytes)"
+                    )
+                _count, stats = self.file_transfer.download_pass(
+                    clip_name,
+                    pass_name,
+                    clip_dir,
+                    frame_range=pass_fr,
+                    is_cancelled=cancel_fn,
+                    max_bytes=remaining,
+                )
+                total_bytes += stats.bytes_transferred
+                if total_bytes > max_input_bytes:
+                    raise RuntimeError(
+                        f"Job input transfer including alpha hints exceeds limit ({max_input_bytes} bytes)"
+                    )
+                if job_id and total_bytes > 0:
+                    now = time.monotonic()
+                    if now - last_report >= 0.5 or i == len(passes) - 1:
+                        self._report_progress(
+                            job_id,
+                            0,
+                            0,
+                            phase="downloading",
+                            phase_current=total_bytes,
+                            phase_total=0,
+                        )
+                        last_report = now
+        except Exception:
+            shutil.rmtree(base_dir, ignore_errors=True)
+            raise
+        combined = TransferStats(bytes_transferred=total_bytes, elapsed_seconds=time.monotonic() - t0)
         return base_dir, combined
 
     def _upload_results(
@@ -565,7 +612,7 @@ class NodeAgent:
         enabled_outputs: list[str] | None = None,
     ):
         """Upload output files back to the main machine. Checks cancellation between passes."""
-        from .file_transfer import TransferStats
+        from .file_transfer import TransferStats, list_upload_files
 
         clip_dir = os.path.join(clips_dir, clip_name)
 
@@ -588,17 +635,49 @@ class NodeAgent:
             logger.info("Skipping comp pass upload (server generates previews on demand)")
 
         # Only upload alpha hints for jobs that generate them (GVM/VideoMaMa)
-        if job_type in ("gvm_alpha", "videomama_alpha"):
-            output_map["alpha"] = os.path.join(clip_dir, "AlphaHint")
-
         cancel_fn = (lambda: self._is_cancelled(job_id)) if job_id else None
+
+        total_raw_bytes = 0
+        for dir_path in output_map.values():
+            for fname in list_upload_files(dir_path):
+                total_raw_bytes += os.path.getsize(os.path.join(dir_path, fname))
+
+        uploaded_bytes = 0
+        on_upload_progress = None
+        if job_id and total_raw_bytes > 0:
+            self._report_progress(
+                job_id,
+                0,
+                0,
+                phase="uploading",
+                phase_current=0,
+                phase_total=total_raw_bytes,
+            )
+
+            def on_upload_progress(delta_bytes: int) -> None:
+                nonlocal uploaded_bytes
+                if delta_bytes <= 0:
+                    return
+                uploaded_bytes = min(total_raw_bytes, uploaded_bytes + delta_bytes)
+                self._report_progress(
+                    job_id,
+                    0,
+                    0,
+                    phase="uploading",
+                    phase_current=uploaded_bytes,
+                    phase_total=total_raw_bytes,
+                )
 
         total_bytes = 0
         total_elapsed = 0.0
         for pass_name, dir_path in output_map.items():
             if os.path.isdir(dir_path):
                 _count, stats = self.file_transfer.upload_directory(
-                    clip_name, pass_name, dir_path, is_cancelled=cancel_fn
+                    clip_name,
+                    pass_name,
+                    dir_path,
+                    is_cancelled=cancel_fn,
+                    on_progress=on_upload_progress,
                 )
                 total_bytes += stats.bytes_transferred
                 total_elapsed += stats.elapsed_seconds
@@ -649,14 +728,48 @@ class NodeAgent:
         job = GPUJob(job_type=job_type, clip_name=clip_name, params=params)
         job.id = job_id
 
+        phase_state: dict[str, str | int | None] = {
+            "phase": None,
+            "phase_current": None,
+            "phase_total": None,
+        }
+        frame_state = {"current": 0, "total": 0}
+
         def on_progress(cn: str, current: int, total: int) -> None:
-            if not self._report_progress(job_id, current, total):
+            frame_state["current"] = current
+            frame_state["total"] = total
+            if not self._report_progress(
+                job_id,
+                current,
+                total,
+                phase=phase_state["phase"] if isinstance(phase_state["phase"], str) else None,
+                phase_current=(phase_state["phase_current"] if isinstance(phase_state["phase_current"], int) else None),
+                phase_total=phase_state["phase_total"] if isinstance(phase_state["phase_total"], int) else None,
+            ):
                 # Server cancelled this job — request_cancel sets
                 # _cancel_requested which service.py checks per-frame
                 job.request_cancel()
 
+        def on_phase_progress(cn: str, phase: str, current: int, total: int) -> None:
+            phase_state["phase"] = phase
+            phase_state["phase_current"] = current
+            phase_state["phase_total"] = total
+            if phase == "keying":
+                # on_progress fires immediately after with the frame count.
+                return
+            if not self._report_progress(
+                job_id,
+                frame_state["current"],
+                frame_state["total"],
+                phase=phase,
+                phase_current=current,
+                phase_total=total,
+            ):
+                job.request_cancel()
+
         def on_warning(message: str) -> None:
             logger.warning(f"Job {job_id}: {message}")
+            self._report_warning(job_id, message)
 
         try:
             if job_type == JobType.INFERENCE:
@@ -668,23 +781,38 @@ class NodeAgent:
                     inf_params,
                     job=job,
                     on_progress=on_progress,
+                    on_phase_progress=on_phase_progress,
                     on_warning=on_warning,
                     output_config=output_config,
                     frame_range=tuple(frame_range) if frame_range else None,
                 )
             elif job_type == JobType.GVM_ALPHA:
                 gvm_frame_range = params.get("frame_range")
+                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_data.get("engine"):
+                    inf_params.engine = job_data["engine"]
                 service.run_gvm(
                     clip,
                     job=job,
                     on_progress=on_progress,
                     on_warning=on_warning,
                     frame_range=tuple(gvm_frame_range) if gvm_frame_range else None,
+                    params=inf_params,
+                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
                 )
             elif job_type == JobType.VIDEOMAMA_ALPHA:
                 chunk_size = params.get("chunk_size", 50)
+                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
+                if job_data.get("engine"):
+                    inf_params.engine = job_data["engine"]
                 service.run_videomama(
-                    clip, job=job, on_progress=on_progress, on_warning=on_warning, chunk_size=chunk_size
+                    clip,
+                    job=job,
+                    on_progress=on_progress,
+                    on_warning=on_warning,
+                    chunk_size=chunk_size,
+                    params=inf_params,
+                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
                 )
 
             # Don't report completed here — _process_job reports after upload
@@ -733,6 +861,8 @@ class NodeAgent:
                     status = msg.get("status")
                     if status == "progress":
                         self._report_progress(job_id, msg.get("current", 0), msg.get("total", 0))
+                    elif status == "warning":
+                        self._report_warning(job_id, msg.get("message", ""))
                     elif status == "completed":
                         # Don't report completed here — _process_job reports after upload
                         break

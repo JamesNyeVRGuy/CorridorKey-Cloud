@@ -1,30 +1,28 @@
-# Caddy reverse proxy for TLS termination.
+# Public TLS overlay for caddy-edge.
 #
-# Caddy auto-provisions Let's Encrypt certificates. Zero config for HTTPS.
+# Enables automatic HTTPS (Let's Encrypt) for CK_DOMAIN (and CKWEB_FILE_BASE
+# when set) and publishes ports 80 and 443 on caddy-edge.
 #
-# Run: docker compose -f docker-compose.caddy.yml up -d
+# Run together with the rest of the stack:
+#   docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml \
+#     -f docker-compose.caddy.yml --env-file .env up -d
 #
 # Requires:
 #   - CK_DOMAIN set in .env (e.g., corridorkey.yourdomain.com)
-#   - Port 80 and 443 open on the host
-#   - DNS A record pointing CK_DOMAIN to this machine's IP
+#   - Ports 80 and 443 open on the host
+#   - DNS A record pointing CK_DOMAIN (and CKWEB_FILE_BASE, if set) to this host
 
 services:
-  caddy:
-    image: caddy:2-alpine
-    restart: unless-stopped
-    ports:
+  caddy-edge:
+    ports: !override
       - "80:80"
       - "443:443"
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
     environment:
-      - CK_DOMAIN=${CK_DOMAIN:?Set CK_DOMAIN in .env}
-      - CKWEB_FILE_BASE=${CKWEB_FILE_BASE:?Set CKWEB_FILE_BASE in .env}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - CK_SITE_ADDRESS=${CK_DOMAIN:?Set CK_DOMAIN in .env}
+      - CKWEB_FILE_BASE=${CKWEB_FILE_BASE:-http://files.disabled.invalid}
 
 volumes:
   caddy-data:

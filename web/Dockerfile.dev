@@ -1,11 +1,11 @@
 FROM node:20-slim
 WORKDIR /src
 
-ARG CKWEB_FILE_BASE=""
-ENV CKWEB_FILE_BASE=${CKWEB_FILE_BASE}
-ENV HOST=0.0.0.0
-ENV PORT=5173
-ENV CHOKIDAR_USEPOLLING=true
+ARG NEXT_PUBLIC_CKWEB_FILE_BASE=""
+ENV NEXT_PUBLIC_CKWEB_FILE_BASE=${NEXT_PUBLIC_CKWEB_FILE_BASE}
+ENV HOSTNAME=0.0.0.0
+ENV PORT=3000
+ENV NEXT_TELEMETRY_DISABLED=1
 
 COPY web/frontend/package.json web/frontend/package-lock.json* ./
 RUN npm ci --no-audit --no-fund
@@ -13,6 +13,6 @@ RUN npm ci --no-audit --no-fund
 # fallback copy; compose will typically mount local source over /src
 COPY web/frontend/ .
 
-EXPOSE 5173
+EXPOSE 3000
 
-CMD ["npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", "5173"]
+CMD ["npm", "run", "dev", "--", "-H", "0.0.0.0", "-p", "3000"]

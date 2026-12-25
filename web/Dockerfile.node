@@ -1,6 +1,6 @@
 # Lightweight node agent image for CorridorKey distributed processing.
 #
-# Weights are NOT baked in — the node auto-downloads them from the main
+# The v2 engine ships in the image. Weights are NOT baked in — the node downloads them from the main
 # server on first start. Just set CK_MAIN_URL and run.
 #
 # Security: runs as non-root (uid 1000), agent refuses to run as root.
@@ -87,10 +87,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # Copy project source code with nodeuser ownership (avoids expensive chown layer)
 COPY --chown=nodeuser:nodeuser backend/ backend/
 COPY --chown=nodeuser:nodeuser device_utils.py ./
-COPY --chown=nodeuser:nodeuser CorridorKeyModule/ CorridorKeyModule/
-COPY --chown=nodeuser:nodeuser gvm_core/ gvm_core/
-COPY --chown=nodeuser:nodeuser VideoMaMaInferenceModule/ VideoMaMaInferenceModule/
-COPY --chown=nodeuser:nodeuser BiRefNetModule/ BiRefNetModule/
+# CorridorKey 2.0 engine
+COPY --chown=nodeuser:nodeuser corridorkey/ corridorkey/
+COPY --chown=nodeuser:nodeuser third_party/ third_party/
 COPY --chown=nodeuser:nodeuser web/__init__.py web/__init__.py
 COPY --chown=nodeuser:nodeuser web/shared/ web/shared/
 COPY --chown=nodeuser:nodeuser web/node/ web/node/
@@ -110,19 +109,20 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     fi
 
 
-# Ensure checkpoint and temp dirs exist with correct ownership
-RUN mkdir -p CorridorKeyModule/checkpoints \
+# Ensure weights, cache and temp dirs exist with correct ownership
+# CorridorKey 2.0 model weights and foundation models
+RUN mkdir -p /app/weights \
+    /app/vfms \
     /app/.cache/corridorkey \
+    /app/.cache/huggingface \
     /app/.cache/matplotlib \
-    gvm_core/weights \
-    VideoMaMaInferenceModule/checkpoints \
     /tmp/ck-work && \
     chown -R nodeuser:nodeuser \
-    CorridorKeyModule/checkpoints \
-    gvm_core/weights \
-    VideoMaMaInferenceModule/checkpoints \
+    /app/weights \
+    /app/vfms \
     /tmp/ck-work \
     /app/.cache/corridorkey \
+    /app/.cache/huggingface \
     /app/.cache/matplotlib && \
     # No hardcoded python version
     find .venv/lib -maxdepth 4 -name "corridorkey*.dist-info" \
@@ -140,6 +140,7 @@ ENV CK_NODE_NAME=docker-node
 ENV CK_NODE_GPUS=auto
 ENV TORCHINDUCTOR_CACHE_DIR=/app/.cache/corridorkey/inductor
 ENV MPLCONFIGDIR=/app/.cache/matplotlib
+ENV HF_HOME=/app/.cache/huggingface
 ENV CK_TEMP_DIR=/tmp/ck-work
 ENV CK_GPU_VENDOR=${GPU_VENDOR}
 

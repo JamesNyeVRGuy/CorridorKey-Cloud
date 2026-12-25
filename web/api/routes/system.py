@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
 import sys
 import threading
+from pathlib import Path, PurePosixPath
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 
+from .. import distributed
 from ..deps import get_service
 from ..schemas import DeviceResponse, VRAMResponse
 from ..tier_guard import require_admin, require_member
@@ -25,39 +28,83 @@ _BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.p
 _download_status: dict[str, dict] = {}
 _download_lock = threading.Lock()
 
+# With Redis, each status is a key every replica can read.
+_DOWNLOAD_TIMEOUT = 3600
+_DOWNLOAD_STATUS_TTL = 86400
 
-def _weights_info() -> dict:
-    """Check which weights are installed."""
-    ck_dir = os.path.join(_BASE_DIR, "CorridorKeyModule", "checkpoints")
-    ck_files = [f for f in os.listdir(ck_dir) if f.endswith(".pth")] if os.path.isdir(ck_dir) else []
 
-    gvm_dir = os.path.join(_BASE_DIR, "gvm_core", "weights")
-    # GVM weights have vae/, unet/, scheduler/ subdirs — check for unet/config.json
-    gvm_config = os.path.isfile(os.path.join(gvm_dir, "unet", "config.json")) if os.path.isdir(gvm_dir) else False
+def _download_key(name: str) -> str:
+    return f"ck:download:{name}"
 
-    vm_dir = os.path.join(_BASE_DIR, "VideoMaMaInferenceModule", "checkpoints", "VideoMaMa")
-    vm_exists = os.path.isdir(vm_dir) and len(os.listdir(vm_dir)) > 0
 
-    return {
-        "corridorkey": {
-            "installed": len(ck_files) > 0,
-            "path": ck_dir,
-            "detail": ck_files[0] if ck_files else None,
-            "size_hint": "~300 MB",
-        },
-        "gvm": {
-            "installed": gvm_config,
-            "path": gvm_dir,
-            "detail": "vae + unet + scheduler" if gvm_config else None,
-            "size_hint": "~10 GB",
-        },
-        "videomama": {
-            "installed": vm_exists,
-            "path": vm_dir,
-            "detail": f"{len(os.listdir(vm_dir))} files" if vm_exists else None,
-            "size_hint": "~5 GB",
-        },
-    }
+def _set_download_status(name: str, status: str, error: str | None = None) -> None:
+    value = {"status": status, "error": error}
+    client = distributed.shared_client()
+    if client is None:
+        with _download_lock:
+            _download_status[name] = value
+        return
+    try:
+        client.set(_download_key(name), json.dumps(value), ex=_DOWNLOAD_STATUS_TTL)
+    except Exception:
+        logger.warning("Could not store download status for %s", name, exc_info=True)
+
+
+def _get_download_status(name: str) -> dict | None:
+    client = distributed.shared_client()
+    if client is None:
+        with _download_lock:
+            return _download_status.get(name)
+    raw = client.get(_download_key(name))
+    if raw is None:
+        return None
+    value = json.loads(raw)
+    # The downloader holds the lock for as long as it lives.
+    if value["status"] == "downloading" and not distributed.SharedLock(f"download:{name}").locked():
+        return {"status": "failed", "error": "Download was interrupted"}
+    return value
+
+
+# v2 weights/VFMs live where corridorkey.runtime.RuntimePaths expects them.
+_V2_WEIGHT_FILES: dict[str, tuple[str, list[str], str]] = {
+    # name: (relative dir, required files, size hint)
+    "corridorkey2": ("weights", ["corridorkey_v2.safetensors", "foundation_stats.safetensors"], "~2.5 GB"),
+    "cradio": (os.path.join("vfms", "cradio", "C-RADIOv4-SO400M"), ["model.safetensors"], "~1.7 GB"),
+    "moge": (os.path.join("vfms", "moge"), ["model.pt"], "~400 MB"),
+    "rvm": (os.path.join("vfms", "rvm"), ["pretrain_rvm_small16_256_204031069.npz"], "~270 MB"),
+}
+
+
+def _v2_weight_dirs() -> dict[str, str]:
+    """Resolve v2 weight directories using the backend and node sync overrides."""
+    weights_root = os.environ.get("CK_WEIGHTS_DIR", "").strip() or _BASE_DIR
+    vms_root = os.environ.get("CK_VMS_DIR", "").strip()
+    result = {}
+    for name, (rel, _required, _hint) in _V2_WEIGHT_FILES.items():
+        posix_parts = PurePosixPath(rel.replace("\\", "/")).parts
+        if vms_root and posix_parts and posix_parts[0] == "vfms":
+            path = os.path.join(vms_root, *posix_parts[1:])
+        else:
+            path = os.path.join(weights_root, rel)
+        result[name] = str(Path(path).resolve())
+    return result
+
+
+def _weights_info(engine: str | None = None) -> dict:
+    """Check installed v2 weights; legacy engine query values are ignored."""
+    info = {}
+    paths = _v2_weight_dirs()
+    for name, (_rel, required, hint) in _V2_WEIGHT_FILES.items():
+        d = paths[name]
+        ok = all(os.path.isfile(os.path.join(d, f)) for f in required)
+        info[name] = {
+            "installed": ok,
+            "path": d,
+            "detail": ", ".join(required) if ok else None,
+            "size_hint": hint,
+            "engine": "v2",
+        }
+    return info
 
 
 @router.get("/gpus")
@@ -164,10 +211,20 @@ def set_vram_limit_setting(vram_limit_gb: float):
 
 
 @router.get("/local-gpu")
-def get_local_gpu_setting():
-    from ..worker import get_local_gpu_enabled
+def get_local_gpu_setting(request: Request):
+    from ..auth import AUTH_ENABLED, get_current_user
+    from ..worker import get_local_gpu_enabled, local_gpu_capable
 
-    return {"enabled": get_local_gpu_enabled()}
+    user = get_current_user(request)
+    is_admin = (not AUTH_ENABLED) or (user is not None and user.is_admin)
+    capable, reason = local_gpu_capable()
+    payload: dict[str, object] = {
+        "enabled": get_local_gpu_enabled(),
+        "capable": capable,
+    }
+    if is_admin:
+        payload["reason"] = reason
+    return payload
 
 
 @router.post("/local-gpu", dependencies=[Depends(require_admin)])
@@ -232,14 +289,14 @@ def get_storage_backend():
 
 
 @router.get("/weights")
-def get_weights():
-    """Check installed weights status."""
-    info = _weights_info()
+def get_weights(engine: str | None = None):
+    """Check installed v2 weights; accepts and ignores the old engine query."""
+    info = _weights_info(engine)
     # Merge in download status
-    with _download_lock:
-        for key, status in _download_status.items():
-            if key in info:
-                info[key]["download"] = status
+    for key in info:
+        status = _get_download_status(key)
+        if status:
+            info[key]["download"] = status
     return info
 
 
@@ -248,19 +305,26 @@ def get_weights():
 weights_router = APIRouter(prefix="/api/system", tags=["system"])
 
 _WEIGHT_DIRS: dict[str, str] = {
-    "corridorkey": os.path.join(_BASE_DIR, "CorridorKeyModule", "checkpoints"),
-    "gvm": os.path.join(_BASE_DIR, "gvm_core", "weights"),
-    "videomama": os.path.join(_BASE_DIR, "VideoMaMaInferenceModule", "checkpoints", "VideoMaMa"),
+    **_v2_weight_dirs(),
 }
 
 
-def _walk_files(root: str) -> list[dict]:
+def _walk_files(root: str, only: list[str] | None = None) -> list[dict]:
     """Recursively list files under root with relative paths and sizes."""
     result = []
     if not os.path.isdir(root):
         return result
+    if only is not None:
+        for rel in only:
+            path = os.path.join(root, rel)
+            if os.path.isfile(path):
+                result.append({"path": rel, "size": os.path.getsize(path)})
+        return result
     for dirpath, _dirs, filenames in os.walk(root):
+        _dirs[:] = [name for name in _dirs if name != ".cache"]
         for fname in filenames:
+            if fname.endswith(".part"):
+                continue
             fpath = os.path.join(dirpath, fname)
             rel = os.path.relpath(fpath, root)
             result.append({"path": rel, "size": os.path.getsize(fpath)})
@@ -273,10 +337,11 @@ def get_weight_manifest(name: str):
 
     Used by remote nodes to determine what to download.
     """
-    root = _WEIGHT_DIRS.get(name)
+    root = _v2_weight_dirs().get(name) if name in _V2_WEIGHT_FILES else _WEIGHT_DIRS.get(name)
     if root is None:
         raise HTTPException(status_code=400, detail=f"Unknown weight set: {name}")
-    files = _walk_files(root)
+    allowed = _V2_WEIGHT_FILES[name][1] if name in _V2_WEIGHT_FILES else None
+    files = _walk_files(root, allowed)
     total_bytes = sum(f["size"] for f in files)
     return {"name": name, "files": files, "total_bytes": total_bytes}
 
@@ -284,7 +349,7 @@ def get_weight_manifest(name: str):
 @weights_router.get("/weights/{name}/file/{file_path:path}")
 def download_weight_file(name: str, file_path: str):
     """Download a single weight file. Used by remote nodes for weight sync."""
-    root = _WEIGHT_DIRS.get(name)
+    root = _v2_weight_dirs().get(name) if name in _V2_WEIGHT_FILES else _WEIGHT_DIRS.get(name)
     if root is None:
         raise HTTPException(status_code=400, detail=f"Unknown weight set: {name}")
 
@@ -300,10 +365,12 @@ def download_weight_file(name: str, file_path: str):
 
 
 def _run_download(name: str, cmd: list[str], target_dir: str) -> None:
-    """Run a weight download in a background thread."""
+    """Run a weight download in a background thread, once across all replicas."""
+    lock = distributed.SharedLock(f"download:{name}")
+    if not lock.acquire(blocking=False):
+        return
     try:
-        with _download_lock:
-            _download_status[name] = {"status": "downloading", "error": None}
+        _set_download_status(name, "downloading")
 
         logger.info(f"Starting weight download: {name} → {target_dir}")
         os.makedirs(target_dir, exist_ok=True)
@@ -313,93 +380,57 @@ def _run_download(name: str, cmd: list[str], target_dir: str) -> None:
             capture_output=True,
             text=True,
             cwd=_BASE_DIR,
-            timeout=3600,  # 1 hour max
+            timeout=_DOWNLOAD_TIMEOUT,
         )
 
         if result.returncode != 0:
             error = result.stderr.strip()[-500:] if result.stderr else "Unknown error"
             logger.error(f"Weight download failed for {name}: {error}")
-            with _download_lock:
-                _download_status[name] = {"status": "failed", "error": error}
+            _set_download_status(name, "failed", error)
         else:
             logger.info(f"Weight download complete: {name}")
-            with _download_lock:
-                _download_status[name] = {"status": "complete", "error": None}
+            from ..worker import invalidate_local_gpu_capability
+
+            invalidate_local_gpu_capability()
+            _set_download_status(name, "complete")
 
     except subprocess.TimeoutExpired:
-        with _download_lock:
-            _download_status[name] = {"status": "failed", "error": "Download timed out (1 hour)"}
+        _set_download_status(name, "failed", "Download timed out (1 hour)")
     except Exception as e:
-        with _download_lock:
-            _download_status[name] = {"status": "failed", "error": str(e)}
-
-
-def _hf_bin() -> str:
-    """Find the huggingface-hub CLI binary."""
-    import shutil as _shutil
-
-    # Check the venv first (covers Docker where PATH may not include .venv/bin)
-    venv_hf = os.path.join(_BASE_DIR, ".venv", "bin", "huggingface-cli")
-    if os.path.isfile(venv_hf):
-        return venv_hf
-    # Also check for 'hf' alias
-    venv_hf2 = os.path.join(_BASE_DIR, ".venv", "bin", "hf")
-    if os.path.isfile(venv_hf2):
-        return venv_hf2
-    # Try PATH
-    found = _shutil.which("huggingface-cli") or _shutil.which("hf")
-    if found:
-        return found
-    # Last resort: run via python -m
-    return "huggingface-cli"
+        _set_download_status(name, "failed", str(e))
+    finally:
+        lock.release()
 
 
 @router.post("/weights/download/{name}", dependencies=[Depends(require_admin)])
-def download_weights(name: str):
-    """Start downloading weights for a model. Runs in the background."""
-    with _download_lock:
-        if name in _download_status and _download_status[name].get("status") == "downloading":
-            return {"status": "already_downloading"}
+def download_weights(name: str, engine: str | None = None):
+    """Start downloading v2 weights. The legacy engine query is ignored."""
+    valid = list(_V2_WEIGHT_FILES)
+    if name not in valid:
+        raise HTTPException(status_code=400, detail=f"Unknown weight set: {name}. Valid: {', '.join(valid)}")
+    current = _get_download_status(name)
+    if current and current.get("status") == "downloading":
+        return {"status": "already_downloading"}
 
-    hf = _hf_bin()
-
-    # Build the download command — use python -m as fallback if hf CLI not found
     python_bin = os.path.join(_BASE_DIR, ".venv", "bin", "python")
     if not os.path.isfile(python_bin):
         python_bin = sys.executable
 
-    def _dl_cmd(repo: str, local_dir: str, extra_args: list[str] | None = None) -> list[str]:
-        """Build huggingface download command with python -m fallback."""
-        try:
-            # Test if hf CLI works
-            subprocess.run([hf, "--version"], capture_output=True, timeout=5)
-            cmd = [hf, "download", repo, "--local-dir", local_dir]
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            cmd = [python_bin, "-m", "huggingface_hub", "download", repo, "--local-dir", local_dir]
-        if extra_args:
-            cmd.extend(extra_args)
-        return cmd
-
-    if name == "corridorkey":
-        target = os.path.join(_BASE_DIR, "CorridorKeyModule", "checkpoints")
-        cmd = _dl_cmd("nikopueringer/CorridorKey_v1.0", target, ["CorridorKey_v1.0.pth"])
-        thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
-        thread.start()
-        return {"status": "started", "size_hint": "~300 MB"}
-
-    elif name == "gvm":
-        target = os.path.join(_BASE_DIR, "gvm_core", "weights")
-        cmd = _dl_cmd("geyongtao/gvm", target)
-        thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
-        thread.start()
-        return {"status": "started", "size_hint": "~10 GB"}
-
-    elif name == "videomama":
-        target = os.path.join(_BASE_DIR, "VideoMaMaInferenceModule", "checkpoints", "VideoMaMa")
-        cmd = _dl_cmd("SammyLim/VideoMaMa", target)
-        thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
-        thread.start()
-        return {"status": "started", "size_hint": "~5 GB"}
-
-    else:
-        raise HTTPException(status_code=400, detail=f"Unknown weight set: {name}. Valid: corridorkey, gvm, videomama")
+    target = _v2_weight_dirs()[name]
+    # Reuse the pinned downloaders from scripts/download_weights.py
+    fn = {"corridorkey2": "download_corridorkey", "cradio": "download_cradio", "moge": "download_moge"}.get(
+        name, "download_rvm"
+    )
+    arg = "root, d.CORRIDORKEY_REPO, None" if name == "corridorkey2" else "root"
+    resolved_root = os.environ.get("CK_WEIGHTS_DIR", "").strip() or _BASE_DIR
+    resolved_vms = os.environ.get("CK_VMS_DIR", "").strip()
+    code = (
+        "import sys; from pathlib import Path; sys.path.insert(0, 'scripts'); "
+        f"import download_weights as d; root = Path({resolved_root!r}).resolve(); "
+        f"vfms = Path({resolved_vms!r}).resolve() if {bool(resolved_vms)!r} else None; "
+        f"d.{fn}({arg}{', vfms_root=vfms' if name != 'corridorkey2' else ''})"
+    )
+    cmd = [python_bin, "-c", code]
+    thread = threading.Thread(target=_run_download, args=(name, cmd, target), daemon=True)
+    thread.start()
+    return {"status": "started", "size_hint": _V2_WEIGHT_FILES[name][2], "engine": "v2"}

@@ -1,5 +1,18 @@
 # CorridorKey Cloud Deployment Guide
 
+> **Breaking change: Postgres-only storage.** The JSON file storage backend has been removed. Updating an
+> existing install **forces a migration**: the API refuses to start while `corridorkey_server_state.json` is
+> still in the Projects directory, or without a working `CK_DATABASE_URL`. Migrating is the first step of
+> the update; follow [Breaking change: Postgres-only storage](#breaking-change-postgres-only-storage)
+> before starting the new version.
+
+Email confirmation is **on by default in production** (`docker-compose.web.yml`)
+and off in the dev and reload stacks. With it on, new accounts stay `pending`
+until the user opens the emailed link (`/auth/confirm`). It requires
+`SMTP_HOST` and `SMTP_ADMIN_EMAIL`: the API refuses to start without them.
+Set `CK_REQUIRE_EMAIL_CONFIRMATION=false` in `.env` to let sign-ups log in
+immediately (for example on a private instance without mail).
+
 ## Quick Start
 
 ```bash
@@ -33,6 +46,8 @@ Everything lives in a single `.env` file. Key rules:
   Fix with: `dos2unix .env` or `sed -i 's/\r$//' .env`
 - **Three secrets must match**: `JWT_SECRET`, `CK_JWT_SECRET`, and `GOTRUE_JWT_SECRET` must all be the same value. GoTrue signs JWTs with it, CorridorKey validates with it.
 
+Postgres is required in every mode. Without a working `CK_DATABASE_URL` the API does not start.
+
 ### Required Variables (for auth mode)
 
 | Variable                 | Description                                                     |
@@ -51,42 +66,261 @@ Everything lives in a single `.env` file. Key rules:
 | Variable             | Default | Description                                |
 | -------------------- | ------- | ------------------------------------------ |
 | `CK_METRICS_ENABLED` | `false` | Enable Prometheus /metrics endpoint        |
+| `CK_API_REPLICAS`    | `1`     | API replicas you run; above 1 requires `CK_REDIS_URL` or startup fails, and the API stops using its own GPU |
+| `CK_SHUTDOWN_DRAIN_SECONDS` | `25` | Time in-flight requests get to finish after SIGTERM |
+| `CK_STOP_GRACE_PERIOD` | `45s` | Compose `stop_grace_period` for the API; keep it about 20s above the drain |
 | `CK_LOG_FORMAT`      | `text`  | `json` for Loki/structured logging         |
 | `CK_DOCS_PUBLIC`     | auto    | `true`/`false` to override API docs access |
 | `CK_STORAGE_BACKEND` | `local` | `s3` for S3-compatible storage             |
+| `CK_WEIGHTS_DIR`     | `./weights` | Host directory for CorridorKey 2.0 model weights |
+| `CK_VMS_DIR`         | `./vfms` | Host directory for C-RADIO, MoGe, and RVM foundation models |
+| `CK_PREVIEW_CACHE_TTL_DAYS` | `7` | Evict unused preview caches after N days (`<=0` disables) |
+| `CK_PREVIEW_CACHE_MAX_GB` | `20` | Cap preview cache + MP4 size in GiB (`<=0` disables). Platform admins can override this and the TTL at runtime via `PUT /api/admin/preview-cache/settings`. Sweep run history is kept in Postgres (`ck.cache_runs`); if the database is unreachable the jobs still run but are not recorded |
+
+`caddy-edge` streams requests directly to `corridorkey-api` without buffering
+request bodies (`flush_interval -1`). Transport timeouts are controlled by Caddy
+duration strings:
+
+- `CK_EDGE_DIAL_TIMEOUT` (default `10s`): TCP connect timeout to the API.
+- `CK_EDGE_READ_TIMEOUT` (default `0`): read timeout (`0` disables it for large uploads/downloads).
+- `CK_EDGE_WRITE_TIMEOUT` (default `0`): write timeout (`0` disables it for large uploads).
+- `CK_EDGE_RESPONSE_HEADER_TIMEOUT` (default `0`): wait time for API response headers (`0` disables it).
+
+### Edge-to-API mTLS and trusted proxies
+
+The API no longer trusts forwarded headers by source IP. Instead, `caddy-edge`
+and `corridorkey-api` authenticate with mutual TLS (mTLS) over the internal
+`api-proxy` network:
+
+- **Edge listener** (`0.0.0.0:${CK_API_TLS_PORT:-3443}`): TLS 1.2+ with
+  `ssl.CERT_REQUIRED` against `ca.crt` and an allowlist check on the peer
+  certificate CN (`CK_EDGE_CLIENT_CN`, default `caddy-edge`). Only `caddy-edge`
+  (holding `edge-client.crt` / `edge-client.key`, `extendedKeyUsage=clientAuth`)
+  can complete the handshake. The API's `TrustedEdgeHeadersMiddleware` applies
+  `X-Forwarded-For` (rightmost valid IP), `X-Forwarded-Proto`, and
+  `X-Forwarded-Host` **only** on this listener, then strips all `X-Forwarded-*`
+  headers so downstream code (rate limits, org IP allowlists, audit logs, node
+  setup URLs) only reads `request.client.host`, `request.url.scheme`, and
+  `request.url.netloc`.
+- **Internal listener** (`${CK_API_INTERNAL_BIND:-127.0.0.1}:${CK_API_INTERNAL_PORT:-3001}`):
+  plain HTTP for the container healthcheck and Prometheus `/metrics`. Forwarded
+  headers arriving here are ignored and stripped. To let Prometheus scrape it
+  over the private Docker network, set `CK_API_INTERNAL_BIND=0.0.0.0` and never
+  publish port `3001`.
+- **Dev escape hatch**: `CK_API_MTLS=off` runs the edge listener over plain
+  HTTP, but then **no** forwarded headers are trusted (socket IP only).
+
+#### Generating certificates
+
+`deploy/dev-up.sh`, `deploy/prod-up.sh`, and `develop/scripts/up.sh` call
+`scripts/gen-edge-certs.sh` automatically when any deployed certificate file is
+missing. To generate them manually (writes to `${CK_EDGE_CERT_DIR:-deploy/certs}`,
+gitignored and dockerignored, with keys `chmod 600`):
+
+```sh
+./scripts/gen-edge-certs.sh
+```
+
+The API container runs as uid 1000, so `api-server.key` must be readable by
+that uid. Run as root, the script chowns the key to `CK_API_UID` (default
+1000); run as any other user whose uid is not 1000, it prints the `chown`
+command to run. Caddy runs as root and needs no change.
+
+Files produced:
+
+- `ca.key` / `ca.crt` — private EC P-256 CA (~10 years). Keep `ca.key` offline
+  in production after issuing leaf certs; it is never mounted into any
+  container. `prod-up.sh` only checks for the five deployed files so removing
+  `ca.key` from the host will not trigger regeneration.
+- `edge-client.key` / `edge-client.crt` — `CN=caddy-edge`,
+  `extendedKeyUsage=clientAuth` only (~1 year). Mounted read-only with
+  `ca.crt` into `caddy-edge`.
+- `api-server.key` / `api-server.crt` — `CN=corridorkey-api`,
+  `SAN=DNS:corridorkey-api`, `extendedKeyUsage=serverAuth` only (~1 year).
+  Mounted read-only with `ca.crt` into `corridorkey-api`.
+
+Each container receives only the three files it needs — `corridorkey-api` never
+gets `ca.key` or `edge-client.key`, and `caddy-edge` never gets `ca.key` or
+`api-server.key`.
+
+#### Rotating certificates
+
+- **Leaf certs (yearly, or after suspected compromise):** bring `ca.key` back
+  temporarily, run `./scripts/gen-edge-certs.sh --force` (reuses the existing
+  CA), remove `ca.key` from the host again, then restart `corridorkey-api` and
+  `caddy-edge` (`docker compose restart corridorkey-api caddy-edge`).
+- **CA rotation:**
+  1. Generate a new CA and leaf certs in a staging directory (`./scripts/gen-edge-certs.sh --dir deploy/certs-next --force-ca`).
+  2. Temporarily concatenate old and new `ca.crt` into a combined trust bundle so both CAs are accepted during rollout, and restart `corridorkey-api` and `caddy-edge`.
+  3. Swap in the new `api-server.{crt,key}` and `edge-client.{crt,key}` and restart both services.
+  4. Replace the combined `ca.crt` with the new `ca.crt` alone, restart both services, and delete the old CA material.
+
+#### Docker Swarm secrets
+
+In Swarm, store each deployed file as a `docker secret` (never store `ca.key`
+in Swarm) and map it to `/certs/...` via `secrets:` with `target:` so each
+service receives only its three files:
+
+```sh
+docker secret create ck_edge_ca_crt deploy/certs/ca.crt
+docker secret create ck_edge_client_crt deploy/certs/edge-client.crt
+docker secret create ck_edge_client_key deploy/certs/edge-client.key
+docker secret create ck_api_server_crt deploy/certs/api-server.crt
+docker secret create ck_api_server_key deploy/certs/api-server.key
+```
+
+#### Outer reverse proxies in front of Caddy
+
+`CK_EDGE_TRUSTED_PROXIES` is configured on **`caddy-edge` only** (space-separated
+IPs or CIDRs allowed to supply `X-Forwarded-For`, `X-Forwarded-Proto`, and
+`X-Forwarded-Host` to Caddy). The default is empty (trust no upstream proxy):
+Caddy overwrites forwarded headers with the real peer address and scheme so
+clients cannot spoof them.
+
+`docker-compose.caddy.yml` is the public TLS overlay for `caddy-edge`: it sets
+`CK_SITE_ADDRESS=${CK_DOMAIN}` (enabling automatic Let's Encrypt HTTPS for
+`CK_DOMAIN` and `CKWEB_FILE_BASE` if set) and publishes ports `80` and `443`.
+Without that overlay, `CK_SITE_ADDRESS` defaults to `:80` (plain HTTP, no
+automatic HTTPS).
+
+If you run your own reverse proxy on the host instead of public Caddy TLS,
+set `CK_BIND_ADDR=127.0.0.1` and add the proxy's source address (usually the
+Docker bridge gateway) to `CK_EDGE_TRUSTED_PROXIES`:
+
+```sh
+docker network inspect <project>_default -f '{{(index .IPAM.Config 0).Gateway}}'
+```
+
+Org IP allowlists and audit IPs are only reliable in this configuration:
+behind a trusted proxy the API sees the real client address, while a spoofed
+`X-Forwarded-For` from outside `CK_EDGE_TRUSTED_PROXIES` is discarded.
+
+## Model Weights (CorridorKey 2.0)
+
+Cloud inference processes each clip as one whole sequence. The v2 engine
+ignores `frame_range`, so inference and pipeline jobs using v2 are unsharded
+and use one GPU per clip. A batch of different clips can still use multiple
+GPUs or nodes; a single v2 clip cannot be split across them safely.
+
+CorridorKey 2.0 weights are stored in two directories:
+
+```
+weights/
+  corridorkey_v2.safetensors      main keying model
+  foundation_stats.safetensors    C-RADIO/MoGe normalization stats
+vfms/
+  rvm/pretrain_rvm_small16_256_204031069.npz
+  moge/model.pt                   MoGe-2 depth/normal features
+  cradio/C-RADIOv4-SO400M         C-RADIO foundation features
+```
+
+Populate them from the repo root:
+
+```bash
+python scripts/download_weights.py
+```
+
+Downloads come from HuggingFace (`nikopueringer/CorridorKey2.0`,
+`nvidia/C-RADIOv4-SO400M`, `Ruicheng/moge-2-vitb-normal`) and the
+representations4d checkpoint storage. Point `CK_WEIGHTS_DIR` / `CK_VMS_DIR`
+at these directories (compose defaults: `./weights` and `./vfms`, relative
+to `deploy/`).
+
+After the node image/code update rolls out, upgraded nodes sync these v2
+weights automatically on first start and then run every inference and pipeline
+job with CorridorKey 2.0. Keep the `weights/` and `vfms/` mounts or named
+volumes persistent. Once every node has completed rollout and verified its v2
+weights, the old v1 checkpoint and GVM/VideoMaMa volumes can be deleted.
+
+- **Nodes do not bundle the download script.** The node image intentionally
+  omits `scripts/download_weights.py`; the node agent fetches weights at
+  startup — HuggingFace first, falling back to the main server over the LAN
+  (`web/node/weight_sync.py`). Nodes therefore need outbound internet access
+  or LAN reachability to the main server.
+- **Loading is offline-first.** The bundled snapshot loader is the primary
+  path, with an offline HuggingFace fallback that reads the HF cache
+  (`HF_HOME=/app/.cache/huggingface` in the container).
+- **Read-only nodes.** The hardened node image runs with `read_only: true`,
+  so the HF cache must be a volume — the compose files already mount one.
+- **First run.** The first clip after startup pays for loading the model and
+  foundation checkpoints; the model then stays resident, so later clips skip
+  the load.
+
+## GPU Memory Planning
+
+The cloud worker picks the largest Hann window that fits the free VRAM per
+clip (`select_vram_profile`, margin ×1.1 + 0.3 GB), preferring larger
+low-VRAM windows over smaller normal ones. Measured peaks (GiB), inputs
+padded to multiples of 128:
+
+Normal mode, by Hann chunk size:
+
+| Resolution          | 8 frames | 24 frames | 48 frames | 80 frames |
+| ------------------- | -------- | --------- | --------- | --------- |
+| 1280×720 (0.98 MP)  | 6.19     | 7.52      | 9.77      | 12.89     |
+| 1920×1080 (2.21 MP) | 7.50     | 11.33     | 18.66     | 24.89     |
+| 2560×1440 (3.93 MP) | 9.06     | 14.78     | 23.92     | 33.19     |
+| 3840×2160 (8.36 MP) | 13.94    | 25.96     | 45.15     | 70.45     |
+
+Low-VRAM mode (exact), by Hann chunk size:
+
+| Resolution          | 1 frame | 2 frames | 4 frames | 8 frames | 24 frames | 48 frames | 80 frames |
+| ------------------- | ------- | -------- | -------- | -------- | --------- | --------- | --------- |
+| 1280×720 (0.98 MP)  | 2.71    | 2.78     | 2.94     | 3.25     | 4.54      | 6.57      | 9.50      |
+| 1920×1080 (2.21 MP) | 2.80    | 2.97     | 3.35     | 4.12     | 7.69      | 13.20     | 20.56     |
+| 2560×1440 (3.93 MP) | 2.92    | 3.23     | 3.85     | 5.09     | 10.09     | 17.57     | 27.75     |
+| 3840×2160 (8.36 MP) | 3.25    | 3.92     | 5.28     | 8.38     | 20.78     | 39.66     | 64.65     |
+
+The budget is the GPU's free memory at clip start plus what the process
+already holds (the loaded model counts). A 16 GB card can run 4K at a Hann
+chunk of 8 frames in normal mode (13.94 × 1.1 + 0.3 ≈ 15.6 GB); larger
+windows fall back to smaller chunks or low-VRAM mode. The selection is
+logged per clip ("Auto VRAM: ...") — no operator action is required.
+
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────┐
-│  Docker Network                                      │
-│                                                       │
-│  ┌─────────────┐  ┌──────────────┐  ┌─────────────┐ │
-│  │  supabase-db │  │ supabase-auth│  │ corridorkey │ │
-│  │  (Postgres)  │←─│   (GoTrue)   │  │    -web     │ │
-│  │  :5432       │  │  :9999       │←─│  :3000      │ │
-│  └──────────────┘  └──────────────┘  └──────┬──────┘ │
-│                                              │        │
-└──────────────────────────────────────────────┼────────┘
-                                               │
-                                          Port 3000
-                                          (or via Caddy)
+                       Host :3000 (or :80 / :443 with TLS overlay)
+                                    │
+                            ┌───────▼───────┐
+                            │  caddy-edge   │  (static assets + routing)
+                            │  :80 / :443   │  /metrics -> 404
+                            └──┬─────────┬──┘
+       /api*, /ws*, /docs*,    │         │  everything else (pages,
+       /redoc, /openapi.json   │         │  dev HMR /_next/webpack-hmr)
+                      ┌────────▼───┐ ┌───▼─────────┐
+                      │corridorkey │ │corridorkey  │
+                      │    -api    │ │    -web     │
+                      │  FastAPI   │ │ Next.js     │
+                      │ :3443 mTLS │ │ standalone  │
+                      │ :3001 int. │ │   :3000     │
+                      └─────┬──────┘ └─────────────┘
+                ┌───────────▼──────────┐
+                │ supabase-db  (:5432) │
+                │ supabase-auth(:9999) │
+                └──────────────────────┘
 ```
 
+- **caddy-edge**: Caddy 2 reverse proxy built from `web/Dockerfile.web` (`target: edge`) with `deploy/Caddyfile`, `.next/static`, and `public/` baked in. It serves `/_next/static/*` (immutable cache) and brand assets (1d + 7d SWR) directly, returns `404` for `/metrics`, and authenticates to `corridorkey-api:3443` with mTLS over the internal `api-proxy` network.
+- **corridorkey-web**: Next.js standalone server on internal port 3000 (no published ports, no full `node_modules`). Renders pages only; API calls, uploads, WebSockets, and static assets never pass through Node.
+- **corridorkey-api**: FastAPI served by `web/api/serve.py` with an mTLS edge listener on `:3443` and a plain-HTTP internal listener on `:3001` (healthcheck and Prometheus `/metrics`). Owns GPU access, Projects and model-weight mounts, and API environment settings.
 - **supabase-db**: Postgres 15 with Supabase extensions. Stores auth users and CK app state.
 - **supabase-auth**: GoTrue — handles login, signup, JWT issuance.
-- **corridorkey-web**: FastAPI server + Svelte SPA. All browser traffic goes here.
+
+In `deploy/docker-compose.reload.yml` and `develop/compose.yaml`, `caddy-edge` runs stock `caddy:2-alpine` with `CK_EDGE_STATIC=false` so `/_next/static/*` and HMR (`/_next/webpack-hmr`) pass through to `next dev`.
 
 ## Docker Compose Files
 
 | File                               | Purpose                                        |
 | ---------------------------------- | ---------------------------------------------- |
-| `docker-compose.dev.yml`           | Full stack: CK + Supabase (builds from source) |
-| `docker-compose.web.yml`           | CK web server only (uses pre-built image)      |
-| `docker-compose.node.yml`          | Render farm node agent                         |
+| `docker-compose.dev.yml`           | Full stack: CK + Supabase + `caddy-edge` (builds from source) |
+| `docker-compose.reload.yml`        | Full stack with `next dev` hot reload behind `caddy-edge` |
+| `docker-compose.web.yml`           | Split `caddy-edge`, Next.js standalone web, FastAPI API, Redis and Postgres (`supabase-db`) services |
+| `docker-compose.node.yml`          | Render farm node agent with persistent v2 weights, foundation models, and HF cache |
 | `docker-compose.node-hardened.yml` | Hardened node (read-only, dropped caps)        |
 | `docker-compose.monitoring.yml`    | Prometheus + Grafana + Loki                    |
-| `docker-compose.caddy.yml`         | TLS/HTTPS via Caddy                            |
+| `docker-compose.caddy.yml`         | Public TLS overlay for `caddy-edge` (ports 80/443 + `CK_DOMAIN`) |
 | `docker-compose.supabase.yml`      | Supabase stack only (no CK)                    |
 
 Compose files are **composable**:
@@ -95,9 +329,64 @@ Compose files are **composable**:
 # Dev + monitoring
 docker compose -f docker-compose.dev.yml -f docker-compose.monitoring.yml --env-file .env up -d
 
-# Production: pre-built image + Caddy HTTPS
-docker compose -f docker-compose.web.yml -f docker-compose.caddy.yml --env-file .env up -d
+# Production: pre-built images + public Let's Encrypt TLS on ports 80/443
+docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml \
+  -f docker-compose.caddy.yml --env-file .env up -d
 ```
+
+## Breaking change: Postgres-only storage
+
+CorridorKey no longer has a JSON file storage backend. Postgres is required in every mode, including `CK_AUTH_ENABLED=false`, and the API refuses to start when:
+
+- `CK_DATABASE_URL` is missing or cannot connect (the error names the user and host, never the password), or
+- `corridorkey_server_state.json` (old JSON state) or a `corridorkey_server_state.json.importing.<id>` file (an interrupted migration) is in the Projects directory. The error tells you to run the migration below.
+
+Nothing is migrated automatically. Do these steps in order **before** starting the new version:
+
+1. **Migrate the JSON state (first step).** Stop the API, then back up the file, keeping its timestamp (the migration uses it):
+
+   ```bash
+   cp -p <projects-dir>/corridorkey_server_state.json ~/corridorkey_server_state.json.bak
+   ```
+
+   Dev and reload stacks with an existing database volume also need the `postgres` role password set once. It was never set, which is why those stacks had been quietly running on the JSON file:
+
+   ```bash
+   docker compose exec supabase-db psql -U supabase_admin -d corridorkey \
+     -c "ALTER USER postgres WITH PASSWORD '<POSTGRES_PASSWORD>'"
+   ```
+
+   Then run the migration with the new image (add your `-f` compose files and `--env-file`). It runs the database migrations, copies the file into Postgres and renames it to `corridorkey_server_state.json.imported`:
+
+   ```bash
+   docker compose run --rm corridorkey-api /app/.venv/bin/python -m web.api.legacy_state_import
+   ```
+
+   From source: `CK_DATABASE_URL=... CK_CLIPS_DIR=<projects-dir> uv run python -m web.api.legacy_state_import`.
+
+2. **Start the new version** as usual and check users, orgs, node tokens and settings.
+3. **Delete the `.imported` file and your backup** once you have checked the data: they contain node tokens and webhook URLs.
+
+How the migration treats existing data: data already in Postgres is never overwritten. If the file is newer than the last write to `ck.settings` (or that table is empty), the deployment was running on the file, so rows it has and Postgres lacks are added. An older file is treated as a leftover and only fills keys that have neither a `ck.settings` entry nor any rows in their own table; the others are listed in a summary at the end of the run. If you know such a file is newer than the database, rename the `.imported` file back, `touch` it and run the migration again; this also restores entries deleted from Postgres since the file was written. If the migration is interrupted it leaves `corridorkey_server_state.json.importing.<id>`: rename it back to `corridorkey_server_state.json` and run it again.
+
+**If the migration stops on a conflict** it exits 1, keeps the file in place and names the key, table and constraint (keys before it may already be imported; rerunning is safe): fix the clashing rows in Postgres and run it again. For `orgs` / `orgs_one_personal_per_owner`, Postgres already has a personal org for an owner whose personal org in the file has a different ID; list them with `SELECT org_id, owner_id, created_at FROM ck.orgs WHERE personal`, check that nothing is stored under `<projects-dir>/<org_id>` for the database's one, then delete that row so the file's org (which owns the existing clips) can be imported.
+
+Fresh installs with no JSON file skip step 1 (apart from having Postgres).
+
+## Upgrading from the `server.js` layout
+
+`corridorkey-web` now runs Next.js standalone on internal port 3000 (pages only), and `corridorkey-edge` (`caddy-edge`) owns all public ports, static assets, and API/WebSocket proxying. Upgrade an existing split deployment like this:
+
+1. Back up: `deploy/backup.sh` and `deploy/backup-db.sh`.
+2. Update your compose files to the current `deploy/docker-compose.web.yml` (and `deploy/docker-compose.caddy.yml` if using public TLS). Remove any `ports:` published by `corridorkey-web` and remove the old `caddy` service / `ck-edge` network.
+3. Update `.env` from `deploy/.env.example`: remove `CK_API_PROXY`, `CK_TRUSTED_PROXIES`, `CK_API_PROXY_TIMEOUT_MS`, `CK_PROXY_TIMEOUT_MS`, `CK_REQUEST_TIMEOUT_MS`, `CK_HEADERS_TIMEOUT_MS`, `CK_CADDY_IP`, `CK_WEB_EDGE_IP`, `CK_API_WEB_IP`, `CK_EDGE_SUBNET`, `CK_API_UPSTREAM`, `FORWARDED_ALLOW_IPS`, `CK_EDGE_API_IP`, `CK_API_PROXY_SUBNET`, and `CK_API_PROXY_IP_RANGE`. Set `CK_EDGE_TRUSTED_PROXIES` only if an outer proxy (e.g. Traefik) sits in front of `caddy-edge`. Generate edge mTLS certs with `./scripts/gen-edge-certs.sh` (or let `prod-up.sh` create them on first start).
+4. Pull all three images: `docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env pull`.
+5. `docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env up -d --remove-orphans`.
+6. Verify: `curl -fsS http://localhost:${CK_PORT:-3000}/api/health` and confirm `/metrics` returns `404` at the edge.
+
+Note: `deploy/Caddyfile` no longer forwards `/auth/*` or `/rest/*` to Supabase because `/auth/confirm` is a Next.js page. The backend talks to GoTrue/PostgREST internally.
+
+Unchanged: browser and render-node URLs (host port 3000, or 80/443 with TLS), the Projects data, and the database. To roll back, pin `corridorkey-web` and `corridorkey-api` to the previous tag/digest and restore the old compose files.
 
 ## First-Time Setup
 
@@ -122,7 +411,7 @@ After the stack is up:
 ./create-admin.sh
 ```
 
-This creates the first `platform_admin` user via GoTrue's admin API, bypassing the `DISABLE_SIGNUP=true` restriction.
+This creates the first `platform_admin` user via GoTrue's admin API, bypassing GoTrue's disabled public signup.
 
 ### 3. Invite Users
 
@@ -130,6 +419,71 @@ This creates the first `platform_admin` user via GoTrue's admin API, bypassing t
 2. Go to Admin → Users → Generate Invite Link
 3. Share the link with your team
 4. Approve users in the Admin → Users → Pending section
+
+## CDN
+
+The origin sends its own `Cache-Control`; a CDN should follow it.
+
+| Path | CDN | Origin `Cache-Control` |
+| ---- | --- | ---------------------- |
+| `/api/*`, `/ws*` | **Bypass** (highest priority) | `private, no-store` unless the route sets its own |
+| `/_next/static/*` | Cache | `public, max-age=31536000, immutable` |
+| Page HTML | Cache | `public, max-age=0, s-maxage=60, stale-while-revalidate=86400` |
+| `/Corridor_Digital_Logo.svg`, `/favicon.svg`, `/og-image.png` | Cache | `public, max-age=86400, stale-while-revalidate=604800` |
+
+- Only the pages listed in `CACHED_PAGES` (`web/frontend/cache-policy.ts`) are
+  shared-cacheable. Everything else the web server answers, including
+  `/auth/*`, errors and unknown paths, is `private, no-store`. Add new pages to
+  the list; `npm run check:cache-headers` fails until you do.
+- Page and brand values live in `web/frontend/cache-policy.ts`; the edge's
+  static and brand values are in `deploy/Caddyfile`. Change both together.
+- Cloudflare does not cache HTML by default: add a Cache Rule that makes page
+  paths eligible and respects the origin TTL. Do not override origin TTLs.
+- Keep the query string in the cache key, and **bypass requests carrying an
+  `RSC` header** (client-side navigation). The origin marks those
+  `private, no-store`, but a cache that ignores `Vary` could otherwise answer
+  them with cached HTML.
+- No purge is needed on deploy: shared caches refetch after 60 seconds. A page
+  nobody has requested for a while can be served stale once (up to a day) and
+  point at chunks the new edge image no longer has; reloading fixes it. Purge
+  page HTML after a deploy to avoid that.
+- To use a long `s-maxage` instead, set `PAGE_CACHE_CONTROL` to
+  `public, max-age=0, s-maxage=31536000`, rebuild the web image, and purge
+  page HTML after every deploy.
+- `npm run check:static-routes` (run in CI after the build) fails when a page
+  stops being prerendered, since it would then bypass the CDN.
+
+### Why the API must bypass
+
+- Every `/api` response is per-user. Authenticated responses are sent with
+  `Cache-Control: private` and must never be stored on a shared cache.
+  Bypassing `/api/*` at the edge guarantees this even if an origin header is
+  wrong or changes later.
+- Previews and downloads (`/api/preview/*`) authenticate with the `ck_media`
+  cookie: a short-lived (15 minutes by default, `CK_MEDIA_COOKIE_TTL_SECONDS`),
+  HttpOnly, `SameSite=Lax` token scoped to `Path=/api/preview`, issued by
+  `POST /api/auth/media-cookie`. The URL itself carries no credential, so a
+  cache that keys only on the URL would serve one user's clip to anyone who
+  requests the same path, including users in other orgs. Never enable
+  **Cache Everything** on `/api/preview/*`, and never strip cookies or ignore
+  the query string on any `/api` rule.
+- WebSocket connections (`/ws`) send the session token as their first message,
+  so it is not part of the URL.
+
+### Redact `token` from logs
+
+Current releases do not put session tokens in URLs: `/ws` authenticates with
+its first message, and preview and download URLs use the `ck_media` cookie.
+Log files written by older releases may still contain credentials. When
+reviewing, sharing or archiving logs:
+
+- Scrub `token=` values (replace with `***`) before pasting logs anywhere
+  outside the ops team.
+- Cloudflare edge log exports include the full query string by default;
+  filter or redact `token` parameters before storing exports. Do not log the
+  `Cookie` request header.
+- Treat backend logs as secret-bearing. If a token value appears in a log
+  that leaves your control, treat it as compromised.
 
 ## Split-Host File Transfers (Cloudflare Bypass)
 
@@ -158,19 +512,21 @@ same-origin.
    ```
    Use the hostname only, with no scheme and no trailing slash. The
    frontend defaults to `https://` if no scheme is present.
-3. Rebuild the web image. The value is a Vite build-arg and gets baked
-   into `import.meta.env.CKWEB_FILE_BASE` at `npm run build` time, so the
-   container image must be rebuilt whenever you change `CKWEB_FILE_BASE`.
-   Pulling `ghcr.io/jamesnyevrguy/corridorkey-web:latest` gets an image
-   that was built with the CI default (`files.corridorkey.cloud`); any
-   other hostname requires a local build.
-4. Restart the Caddy container. The provided `Caddyfile` adds a second
-   vhost for `{$CKWEB_FILE_BASE}` that only proxies `/api/upload/*` and
-   `/api/preview/*` to the backend and 404s on every other path.
+3. Rebuild the web and edge images. Compose passes `CKWEB_FILE_BASE` as the
+   `NEXT_PUBLIC_CKWEB_FILE_BASE` build argument, which Next.js bakes into the
+   client bundle at `npm run build` time. Rebuild both whenever you change
+   `CKWEB_FILE_BASE`.
+   Pulling `ghcr.io/jamesnyevrguy/corridorkey-web:latest` and
+   `ghcr.io/jamesnyevrguy/corridorkey-edge:latest` gets images built with the
+   CI default (`files.corridorkey.cloud`); any other hostname requires a local
+   build.
+4. Restart `caddy-edge`. The provided `Caddyfile` adds a second vhost for
+   `{$CKWEB_FILE_BASE}` that proxies `/api/upload/*` and `/api/preview/*`
+   directly to the API upstream and returns `404` on every other path.
 
 ### Behavior after enabling
 
-- The SPA issues uploads and preview/download requests directly to the
+- The Next.js frontend issues uploads and preview/download requests directly to the
   file host (cross-origin). The main page still loads from the primary
   host.
 - CORS is handled automatically at startup: the file origin is appended
@@ -195,7 +551,7 @@ Two env vars control upload behavior on the backend:
 - `CK_CHUNK_SIZE_MB` — streaming read chunk size. Default 10. Larger
   values use more memory per in-flight request.
 
-Both are forwarded into the `corridorkey-web` container by
+Both are forwarded into the `corridorkey-api` container by
 `docker-compose.web.yml` and read at import time by
 `web/api/routes/upload.py`.
 
@@ -216,6 +572,12 @@ comma-separated list; it overrides the derived default. The
 
 ## Docker Swarm Deployment
 
+Swarm deployments run the same three services as `docker-compose.web.yml`:
+`corridorkey-api` (GPU), `corridorkey-web` (Next.js standalone on internal port
+3000), and `caddy-edge` (publishing port 3000 or fronted by a Swarm ingress
+proxy such as Traefik).
+For v2, the API service also needs persistent mounts for `/app/weights` and `/app/vfms`, plus a writable HF cache volume mounted at `/app/.cache/huggingface` with `HF_HOME=/app/.cache/huggingface`. See **Model Weights (CorridorKey 2.0)** above for required files and startup behavior.
+
 The `prod-up.sh` and `prod-down.sh` scripts use `docker compose`, not Swarm.
 Swarm uses `docker stack deploy` which handles env vars, volumes, and
 networking differently. This section covers the gotchas.
@@ -231,6 +593,7 @@ networking differently. This section covers the gotchas.
 docker pull supabase/postgres:15.6.1.143
 docker pull supabase/gotrue:v2.170.0
 docker pull ghcr.io/jamesnyevrguy/corridorkey-web:cloud
+docker pull ghcr.io/jamesnyevrguy/corridorkey-api:cloud
 
 # 3. Deploy
 docker stack deploy -c docker-compose.dev.yml corridorkey
@@ -345,6 +708,7 @@ docker exec $(docker ps -q -f name=supabase-db) \
   psql -U supabase_admin -d corridorkey -c "
     ALTER ROLE supabase_auth_admin WITH PASSWORD 'YOUR_POSTGRES_PASSWORD';
     ALTER ROLE authenticator WITH PASSWORD 'YOUR_POSTGRES_PASSWORD';
+    ALTER ROLE postgres WITH PASSWORD 'YOUR_POSTGRES_PASSWORD';
   "
 ```
 
@@ -368,6 +732,7 @@ docker pull supabase/postgres:15.6.1.143
 docker pull supabase/gotrue:v2.170.0
 docker pull postgrest/postgrest:v12.2.3
 docker pull ghcr.io/jamesnyevrguy/corridorkey-web:cloud
+docker pull ghcr.io/jamesnyevrguy/corridorkey-api:cloud
 ```
 
 ### Example: Minimal Swarm-Compatible Compose
@@ -403,14 +768,28 @@ services:
       GOTRUE_JWT_AUD: authenticated
       GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
       GOTRUE_DISABLE_SIGNUP: "true"
-      GOTRUE_MAILER_AUTOCONFIRM: "true"
+      GOTRUE_MAILER_AUTOCONFIRM: "false"
       GOTRUE_SITE_URL: ${SITE_URL:-http://localhost:3000}
     deploy:
       restart_policy:
         condition: any
 
-  corridorkey-web:
-    image: ghcr.io/jamesnyevrguy/corridorkey-web:cloud
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    deploy:
+      restart_policy:
+        condition: any
+
+  corridorkey-api:
+    image: ghcr.io/jamesnyevrguy/corridorkey-api:cloud
     env_file: [.env]
     environment:
       OPENCV_IO_ENABLE_OPENEXR: "1"
@@ -418,8 +797,22 @@ services:
       CK_GOTRUE_INTERNAL_URL: http://supabase-auth:9999
       CK_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
       CK_MIGRATION_URL: postgresql://supabase_admin:${POSTGRES_PASSWORD}@supabase-db:5432/corridorkey
-    ports:
-      - "3000:3000"
+      CK_REDIS_URL: redis://redis:6379/0
+      CK_API_MTLS: "on"
+      CK_API_TLS_PORT: "3443"
+      CK_API_INTERNAL_BIND: "127.0.0.1"
+      CK_API_INTERNAL_PORT: "3001"
+      CK_API_TLS_CERT: /certs/api-server.crt
+      CK_API_TLS_KEY: /certs/api-server.key
+      CK_API_TLS_CA: /certs/ca.crt
+      CK_PUBLIC_URL: ${CK_PUBLIC_URL:-${SITE_URL:-http://localhost:3000}}
+    secrets:
+      - source: ck_edge_ca_crt
+        target: /certs/ca.crt
+      - source: ck_api_server_crt
+        target: /certs/api-server.crt
+      - source: ck_api_server_key
+        target: /certs/api-server.key
     volumes:
       - projects:/app/Projects
     deploy:
@@ -431,11 +824,71 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    networks:
+      - default
+      - api-proxy
+
+  corridorkey-web:
+    image: ghcr.io/jamesnyevrguy/corridorkey-web:cloud
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+    networks:
+      - default
+    deploy:
+      restart_policy:
+        condition: any
+
+  caddy-edge:
+    image: ghcr.io/jamesnyevrguy/corridorkey-edge:cloud
+    environment:
+      CK_SITE_ADDRESS: ":80"
+      CK_API_UPSTREAM_HOST: corridorkey-api
+      CK_API_TLS_PORT: "3443"
+      CK_WEB_UPSTREAM: corridorkey-web:3000
+      CK_EDGE_STATIC: "true"
+      CK_EDGE_TRUSTED_PROXIES: ""
+    secrets:
+      - source: ck_edge_ca_crt
+        target: /certs/ca.crt
+      - source: ck_edge_client_crt
+        target: /certs/edge-client.crt
+      - source: ck_edge_client_key
+        target: /certs/edge-client.key
+    ports:
+      - "3000:80"
+    networks:
+      - default
+      - api-proxy
+    deploy:
+      restart_policy:
+        condition: any
+
+secrets:
+  ck_edge_ca_crt:
+    external: true
+  ck_edge_client_crt:
+    external: true
+  ck_edge_client_key:
+    external: true
+  ck_api_server_crt:
+    external: true
+  ck_api_server_key:
+    external: true
 
 volumes:
   supabase-db-data:
     driver: local
+  redis-data:
+    driver: local
   projects:
+networks:
+  default:
+    driver: overlay
+  api-proxy:
+    driver: overlay
+    internal: true
 ```
 
 ## Monitoring Setup
@@ -446,7 +899,7 @@ volumes:
 docker compose -f docker-compose.dev.yml -f docker-compose.monitoring.yml --env-file .env up -d
 ```
 
-Set `CK_METRICS_ENABLED=true` in `.env`. Access:
+Set `CK_METRICS_ENABLED=true` and `CK_API_INTERNAL_BIND=0.0.0.0` in `.env` (keep port `3001` unpublished so only Prometheus on the internal network can scrape it). Access:
 
 - Grafana: `http://localhost:3001` (admin/admin — change in `.env`)
 - Prometheus: `http://localhost:9090`
@@ -460,7 +913,7 @@ Add to your existing `prometheus.yml`:
   metrics_path: /metrics
   scrape_interval: 15s
   static_configs:
-    - targets: ["YOUR_CK_IP:3000"]
+    - targets: ["YOUR_CK_IP:3001"]
 ```
 
 Import dashboards from `deploy/monitoring/grafana/dashboards/` into your Grafana.
@@ -475,3 +928,5 @@ Import dashboards from `deploy/monitoring/grafana/dashboards/` into your Grafana
 | GoTrue: `role does not exist`            | Not using `supabase/postgres` image      | Must use `supabase/postgres:15.6.1.143`, not `postgres:15` |
 | `Skipping initialization`                | Volume already exists                    | `docker volume rm <volume>`                                |
 | `no such image` after prune              | Swarm doesn't auto-pull                  | `docker pull <image>` before deploy                        |
+| `missing runtime asset(s)` at inference  | v2 weights or foundation models are missing | Populate `weights/` and `vfms/` with `python scripts/download_weights.py`; check `CK_WEIGHTS_DIR` and `CK_VMS_DIR` |
+| Node stuck fetching weights at startup   | No HuggingFace access or LAN route to main server | Allow outbound access or point `CK_MAIN_URL` at the main server |
