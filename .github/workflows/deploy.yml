@@ -1,0 +1,36 @@
+name: Deploy
+
+# Starts the Deploy workflow in the private infra repo, which updates the server and
+# reports the result there. Anyone with write access to this repo can run it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_sha:
+        description: Full commit SHA to deploy. Leave empty to take the newest published build.
+        type: string
+
+permissions: {}
+
+jobs:
+  start:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Start the deploy
+        env:
+          GH_TOKEN: ${{ secrets.CK_INFRA_DEPLOY_TOKEN }}
+          IMAGE_SHA: ${{ inputs.image_sha }}
+          INFRA_REPO: dcrepublic-dev/CK-Cloud-Infra
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The CK_INFRA_DEPLOY_TOKEN secret is not set."
+            exit 1
+          fi
+          if [ -n "$IMAGE_SHA" ] && ! [[ "$IMAGE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::image_sha must be a full 40-character commit SHA."
+            exit 1
+          fi
+          gh workflow run deploy.yml --repo "$INFRA_REPO" --ref main -f image_sha="$IMAGE_SHA"
+          echo "Deploy started. Result: https://github.com/$INFRA_REPO/actions/workflows/deploy.yml" >> "$GITHUB_STEP_SUMMARY"
