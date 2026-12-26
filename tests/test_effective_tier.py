@@ -130,7 +130,9 @@ class TestMiddleware:
 
     def test_store_error_fails_closed(self, client, store):
         store.raises = True
-        assert _get(client, "member").status_code == 403
+        r = _get(client, "member")
+        assert r.status_code == 503
+        assert "suspended" not in r.text and "code" not in r.json()
 
     def test_email_keyed_record_linked_before_tier(self, client, store):
         # Legacy invite signup: local record keyed by email, approved to member,
@@ -219,6 +221,16 @@ class TestWebSocket:
         asyncio.run(ws.websocket_endpoint(sock))
         assert manager.registered and manager.disconnected
         assert sock.closed == (4003, "Account suspended")
+
+    def test_store_error_asks_the_client_to_reconnect(self, monkeypatch, store):
+        from web.api import ws
+
+        monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+        monkeypatch.setattr(auth, "JWT_SECRET", SECRET)
+        store.raises = True
+        sock = _FakeWS(_token("member"))
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert sock.closed == (1013, "Try again later")  # 4003 would stop live updates for good
 
 
 class TestRateLimit:
