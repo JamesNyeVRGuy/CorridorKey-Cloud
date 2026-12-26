@@ -18,6 +18,7 @@ from backend.project import (
     sanitize_stem,
 )
 
+from .. import media_sandbox
 from ..deps import get_queue, get_service
 from ..org_isolation import resolve_clips_dir
 from ..path_security import safe_extract_zip
@@ -88,11 +89,9 @@ async def upload_video(
             # Validate video resolution, framerate, duration against tier limits (CRKY-146)
             if is_video_file(tmp_path):
                 try:
-                    from backend.ffmpeg_tools import probe_video
-
                     from ..tier_limits import check_video_limits
 
-                    video_info = probe_video(tmp_path)
+                    video_info = media_sandbox.probe_video(tmp_path)
                     check_video_limits(request, video_info)
                 except HTTPException:
                     raise

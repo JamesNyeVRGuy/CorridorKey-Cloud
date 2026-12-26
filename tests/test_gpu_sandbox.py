@@ -1,0 +1,347 @@
+"""Local GPU jobs run in a confined worker that holds none of the API's secrets."""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
+
+import cv2
+import numpy as np
+import pytest
+
+from backend.errors import CorridorKeyError
+from backend.job_queue import GPUJob, JobStatus, JobType
+from backend.service import CorridorKeyService
+from web.api import auth, gpu_sandbox, gpu_sandbox_worker, media_confine, org_isolation, worker
+from web.api.media_validate import InvalidMedia
+from web.api.state import InMemoryJobState
+
+linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sandbox needs Linux")
+needs_landlock = pytest.mark.skipif(not media_confine.landlock_abi(), reason="kernel has no Landlock")
+
+_REPO = Path(__file__).resolve().parent.parent
+_FAKE_WORKER = str(Path(__file__).with_name("gpu_sandbox_fake_worker.py"))
+_SECRETS = (
+    "CK_JWT_SECRET",
+    "CK_DATABASE_URL",
+    "CK_MIGRATION_URL",
+    "CK_REDIS_URL",
+    "CK_SUPABASE_SERVICE_KEY",
+    "CK_GOTRUE_INTERNAL_URL",
+    "CK_AUTH_TOKEN",
+    "CK_SMTP_PASS",
+    "CK_S3_SECRET_ACCESS_KEY",
+    "CK_DISCORD_WEBHOOK_URL",
+    "POSTGRES_PASSWORD",
+    "DATABASE_URL",
+    "JWT_SECRET",
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "NVIDIA_API_KEY",
+    "CUDA_SECRET",
+)
+
+
+@pytest.fixture(autouse=True)
+def _environment(monkeypatch, tmp_path):
+    for name in ("CK_LOCAL_GPU_SANDBOX", "CK_MEDIA_SANDBOX", "CK_WEIGHTS_DIR", "CK_VMS_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    for name in _SECRETS:
+        monkeypatch.setenv(name, f"secret-{name}")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("CK_TEMP_DIR", str(scratch))
+    monkeypatch.setattr(auth, "AUTH_ENABLED", False)
+
+
+def _clip(clips_dir: Path, name: str = "shot") -> Path:
+    frames = clips_dir / name / "Frames"
+    frames.mkdir(parents=True)
+    assert cv2.imwrite(str(frames / "frame_000000.png"), np.zeros((16, 24, 3), np.uint8))
+    return clips_dir / name
+
+
+@pytest.fixture
+def pool(monkeypatch):
+    monkeypatch.setattr(gpu_sandbox, "_WORKER_SCRIPT", _FAKE_WORKER)
+    pool = gpu_sandbox.GPUSandbox()
+    gpu_sandbox.set_pool(pool)
+    yield pool
+    pool.close()
+    gpu_sandbox.set_pool(None)
+
+
+@pytest.fixture
+def events(monkeypatch):
+    manager = MagicMock()
+    monkeypatch.setattr(worker, "manager", manager)
+    return manager
+
+
+def _submit(queue: InMemoryJobState, clip_name: str = "shot", **params) -> GPUJob:
+    assert queue.submit(GPUJob(job_type=JobType.INFERENCE, clip_name=clip_name, params=params))
+    return queue.claim_job("local")
+
+
+def _run(queue: InMemoryJobState, job: GPUJob, clips_dir: Path) -> None:
+    worker._run_job(CorridorKeyService(), job, queue, str(clips_dir))
+
+
+def _statuses(events) -> list[str]:
+    return [c.args[1] for c in events.send_job_status.call_args_list]
+
+
+def _worker_pid(clip: Path) -> int:
+    return int((clip / "Output" / "Comp" / "00000.exr").read_bytes())
+
+
+# --- Environment ---
+
+
+def test_worker_environment_is_an_allowlist(monkeypatch, tmp_path):
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "all")
+    monkeypatch.setenv("CORRIDORKEY_DEVICE", "cuda")
+    monkeypatch.setenv("SOMETHING_ELSE", "1")
+    env = gpu_sandbox.child_env(str(tmp_path), "1")
+    assert not set(_SECRETS) & set(env)
+    assert not any(value.startswith("secret-") for value in env.values())
+    assert "SOMETHING_ELSE" not in env
+    assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert env["NVIDIA_VISIBLE_DEVICES"] == "all"
+    assert env["CORRIDORKEY_DEVICE"] == "cuda"
+    assert env["CUDA_VISIBLE_DEVICES"] == "1"
+    assert env["HOME"] == env["CK_TEMP_DIR"] == str(tmp_path)
+    assert env["HF_HOME"].startswith(str(tmp_path))
+
+
+def test_each_gpu_gets_its_own_device(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert gpu_sandbox.gpu_ids(1) == [None]
+    assert gpu_sandbox.gpu_ids(2) == ["0", "1"]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    assert gpu_sandbox.gpu_ids(2) == ["2", "3"]
+
+
+# --- What gets confined to what ---
+
+
+def test_policy_reaches_only_the_scope_and_runtime(tmp_path):
+    org = tmp_path / "org-a"
+    org.mkdir()
+    policy = gpu_sandbox.build_policy(str(org), str(tmp_path / "scratch"))
+    assert os.path.realpath(org) in policy["write"]
+    assert policy["links"] == [os.path.realpath(tmp_path / "scratch")]
+    reachable = policy["read"] + policy["write"]
+    for hidden in (_REPO, _REPO / "web", _REPO / "deploy", tmp_path, "/", "/etc", "/proc", "/opt"):
+        assert os.path.realpath(hidden) not in reachable
+    assert str(_REPO / "backend") in policy["read"]
+    assert str(_REPO / "weights" / "corridorkey_v2.safetensors") in policy["read"]
+
+
+def test_confinement_is_applied_with_the_policy(monkeypatch):
+    calls = {}
+    monkeypatch.setattr(gpu_sandbox_worker.resource, "setrlimit", lambda *a: None)
+    monkeypatch.setattr(media_confine, "restrict_filesystem", lambda **kw: calls.update(fs=kw) or True)
+    monkeypatch.setattr(media_confine, "block_syscalls", lambda **kw: calls.update(syscalls=kw))
+    policy = {"read": ["/r"], "write": ["/w"], "execute": ["/x"], "links": ["/s"]}
+    assert gpu_sandbox_worker.confine(policy) == {"landlock": True, "seccomp": True}
+    assert calls["fs"] == policy
+    assert calls["syscalls"] == {"allow_exec": True, "allow_processes": True, "allow_unix_sockets": True}
+
+
+def test_scope_is_the_organization_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    monkeypatch.setattr(org_isolation, "_base_clips_dir", str(tmp_path))
+    clip = _clip(tmp_path / "org-a")
+    assert gpu_sandbox.job_scope(str(clip), str(tmp_path / "org-a")) == os.path.realpath(tmp_path / "org-a")
+    # No organization: the base directory would expose every tenant.
+    assert gpu_sandbox.job_scope(str(clip), str(tmp_path)) == os.path.realpath(clip)
+    with pytest.raises(CorridorKeyError):
+        gpu_sandbox.job_scope(str(clip), str(tmp_path / "org-b"))
+
+
+# --- Input validation ---
+
+
+def _entry(root: Path, asset_type: str = "sequence", path: Path | None = None):
+    asset = SimpleNamespace(asset_type=asset_type, path=str(path or root / "Frames"))
+    return SimpleNamespace(root_path=str(root), input_asset=asset)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"not a png",
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + struct.pack(">II", 60000, 60000) + bytes(9),
+    ],
+    ids=["mislabelled", "oversized"],
+)
+def test_bad_frames_and_hints_are_rejected(tmp_path, content):
+    clip = _clip(tmp_path)
+    hint = {"inference_params": {"alpha_hint": {"enabled": True}}}
+    gpu_sandbox_worker.validate_inputs(_entry(clip), hint)
+    (clip / "AlphaHint").mkdir()
+    (clip / "AlphaHint" / "00000.png").write_bytes(content)
+    with pytest.raises(InvalidMedia):
+        gpu_sandbox_worker.validate_inputs(_entry(clip), hint)
+    (clip / "Frames" / "frame_000001.png").write_bytes(content)
+    with pytest.raises(InvalidMedia):
+        gpu_sandbox_worker.validate_inputs(_entry(clip), {})
+
+
+def test_mislabelled_video_is_rejected_and_not_counted(tmp_path):
+    video = tmp_path / "a.mp4"
+    video.write_bytes(b"#EXTM3U\nhttp://example.invalid/x.ts\n")
+    assert gpu_sandbox_worker.count_video_frames(str(video)) == 0
+    with pytest.raises(InvalidMedia):
+        gpu_sandbox_worker.validate_inputs(_entry(tmp_path, "video", video), {})
+
+
+def test_output_folder_must_stay_in_the_clip(tmp_path):
+    clip = _clip(tmp_path)
+    (tmp_path / "elsewhere").mkdir()
+    (clip / "Output").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(CorridorKeyError):
+        gpu_sandbox_worker.check_output_paths(str(clip))
+
+
+# --- Jobs through a real worker process ---
+
+
+@linux_only
+def test_callbacks_fire_and_the_worker_is_reused_within_a_scope(pool, events, tmp_path):
+    first, second = _clip(tmp_path / "org-a", "one"), _clip(tmp_path / "org-a", "two")
+    queue = InMemoryJobState()
+    job = _submit(queue, "one")
+    _run(queue, job, tmp_path / "org-a")
+
+    assert job.status == JobStatus.COMPLETED
+    assert _statuses(events) == ["running", "completed"]
+    assert (job.current_frame, job.total_frames, job.phase) == (20, 20, "first_pass")
+    assert events.send_job_progress.call_args.args[1:4] == ("one", 20, 20)
+    assert events.send_vram_update.call_args.args[0]["name"] == "fake"
+    assert events.send_clip_state_changed.call_args.args == ("one", "COMPLETE")
+
+    _run(queue, _submit(queue, "two"), tmp_path / "org-a")
+    assert _worker_pid(first) == _worker_pid(second)
+
+    other = _clip(tmp_path / "org-b", "three")
+    _run(queue, _submit(queue, "three"), tmp_path / "org-b")
+    assert _worker_pid(other) != _worker_pid(first)
+    with pytest.raises(ProcessLookupError):
+        os.kill(_worker_pid(first), 0)
+
+
+@linux_only
+@needs_landlock
+def test_a_running_worker_holds_no_secrets_and_cannot_reach_out(pool, events, tmp_path):
+    clip = _clip(tmp_path / "org-a")
+    other = tmp_path / "org-b" / "private.bin"
+    other.parent.mkdir()
+    other.write_bytes(b"x")
+    targets = {
+        "other_org": str(other),
+        "app_secret": str(_REPO / "pyproject.toml"),
+        "outside": str(tmp_path / "outside.bin"),
+    }
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="probe", targets=targets)
+    _run(queue, job, tmp_path / "org-a")
+
+    assert job.status == JobStatus.COMPLETED, job.error_message
+    assert len(events.send_job_warning.call_args.args[1]) == 2000  # worker text is bounded
+    seen = json.loads((clip / "probe.json").read_text())
+    assert not set(_SECRETS) & set(seen.pop("env"))
+    assert seen.pop("write_clip") == "allowed"
+    assert seen == dict.fromkeys(seen, "PermissionError")
+    environ = Path(f"/proc/{pool._slots[0].worker.proc.pid}/environ").read_bytes()
+    assert b"secret-" not in environ
+    assert (clip / "ok.bin").exists()
+
+
+@linux_only
+def test_cancel_reaches_the_worker(pool, events, tmp_path):
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="wait")
+    thread = threading.Thread(target=_run, args=(queue, job, tmp_path))
+    thread.start()
+    deadline = time.monotonic() + 60
+    while not events.send_job_progress.called and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert worker.cancel_local_job(job.id)
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert job.status == JobStatus.CANCELLED
+    assert _statuses(events) == ["running", "cancelled"]
+
+
+@linux_only
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [("oom", "GPU ran out of memory"), ("crash", "Internal processing error")],
+)
+def test_failures_fail_the_job_and_replace_the_worker(pool, events, tmp_path, mode, message):
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake=mode)
+    _run(queue, job, tmp_path)
+    assert job.status == JobStatus.FAILED
+    assert events.send_job_status.call_args.kwargs["error"].startswith(message)
+    assert pool._slots[0].worker is None and not pool._slots[0].busy
+
+    again = _submit(queue)
+    _run(queue, again, tmp_path)
+    assert again.status == JobStatus.COMPLETED
+
+
+@linux_only
+def test_invalid_input_fails_the_job_without_naming_files(pool, events, tmp_path):
+    clip = _clip(tmp_path)
+    (clip / "Frames" / "frame_000000.png").write_bytes(b"not a png")
+    queue = InMemoryJobState()
+    job = _submit(queue)
+    _run(queue, job, tmp_path)
+    assert job.status == JobStatus.FAILED
+    error = events.send_job_status.call_args.kwargs["error"]
+    assert error == "Invalid input media: File content does not match its extension"
+    assert not (clip / "Output" / "Comp" / "00000.exr").exists()
+
+
+@linux_only
+def test_unload_stops_the_idle_worker(pool, events, tmp_path):
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    _run(queue, _submit(queue), tmp_path)
+    process = pool._slots[0].worker.proc
+    gpu_sandbox.unload()
+    assert process.poll() is not None
+    assert pool._slots[0].worker is None
+
+
+# --- Opting out ---
+
+
+def test_off_switch_runs_in_process_and_says_so(monkeypatch, events, tmp_path, caplog):
+    monkeypatch.setenv("CK_LOCAL_GPU_SANDBOX", "off")
+    monkeypatch.setattr(gpu_sandbox, "_warned", set())
+    monkeypatch.setattr(gpu_sandbox, "get_pool", lambda: pytest.fail("sandbox used"))
+    _clip(tmp_path)
+    service = MagicMock(wraps=CorridorKeyService())
+    service.run_inference = MagicMock()
+    queue = InMemoryJobState()
+    job = _submit(queue)
+    worker._run_job(service, job, queue, str(tmp_path))
+    assert job.status == JobStatus.COMPLETED
+    service.run_inference.assert_called_once()
+    assert "CK_LOCAL_GPU_SANDBOX=off" in caplog.text

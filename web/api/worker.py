@@ -13,8 +13,10 @@ from backend.errors import CorridorKeyError, JobCancelledError
 from backend.ffmpeg_tools import extract_frames
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import is_video_file
-from backend.service import CorridorKeyService, InferenceParams, OutputConfig
+from backend.service import CorridorKeyService
+from web.shared.gpu_job import run_engine_job
 
+from . import gpu_sandbox, media_sandbox
 from .distributed import api_replicas
 from .shutdown import is_draining
 from .state import JobState
@@ -200,7 +202,10 @@ def _get_free_vram_gb() -> float | None:
         if not torch.cuda.is_available():
             return None
         total = torch.cuda.get_device_properties(0).total_memory
-        reserved = torch.cuda.memory_reserved(0)
+        if gpu_sandbox.enabled():
+            reserved = gpu_sandbox.get_pool().reserved_bytes()  # the model lives in the worker
+        else:
+            reserved = torch.cuda.memory_reserved(0)
         return (total - reserved) / (1024**3)
     except Exception:
         return None
@@ -282,9 +287,13 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
         if job.is_cancelled:
             cancel_event.set()
 
+    # Rejects a mislabelled file or an oversized stream before anything is decoded.
+    info = media_sandbox.probe_video(video_path)
     count = extract_frames(
         video_path,
         frames_dir,
+        input_format=media_sandbox.validate_video(video_path),
+        total_frames=info.get("frame_count", 0),
         on_progress=on_progress,
         cancel_event=cancel_event,
     )
@@ -309,15 +318,22 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
     manager.send_clip_state_changed(clip.name, "RAW", org_id=job.org_id)
 
 
-def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -> None:
+def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, queue: JobState | None = None) -> None:
     """Execute a GPU job (inference, GVM, VideoMaMa)."""
     clip = _find_clip(service, clips_dir, job.clip_name)
     if clip is None:
         raise CorridorKeyError(f"Clip '{job.clip_name}' not found")
+    sandboxed = gpu_sandbox.enabled()
+
+    def check_cancelled() -> None:
+        if not sandboxed:  # the sandbox forwards the cancel request to its worker
+            job.check_cancelled()
 
     def on_progress(clip_name: str, current: int, total: int) -> None:
         job.current_frame = current
         job.total_frames = total
+        if sandboxed and queue is not None:
+            queue.update_job(job)
         manager.send_job_progress(
             job.id,
             clip_name,
@@ -330,8 +346,8 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
         )
         # Check cancel every frame — service.py also checks, but this
         # ensures the UI-driven cancel propagates immediately
-        job.check_cancelled()
-        if current % 10 == 0:
+        check_cancelled()
+        if not sandboxed and current % 10 == 0:
             vram = service.get_vram_info()
             if vram:
                 manager.send_vram_update(vram)
@@ -342,6 +358,8 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
         job.phase_total = total
         if phase == "keying":
             return
+        if sandboxed and queue is not None:
+            queue.update_job(job)
         manager.send_job_progress(
             job.id,
             clip_name,
@@ -352,51 +370,17 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
             phase_current=current,
             phase_total=total,
         )
-        job.check_cancelled()
+        check_cancelled()
 
     def on_warning(message: str) -> None:
         manager.send_job_warning(job.id, message, org_id=job.org_id, clip_name=job.clip_name)
 
-    if job.job_type == JobType.INFERENCE:
-        params = InferenceParams.from_dict(job.params.get("inference_params", {}))
-        output_config = OutputConfig.from_dict(job.params.get("output_config", {}))
-        frame_range = job.params.get("frame_range")
-        service.run_inference(
-            clip,
-            params,
-            job=job,
-            on_progress=on_progress,
-            on_phase_progress=on_phase_progress,
-            on_warning=on_warning,
-            output_config=output_config,
-            frame_range=tuple(frame_range) if frame_range else None,
-        )
-    elif job.job_type == JobType.GVM_ALPHA:
-        params = InferenceParams.from_dict(job.params.get("inference_params", {}))
-        output_config = OutputConfig.from_dict(job.params.get("output_config", {}))
-        gvm_frame_range = job.params.get("frame_range")
-        service.run_gvm(
-            clip,
-            job=job,
-            on_progress=on_progress,
-            on_warning=on_warning,
-            frame_range=tuple(gvm_frame_range) if gvm_frame_range else None,
-            params=params,
-            output_config=output_config,
-        )
-    elif job.job_type == JobType.VIDEOMAMA_ALPHA:
-        chunk_size = job.params.get("chunk_size", 50)
-        params = InferenceParams.from_dict(job.params.get("inference_params", {}))
-        output_config = OutputConfig.from_dict(job.params.get("output_config", {}))
-        service.run_videomama(
-            clip,
-            job=job,
-            on_progress=on_progress,
-            on_warning=on_warning,
-            chunk_size=chunk_size,
-            params=params,
-            output_config=output_config,
-        )
+    callbacks = {"on_progress": on_progress, "on_phase_progress": on_phase_progress, "on_warning": on_warning}
+    if sandboxed:
+        state = gpu_sandbox.get_pool().run(job, clip, clips_dir, on_vram=manager.send_vram_update, **callbacks)
+    else:
+        run_engine_job(service, clip, job, **callbacks)
+        state = clip.state.value
 
     try:
         from backend.project import invalidate_preview_rev
@@ -405,7 +389,7 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str) -
     except Exception:
         pass
 
-    manager.send_clip_state_changed(job.clip_name, clip.state.value, org_id=job.org_id)
+    manager.send_clip_state_changed(job.clip_name, state, org_id=job.org_id)
 
 
 def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, service: CorridorKeyService) -> None:
@@ -517,7 +501,7 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         elif job.job_type in _CPU_JOB_TYPES:
             raise CorridorKeyError(f"CPU job type '{job.job_type.value}' not yet implemented")
         else:
-            _execute_gpu_job(service, job, job_clips_dir)
+            _execute_gpu_job(service, job, job_clips_dir, queue=queue)
 
         queue.complete_job(job)
         manager.send_job_status(job.id, JobStatus.COMPLETED.value, org_id=job.org_id, clip_name=job.clip_name)
@@ -579,8 +563,9 @@ def worker_loop(
     """Main worker loop with parallel execution.
 
     CPU jobs (extraction) run in a separate thread pool and never block GPU jobs.
-    GPU jobs are dispatched via GPUWorkerPool (one subprocess per GPU) when
-    multiple GPUs are available, or via a thread pool for single-GPU systems.
+    GPU jobs run in confined worker processes, one per GPU (``gpu_sandbox``),
+    each driven by a thread here. With CK_LOCAL_GPU_SANDBOX=off they run in
+    this process on a single GPU, or in GPUWorkerPool subprocesses on several.
     """
     global _running_gpu_count
 
@@ -600,8 +585,14 @@ def worker_loop(
 
     cpu_pool = ThreadPoolExecutor(max_workers=max_cpu_workers, thread_name_prefix="cpu-worker")
 
-    # Use subprocess pool for multi-GPU, thread pool for single-GPU
-    use_subprocess_pool = max_gpu_workers > 1
+    sandbox = None
+    if gpu_allowed and gpu_sandbox.enabled():
+        sandbox = gpu_sandbox.configure_pool(max_gpu_workers)
+        gpu_sandbox.set_pool(sandbox)
+
+    # Unsandboxed: subprocess pool for multi-GPU, thread pool for single-GPU
+    use_subprocess_pool = sandbox is None and max_gpu_workers > 1
+    gpu_slots = sandbox.gpu_count if sandbox else 1
     gpu_subprocess_pool = None
     gpu_thread_pool = None
 
@@ -694,8 +685,8 @@ def worker_loop(
             f"Worker pool started (GPU subprocesses: {gpu_subprocess_pool.gpu_count}, CPU workers: {max_cpu_workers})"
         )
     elif gpu_allowed:
-        gpu_thread_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-worker")
-        logger.info(f"Worker pool started (GPU workers: 1, CPU workers: {max_cpu_workers})")
+        gpu_thread_pool = ThreadPoolExecutor(max_workers=gpu_slots, thread_name_prefix="gpu-worker")
+        logger.info(f"Worker pool started (GPU workers: {gpu_slots}, CPU workers: {max_cpu_workers})")
     else:
         logger.info(f"Worker pool started (GPU workers: 0, CPU workers: {max_cpu_workers})")
 
@@ -763,10 +754,11 @@ def worker_loop(
                 queue.requeue_job(job)
                 stop_event.wait(0.5)
         else:
-            # Single GPU: use thread pool (never sleep inside the lock)
+            # One thread per GPU slot (never sleep inside the lock). The VRAM
+            # gate only applies to a single GPU: it measures the first one.
             claimed_job = None
             with _running_gpu_lock:
-                if _running_gpu_count < 1 and _can_start_gpu_job():
+                if _running_gpu_count < gpu_slots and (gpu_slots > 1 or _can_start_gpu_job()):
                     claimed_job = queue.claim_job(
                         "local",
                         accepted_types=_gpu_types,
@@ -786,6 +778,9 @@ def worker_loop(
         gpu_subprocess_pool.stop()
     if gpu_thread_pool:
         gpu_thread_pool.shutdown(wait=True, cancel_futures=True)
+    if sandbox:
+        sandbox.close()
+        gpu_sandbox.set_pool(None)
     cpu_pool.shutdown(wait=True, cancel_futures=True)
     logger.info("Worker pools stopped")
 

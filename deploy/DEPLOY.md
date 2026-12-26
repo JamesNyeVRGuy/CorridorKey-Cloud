@@ -598,6 +598,82 @@ Both are forwarded into the `corridorkey-api` container by
 `docker-compose.web.yml` and read at import time by
 `web/api/routes/upload.py`.
 
+## Untrusted Media Sandbox
+
+Node owners can run modified agents and users can upload anything, so the API
+never decodes their files itself. Before any decoder runs, the file's magic
+bytes must match its extension and the dimensions in its header must be within
+limits. Decoding, preview rendering, ffmpeg and ffprobe then run in a confined
+child process:
+
+- an environment with no database, Redis, JWT, GoTrue, SMTP or storage secrets;
+- a seccomp filter that denies sockets (no network), new processes, ptrace and
+  signals to other processes;
+- Landlock rules that allow reading only the system libraries and the files of
+  that job, and writing only an ffmpeg job's own output directory;
+- limits on memory, CPU time, wall-clock time, file size and open files.
+
+No extra container privileges are needed. `unshare(CLONE_NEWNET)` is refused
+under Docker's default seccomp profile, which is why the network is blocked
+with a seccomp filter instead. Landlock needs Linux 5.13 or newer; on an older
+kernel the API logs a warning and the file restriction is absent (the API
+process is then made non-dumpable so the child cannot read its environment).
+
+### Local GPU jobs
+
+GPU jobs that run inside the API container (local processing) do not decode in
+the API process either. Each GPU has one worker process:
+
+- its environment is an allowlist (system paths, `CUDA_*`, `NVIDIA_*`, ROCm
+  settings, `CK_WEIGHTS_DIR`, `CK_VMS_DIR`, media limits), so it holds no
+  database, Redis, JWT, GoTrue, SMTP, storage, webhook or Hugging Face secret;
+- Landlock limits it to one organization's clips, the model weights, the Python
+  and system libraries, the GPU devices and a private scratch directory. It
+  cannot create symlinks or special files among the clips, and it may execute
+  only `ffmpeg`;
+- a seccomp filter denies every socket family except Unix sockets (which CUDA
+  needs), new namespaces, ptrace and access to other processes' memory;
+- input headers are checked (type, dimensions, size) before the engine opens a
+  file.
+
+The worker keeps the model loaded and serves following jobs of the same
+organization. A job for another organization gets a new process, which loads
+the model again (seconds to tens of seconds, depending on the disk). On a
+server where organizations alternate often, expect that cost per switch. A
+failed job also replaces the worker. A job with no organization on a
+multi-tenant server is limited to its own clip.
+
+Limits of this protection:
+
+- Unix sockets on the filesystem stay reachable. Do not mount the Docker socket
+  or other control sockets into the API container. A bare-metal API shares its
+  user's D-Bus and systemd sockets with the worker.
+- The worker shares the GPU and its driver with the host, and may read `/sys`.
+- There is no memory or CPU time limit on the worker; use container limits.
+- Without Landlock (Linux older than 5.13) the file restrictions are absent and
+  a warning is logged.
+- Clips must be real files below the organization folder. Projects that
+  reference a video elsewhere (`original_path`) cannot run while the sandbox is
+  on.
+- Worker log lines go to the container log, not the admin log viewer.
+
+`CK_LOCAL_GPU_SANDBOX=off` runs GPU jobs as before, with the API's secrets
+within reach of a decoder exploit. A warning is logged.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CK_MEDIA_SANDBOX` | `on` | `off` decodes in the API process. Local development and tests only. |
+| `CK_LOCAL_GPU_SANDBOX` | `on` | `off` runs local GPU jobs unconfined. |
+| `CK_MEDIA_SANDBOX_WORKERS` | `4` | Concurrent decode workers per API process. |
+| `CK_MEDIA_SANDBOX_MEMORY_MB` | `8192` | Address space limit per decode or ffmpeg run. |
+| `CK_MEDIA_SANDBOX_TIMEOUT` | `60` | Seconds allowed per image. |
+| `CK_MEDIA_MAX_FILE_MB` | `1024` | Largest image file that is decoded. |
+| `CK_MEDIA_MAX_DIMENSION` | `16384` | Largest width or height, images and video. |
+| `CK_MEDIA_MAX_PIXELS` | `200000000` | Largest pixel count. |
+
+A file whose content does not match its extension (for example a JPEG saved as
+`.png`) is now rejected, even though OpenCV used to open it.
+
 ## Custom Domain and CORS
 
 `CK_SITE_URL` drives most of the "what is my site's URL" logic (password

@@ -18,7 +18,7 @@ from starlette.types import Message, Receive, Scope, Send
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import projects_root
 
-from . import shutdown
+from . import media_sandbox, shutdown
 from .cache_headers import APICacheControlMiddleware
 from .database import get_storage
 from .deps import get_service, get_state
@@ -242,6 +242,9 @@ async def lifespan(app: FastAPI):
 
     restore_settings()
 
+    # Decode user and node media only in the sandbox.
+    media_sandbox.install()
+
     service = get_service()
     device = service.detect_device()
     logger.info(f"Device: {device}, Clips dir: {clips_dir}")
@@ -387,6 +390,7 @@ async def lifespan(app: FastAPI):
     worker_thread.join(timeout=5)
     reaper_thread.join(timeout=5)
     logger.info("Worker and reaper threads joined")
+    media_sandbox.uninstall()
 
 
 def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None) -> FastAPI:

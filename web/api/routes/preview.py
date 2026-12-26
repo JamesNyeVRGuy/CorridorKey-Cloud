@@ -17,18 +17,18 @@ import time
 import uuid
 import zipfile
 
-import cv2
-import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from starlette.responses import StreamingResponse
 
-from backend.frame_io import read_image_frame
 from backend.natural_sort import natsorted
 from backend.project import compute_pass_preview_rev, is_image_file
 
+from .. import media_sandbox
 from ..deps import get_service
 from ..distributed import SharedLock, SharedSemaphore, shared_client
+from ..media_ops import _to_display_uint8  # noqa: F401
+from ..media_ops import frame_to_png_bytes as _frame_to_png_bytes  # noqa: F401
 from ..org_isolation import resolve_clips_dir
 from ..preview_cache import PREVIEW_CACHE_DIRNAME, THUMBS_DIRNAME, touch_cache_file
 from ..tier_guard import require_member
@@ -253,65 +253,6 @@ def _not_modified(etag: str, cache_control: str = _PREVIEW_CACHE_CONTROL) -> Res
     return Response(status_code=304, headers=_preview_headers(etag, cache_control))
 
 
-def _frame_to_png_bytes(img: np.ndarray) -> bytes:
-    if img.dtype == np.float32 or img.dtype == np.float64:
-        img = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
-    if img.ndim == 3 and img.shape[2] == 4:
-        img_bgr = cv2.cvtColor(img, cv2.COLOR_RGBA2BGRA)
-    elif img.ndim == 3 and img.shape[2] >= 3:
-        img_bgr = cv2.cvtColor(img[:, :, :3], cv2.COLOR_RGB2BGR)
-    elif img.ndim == 2:
-        img_bgr = img
-    else:
-        img_bgr = img
-    success, buf = cv2.imencode(".png", img_bgr)
-    if not success:
-        raise RuntimeError("PNG encode failed")
-    return buf.tobytes()
-
-
-def _to_display_uint8(img: np.ndarray) -> np.ndarray:
-    """Scale an integer frame to 8 bits for display (16-bit PNG/TIFF -> uint8).
-
-    Float frames (EXR, 0-1) are left for the callers' clip-and-scale. Without
-    this, 16-bit frames reached the encoders as-is: WebP/JPEG saturate them to
-    white, and the matte path's clip(0, 1) * 255 made every non-zero pixel 255.
-    """
-    if img.dtype == np.uint8 or img.dtype.kind == "f":
-        return img
-    if img.dtype == np.uint16:
-        # 65535 / 257 == 255, rounding like a proper rescale
-        return ((img.astype(np.uint32) + 128) // 257).astype(np.uint8)
-    info = np.iinfo(img.dtype)
-    scaled = (img.astype(np.float64) - info.min) / float(info.max - info.min)
-    return (np.clip(scaled, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
-
-
-def _read_preview_image(fpath: str) -> np.ndarray | None:
-    """Read an image frame as RGB or RGBA (preserving alpha on 4-channel EXR/PNG)."""
-    if fpath.lower().endswith(".exr"):
-        os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
-        img = cv2.imread(fpath, cv2.IMREAD_UNCHANGED)
-        if img is None:
-            return None
-        if img.ndim == 3 and img.shape[2] == 4:
-            return np.maximum(cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA), 0.0).astype(np.float32)
-        if img.ndim == 3 and img.shape[2] >= 3:
-            return np.maximum(cv2.cvtColor(img[:, :, :3], cv2.COLOR_BGR2RGB), 0.0).astype(np.float32)
-        return np.maximum(img, 0.0).astype(np.float32)
-    if fpath.lower().endswith(".png"):
-        img = cv2.imread(fpath, cv2.IMREAD_UNCHANGED)
-        if img is None:
-            return None
-        img = _to_display_uint8(img)
-        if img.ndim == 3 and img.shape[2] == 4:
-            return cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)
-        if img.ndim == 3 and img.shape[2] >= 3:
-            return cv2.cvtColor(img[:, :, :3], cv2.COLOR_BGR2RGB)
-        return img
-    return read_image_frame(fpath)
-
-
 # --- Single frame preview ---
 
 
@@ -348,49 +289,6 @@ def _resolve_tier_and_format(
     if not norm_fmt:
         norm_fmt = "webp" if resolved_max is not None else "png"
     return resolved_max, norm_fmt
-
-
-def _resize_max_edge(img: np.ndarray, max_edge: int | None) -> np.ndarray:
-    """Downscale image so its longest edge is at most *max_edge*. No-op if larger than image."""
-    if max_edge is None or max_edge <= 0:
-        return img
-    h, w = img.shape[:2]
-    longest = max(h, w)
-    if max_edge >= longest:
-        return img
-    scale = max_edge / longest
-    new_w = max(1, int(round(w * scale)))
-    new_h = max(1, int(round(h * scale)))
-    return cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
-
-def _encode_preview_bytes(img: np.ndarray, fmt: str, *, max_edge: int | None = None, is_matte: bool = False) -> bytes:
-    """Encode an RGB/RGBA/gray image array to WebP, JPEG, or PNG bytes."""
-    if img.dtype == np.float32 or img.dtype == np.float64:
-        img = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
-    if fmt == "png" and not is_matte:
-        return _frame_to_png_bytes(img)
-
-    if is_matte:
-        cv_img = img
-    elif img.ndim == 3 and img.shape[2] == 4:
-        cv_img = cv2.cvtColor(img, cv2.COLOR_RGBA2BGRA)
-    elif img.ndim == 3 and img.shape[2] >= 3:
-        cv_img = cv2.cvtColor(img[:, :, :3], cv2.COLOR_RGB2BGR)
-    else:
-        cv_img = img
-
-    if fmt == "webp":
-        quality = 85 if is_matte or max_edge is None else (80 if max_edge >= 1280 else 78)
-        ok, buf = cv2.imencode(".webp", cv_img, [cv2.IMWRITE_WEBP_QUALITY, quality])
-    elif fmt == "jpg":
-        bgr = cv_img[:, :, :3] if cv_img.ndim == 3 and cv_img.shape[2] == 4 else cv_img
-        ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 82])
-    else:
-        ok, buf = cv2.imencode(".png", cv_img)
-    if not ok:
-        raise RuntimeError(f"{fmt.upper()} encode failed")
-    return buf.tobytes()
 
 
 def _compute_video_etag(fpath: str, size: int, key: str) -> str:
@@ -470,25 +368,7 @@ def _write_cache_atomic(
 
 
 def _render_frame_bytes(fpath: str, pass_name: str, max_edge: int | None, fmt: str) -> bytes:
-    is_matte = pass_name == "matte"
-    if is_matte:
-        os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
-        img = cv2.imread(fpath, cv2.IMREAD_ANYDEPTH | cv2.IMREAD_UNCHANGED)
-        if img is None:
-            raise HTTPException(status_code=500, detail="Failed to read matte frame")
-        if img.ndim == 3:
-            img = img[:, :, 0]
-        img = _to_display_uint8(img)
-        if img.dtype != np.uint8:
-            img = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
-        img = _resize_max_edge(img, max_edge)
-        return _encode_preview_bytes(img, fmt, max_edge=max_edge, is_matte=True)
-
-    img = _read_preview_image(fpath)
-    if img is None:
-        raise HTTPException(status_code=500, detail="Failed to read frame")
-    img = _resize_max_edge(img, max_edge)
-    return _encode_preview_bytes(img, fmt, max_edge=max_edge, is_matte=False)
+    return media_sandbox.render_preview(fpath, matte=pass_name == "matte", max_edge=max_edge, fmt=fmt)
 
 
 def generate_clip_thumbnail(clip_root: str, pass_name: str = "input", frame: int = 0) -> str | None:
@@ -615,7 +495,7 @@ def _encode_lock(key: str) -> SharedLock:
 
 def _ffmpeg_available() -> bool:
     try:
-        subprocess.run(["ffmpeg", "-version"], capture_output=True, timeout=5)
+        media_sandbox.run_ffmpeg(["ffmpeg", "-version"], read=[], write=[], timeout=5)
         return True
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return False
@@ -731,50 +611,38 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
 
         is_exr = files[0].lower().endswith(".exr")
 
-        if is_exr:
-            with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # ffmpeg can write only here, not into the shared video cache.
+            out_dir = os.path.join(tmpdir, "out")
+            os.makedirs(out_dir)
+            output = os.path.join(out_dir, "preview.mp4")
+
+            if is_exr:
+                frames_dir = os.path.join(tmpdir, "frames")
+                os.makedirs(frames_dir)
                 for i, fname in enumerate(files):
-                    fpath = os.path.join(target_dir, fname)
-                    img = read_image_frame(fpath)
-                    if img is not None:
-                        out = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
-                        out_bgr = cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
-                        cv2.imwrite(os.path.join(tmpdir, f"{i:06d}.png"), out_bgr)
+                    try:
+                        png = media_sandbox.video_frame_png(os.path.join(target_dir, fname))
+                    except media_sandbox.MediaError:
+                        png = None  # logged; skipped like any unreadable frame
+                    if png is not None:
+                        with open(os.path.join(frames_dir, f"{i:06d}.png"), "wb") as f:
+                            f.write(png)
                     _set_encode_progress(key, {"status": "encoding", "current": i + 1, "total": total_frames})
+                source = ["-framerate", str(fps), "-protocol_whitelist", "file,pipe"]
+                source += ["-i", os.path.join(frames_dir, "%06d.png")]
+                readable = [frames_dir]
+            else:
+                for fname in files:
+                    media_sandbox.image_size(os.path.join(target_dir, fname))
+                source = ["-f", "concat", "-safe", "0", "-protocol_whitelist", "file,pipe", "-i", concat_path]
+                readable = [concat_path, target_dir]
 
-                _set_encode_progress(key, {"status": "stitching", "current": total_frames, "total": total_frames})
-
-                cmd = [
-                    "ffmpeg",
-                    "-y",
-                    "-framerate",
-                    str(fps),
-                    "-i",
-                    os.path.join(tmpdir, "%06d.png"),
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-crf",
-                    "23",
-                    "-movflags",
-                    "+faststart",
-                    part_path,
-                ]
-                result = subprocess.run(cmd, capture_output=True, timeout=300)
-                if result.returncode != 0:
-                    raise RuntimeError(result.stderr.decode()[-300:])
-        else:
             _set_encode_progress(key, {"status": "stitching", "current": total_frames, "total": total_frames})
             cmd = [
                 "ffmpeg",
                 "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                concat_path,
+                *source,
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -783,15 +651,19 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
                 "23",
                 "-movflags",
                 "+faststart",
-                part_path,
+                output,
             ]
-            result = subprocess.run(cmd, capture_output=True, timeout=300)
+            result = media_sandbox.run_ffmpeg(cmd, read=readable, write=[out_dir], timeout=300)
             if result.returncode != 0:
-                raise RuntimeError(result.stderr.decode()[-300:])
+                raise RuntimeError(result.stderr.decode(errors="replace")[-300:])
+            shutil.move(output, part_path)
 
         os.replace(part_path, cache_path)
         _pop_encode_progress(key)
 
+    except media_sandbox.MediaError as e:
+        _set_encode_progress(key, {"status": "error", "detail": e.detail})
+        raise
     except Exception as e:
         logger.error(f"Video stitch failed: {e}")
         _set_encode_progress(key, {"status": "error", "detail": "Video encoding failed"})
