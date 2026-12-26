@@ -1031,20 +1031,41 @@ def _bundle_response(clip, pass_name: str, dirs: list[str], start: int, end: int
         info.uname = info.gname = ""
         return info
 
+    # Opaque mode follows symlinks, so a link target (a real path) is never sent.
+    tar_filter = anonymize if opaque else None
+    entries: list[tuple[str, str]] = []
+    tar_bytes = 0
+    with tarfile.open(fileobj=io.BytesIO(), mode="w|", dereference=opaque) as sizer:
+        for name in names:
+            fpath = os.path.join(target_dir, listing[name])
+            if not os.path.isfile(fpath):
+                continue
+            arcname = os.path.join(directory, name)
+            info = sizer.gettarinfo(fpath, arcname=arcname)
+            if tar_filter is not None:
+                info = tar_filter(info)
+            if info is None:
+                continue
+            tar_bytes += len(info.tobuf(sizer.format, sizer.encoding, sizer.errors))
+            if info.isreg():
+                tar_bytes += ((info.size + tarfile.BLOCKSIZE - 1) // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE
+            entries.append((fpath, arcname))
+    tar_bytes += 2 * tarfile.BLOCKSIZE
+    remainder = tar_bytes % tarfile.RECORDSIZE
+    if remainder:
+        tar_bytes += tarfile.RECORDSIZE - remainder
+
     def generate_tar():
         buf = io.BytesIO()
-        # Opaque mode follows symlinks, so a link target (a real path) is never sent.
         with tarfile.open(fileobj=buf, mode="w|", dereference=opaque) as tar:
-            for name in names:
-                fpath = os.path.join(target_dir, listing[name])
-                if os.path.isfile(fpath):
-                    tar.add(fpath, arcname=os.path.join(directory, name), filter=anonymize if opaque else None)
-                    buf.seek(0)
-                    data = buf.read()
-                    buf.seek(0)
-                    buf.truncate()
-                    if data:
-                        yield data
+            for fpath, arcname in entries:
+                tar.add(fpath, arcname=arcname, filter=tar_filter)
+                buf.seek(0)
+                data = buf.read()
+                buf.seek(0)
+                buf.truncate()
+                if data:
+                    yield data
         buf.seek(0)
         remaining = buf.read()
         if remaining:
@@ -1053,7 +1074,11 @@ def _bundle_response(clip, pass_name: str, dirs: list[str], start: int, end: int
     return StreamingResponse(
         generate_tar(),
         media_type="application/x-tar",
-        headers={"X-Tar-Directory": directory, "X-Tar-Count": str(len(names))},
+        headers={
+            "X-Tar-Directory": directory,
+            "X-Tar-Count": str(len(names)),
+            "X-Tar-Bytes": str(tar_bytes),
+        },
     )
 
 

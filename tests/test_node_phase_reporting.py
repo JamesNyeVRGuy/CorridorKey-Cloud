@@ -132,7 +132,9 @@ def test_agent_reports_downloading_processing_then_uploading(tmp_path):
         def set_job_id(self, _job_id):
             pass
 
-        def download_pass(self, clip_name, pass_name, clip_dir, frame_range=None, is_cancelled=None, max_bytes=None):
+        def download_pass(
+            self, clip_name, pass_name, clip_dir, frame_range=None, is_cancelled=None, max_bytes=None, on_progress=None
+        ):
             return 1, TransferStats(bytes_transferred=pass_sizes[pass_name], elapsed_seconds=0.1)
 
         def upload_directory(self, clip_name, pass_name, dir_path, is_cancelled=None, on_progress=None):
@@ -332,6 +334,91 @@ def test_list_managed_nodes_exposes_phase_without_leaking_other_org_jobs(monkeyp
     # Viewer's own org job id remains visible
     assert payload["n-proc"]["current_job_id"] == j_fp.id
     assert payload["n-proc"]["gpus"][0]["current_job_id"] == j_fp.id
+
+
+def test_agent_download_job_files_streams_progress_and_clamps(monkeypatch, tmp_path):
+    sent: list[dict] = []
+
+    class FakeTransfer:
+        def download_pass(
+            self, clip_name, pass_name, clip_dir, frame_range=None, is_cancelled=None, max_bytes=None, on_progress=None
+        ):
+            assert on_progress is not None
+            if pass_name == "input":
+                on_progress(400, 1000)
+                # Exceeding the header total must clamp so the server never returns 422
+                on_progress(1200, 1000)
+                return 1, TransferStats(bytes_transferred=1200, elapsed_seconds=0.1)
+            on_progress(250, 500)
+            on_progress(500, 500)
+            return 1, TransferStats(bytes_transferred=500, elapsed_seconds=0.1)
+
+    node = NodeAgent.__new__(NodeAgent)
+    node.node_id = "node-a"
+    node.tray = None
+    node.file_transfer = FakeTransfer()
+    node._is_cancelled = lambda _job_id: False
+    node._report_progress = lambda job_id, cur, tot, phase=None, phase_current=None, phase_total=None: (
+        sent.append((phase, phase_current, phase_total)) or True
+    )
+    monkeypatch.setattr("web.node.config.TEMP_DIR", str(tmp_path))
+
+    base, stats = node._download_job_files(
+        {"id": "job-clamp", "job_type": "inference", "clip_name": "shot", "params": {}}
+    )
+    import shutil
+
+    shutil.rmtree(base, ignore_errors=True)
+
+    assert stats.bytes_transferred == 1700
+    assert sent == [
+        ("downloading", 0, 0),
+        ("downloading", 400, 1000),
+        ("downloading", 1000, 1000),
+        ("downloading", 1450, 1700),
+        ("downloading", 1700, 1700),
+    ]
+
+
+def test_agent_download_failed_progress_report_is_not_a_cancel(monkeypatch, tmp_path):
+    cancel_checks = 0
+
+    class FakeTransfer:
+        def download_pass(
+            self, clip_name, pass_name, clip_dir, frame_range=None, is_cancelled=None, max_bytes=None, on_progress=None
+        ):
+            assert is_cancelled is not None
+            assert on_progress is not None
+            on_progress(500, 1000)
+            assert is_cancelled() is False
+            return 1, TransferStats(bytes_transferred=1000, elapsed_seconds=0.1)
+
+    def failing_api(*_args, **_kwargs):
+        raise RuntimeError("transient network error")
+
+    node = NodeAgent.__new__(NodeAgent)
+    node.node_id = "node-a"
+    node.tray = None
+    node.file_transfer = FakeTransfer()
+    node._api = failing_api
+
+    def count_cancel(_job_id):
+        nonlocal cancel_checks
+        cancel_checks += 1
+        return False
+
+    node._is_cancelled = count_cancel
+    monkeypatch.setattr("web.node.config.TEMP_DIR", str(tmp_path))
+
+    base, stats = node._download_job_files(
+        {"id": "job-err", "job_type": "gvm_alpha", "clip_name": "shot", "params": {}}
+    )
+    import shutil
+
+    shutil.rmtree(base, ignore_errors=True)
+
+    assert stats.bytes_transferred == 1000
+    assert cancel_checks == 0
 
 
 def test_current_job_id_masking_uses_the_exact_job_it_names(monkeypatch):
