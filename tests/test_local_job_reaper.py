@@ -397,3 +397,31 @@ class TestStaleClaimAfterDisconnect:
         assert ws_statuses == [JobStatus.RUNNING.value]
         assert chained == []
         assert env.jobs.find_job_by_id(stale_job.id).status == JobStatus.QUEUED
+
+
+@pytest.mark.parametrize("status", ["completed", "cancelled", "failed"])
+def test_node_result_that_loses_its_claim_midway_has_no_side_effects(two_replicas, monkeypatch, status):
+    from web.api.routes import nodes as nodes_routes
+
+    env = two_replicas
+    claimed = _submit_and_claim(env.jobs, "node-1")
+    claimed.org_id, claimed.started_at = "org-1", time.time() - 60
+    env.jobs.update_job(claimed)
+    # The route reads the job while it is still claimed; the reaper requeues it right after.
+    seen_by_route = env.jobs.find_job_by_id(claimed.id)
+    env.jobs.requeue_job(env.jobs.find_job_by_id(claimed.id))
+    monkeypatch.setattr(env.jobs, "find_job_by_id", lambda _id: seen_by_route)
+
+    charged, chained = [], []
+    monkeypatch.setattr(nodes_routes, "_check_node_identity", lambda *_: None)
+    monkeypatch.setattr(nodes_routes, "get_queue", lambda: env.jobs)
+    monkeypatch.setattr(nodes_routes, "get_node_state", lambda: env.nodes)
+    monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda *a: charged.append(a))
+    monkeypatch.setattr(worker, "_chain_next_pipeline_step", lambda *a: chained.append(a))
+
+    request = nodes_routes.JobResultRequest(job_id=claimed.id, status=status, error_message="boom")
+    assert nodes_routes.report_job_result("node-1", request, None) == {"status": "ignored"}
+
+    assert (charged, chained, env.status_events, env.failures) == ([], [], [], [])
+    assert env.idle_calls == ["node-1"]
+    assert [job.id for job in env.jobs.queue_snapshot] == [claimed.id]
