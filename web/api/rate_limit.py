@@ -1,12 +1,9 @@
-"""Per-tier rate limiting middleware (CRKY-11).
+"""Per-tier REST rate limits, shared through Redis when configured.
 
-In-memory sliding window rate limiter keyed by user_id (from JWT) or
-client IP (for unauthenticated requests). Limits are configurable per
-trust tier.
-
-No external dependencies (Redis, etc.) — suitable for single-server
-deployments. For multi-server deployments, replace the in-memory store
-with Redis or a shared database.
+Uses a sliding window keyed by user_id (from JWT) or client IP (for
+unauthenticated requests), with limits configurable per trust tier.
+When Redis is unconfigured or temporarily unreachable, falls back to
+an in-memory sliding window.
 """
 
 from __future__ import annotations
@@ -133,6 +130,31 @@ EXEMPT_PREFIXES = (
 
 _CLEANUP_INTERVAL = 600  # run cleanup every 10 minutes
 _STALE_KEY_AGE = 3600  # remove keys with no activity for 1 hour
+_REDIS_FAILURE_COOLDOWN = 5.0
+_redis_failure_lock = threading.Lock()
+_redis_retry_after = 0.0
+
+
+def _redis_eval(script: str, keys: list[str], args: list[object]):
+    """Run a rate limit script, suppressing retries briefly after Redis errors."""
+    global _redis_retry_after
+    from . import distributed
+
+    with _redis_failure_lock:
+        now = time.monotonic()
+        if now < _redis_retry_after:
+            return None
+        try:
+            client = distributed.shared_client()
+            if client is None:
+                return None
+            result = client.eval(script, len(keys), *keys, *args)
+        except Exception:
+            _redis_retry_after = time.monotonic() + _REDIS_FAILURE_COOLDOWN
+            logger.warning("Redis rate limit check failed; using in-memory window", exc_info=True)
+            return None
+        _redis_retry_after = 0.0
+        return result
 
 
 class _SlidingWindow:
@@ -153,22 +175,13 @@ class _SlidingWindow:
         if limit <= 0:
             return True, 999  # Unlimited
 
-        try:
-            from . import distributed
-
-            client = distributed.shared_client()
-            if client is not None:
-                result = client.eval(
-                    _LUA_CHECK_AND_RECORD,
-                    1,
-                    f"ck:rl:{self.namespace}:{key}",
-                    limit,
-                    int(window_seconds * 1000),
-                    uuid.uuid4().hex,
-                )
-                return bool(result[0]), int(result[1])
-        except Exception:
-            logger.warning("Redis rate limit check failed; using in-memory window", exc_info=True)
+        result = _redis_eval(
+            _LUA_CHECK_AND_RECORD,
+            [f"ck:rl:{self.namespace}:{key}"],
+            [limit, int(window_seconds * 1000), uuid.uuid4().hex],
+        )
+        if result is not None:
+            return bool(result[0]), int(result[1])
 
         now = time.time()
         cutoff = now - window_seconds
@@ -198,24 +211,14 @@ class _SlidingWindow:
         if limit <= 0:
             return True
 
-        try:
-            from . import distributed
-
-            client = distributed.shared_client()
-            if client is not None:
-                redis_keys = [f"ck:rl:{self.namespace}:{key}" for key in keys]
-                return bool(
-                    client.eval(
-                        _LUA_CHECK_AND_RECORD_ALL,
-                        len(redis_keys),
-                        *redis_keys,
-                        int(window_seconds * 1000),
-                        limit,
-                        uuid.uuid4().hex,
-                    )
-                )
-        except Exception:
-            logger.warning("Redis rate limit check failed; using in-memory window", exc_info=True)
+        redis_keys = [f"ck:rl:{self.namespace}:{key}" for key in keys]
+        result = _redis_eval(
+            _LUA_CHECK_AND_RECORD_ALL,
+            redis_keys,
+            [int(window_seconds * 1000), limit, uuid.uuid4().hex],
+        )
+        if result is not None:
+            return bool(result)
 
         now = time.time()
         cutoff = now - window_seconds
