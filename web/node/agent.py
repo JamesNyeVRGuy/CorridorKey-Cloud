@@ -112,6 +112,8 @@ def _get_local_build_number() -> int:
 class NodeAgent:
     """Lightweight agent that connects to the main CorridorKey server."""
 
+    _prewarmed_service = None  # Loaded at startup, used by the first job
+
     def __init__(self, tray=None):
         self.node_id = config.NODE_ID
         self.name = config.NODE_NAME
@@ -174,10 +176,26 @@ class NodeAgent:
             logger.info("Pre-warming CorridorKey 2.0")
             engine = svc._get_engine()
             self._model_compiled = getattr(engine, "compiled", False)
+            # The first job takes this over. Loading a second copy would run it out of VRAM.
+            self._prewarmed_service = svc
             elapsed = _time.monotonic() - t0
             logger.info(f"Model pre-warmed in {elapsed:.1f}s (compiled={self._model_compiled})")
         except Exception as e:
             logger.warning(f"Pre-warm failed (will load on first job): {e}")
+
+    @staticmethod
+    def _release_gpu_memory() -> None:
+        """Free what the last job left behind, so the next one sees the real free VRAM."""
+        try:
+            import gc
+
+            import torch
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as e:
+            logger.debug(f"GPU memory cleanup failed: {e}")
 
     def _host_ip(self) -> str:
         """Best-effort local IP for registration."""
@@ -422,6 +440,8 @@ class NodeAgent:
             logger.exception(f"Job processing failed: {e}")
             self._report_result(job_data["id"], "failed", str(e))
         finally:
+            # A failed job's traceback keeps its tensors alive until here.
+            self._release_gpu_memory()
             with self._busy_lock:
                 self._busy_gpus.discard(gpu_index)
 
@@ -709,8 +729,10 @@ class NodeAgent:
         from backend.job_queue import GPUJob, JobType
         from backend.service import CorridorKeyService, InferenceParams, OutputConfig
 
-        service = CorridorKeyService()
-        service.detect_device()
+        service, self._prewarmed_service = self._prewarmed_service, None
+        if service is None:
+            service = CorridorKeyService()
+            service.detect_device()
 
         job_type = JobType(job_data["job_type"])
         clip_name = job_data["clip_name"]
@@ -934,8 +956,9 @@ class NodeAgent:
         except Exception as e:
             logger.warning(f"Weight sync failed (will try to proceed): {e}")
 
-        # Pre-warm model into VRAM
-        if config.PREWARM:
+        # Pre-warm model into VRAM. With several GPUs, jobs run in subprocesses that load their
+        # own model, so a copy in this process would only take up memory.
+        if config.PREWARM and len(self._gpu_indices) == 1:
             self._prewarm()
 
         # Register (retry until success)
