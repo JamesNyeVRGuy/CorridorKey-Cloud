@@ -41,10 +41,13 @@ export default function RootLayout({ children }: { children: ReactNode }) {
 	return (
 		<html lang="en">
 			<head>
+				{/* Next emits its own script tags above this one, so a missing file can fail before the
+				    error listener exists. The check after load covers that: if the app never started,
+				    it asks the server whether any of those files are gone. */}
 				<script
 					dangerouslySetInnerHTML={{
 						__html:
-							"(function(){var K='ck:chunk_reload_at',C=60000;window.addEventListener('error',function(e){if(window.__ckChunkRecoveryMounted)return;var t=e&&e.target;if(!t||!t.tagName)return;var tag=t.tagName;if(tag==='LINK'){if(String(t.rel||'').trim().toLowerCase()!=='stylesheet')return;}else if(tag!=='SCRIPT'){return;}var u=tag==='SCRIPT'?t.src:t.href;if(!u)return;var p;try{p=new URL(u,location.href).pathname;}catch(_){return;}if(p.indexOf('/_next/static/')!==0)return;try{var s=window.sessionStorage;if(!s)return;var raw=s.getItem(K);if(raw!==null&&raw!==''){var last=Number(raw);if(isFinite(last)&&Date.now()-last<C)return;}s.setItem(K,String(Date.now()));}catch(_){return;}location.reload();},true);})();",
+							"(function(){var K='ck:chunk_reload_at',C=60000,P='/_next/static/';function own(u){try{return new URL(u,location.href).pathname.indexOf(P)===0;}catch(_){return false;}}function reload(){try{var s=window.sessionStorage;if(!s)return;var raw=s.getItem(K);if(raw!==null&&raw!==''){var last=Number(raw);if(isFinite(last)&&Date.now()-last<C)return;}s.setItem(K,String(Date.now()));}catch(_){return;}location.reload();}window.addEventListener('error',function(e){if(window.__ckChunkRecoveryMounted)return;var t=e&&e.target;if(!t||!t.tagName)return;var tag=t.tagName;if(tag==='LINK'){if(String(t.rel||'').trim().toLowerCase()!=='stylesheet')return;}else if(tag!=='SCRIPT'){return;}var u=tag==='SCRIPT'?t.src:t.href;if(u&&own(u))reload();},true);window.addEventListener('load',function(){setTimeout(function(){if(window.__ckChunkRecoveryMounted)return;var list=document.querySelectorAll('script[src]');for(var i=0;i<list.length;i++){if(own(list[i].src))fetch(list[i].src,{method:'HEAD',cache:'no-store'}).then(function(r){if(r.status===404&&!window.__ckChunkRecoveryMounted)reload();}).catch(function(){});}},3000);});})();",
 					}}
 				></script>
 				<link rel="preconnect" href="https://fonts.googleapis.com" />

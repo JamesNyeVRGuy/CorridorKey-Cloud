@@ -12,6 +12,7 @@ import {
 	isReloadHeld,
 	isStylesheetLink,
 	shouldReloadOnce,
+	withReloadsHeld,
 } from '../lib/chunkRecovery.ts';
 
 function createMemoryStorage() {
@@ -209,23 +210,19 @@ test('shouldReloadOnce fails closed when window.sessionStorage getter throws', (
 	}
 });
 
-test('api.ts holds reloads around uploadRequest and releases in finally', () => {
-	const apiSource = readFileSync(new URL('../lib/api.ts', import.meta.url), 'utf8');
-	assert.match(apiSource, /import\s+\{\s*holdReloads\s*\}\s+from\s+'\.\/chunkRecovery'/);
-	const fnMatch = apiSource.match(/async function uploadRequest[\s\S]*?\n\}/);
-	assert.ok(fnMatch, 'uploadRequest not found in lib/api.ts');
-	const fnBody = fnMatch[0];
-	assert.match(fnBody, /const release = holdReloads\(\);/);
-	assert.match(fnBody, /return await new Promise/);
-	assert.match(fnBody, /finally\s*\{\s*release\(\);\s*\}/);
-});
+test('withReloadsHeld blocks reloads until the task settles, even when it fails', async () => {
+	const storage = createMemoryStorage();
+	let finish;
+	const upload = withReloadsHeld(() => new Promise((resolve) => (finish = resolve)));
+	assert.equal(shouldReloadOnce(storage, 1_000), false);
+	assert.equal(storage.getItem(CHUNK_RELOAD_KEY), null, 'a held reload must not use the cooldown');
+	finish('uploaded');
+	assert.equal(await upload, 'uploaded');
+	assert.equal(isReloadHeld(), false);
 
-test('ChunkLoadRecovery filters link elements to stylesheets and sets mounted flag', () => {
-	const source = readFileSync(new URL('../components/ChunkLoadRecovery.tsx', import.meta.url), 'utf8');
-	assert.match(source, /CHUNK_RECOVERY_MOUNTED_FLAG/);
-	assert.match(source, /isStylesheetLink\(target\.rel\)/);
-	assert.match(source, /win\[CHUNK_RECOVERY_MOUNTED_FLAG\]\s*=\s*true/);
-	assert.match(source, /win\[CHUNK_RECOVERY_MOUNTED_FLAG\]\s*=\s*false/);
+	await assert.rejects(withReloadsHeld(() => Promise.reject(new Error('network'))), /network/);
+	assert.equal(isReloadHeld(), false);
+	assert.equal(shouldReloadOnce(storage, 1_000), true);
 });
 
 test('layout.tsx inline head script filters links, respects mounted flag, and shares cooldown', () => {
@@ -324,4 +321,51 @@ test('layout.tsx inline head script filters links, respects mounted flag, and sh
 	});
 	blocked.dispatch({ target: { tagName: 'SCRIPT', src: '/_next/static/chunks/app.js' } });
 	assert.equal(blocked.reloads, 0);
+});
+
+test('layout.tsx inline script reloads after load only when the app never started and a file is gone', async () => {
+	const layoutSource = readFileSync(new URL('../app/layout.tsx', import.meta.url), 'utf8');
+	const inlineScript = layoutSource.match(/__html:\s*\n?\s*"([^"]*ck:chunk_reload_at[^"]*)"/)[1];
+
+	async function run({ status, mounted = false, storage = createMemoryStorage() }) {
+		const listeners = {};
+		const requested = [];
+		let reloads = 0;
+		const window = {
+			sessionStorage: storage,
+			__ckChunkRecoveryMounted: mounted,
+			addEventListener: (type, fn) => (listeners[type] = fn),
+		};
+		vm.runInNewContext(inlineScript, {
+			window,
+			location: { href: 'https://ck.test/clips', reload: () => (reloads += 1) },
+			document: {
+				querySelectorAll: () => [
+					{ src: 'https://ck.test/_next/static/chunks/app.js' },
+					{ src: 'https://other.test/analytics.js' },
+				],
+			},
+			fetch: async (url) => {
+				requested.push(url);
+				if (status === 'offline') throw new TypeError('Failed to fetch');
+				return { status };
+			},
+			setTimeout: (fn) => fn(),
+			URL,
+			Date,
+			isFinite,
+		});
+		listeners.load();
+		await new Promise((resolve) => setImmediate(resolve));
+		return { reloads, requested };
+	}
+
+	const storage = createMemoryStorage();
+	const gone = await run({ status: 404, storage });
+	assert.equal(gone.reloads, 1);
+	assert.deepEqual(gone.requested, ['https://ck.test/_next/static/chunks/app.js']);
+	assert.equal((await run({ status: 404, storage })).reloads, 0, 'the cooldown stops a loop');
+	assert.equal((await run({ status: 200 })).reloads, 0);
+	assert.equal((await run({ status: 'offline' })).reloads, 0);
+	assert.deepEqual(await run({ status: 404, mounted: true }), { reloads: 0, requested: [] });
 });

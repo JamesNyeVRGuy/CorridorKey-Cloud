@@ -20,6 +20,16 @@ export function holdReloads(): () => void {
 	};
 }
 
+/** Run a task with automatic reloads held until it settles. */
+export async function withReloadsHeld<T>(task: () => Promise<T>): Promise<T> {
+	const release = holdReloads();
+	try {
+		return await task();
+	} finally {
+		release();
+	}
+}
+
 export function isReloadHeld(): boolean {
 	return reloadHoldCount > 0;
 }
