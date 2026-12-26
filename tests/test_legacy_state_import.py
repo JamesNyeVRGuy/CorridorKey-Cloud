@@ -12,7 +12,12 @@ import psycopg2
 import pytest
 
 from web.api import legacy_state_import as legacy
-from web.api.legacy_state_import import STATE_FILE, import_legacy_state
+from web.api.legacy_state_import import (
+    IMPORTED_MARKER,
+    STATE_FILE,
+    LegacyStateAlreadyImported,
+    import_legacy_state,
+)
 
 
 def _write(tmp_path, state, *, age: float = -60) -> None:
@@ -85,7 +90,11 @@ def test_imports_missing_keys_and_renames(tmp_path, memory_storage):
     imported = import_legacy_state(str(tmp_path), memory_storage)
 
     assert sorted(imported) == ["invite_tokens", "job_history", "local_gpu_enabled", "vram_limit_gb"]
-    assert memory_storage.settings == {"vram_limit_gb": 12, "local_gpu_enabled": False}
+    assert memory_storage.has_setting(IMPORTED_MARKER)
+    assert {k: v for k, v in memory_storage.settings.items() if k != IMPORTED_MARKER} == {
+        "vram_limit_gb": 12,
+        "local_gpu_enabled": False,
+    }
     assert memory_storage.invite_tokens == {"tok1": {"used": False}}
     assert memory_storage.job_history == [_job("j1")]
     assert not (tmp_path / STATE_FILE).exists()
@@ -106,7 +115,8 @@ def test_never_overwrites_existing_data(tmp_path, memory_storage):
     )
 
     assert import_legacy_state(str(tmp_path), memory_storage) == ["invite_tokens"]
-    assert memory_storage.settings == {"vram_limit_gb": 24}
+    assert memory_storage.has_setting(IMPORTED_MARKER)
+    assert {k: v for k, v in memory_storage.settings.items() if k != IMPORTED_MARKER} == {"vram_limit_gb": 24}
     assert memory_storage.invite_tokens == {"tok1": {"used": True}, "tok2": {"used": False}}
     assert memory_storage.job_history == [_job("current")]
 
@@ -114,11 +124,17 @@ def test_never_overwrites_existing_data(tmp_path, memory_storage):
 def test_is_idempotent_and_keeps_earlier_backups(tmp_path, memory_storage):
     _write(tmp_path, {"a": 1})
     assert import_legacy_state(str(tmp_path), memory_storage) == ["a"]
+    marker = memory_storage.get_setting(IMPORTED_MARKER)
     assert import_legacy_state(str(tmp_path), memory_storage) == []
 
     _write(tmp_path, {"a": 2})
-    assert import_legacy_state(str(tmp_path), memory_storage) == []
-    assert memory_storage.settings == {"a": 1}
+    with pytest.raises(LegacyStateAlreadyImported):
+        import_legacy_state(str(tmp_path), memory_storage)
+    assert _names(tmp_path) == [STATE_FILE, f"{STATE_FILE}.imported"]
+
+    assert import_legacy_state(str(tmp_path), memory_storage, force=True) == []
+    assert memory_storage.get_setting(IMPORTED_MARKER) == marker
+    assert {k: v for k, v in memory_storage.settings.items() if k != IMPORTED_MARKER} == {"a": 1}
     assert json.loads((tmp_path / f"{STATE_FILE}.imported").read_text()) == {"a": 1}
     assert json.loads((tmp_path / f"{STATE_FILE}.imported.2").read_text()) == {"a": 2}
 
@@ -136,6 +152,7 @@ def test_unreadable_file_is_left_in_place(tmp_path, memory_storage, content):
     _write(tmp_path, content)
     assert import_legacy_state(str(tmp_path), memory_storage) == []
     assert (tmp_path / STATE_FILE).exists()
+    assert not memory_storage.has_setting(IMPORTED_MARKER)
 
 
 def test_database_error_restores_the_file_for_retry(tmp_path, memory_storage, monkeypatch):
@@ -147,12 +164,93 @@ def test_database_error_restores_the_file_for_retry(tmp_path, memory_storage, mo
     with pytest.raises(OSError):
         import_legacy_state(str(tmp_path), memory_storage)
     assert _names(tmp_path) == [STATE_FILE]
+    assert not memory_storage.has_setting(IMPORTED_MARKER)
+
+
+def test_marker_write_error_restores_the_file_and_allows_retry(tmp_path, memory_storage, monkeypatch):
+    add_setting = memory_storage.add_setting
+
+    def fail_on_marker(key, value):
+        if key == IMPORTED_MARKER:
+            raise OSError("database went away")
+        return add_setting(key, value)
+
+    monkeypatch.setattr(memory_storage, "add_setting", fail_on_marker)
+    _write(tmp_path, {"a": 1})
+    with pytest.raises(OSError):
+        import_legacy_state(str(tmp_path), memory_storage)
+    assert _names(tmp_path) == [STATE_FILE]
+    assert not memory_storage.has_setting(IMPORTED_MARKER)
+
+    # Once the database recovers, retrying completes and records the marker.
+    monkeypatch.setattr(memory_storage, "add_setting", add_setting)
+    assert import_legacy_state(str(tmp_path), memory_storage) == []
+    assert memory_storage.get_setting("a") == 1
+    assert memory_storage.has_setting(IMPORTED_MARKER)
+    assert _names(tmp_path) == [f"{STATE_FILE}.imported"]
+
+
+def test_marker_check_error_propagates_and_leaves_file(tmp_path, memory_storage, monkeypatch):
+    def fail(key):
+        raise OSError("database went away")
+
+    monkeypatch.setattr(memory_storage, "has_setting", fail)
+    _write(tmp_path, {"a": 1})
+    with pytest.raises(OSError):
+        import_legacy_state(str(tmp_path), memory_storage)
+    assert _names(tmp_path) == [STATE_FILE]
+
+
+def test_marker_blocks_stale_copied_and_empty_table_reimports(tmp_path, memory_storage, monkeypatch):
+    executed = _fake_tables(monkeypatch)
+    _write(tmp_path, {"users": {"u1": {"email": "old@example.test"}}})
+    assert import_legacy_state(str(tmp_path), memory_storage) == ["users"]
+    assert memory_storage.has_setting(IMPORTED_MARKER)
+    executed.clear()
+
+    # Simulate all rows deleted and settings timestamp absent (so a stale file
+    # would otherwise look current), plus a copied file with a fresh mtime.
+    memory_storage.last_write = None
+    _write(tmp_path, {"users": {"u1": {"email": "old@example.test"}}}, age=-60)
+    with pytest.raises(LegacyStateAlreadyImported):
+        import_legacy_state(str(tmp_path), memory_storage)
+    assert executed == []
+    assert _names(tmp_path) == [STATE_FILE, f"{STATE_FILE}.imported"]
+
+    # Same refusal for a file with an old mtime.
+    _write(tmp_path, {"users": {"u1": {"email": "old@example.test"}}}, age=3600)
+    with pytest.raises(LegacyStateAlreadyImported):
+        import_legacy_state(str(tmp_path), memory_storage)
+    assert executed == []
+    assert _names(tmp_path) == [STATE_FILE, f"{STATE_FILE}.imported"]
+
+
+def test_force_skips_marker_and_keeps_existing_marker_and_staleness_checks(tmp_path, memory_storage, monkeypatch):
+    executed = _fake_tables(monkeypatch)
+    memory_storage.set_setting(IMPORTED_MARKER, {"at": 123.0})
+    memory_storage.set_setting("node_tokens", {"kept": {}})
+
+    # Stale file with --force still honors the existing timestamp/data guard.
+    _write(tmp_path, {"node_tokens": {"old": {}}, "webhooks": {"w": {}}}, age=3600)
+    assert import_legacy_state(str(tmp_path), memory_storage, force=True) == ["webhooks"]
+    assert executed == [("ck.webhooks", {"w": {}})]
+    assert memory_storage.get_setting(IMPORTED_MARKER) == {"at": 123.0}
+
+    # Fresh mtime with --force merges missing table rows and keeps the marker.
+    executed.clear()
+    _write(tmp_path, {"node_tokens": {"new": {}}}, age=-60)
+    assert import_legacy_state(str(tmp_path), memory_storage, force=True) == ["node_tokens"]
+    assert executed == [("ck.node_tokens", {"new": {}})]
+    assert memory_storage.get_setting(IMPORTED_MARKER) == {"at": 123.0}
 
 
 def test_file_is_claimed_before_it_is_read(tmp_path, memory_storage, monkeypatch):
     seen = []
 
+    calls = []
+
     def add(key, value):
+        calls.append(key)
         # What a second instance finds while the first one is importing.
         seen.append((_names(tmp_path), import_legacy_state(str(tmp_path), memory_storage)))
         return True
@@ -162,9 +260,10 @@ def test_file_is_claimed_before_it_is_read(tmp_path, memory_storage, monkeypatch
 
     assert import_legacy_state(str(tmp_path), memory_storage) == ["a"]
 
-    [(names, second)] = seen
-    assert second == []
-    assert len(names) == 1 and names[0].startswith(f"{STATE_FILE}.importing.")
+    assert calls == ["a", IMPORTED_MARKER]
+    for names, second in seen:
+        assert second == []
+        assert len(names) == 1 and names[0].startswith(f"{STATE_FILE}.importing.")
     assert _names(tmp_path) == [f"{STATE_FILE}.imported"]
 
 
@@ -187,7 +286,7 @@ def test_table_is_merged_even_when_setting_exists(tmp_path, memory_storage, monk
     assert import_legacy_state(str(tmp_path), memory_storage) == expected
 
     assert executed == [("ck.node_tokens", {"new": {}})]
-    assert memory_storage.settings == {"node_tokens": {"old": {}}}
+    assert {k: v for k, v in memory_storage.settings.items() if k != IMPORTED_MARKER} == {"node_tokens": {"old": {}}}
 
 
 @pytest.mark.parametrize(
@@ -229,7 +328,9 @@ def test_malformed_entries_are_dropped(tmp_path, memory_storage, monkeypatch):
 
     assert memory_storage.invite_tokens == {"good": {}}
     assert memory_storage.job_history == [_job("good")]
-    assert memory_storage.settings == {"ip_allowlists": {"o1": ["10.0.0.0/8"]}}
+    assert {k: v for k, v in memory_storage.settings.items() if k != IMPORTED_MARKER} == {
+        "ip_allowlists": {"o1": ["10.0.0.0/8"]}
+    }
 
 
 def test_data_rejected_by_postgres_skips_only_that_key(tmp_path, memory_storage, monkeypatch, caplog):
@@ -255,7 +356,10 @@ def test_stale_file_does_not_merge_keys_already_set(tmp_path, memory_storage, mo
 
     assert sorted(imported) == ["invite_tokens", "webhooks"]
     assert executed == [("ck.webhooks", {"w": {}})]
-    assert memory_storage.settings == {"node_tokens": {"kept": {}}, "webhooks": {"w": {}}}
+    assert {k: v for k, v in memory_storage.settings.items() if k != IMPORTED_MARKER} == {
+        "node_tokens": {"kept": {}},
+        "webhooks": {"w": {}},
+    }
     assert "older than the database's last write" in caplog.text
     assert "node_tokens" in caplog.text
     assert "revoked-secret" not in caplog.text
@@ -289,6 +393,7 @@ def test_retry_after_partial_import_has_already_merged_every_table(tmp_path, mem
 
     # "orgs" was stored before the failure, so a retry treats the file as stale.
     assert [table for table, _ in executed] == ["ck.orgs", "ck.webhooks"]
+    assert not memory_storage.has_setting(IMPORTED_MARKER)
 
 
 def test_stale_file_does_not_touch_tables_that_have_rows(tmp_path, memory_storage, monkeypatch, caplog):
@@ -362,3 +467,26 @@ def test_cli_fails_on_migration_error_or_unreadable_file(tmp_path, memory_storag
 def test_cli_reports_interrupted_import(tmp_path):
     (tmp_path / f"{STATE_FILE}.importing.abc").write_text("{}")
     assert legacy.main(["--clips-dir", str(tmp_path)]) == 1
+
+
+def test_cli_refuses_repeat_import_until_forced(tmp_path, memory_storage, monkeypatch, caplog):
+    monkeypatch.setattr("web.api.migrate.run_migrations", lambda: True)
+    monkeypatch.setattr("web.api.database.get_storage", lambda: memory_storage)
+    _write(tmp_path, {"a": 1})
+
+    assert legacy.main(["--clips-dir", str(tmp_path)]) == 0
+    assert memory_storage.has_setting(IMPORTED_MARKER)
+    marker = memory_storage.get_setting(IMPORTED_MARKER)
+
+    _write(tmp_path, {"b": 2})
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger=legacy.__name__):
+        assert legacy.main(["--clips-dir", str(tmp_path)]) == 1
+    assert "--force" in caplog.text
+    assert not memory_storage.has_setting("b")
+    assert _names(tmp_path) == [STATE_FILE, f"{STATE_FILE}.imported"]
+
+    assert legacy.main(["--clips-dir", str(tmp_path), "--force"]) == 0
+    assert memory_storage.get_setting("b") == 2
+    assert memory_storage.get_setting(IMPORTED_MARKER) == marker
+    assert _names(tmp_path) == [f"{STATE_FILE}.imported", f"{STATE_FILE}.imported.2"]

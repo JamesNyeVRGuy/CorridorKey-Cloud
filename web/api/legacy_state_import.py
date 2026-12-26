@@ -6,7 +6,7 @@ refuses to start while it is present (see ``check_no_legacy_state``). Run this
 module once to copy it into Postgres; the file is then renamed to
 ``*.imported``:
 
-    CK_DATABASE_URL=... python -m web.api.legacy_state_import [--clips-dir DIR]
+    CK_DATABASE_URL=... python -m web.api.legacy_state_import [--clips-dir DIR] [--force]
 
 Data already in Postgres always wins, and a file older than the database's last
 settings write only fills keys that have neither a setting nor any rows in
@@ -23,6 +23,7 @@ import glob
 import json
 import logging
 import os
+import time
 import uuid
 
 import psycopg2
@@ -34,6 +35,7 @@ from .database import StorageBackend, get_pg_conn
 logger = logging.getLogger(__name__)
 
 STATE_FILE = "corridorkey_server_state.json"
+IMPORTED_MARKER = "legacy_state_imported"
 _MALFORMED = object()
 
 # Settings key -> statement copying its blob (passed as JSON text) into the
@@ -349,20 +351,39 @@ def _import_file(claimed: str, path: str, storage: StorageBackend, report: dict)
             _log_rejected(key, e)
     skipped = [key for key in keys if key not in imported]
 
+    storage.add_setting(IMPORTED_MARKER, {"at": time.time()})
     report["backup"] = _finish(claimed, path)
     logger.info(f"Imported legacy state file into Postgres: imported={imported}, not imported={skipped}")
     return imported
 
 
-def import_legacy_state(clips_dir: str, storage: StorageBackend, report: dict | None = None) -> list[str]:
+class LegacyStateAlreadyImported(RuntimeError):
+    """The legacy state import has already completed."""
+
+
+def import_legacy_state(
+    clips_dir: str,
+    storage: StorageBackend,
+    report: dict | None = None,
+    *,
+    force: bool = False,
+) -> list[str]:
     """Import the legacy state file, if present. Returns the key names imported.
 
     The file is renamed before it is read so two concurrent runs cannot both
-    import it. A database error propagates and restores the name for a retry.
+    import it. A completed import records ``IMPORTED_MARKER`` in ``ck.settings``;
+    later runs raise ``LegacyStateAlreadyImported`` before touching the file
+    unless ``force=True``, which skips that check and leaves any existing marker
+    unchanged. A database error propagates and restores the name for a retry.
     An unreadable file also keeps its name. ``report``, if given, receives the
     renamed file (``backup``) and the keys a stale file left alone (``held``).
     """
     path = os.path.join(clips_dir, STATE_FILE)
+    if not force and os.path.isfile(path) and storage.has_setting(IMPORTED_MARKER):
+        raise LegacyStateAlreadyImported(
+            f"Legacy state import already completed (setting {IMPORTED_MARKER!r} is set); "
+            f"refusing to import {path}. Pass --force only if you intend to import again."
+        )
     claimed = f"{path}.importing.{uuid.uuid4().hex}"
     try:
         os.rename(path, claimed)
@@ -405,6 +426,11 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description="Migrate corridorkey_server_state.json into Postgres.")
     parser.add_argument("--clips-dir", default=os.environ.get("CK_CLIPS_DIR", ""), help="default: $CK_CLIPS_DIR")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=f"run even if the {IMPORTED_MARKER} marker is already set in Postgres",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
@@ -423,7 +449,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     report: dict = {}
     try:
-        imported = import_legacy_state(args.clips_dir, get_storage(), report)
+        imported = import_legacy_state(args.clips_dir, get_storage(), report, force=args.force)
+    except LegacyStateAlreadyImported as e:
+        logger.error(str(e))
+        return 1
     except MigrationConflict as e:
         logger.error(
             f"{e}. Nothing from that key was imported and {path} is unchanged. Resolve the conflict and run "
@@ -438,7 +467,7 @@ def main(argv: list[str] | None = None) -> int:
         logger.warning(
             f"NOT imported, because the file is older than the database's last write and Postgres already has "
             f"data for them: {', '.join(held)}. The database's version was kept. Only if you know the file is "
-            f"newer: rename {report['backup']} back to {STATE_FILE}, `touch` it and run `{MIGRATE_COMMAND}` "
+            f"newer: rename {report['backup']} back to {STATE_FILE}, `touch` it and run `{MIGRATE_COMMAND} --force` "
             "again. That also restores entries deleted from Postgres since the file was written."
         )
     return 0
