@@ -466,7 +466,7 @@ class TestRedisJobState:
         job = _make_job("running")
         job.status = JobStatus.RUNNING
         replica_b.sadd("ck:jobs:running", job.id)
-        worker._active_local_jobs[job.id] = job
+        monkeypatch.setitem(worker._active_local_jobs, job.id, job)
         pubsub = replica_a.pubsub()
         pubsub.subscribe("ck:ws:cancel")
         pubsub.get_message()
@@ -474,7 +474,6 @@ class TestRedisJobState:
         event = pubsub.get_message()
         _handle_cancel(json.loads(event["data"]))
         assert job.is_cancelled
-        worker._active_local_jobs.pop(job.id, None)
 
     def test_properties(self, job_state):
         assert not job_state.has_pending
