@@ -26,14 +26,17 @@ from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from .distributed import INSTANCE_ID
+from . import distributed
 from .shutdown import is_draining
 from .ws_topics import MAX_TOPICS_PER_CONNECTION, topics_for, valid_topics
 
 logger = logging.getLogger(__name__)
 
 # Unique per-process — used for pub/sub echo suppression
-_INSTANCE_ID = INSTANCE_ID
+_INSTANCE_ID = distributed.INSTANCE_ID
+
+# Shared per-user WebSocket connection slots across API replicas.
+_user_conn_semaphore = distributed.SharedSemaphore("ws_user", local_timeout=3600)
 
 # Only publish job:progress to Redis at most once per this interval (seconds)
 _PROGRESS_DEBOUNCE_INTERVAL = 0.5
@@ -61,6 +64,7 @@ class AuthenticatedConnection:
     is_admin: bool = False
     expires_at: float = 0  # JWT exp claim — 0 means no expiry check
     topics: set[str] = field(default_factory=set)
+    ws_slot: str | None = None
 
 
 class ConnectionManager:
@@ -70,12 +74,35 @@ class ConnectionManager:
         self._connections: list[AuthenticatedConnection] = []
         self._loop: asyncio.AbstractEventLoop | None = None
         self._progress_tracker: dict[str, float] = {}  # job_id -> last publish time (debounce)
+        self._user_slots = _user_conn_semaphore
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
 
     # Max concurrent WebSocket connections per user (0 = unlimited)
     MAX_CONNECTIONS_PER_USER = 3
+
+    def _acquire_user_slot(self, user_id: str, limit: int) -> tuple[bool, str | None]:
+        """Try to acquire a shared Redis slot. Returns (used_redis, slot)."""
+        try:
+            if self._user_slots._client() is None:
+                return False, None
+            slot = self._user_slots.acquire(user_id, limit)
+        except Exception:
+            logger.warning("Redis unavailable for WebSocket user cap; falling back to local count", exc_info=True)
+            return False, None
+        if slot is not None:
+            try:
+                self._user_slots.keep_alive(user_id, slot)
+            except Exception:
+                logger.warning("Could not register keep-alive for WebSocket slot", exc_info=True)
+        return True, slot
+
+    def _release_user_slot(self, user_id: str, slot: str) -> None:
+        try:
+            self._user_slots.release(user_id, slot)
+        except Exception:
+            logger.warning("Could not release WebSocket slot", exc_info=True)
 
     async def connect(
         self,
@@ -92,28 +119,64 @@ class ConnectionManager:
                 await ws.accept()
             await ws.close(code=CLOSE_SERVICE_RESTART, reason=RESTART_REASON)
             return False
-        # Global connection limit
+        # Global connection limit (per-replica process memory cap)
         if MAX_TOTAL_CONNECTIONS > 0 and len(self._connections) >= MAX_TOTAL_CONNECTIONS:
             await ws.close(code=4029, reason="Server connection limit reached")
             return False
-        # Per-user connection limit
+        # Per-user connection limit (shared across replicas when Redis is available)
+        ws_slot: str | None = None
         if user_id and self.MAX_CONNECTIONS_PER_USER > 0:
-            user_conns = sum(1 for c in self._connections if c.user_id == user_id)
-            if user_conns >= self.MAX_CONNECTIONS_PER_USER:
-                await ws.close(code=4029, reason="Too many connections")
-                return False
-        if not accepted:
-            await ws.accept()
-        conn = AuthenticatedConnection(
-            ws=ws, user_id=user_id, org_ids=org_ids or [], is_admin=is_admin, expires_at=expires_at
-        )
-        self._connections.append(conn)
+            used_redis, ws_slot = await asyncio.to_thread(
+                self._acquire_user_slot, user_id, self.MAX_CONNECTIONS_PER_USER
+            )
+            if used_redis:
+                if ws_slot is None:
+                    await ws.close(code=4029, reason="Too many connections")
+                    return False
+            else:
+                user_conns = sum(1 for c in self._connections if c.user_id == user_id)
+                if user_conns >= self.MAX_CONNECTIONS_PER_USER:
+                    await ws.close(code=4029, reason="Too many connections")
+                    return False
+        try:
+            if not accepted:
+                await ws.accept()
+            conn = AuthenticatedConnection(
+                ws=ws,
+                user_id=user_id,
+                org_ids=org_ids or [],
+                is_admin=is_admin,
+                expires_at=expires_at,
+                ws_slot=ws_slot,
+            )
+            self._connections.append(conn)
+        except BaseException:
+            if ws_slot is not None:
+                await asyncio.to_thread(self._release_user_slot, user_id, ws_slot)
+            raise
         logger.info(f"WebSocket connected ({len(self._connections)} total)")
         return True
 
-    def disconnect(self, ws: WebSocket) -> None:
+    def _detach(self, ws: WebSocket) -> list[tuple[str, str]]:
+        removed = [c for c in self._connections if c.ws is ws]
+        if not removed:
+            return []
         self._connections = [c for c in self._connections if c.ws is not ws]
+        slots: list[tuple[str, str]] = []
+        for conn in removed:
+            if conn.ws_slot is not None:
+                slots.append((conn.user_id, conn.ws_slot))
+                conn.ws_slot = None
         logger.info(f"WebSocket disconnected ({len(self._connections)} total)")
+        return slots
+
+    def disconnect(self, ws: WebSocket) -> None:
+        for user_id, slot in self._detach(ws):
+            self._release_user_slot(user_id, slot)
+
+    async def _disconnect_async(self, ws: WebSocket) -> None:
+        for user_id, slot in self._detach(ws):
+            await asyncio.to_thread(self._release_user_slot, user_id, slot)
 
     def subscribe(self, ws: WebSocket, requested: object) -> list[str]:
         """Replace a connection's topics. Returns the set now in effect."""
@@ -139,7 +202,7 @@ class ConnectionManager:
                 await conn.ws.close(code=code, reason="Account suspended")
             except Exception:
                 logger.debug("Could not close banned user's WebSocket", exc_info=True)
-            self.disconnect(conn.ws)
+            await self._disconnect_async(conn.ws)
 
     async def close_all(self, code: int = CLOSE_SERVICE_RESTART, reason: str = RESTART_REASON) -> None:
         """Close every socket, so clients reconnect to another replica."""
@@ -150,15 +213,29 @@ class ConnectionManager:
                 await asyncio.wait_for(conn.ws.close(code=code, reason=reason), _CLOSE_TIMEOUT)
             except Exception:
                 logger.debug("Could not close WebSocket", exc_info=True)
+            if conn.ws_slot is not None:
+                slot, conn.ws_slot = conn.ws_slot, None
+                await asyncio.to_thread(self._release_user_slot, conn.user_id, slot)
 
         if connections:
             await asyncio.gather(*(_close(c) for c in connections))
             logger.info(f"Closed {len(connections)} WebSocket(s) with code {code}")
 
     def close_user_sync(self, user_id: str, code: int = 4003) -> None:
-        """Schedule close_user from synchronous admin routes."""
+        """Schedule close_user from synchronous admin routes and notify other replicas."""
         if self._loop is not None and self._loop.is_running():
             asyncio.run_coroutine_threadsafe(self.close_user(user_id, code), self._loop)
+        self._publish_close_user(user_id, code)
+
+    def _publish_close_user(self, user_id: str, code: int = 4003) -> None:
+        """Publish a close_user event so other replicas close the user's sockets."""
+        try:
+            r = distributed.shared_client()
+            if r is None:
+                return
+            r.publish("ck:ws:close_user", json.dumps({"user_id": user_id, "code": code}))
+        except Exception:
+            logger.debug("Redis pub/sub close_user publish failed", exc_info=True)
 
     @property
     def connection_count(self) -> int:
@@ -194,7 +271,7 @@ class ConnectionManager:
             except Exception:
                 dead.append(conn.ws)
         for ws in dead:
-            self.disconnect(ws)
+            await self._disconnect_async(ws)
 
     def broadcast_sync(self, message: dict[str, Any], org_id: str | None = None) -> None:
         """Thread-safe broadcast from the worker thread."""
@@ -422,6 +499,14 @@ async def _receive_auth_token(ws: WebSocket) -> str:
     return token if isinstance(token, str) else ""
 
 
+async def _disconnect_ws(ws: WebSocket) -> None:
+    """Disconnect a socket without blocking the event loop on Redis slot release."""
+    if type(manager) is ConnectionManager and "disconnect" not in manager.__dict__:
+        await manager._disconnect_async(ws)
+    else:
+        manager.disconnect(ws)
+
+
 async def websocket_endpoint(ws: WebSocket) -> None:
     """WebSocket endpoint with optional JWT authentication.
 
@@ -495,7 +580,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             try:
                 await ws.close(code=4003, reason="Account suspended")
             finally:
-                manager.disconnect(ws)
+                await _disconnect_ws(ws)
             return
 
     async def _expiry_watchdog():
@@ -528,4 +613,4 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     finally:
         if watchdog and not watchdog.done():
             watchdog.cancel()
-        manager.disconnect(ws)
+        await _disconnect_ws(ws)
