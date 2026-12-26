@@ -25,6 +25,9 @@ class _Queue:
     def __init__(self, jobs):
         self.jobs = {j.id: j for j in jobs}
 
+    def is_cancel_requested(self, job):
+        return job.is_cancelled
+
     def find_job_by_id(self, job_id):
         return self.jobs.get(job_id)
 
@@ -374,3 +377,105 @@ def test_agent_uses_one_file_transfer_per_job_thread():
     assert seen["a"] is not seen["b"]
     assert seen["a"]._job_id == "job-a" and seen["b"]._job_id == "job-b"
     assert agent.file_transfer is agent.file_transfer  # stable within one thread
+
+
+# --- Job reports: only the claiming node may complete, fail, or update a job ---
+
+
+@pytest.fixture
+def report_env(env, monkeypatch):
+    """Adds queue mutators and records credit movements."""
+    credits = []
+    calls = []
+
+    def _set(job, status):
+        calls.append((job.id, status))
+        job.status = status
+
+    env.queue.complete_job = lambda job: _set(job, JobStatus.COMPLETED)
+    env.queue.mark_cancelled = lambda job: _set(job, JobStatus.CANCELLED)
+    env.queue.fail_job = lambda job, err: _set(job, JobStatus.FAILED)
+    env.queue.update_job = lambda job: calls.append((job.id, "update"))
+    env.state.set_idle = lambda node_id: None
+    monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda org, s: credits.append(("consumed", org, s)))
+    monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda org, s: credits.append(("contributed", org, s)))
+    monkeypatch.setattr("web.api.node_reputation.record_job_completed", lambda *a, **k: None)
+    monkeypatch.setattr("web.api.node_reputation.record_job_failed", lambda *a, **k: None)
+    monkeypatch.setattr("web.api.worker._chain_next_pipeline_step", lambda *a, **k: None)
+    sent = []
+    monkeypatch.setattr(nodes_routes.manager, "send_job_status", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr(nodes_routes.manager, "send_job_progress", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr(nodes_routes.manager, "send_job_warning", lambda *a, **k: sent.append(a))
+    env.credits, env.calls, env.sent = credits, calls, sent
+    for job in (env.job_a, env.job_b):
+        job.started_at = 1.0
+    return env
+
+
+def _queued_job(env, org="org-b", claimed_by=None, status=JobStatus.QUEUED):
+    job = GPUJob(JobType.INFERENCE, "shotB", claimed_by=claimed_by, org_id=org)
+    job.status = status
+    job.started_at = 1.0
+    env.queue.jobs[job.id] = job
+    return job
+
+
+@pytest.mark.parametrize("status", ["completed", "cancelled", "failed"])
+@pytest.mark.parametrize("claimed_by", [None, "local", "node-b"])
+def test_job_result_from_non_claiming_node_changes_nothing(report_env, status, claimed_by):
+    env = report_env
+    job_status = JobStatus.QUEUED if claimed_by is None else JobStatus.RUNNING
+    victim = _queued_job(env, claimed_by=claimed_by, status=job_status)
+    r = env.client.post(
+        "/api/nodes/node-a/job-result",
+        json={"job_id": victim.id, "status": status},
+        headers={"Authorization": f"Bearer {TOKEN_A}"},
+    )
+    assert r.status_code in (200, 403)
+    if r.status_code == 200:
+        assert r.json()["status"] == "ignored"
+    assert victim.status == job_status
+    assert env.credits == [] and env.calls == [] and env.sent == []
+
+
+def test_job_result_replay_does_not_double_charge(report_env):
+    env = report_env
+    body = {"job_id": env.job_a.id, "status": "completed"}
+    hdr = {"Authorization": f"Bearer {TOKEN_A}"}
+    assert env.client.post("/api/nodes/node-a/job-result", json=body, headers=hdr).json()["status"] == "ok"
+    charged = list(env.credits)
+    assert [c[0] for c in charged] == ["consumed", "contributed"]
+    r = env.client.post("/api/nodes/node-a/job-result", json=body, headers=hdr)
+    assert r.json()["status"] == "ignored"
+    assert env.credits == charged
+
+
+def test_job_result_from_claiming_node_still_works(report_env):
+    env = report_env
+    r = env.client.post(
+        "/api/nodes/node-a/job-result",
+        json={"job_id": env.job_a.id, "status": "failed", "error_message": "x"},
+        headers={"Authorization": f"Bearer {TOKEN_A}"},
+    )
+    assert r.status_code == 200 and env.job_a.status == JobStatus.FAILED
+
+
+@pytest.mark.parametrize("claimed_by", [None, "local", "node-b"])
+def test_job_progress_and_warning_need_the_claim(report_env, claimed_by):
+    env = report_env
+    victim = _queued_job(env, claimed_by=claimed_by, status=JobStatus.RUNNING)
+    hdr = {"Authorization": f"Bearer {TOKEN_A}"}
+    r = env.client.post(f"/api/nodes/node-a/job-progress?job_id={victim.id}&current=5&total=10", headers=hdr)
+    assert r.status_code in (200, 403)
+    r = env.client.post("/api/nodes/node-a/job-warning", json={"job_id": victim.id, "message": "hi"}, headers=hdr)
+    assert r.status_code in (200, 403)
+    assert victim.current_frame == 0 and env.calls == [] and env.sent == []
+
+
+def test_job_progress_unknown_job_is_not_broadcast(report_env):
+    env = report_env
+    r = env.client.post(
+        "/api/nodes/node-a/job-progress?job_id=deadbeef&current=5&total=10",
+        headers={"Authorization": f"Bearer {TOKEN_A}"},
+    )
+    assert r.status_code == 200 and env.sent == []

@@ -351,18 +351,6 @@ export const api = {
 				output_config: output_config ?? {},
 				frame_range: frame_range ?? null
 			}),
-		submitShardedInference: (
-			clip_names: string[],
-			params?: Partial<InferenceParams>,
-			output_config?: Partial<OutputConfig>,
-			num_shards = 0
-		) =>
-			request<Job[]>('POST', '/api/jobs/inference/sharded', {
-				clip_names,
-				params: params ?? {},
-				output_config: output_config ?? {},
-				num_shards
-			}),
 		submitPipeline: (
 			clip_names: string[],
 			alpha_method = 'gvm',

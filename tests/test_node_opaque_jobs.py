@@ -303,10 +303,10 @@ def farm(tmp_path, monkeypatch):
             return client.post(url, **kwargs)
 
         def stream(self, method, url, **kwargs):
-            requests.append(url)
+            requests.append(str(url))
             return client.stream(method, url, **kwargs)
 
-    fake_httpx = SimpleNamespace(Client=Proxy, HTTPStatusError=httpx.HTTPStatusError)
+    fake_httpx = SimpleNamespace(Client=Proxy, URL=httpx.URL, HTTPStatusError=httpx.HTTPStatusError)
     monkeypatch.setattr(agent_module, "httpx", fake_httpx)
     monkeypatch.setattr(transfer_module, "httpx", fake_httpx)
     monkeypatch.setattr(agent_module.config, "TEMP_DIR", str(tmp_path / "node-tmp"))

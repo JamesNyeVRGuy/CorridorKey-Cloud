@@ -420,6 +420,49 @@ This creates the first `platform_admin` user via GoTrue's admin API, bypassing G
 3. Share the link with your team
 4. Approve users in the Admin → Users → Pending section
 
+## Node Release Signing
+
+The Windows node auto-updater (`web/node/updater.py`) only installs a release
+that verifies against a public key built into the node
+(`RELEASE_PUBLIC_KEYS` in `web/node/release_signing.py`). Hugging Face only
+mirrors the files, so someone who takes over the Hugging Face account or the
+`HF_TOKEN` secret still can't push code to nodes.
+
+For each `node-v*` tag, `.github/workflows/release-node.yml` writes
+`release.json` (tag, plus SHA-256 and size of every file) and signs it with
+Ed25519. It uploads `release.json` and `release.json.sig` after the binaries.
+The node checks that:
+
+- the signature verifies;
+- the manifest's tag matches the folder;
+- the version is newer than the running one;
+- the archive matches the listed size and hash.
+
+It checks the archive again right before applying it, and refuses archive
+paths that leave the install folder.
+
+**Setup (once):** store the Ed25519 private key (PEM) as the
+`NODE_RELEASE_SIGNING_KEY` Actions secret. The release job fails if the secret
+is missing or doesn't match a key in `RELEASE_PUBLIC_KEYS`. Keep an offline
+backup of the private key: losing it means shipping a new public key, which
+nodes can only receive through a manual reinstall or an update signed with the
+old key.
+
+```bash
+openssl genpkey -algorithm ed25519 -out node-release-signing.pem
+openssl pkey -in node-release-signing.pem -pubout -outform DER | tail -c 32 | base64   # goes in RELEASE_PUBLIC_KEYS
+gh secret set NODE_RELEASE_SIGNING_KEY < node-release-signing.pem
+```
+
+**Rotating the key:** add the new public key to `RELEASE_PUBLIC_KEYS` and ship
+a release signed with the old key. Then switch the secret, and remove the old
+key in a later release.
+
+Nodes installed before signing was added still run the old updater, so they
+take one more update without checking it; that update installs the check.
+Docker nodes update through Watchtower from the image registry, and image
+signing is not covered here.
+
 ## CDN
 
 The origin sends its own `Cache-Control`; a CDN should follow it.

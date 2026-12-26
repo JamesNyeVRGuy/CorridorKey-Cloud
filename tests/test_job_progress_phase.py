@@ -25,6 +25,9 @@ class _CopyingQueue:
         if job is not None:
             self._store[job.id] = json.dumps(job.to_dict())
 
+    def is_cancel_requested(self, job):
+        return job.is_cancelled
+
     def find_job_by_id(self, job_id: str) -> GPUJob | None:
         raw = self._store.get(job_id)
         return GPUJob.from_dict(json.loads(raw)) if raw else None

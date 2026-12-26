@@ -342,6 +342,7 @@ class NodeRegisterRequest(BaseModel):
     org_id: str | None = None
     accepted_types: list[str] = []
     security: NodeSecurityInfo = NodeSecurityInfo()
+    restarted: bool = False  # the node process just started, so it holds no jobs
 
 
 class NodeHeartbeatRequest(BaseModel):
@@ -354,7 +355,7 @@ class NodeHeartbeatRequest(BaseModel):
 
 class JobResultRequest(BaseModel):
     job_id: str
-    status: str  # "completed" or "failed"
+    status: str  # "completed", "cancelled" or "failed"
     error_message: str | None = None
     download_mbps: float | None = None
     upload_mbps: float | None = None
@@ -366,6 +367,22 @@ class JobWarningRequest(BaseModel):
 
 
 # --- Registration ---
+
+
+def _release_jobs_of_restarted_node(node_id: str) -> None:
+    """Free jobs a node was running when its process went away.
+
+    The node is alive again under the same id, so the reaper would only notice
+    once the job had made no progress for the whole stall timeout.
+    """
+    from ..reaper import release_job
+
+    queue = get_queue()
+    for job in list(queue.running_jobs):
+        if job.status == JobStatus.RUNNING and job.claimed_by == node_id:
+            outcome = release_job(queue, job)
+            logger.warning("Node %s restarted while running job %s; job is now %s", node_id, job.id, outcome.value)
+    get_node_state().set_idle(node_id)
 
 
 @router.post("/register")
@@ -464,6 +481,8 @@ def register_node(req: NodeRegisterRequest, request: Request):
         raise HTTPException(status_code=403, detail="This token is already bound to a different node")
 
     get_node_state().register(info)
+    if req.restarted:
+        _release_jobs_of_restarted_node(req.node_id)
     # Associate the per-node token with this node_id
     if node_token:
         from ..node_tokens import get_node_token_store
@@ -793,10 +812,16 @@ def report_job_progress(
     queue = get_queue()
     job = queue.find_job_by_id(job_id)
     has_phase = phase is not None or phase_current is not None or phase_total is not None
+    if job and job.claimed_by != node_id:
+        # Only the claiming node may update a job. A reaped (unclaimed) job
+        # gets no updates; another node's or the local worker's job is refused.
+        if job.claimed_by is None:
+            return {"status": "ok"}
+        raise HTTPException(status_code=403, detail="Job is assigned to a different node")
+    if not job and (current > 0 or total > 0 or has_phase):
+        # Unknown job id: nothing to update and no org to scope a broadcast to.
+        return {"status": "ok"}
     if job:
-        # Verify this node is assigned to the job
-        if job.claimed_by and job.claimed_by != node_id:
-            raise HTTPException(status_code=403, detail="Job is assigned to a different node")
         # Don't overwrite real frame counts with zeros (cancel check sends 0,0)
         if current > 0 or total > 0 or has_phase:
             import time as _time
@@ -816,7 +841,11 @@ def report_job_progress(
             # alone doesn't round-trip. No-op on in-memory state.
             queue.update_job(job)
     oid = job.org_id if job else None
-    cancelled = job.status.value == "cancelled" if job else False
+    # A cancelled job stays RUNNING until its node stops, so the request itself
+    # is what tells the node to stop.
+    cancelled = job is not None and (
+        job.status == JobStatus.CANCELLED or (job.status == JobStatus.RUNNING and queue.is_cancel_requested(job))
+    )
     if current > 0 or total > 0 or has_phase:
         ws_current = job.current_frame if job else current
         ws_total = job.total_frames if job else total
@@ -843,7 +872,9 @@ def report_job_warning(node_id: str, req: JobWarningRequest, request: Request):
     job = get_queue().find_job_by_id(req.job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
-    if job.claimed_by and job.claimed_by != node_id:
+    if job.claimed_by != node_id:
+        if job.claimed_by is None:
+            return {"status": "ignored"}
         raise HTTPException(status_code=403, detail="Job is assigned to a different node")
     message = _restore_clip_name(req.message, job)
     logger.warning("Job %s warning from node %s: %s", req.job_id, node_id, message)
@@ -864,9 +895,20 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
         get_node_state().set_idle(node_id)
         return {"status": "ok"}
 
-    # Verify this node is the one assigned to the job (prevents credit fraud).
-    # Allow if claimed_by is None (job was reaped but node finished the work).
-    if job.claimed_by and job.claimed_by != node_id and job.claimed_by != "local":
+    # Only the node holding the claim may report on a job. Anything else would
+    # let one node complete, cancel or fail other orgs' queued jobs (or jobs on
+    # the local worker) and move GPU credits between orgs.
+    if job.claimed_by is None or job.status != JobStatus.RUNNING:
+        # Reaped and requeued, or already finished: the result no longer
+        # applies. Don't touch the job or credits; a replay can't double-charge.
+        if job.claimed_by not in (None, node_id):
+            raise HTTPException(status_code=403, detail="Job is assigned to a different node")
+        logger.warning(
+            "Node %s reported %s for job %s which is %s; ignoring", node_id, req.status, req.job_id, job.status.value
+        )
+        get_node_state().set_idle(node_id)
+        return {"status": "ignored"}
+    if job.claimed_by != node_id:
         raise HTTPException(status_code=403, detail="Job is assigned to a different node")
 
     oid = job.org_id
@@ -875,6 +917,10 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
 
     node = get_node_state().get_node(node_id)
     elapsed = time.time() - job.started_at if job.started_at else 0
+
+    if req.status not in ("completed", "cancelled") and queue.is_cancel_requested(job):
+        # Older nodes report a job they stopped on request as failed.
+        req.status = "cancelled"
 
     if req.status == "completed" or req.status == "cancelled":
         queue.complete_job(job) if req.status == "completed" else queue.mark_cancelled(job)

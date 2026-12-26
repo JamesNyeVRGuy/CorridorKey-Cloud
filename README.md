@@ -16,7 +16,7 @@ Self-hosted deployments use two containers: `corridorkey-web` runs the Next.js U
 Traditional keyers struggle with semi-transparent pixels — motion blur, hair, out-of-focus edges. They force you into hours of garbage mattes and manual rotoscoping. CorridorKey's neural network solves the *unmixing* problem: for every pixel, it predicts the true foreground color and a clean linear alpha channel, as if the green screen was never there.
 
 1. **Upload** — Drag in your green screen video or image sequence. Any resolution, any length.
-2. **Process** — The pipeline generates alpha hints automatically, then runs inference. Jobs are sharded across available GPUs in the community render farm.
+2. **Process** — The pipeline generates alpha hints automatically, then runs inference. Each job runs on one available GPU in the community render farm.
 3. **Download** — Get your keyed EXRs: premultiplied RGBA ready for Nuke, After Effects, DaVinci Resolve, or Blender.
 
 ### Output Passes
@@ -135,7 +135,7 @@ Download the installer from [GitHub Releases](https://github.com/JamesNyeVRGuy/C
 1. Run the installer
 2. Paste your server URL and auth token on first launch
 3. The node runs in the system tray — shows status, credits earned, and GPU info
-4. Auto-updates from GitHub Releases
+4. Auto-updates (Windows) from signed releases: an update is only installed if its manifest verifies against the key built into the node and the download matches the listed SHA-256
 
 The standalone binary ships with CPU torch and downloads GPU acceleration (CUDA or ROCm) on first launch.
 
@@ -161,7 +161,6 @@ A node may render jobs for other organizations, so it is given an opaque job ID 
 
 ### Render Farm Features
 
-- **Auto-sharding** — large jobs split across all available GPUs and nodes
 - **Multi-GPU** — nodes with multiple GPUs process jobs in parallel
 - **GPU credit system** — contribute compute, earn processing credits
 - **Shared storage** — mount the same NAS on server and nodes for zero-transfer processing

@@ -53,7 +53,7 @@ function ConfirmView() {
 					return;
 				}
 				if (type === 'recovery') {
-					setRecoveryToken(data.access_token);
+					setRecoveryToken(data.reset_token);
 					setMode('recovery');
 					return;
 				}
@@ -91,7 +91,7 @@ function ConfirmView() {
 						<>
 							<h2 className={styles['pending-title']}>Set a New Password</h2>
 							<ResetPasswordForm
-								accessToken={recoveryToken}
+								resetToken={recoveryToken}
 								onSuccess={() => router.replace('/login?reset=done')}
 							/>
 						</>

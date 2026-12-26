@@ -174,10 +174,11 @@ class FileTransfer:
             params["start"] = frame_range[0]
             params["end"] = frame_range[1]
 
-        url = self._url(clip_name, f"{pass_name}/bundle")
+        # Merge into the URL: passing params= to httpx replaces the query string, dropping job_id.
+        url = httpx.URL(self._url(clip_name, f"{pass_name}/bundle")).copy_merge_params(params)
         net_bytes = 0
         with _transfer_semaphore, httpx.Client(timeout=self.timeout, headers=self._headers) as client:
-            with client.stream("GET", url, params=params) as resp:
+            with client.stream("GET", url) as resp:
                 if resp.status_code != 200:
                     return 0, TransferStats()
 
