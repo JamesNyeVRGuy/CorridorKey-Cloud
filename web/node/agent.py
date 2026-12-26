@@ -625,13 +625,52 @@ class NodeAgent:
 
         job_id = job_data["id"]
 
-        def cancel_fn() -> bool:
-            return self._is_cancelled(job_id)
-
         max_input_bytes = int(os.environ.get("CK_MAX_NODE_INPUT_BYTES", str(10 * 1024**3)))
         total_bytes = 0
         last_report = time.monotonic()
+        last_reported_bytes = 0
+        last_cancel_check = 0.0
+        cancelled = False
         t0 = time.monotonic()
+
+        def cancel_fn() -> bool:
+            nonlocal cancelled, last_cancel_check
+            if cancelled:
+                return True
+            if not job_id:
+                return False
+            now = time.monotonic()
+            if last_cancel_check and now - last_cancel_check < 0.5:
+                return False
+            last_cancel_check = now
+            if self._is_cancelled(job_id):
+                cancelled = True
+            return cancelled
+
+        def on_download_progress(pass_current: int, pass_total: int) -> None:
+            nonlocal last_report, last_reported_bytes, last_cancel_check, cancelled
+            if not job_id or pass_current <= 0:
+                return
+            raw_current = total_bytes + pass_current
+            phase_total = (total_bytes + pass_total) if pass_total > 0 else 0
+            phase_current = min(raw_current, phase_total) if phase_total > 0 else raw_current
+            last_reported_bytes = max(last_reported_bytes, raw_current)
+            now = time.monotonic()
+            last_report = now
+            last_cancel_check = now
+            if (
+                self._report_progress(
+                    job_id,
+                    0,
+                    0,
+                    phase="downloading",
+                    phase_current=phase_current,
+                    phase_total=phase_total,
+                )
+                is False
+            ):
+                cancelled = True
+
         if job_id:
             self._report_progress(
                 job_id,
@@ -655,24 +694,31 @@ class NodeAgent:
                     frame_range=pass_fr,
                     is_cancelled=cancel_fn,
                     max_bytes=remaining,
+                    on_progress=on_download_progress if job_id else None,
                 )
                 total_bytes += stats.bytes_transferred
                 if total_bytes > max_input_bytes:
                     raise RuntimeError(
                         f"Job input transfer including alpha hints exceeds limit ({max_input_bytes} bytes)"
                     )
-                if job_id and total_bytes > 0:
+                if job_id and total_bytes > 0 and total_bytes > last_reported_bytes:
                     now = time.monotonic()
                     if now - last_report >= 0.5 or i == len(passes) - 1:
-                        self._report_progress(
-                            job_id,
-                            0,
-                            0,
-                            phase="downloading",
-                            phase_current=total_bytes,
-                            phase_total=0,
-                        )
+                        if (
+                            self._report_progress(
+                                job_id,
+                                0,
+                                0,
+                                phase="downloading",
+                                phase_current=total_bytes,
+                                phase_total=0,
+                            )
+                            is False
+                        ):
+                            cancelled = True
+                        last_reported_bytes = total_bytes
                         last_report = now
+                        last_cancel_check = now
         except Exception:
             shutil.rmtree(base_dir, ignore_errors=True)
             raise
