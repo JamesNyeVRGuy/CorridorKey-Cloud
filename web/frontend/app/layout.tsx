@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import type { Metadata, Viewport } from 'next';
 import AppShell from '@/components/AppShell';
+import ChunkLoadRecovery from '@/components/ChunkLoadRecovery';
 import './globals.css';
 import './tailwind.css';
 
@@ -40,6 +41,12 @@ export default function RootLayout({ children }: { children: ReactNode }) {
 	return (
 		<html lang="en">
 			<head>
+				<script
+					dangerouslySetInnerHTML={{
+						__html:
+							"(function(){var K='ck:chunk_reload_at',C=60000;window.addEventListener('error',function(e){var t=e&&e.target;if(!t||!t.tagName)return;var tag=t.tagName;if(tag!=='SCRIPT'&&tag!=='LINK')return;var u=tag==='SCRIPT'?t.src:t.href;if(!u)return;var p;try{p=new URL(u,location.href).pathname;}catch(_){return;}if(p.indexOf('/_next/static/')!==0)return;try{var s=window.sessionStorage;if(!s)return;var raw=s.getItem(K);if(raw!==null&&raw!==''){var last=Number(raw);if(isFinite(last)&&Date.now()-last<C)return;}s.setItem(K,String(Date.now()));}catch(_){return;}location.reload();},true);})();",
+					}}
+				></script>
 				<link rel="preconnect" href="https://fonts.googleapis.com" />
 				<link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
 				{/* eslint-disable-next-line @next/next/no-page-custom-font -- Google Fonts via <link> is intentional; next/font would add a build-time network dependency */}
@@ -64,6 +71,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
 				></script>
 			</head>
 			<body>
+				<ChunkLoadRecovery />
 				<AppShell>{children}</AppShell>
 			</body>
 		</html>
