@@ -5,8 +5,9 @@ Redis channels and relays messages to local WebSocket connections via
 ConnectionManager.
 
 Channels:
-    ck:ws:broadcast — WS event fan-out across instances
-    ck:ws:cancel    — cross-instance job cancellation
+    ck:ws:broadcast  — WS event fan-out across instances
+    ck:ws:cancel     — cross-instance job cancellation
+    ck:ws:close_user — cross-instance disconnect for banned users
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ async def _subscribe_loop(instance_id: str) -> None:
         try:
             r = aioredis.from_url(url, decode_responses=True, socket_connect_timeout=5)
             pubsub = r.pubsub()
-            await pubsub.subscribe("ck:ws:broadcast", "ck:ws:cancel")
+            await pubsub.subscribe("ck:ws:broadcast", "ck:ws:cancel", "ck:ws:close_user")
             logger.info("Redis pub/sub subscriber connected")
 
             async for raw_message in pubsub.listen():
@@ -54,6 +55,9 @@ async def _subscribe_loop(instance_id: str) -> None:
 
                 elif channel == "ck:ws:cancel":
                     _handle_cancel(data)
+
+                elif channel == "ck:ws:close_user":
+                    await _handle_close_user(data)
 
         except asyncio.CancelledError:
             logger.info("Redis pub/sub subscriber shutting down")
@@ -102,6 +106,20 @@ def _handle_cancel(data: dict) -> None:
 
     if cancel_local_job(job_id):
         logger.info(f"Cross-instance cancel: job {job_id} flagged on local worker")
+
+
+async def _handle_close_user(data: dict) -> None:
+    """Close local WebSockets for a user banned on another replica."""
+    if not isinstance(data, dict):
+        return
+    user_id = data.get("user_id")
+    if not user_id:
+        return
+    raw_code = data.get("code", 4003)
+    code = raw_code if isinstance(raw_code, int) else 4003
+    from .ws import manager
+
+    await manager.close_user(user_id, code)
 
 
 async def start_subscriber() -> None:
