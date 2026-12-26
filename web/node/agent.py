@@ -245,7 +245,8 @@ class NodeAgent:
             "gpu_name": first_gpu.get("name", ""),
             "vram_total_gb": first_gpu.get("vram_total_gb", 0),
             "vram_free_gb": first_gpu.get("vram_free_gb", 0),
-            "capabilities": ["cuda"] if gpu_slots else ["cpu"],
+            # opaque_job_files_v1: takes jobs without clip names and uses the job-keyed file routes.
+            "capabilities": ["cuda" if gpu_slots else "cpu", "opaque_job_files_v1"],
             "model_compiled": getattr(self, "_model_compiled", False),
             "shared_storage": self.shared_storage,
             "restarted": restarted,
@@ -484,20 +485,32 @@ class NodeAgent:
         from .file_transfer import TransferStats
 
         job_id = job_data["id"]
-        clip_name = job_data["clip_name"]
         use_shared = job_data.get("use_shared_storage", False)
+        # A server that knows this agent's capability sends no clip name; the
+        # job id then names every local folder, log line and message. Older
+        # servers still send the name and only have the clip-name routes.
+        opaque = "clip_name" not in job_data
+        if opaque:
+            job_data = {**job_data, "clip_name": job_id, "opaque": True}
+        clip_name = job_data["clip_name"]
 
         logger.info(f"Processing job {job_id}: {job_data['job_type']} for '{clip_name}' on GPU {gpu_index}")
 
         # Set job context for org-scoped file resolution (survives server restarts)
-        self.file_transfer.set_job_id(job_id)
+        if opaque:
+            self.file_transfer.set_job_id(job_id, job_routes=True)
+        else:
+            self.file_transfer.set_job_id(job_id)
 
         dl_stats = TransferStats()
         ul_stats = TransferStats()
 
         clips_dir = None
+        alias_dir = None
         try:
-            if use_shared:
+            if use_shared and opaque:
+                alias_dir = clips_dir = self._alias_shared_clip(job_data.get("shared_clip_root"), job_id)
+            elif use_shared:
                 clips_dir = str(Path(job_data.get("shared_clip_root", "")).parent)
             else:
                 clips_dir, dl_stats = self._download_job_files(job_data)
@@ -544,6 +557,38 @@ class NodeAgent:
         finally:
             if not use_shared and clips_dir:
                 self._cleanup_temp(clips_dir)
+            if alias_dir:
+                # Removes the link only; rmtree never follows it into shared storage.
+                self._cleanup_temp(alias_dir)
+
+    def _alias_shared_clip(self, clip_root: str | None, job_id: str) -> str:
+        """Link a shared-storage clip folder under the job id and return the link's parent.
+
+        The folder path carries the clip name, so rendering goes through the
+        link to keep that name out of logs and messages. Errors here must not
+        echo the path either.
+        """
+        if not clip_root or not os.path.isdir(clip_root):
+            raise RuntimeError(f"Shared clip folder for job {job_id} is not reachable from this node")
+        alias_dir = tempfile.mkdtemp(prefix=f"ck-node-{job_id}-", dir=config.TEMP_DIR or None)
+        link = os.path.join(alias_dir, job_id)
+        try:
+            try:
+                os.symlink(clip_root, link, target_is_directory=True)
+            except OSError:
+                if os.name != "nt":
+                    raise
+                # Windows without the symlink privilege: a junction needs none.
+                import _winapi
+
+                _winapi.CreateJunction(os.path.abspath(clip_root), link)
+        except OSError:
+            shutil.rmtree(alias_dir, ignore_errors=True)
+            raise RuntimeError(
+                f"Could not create a folder link for job {job_id}. On Windows, shared storage must be a "
+                "local or mapped NTFS path, or enable Developer Mode to allow symbolic links."
+            ) from None
+        return alias_dir
 
     def _download_job_files(self, job_data: dict) -> tuple:
         """Download input files for a job. Returns (clips_dir, TransferStats).
@@ -750,8 +795,9 @@ class NodeAgent:
         clip_name = job_data["clip_name"]
         params = job_data.get("params", {})
 
-        clips = service.scan_clips(clips_dir)
-        clip = next((c for c in clips if c.name == clip_name), None)
+        from web.shared.gpu_subprocess import find_job_clip
+
+        clip = find_job_clip(service, clips_dir, clip_name, job_data.get("opaque", False))
         if clip is None:
             # Raise so _process_job_on_gpu catches it and reports failed.
             # Reporting failed inline and returning normally would fall

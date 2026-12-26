@@ -290,11 +290,13 @@ class ClipEntry:
             return path
         return None
 
-    def find_assets(self) -> None:
+    def find_assets(self, *, use_display_name: bool = True) -> None:
         """Scan the clip directory for Input, AlphaHint, and mask assets.
 
         Updates state accordingly. Supports both new format (Frames/, Source/)
         and legacy format (Input/, Input.*) for backward compatibility.
+        With ``use_display_name=False`` the clip keeps the name it was created
+        with, in results, logs and errors.
         """
         # Input asset — check new names first, fall back to legacy
         frames_dir = os.path.join(self.root_path, "Frames")
@@ -333,7 +335,7 @@ class ClipEntry:
         from .project import get_display_name
 
         display = get_display_name(self.root_path)
-        if display != os.path.basename(self.root_path):
+        if use_display_name and display != os.path.basename(self.root_path):
             self.name = display
 
         # Alpha hint asset
