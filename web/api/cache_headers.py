@@ -55,3 +55,9 @@ class APIErrorCacheControlWrapper:
             await send(message)
 
         await self.app(scope, receive, send_with_error_default)
+
+
+def install_api_error_cache_control(app: object) -> None:
+    """Wrap the built middleware stack while retaining the FastAPI instance."""
+    build = app.build_middleware_stack
+    app.build_middleware_stack = lambda: APIErrorCacheControlWrapper(build())
