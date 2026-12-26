@@ -128,6 +128,14 @@ test("a poll and a later socket event do not both toast", () => {
   assert.equal(toasts.length, 1);
 });
 
+test("marking dismissed ids seen suppresses later history toasts", () => {
+  const { markSeen, observe, toasts } = announcer();
+  observe([]);
+  markSeen(["dismissed"]);
+  observe([job("dismissed", "completed")]);
+  assert.deepEqual(toasts, []);
+});
+
 test("a non-final status does not use up the job's toast", () => {
   const { announce, toasts } = announcer();
   announce("a", "running");

@@ -1,8 +1,9 @@
 import { createJobAnnouncer } from '@/lib/jobAnnouncer';
-import { useJobs } from '@/lib/stores/jobs';
+import { registerDismissedJobsSeen, useJobs } from '@/lib/stores/jobs';
 import { toast } from '@/lib/stores/toasts';
 
 const announcer = createJobAnnouncer(toast);
+registerDismissedJobsSeen(announcer.markSeen);
 
 // Whatever updates the store (socket event, resync or poll) passes through here.
 useJobs.subscribe((s) => {

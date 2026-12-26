@@ -3,6 +3,11 @@ import type { Job } from '@/lib/api';
 import { api } from '@/lib/api';
 
 const DISMISSED_KEY = 'ck:dismissed_jobs';
+let markDismissedSeen: ((ids: Iterable<string>) => void) | undefined;
+
+export function registerDismissedJobsSeen(marker: (ids: Iterable<string>) => void) {
+	markDismissedSeen = marker;
+}
 
 function loadDismissed(): Set<string> {
 	try {
@@ -50,6 +55,7 @@ export function dismissJob(jobId: string) {
 
 /** Clear all dismissed jobs (show everything again). */
 export function clearDismissed() {
+	markDismissedSeen?.(loadDismissed());
 	localStorage.removeItem(DISMISSED_KEY);
 	refreshJobs();
 }

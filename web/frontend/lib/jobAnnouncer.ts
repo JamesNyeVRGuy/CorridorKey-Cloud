@@ -27,6 +27,10 @@ export function createJobAnnouncer(toast: JobToasts) {
 		announced.add(id);
 	}
 
+	function markSeen(ids: Iterable<string>) {
+		for (const id of ids) announced.add(id);
+	}
+
 	/** Seed existing history quietly, then announce every newly observed terminal job. */
 	function observe(jobs: Iterable<AnnouncedJob>) {
 		if (!baselined) {
@@ -37,5 +41,5 @@ export function createJobAnnouncer(toast: JobToasts) {
 		for (const job of jobs) if (isTerminal(job.status)) announce(job.id, job.status, job.error_message);
 	}
 
-	return { announce, observe };
+	return { announce, observe, markSeen };
 }
