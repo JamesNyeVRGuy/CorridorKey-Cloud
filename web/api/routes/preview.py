@@ -27,6 +27,7 @@ from backend.project import compute_pass_preview_rev, is_image_file
 from .. import media_sandbox
 from ..deps import get_service
 from ..distributed import SharedLock, SharedSemaphore, shared_client
+from ..media_ops import _to_display_uint8  # noqa: F401
 from ..media_ops import frame_to_png_bytes as _frame_to_png_bytes  # noqa: F401
 from ..org_isolation import resolve_clips_dir
 from ..preview_cache import PREVIEW_CACHE_DIRNAME, THUMBS_DIRNAME, touch_cache_file

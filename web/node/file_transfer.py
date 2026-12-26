@@ -90,13 +90,21 @@ class FileTransfer:
         self.timeout = timeout
         self._headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
 
-    def set_job_id(self, job_id: str | None) -> None:
-        """Set the current job_id for org-scoped file resolution."""
-        self._job_id = job_id
+    def set_job_id(self, job_id: str | None, *, job_routes: bool = False) -> None:
+        """Set the current job_id for org-scoped file resolution.
 
-    def _url(self, path: str) -> str:
-        base = f"{self.main_url}/api/nodes/{self.node_id}/files/{path}"
+        With ``job_routes`` files are addressed by the job alone; callers then
+        pass the job id wherever a clip name is expected, and it is only used
+        in local paths and log messages.
+        """
+        self._job_id = job_id
+        self._job_routes = job_routes
+
+    def _url(self, clip_name: str, path: str) -> str:
         job_id = getattr(self, "_job_id", None)
+        if getattr(self, "_job_routes", False):
+            return f"{self.main_url}/api/nodes/{self.node_id}/jobs/{job_id}/files/{path}"
+        base = f"{self.main_url}/api/nodes/{self.node_id}/files/{clip_name}/{path}"
         if job_id:
             sep = "&" if "?" in base else "?"
             base += f"{sep}job_id={job_id}"
@@ -109,7 +117,7 @@ class FileTransfer:
         subdirectory on the server (e.g. "Frames" or "Input").
         """
         with httpx.Client(timeout=30, headers=self._headers) as client:
-            r = client.get(self._url(f"{clip_name}/{pass_name}"))
+            r = client.get(self._url(clip_name, f"{pass_name}"))
             r.raise_for_status()
             data = r.json()
             return data.get("directory"), data.get("files", [])
@@ -166,10 +174,11 @@ class FileTransfer:
             params["start"] = frame_range[0]
             params["end"] = frame_range[1]
 
-        url = self._url(f"{clip_name}/{pass_name}/bundle")
+        # Merge into the URL: passing params= to httpx replaces the query string, dropping job_id.
+        url = httpx.URL(self._url(clip_name, f"{pass_name}/bundle")).copy_merge_params(params)
         net_bytes = 0
         with _transfer_semaphore, httpx.Client(timeout=self.timeout, headers=self._headers) as client:
-            with client.stream("GET", url, params=params) as resp:
+            with client.stream("GET", url) as resp:
                 if resp.status_code != 200:
                     return 0, TransferStats()
 
@@ -244,7 +253,7 @@ class FileTransfer:
                 count += 1
                 continue
 
-            url = self._url(f"{clip_name}/{pass_name}/{fname}")
+            url = self._url(clip_name, f"{pass_name}/{fname}")
             tmp_path = dest_path + ".part"
             file_bytes = 0
 
@@ -281,7 +290,7 @@ class FileTransfer:
     def upload_file(self, clip_name: str, pass_name: str, file_path: str) -> None:
         """Upload a single result file to the main machine."""
         fname = Path(file_path).name
-        url = self._url(f"{clip_name}/{pass_name}/{fname}")
+        url = self._url(clip_name, f"{pass_name}/{fname}")
 
         def _do():
             with _transfer_semaphore, httpx.Client(timeout=self.timeout, headers=self._headers) as client:
@@ -387,7 +396,7 @@ class FileTransfer:
         total_count = 0
         total_bytes = 0
         net_elapsed = 0.0
-        url = self._url(f"{clip_name}/{pass_name}/bundle")
+        url = self._url(clip_name, f"{pass_name}/bundle")
 
         for i, (compressed, chunk_files) in enumerate(chunks):
             if is_cancelled and is_cancelled():

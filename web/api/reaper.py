@@ -1,5 +1,7 @@
 """Job reaper -- requeues orphaned and stalled jobs.
 
+A job whose user already asked to cancel it is cancelled instead of requeued.
+
 Runs as a background thread on the server. Every 30 seconds, checks
 all running jobs for two conditions:
 1. Dead node: heartbeat timed out, job is requeued immediately.
@@ -17,7 +19,7 @@ import os
 import threading
 import time
 
-from backend.job_queue import JobStatus
+from backend.job_queue import GPUJob, JobStatus
 
 from .distributed import run_once_per_interval
 from .state import JobState, NodeState
@@ -31,6 +33,16 @@ _REAP_INTERVAL = 30  # seconds
 # Covers download (up to 300s) + model compilation (up to 60s) + buffer.
 # Set CK_STALL_TIMEOUT=0 to disable stall detection.
 _STALL_TIMEOUT = int(os.environ.get("CK_STALL_TIMEOUT", "600"))
+
+
+def release_job(queue: JobState, job: GPUJob) -> JobStatus:
+    """Take a running job away from its node: back to the queue, or cancelled if the user asked."""
+    if queue.is_cancel_requested(job):
+        queue.mark_cancelled(job)
+    else:
+        queue.requeue_job(job)
+    manager.send_job_status(job.id, job.status.value, org_id=job.org_id, clip_name=job.clip_name)
+    return job.status
 
 
 def _reap_once(queue: JobState, nodes: NodeState) -> None:
@@ -53,30 +65,30 @@ def _reap_once(queue: JobState, nodes: NodeState) -> None:
 
         # Check 1: Node is dead
         if node is None or not node.is_alive:
-            logger.warning(f"Reaping orphan job [{job.id}]: node '{job.claimed_by}' is dead, requeuing")
-            queue.requeue_job(job)
-            manager.send_job_status(job.id, JobStatus.QUEUED.value, org_id=job.org_id, clip_name=job.clip_name)
+            node_id = job.claimed_by  # requeueing clears it
+            outcome = release_job(queue, job)
+            logger.warning(f"Reaped orphan job [{job.id}]: node '{node_id}' is dead, job is now {outcome.value}")
             from .node_reputation import record_job_failed
 
-            record_job_failed(job.claimed_by)
+            record_job_failed(node_id)
             if node:
-                nodes.set_idle(job.claimed_by)
+                nodes.set_idle(node_id)
             continue
 
         # Check 2: Node is alive but job is stalled (no progress for too long)
         if _STALL_TIMEOUT > 0 and job.last_progress_at > 0:
             stall_duration = time.time() - job.last_progress_at
             if stall_duration > _STALL_TIMEOUT:
+                node_id = job.claimed_by  # requeueing clears it
+                outcome = release_job(queue, job)
                 logger.warning(
-                    f"Reaping stalled job [{job.id}]: no progress for {stall_duration:.0f}s "
-                    f"(node '{job.claimed_by}' is alive), requeuing"
+                    f"Reaped stalled job [{job.id}]: no progress for {stall_duration:.0f}s "
+                    f"(node '{node_id}' is alive), job is now {outcome.value}"
                 )
-                queue.requeue_job(job)
-                manager.send_job_status(job.id, JobStatus.QUEUED.value, org_id=job.org_id, clip_name=job.clip_name)
                 from .node_reputation import record_job_failed
 
-                record_job_failed(job.claimed_by)
-                nodes.set_idle(job.claimed_by)
+                record_job_failed(node_id)
+                nodes.set_idle(node_id)
 
 
 def reaper_loop(queue: JobState, nodes: NodeState, stop_event: threading.Event) -> None:

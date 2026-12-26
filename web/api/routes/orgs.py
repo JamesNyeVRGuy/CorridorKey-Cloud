@@ -300,7 +300,10 @@ def create_org_webhook(org_id: str, req: WebhookRequest, request: Request):
         raise HTTPException(status_code=400, detail="Format must be 'json', 'discord', or 'slack'")
     from ..webhooks import create_webhook
 
-    hook = create_webhook(org_id, req.url, req.events, req.format, user.user_id)
+    try:
+        hook = create_webhook(org_id, req.url, req.events, req.format, user.user_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     return hook.to_dict()
 
 
@@ -345,11 +348,9 @@ def test_org_webhook(org_id: str, hook_id: str, request: Request):
         "frames": 100,
         "test": True,
     }
-    try:
-        _deliver(hook, "test", test_data)
-        return {"status": "sent"}
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Delivery failed: {e}") from e
+    if not _deliver(hook, "test", test_data, retries=1):
+        raise HTTPException(status_code=502, detail="Delivery failed")
+    return {"status": "sent"}
 
 
 # --- Org preferences ---

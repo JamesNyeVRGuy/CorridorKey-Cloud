@@ -614,3 +614,46 @@ class TestReviewFixes:
             mock_store.return_value.is_member.return_value = True
             r = client.get("/api/preview/race_clip/input/0", headers={"X-Org-Id": "org_a"})
         assert r.status_code == 404
+
+
+class TestSixteenBitFrames:
+    """16-bit PNG frames (e.g. extracted from 10-bit ProRes) must not preview as white."""
+
+    @pytest.mark.parametrize("fmt", ["webp", "jpg", "png"])
+    @pytest.mark.parametrize("max_edge", [None, 128])
+    def test_16bit_color_frame_keeps_its_brightness(self, tmp_path: Path, fmt, max_edge):
+        from web.api.routes.preview import _render_frame_bytes
+
+        arr = np.zeros((96, 192, 3), dtype=np.uint16)
+        arr[:, :64] = 10000  # dark
+        arr[:, 64:128] = 32768  # mid
+        arr[:, 128:] = 65535  # white
+        path = tmp_path / "f.png"
+        assert cv2.imwrite(str(path), arr)
+        out = cv2.imdecode(
+            np.frombuffer(_render_frame_bytes(str(path), "input", max_edge, fmt), np.uint8), cv2.IMREAD_UNCHANGED
+        )
+        assert out.dtype == np.uint8
+        w = out.shape[1]
+        dark, mid, white = (float(out[:, int(w * x)].mean()) for x in (1 / 6, 0.5, 5 / 6))
+        assert abs(dark - 10000 / 257) < 6 and abs(mid - 32768 / 257) < 6 and white > 249
+
+    def test_16bit_matte_is_not_binarised(self, tmp_path: Path):
+        from web.api.routes.preview import _render_frame_bytes
+
+        matte = np.tile(np.linspace(0, 65535, 256, dtype=np.uint16), (32, 1))
+        path = tmp_path / "m.png"
+        assert cv2.imwrite(str(path), matte)
+        out = cv2.imdecode(
+            np.frombuffer(_render_frame_bytes(str(path), "matte", None, "png"), np.uint8), cv2.IMREAD_UNCHANGED
+        )
+        assert out.dtype == np.uint8 and out[0, 0] == 0 and out[0, -1] == 255
+        assert abs(int(out[0, 128]) - 128) <= 2
+
+    def test_display_conversion(self):
+        from web.api.routes.preview import _to_display_uint8
+
+        a = np.array([0, 257, 32896, 65535], dtype=np.uint16)
+        assert _to_display_uint8(a).tolist() == [0, 1, 128, 255]
+        f = np.array([0.5], dtype=np.float32)
+        assert _to_display_uint8(f) is f
