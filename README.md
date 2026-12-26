@@ -135,7 +135,7 @@ Download the installer from [GitHub Releases](https://github.com/JamesNyeVRGuy/C
 1. Run the installer
 2. Paste your server URL and auth token on first launch
 3. The node runs in the system tray — shows status, credits earned, and GPU info
-4. Auto-updates from GitHub Releases
+4. Auto-updates (Windows) from signed releases: an update is only installed if its manifest verifies against the key built into the node and the download matches the listed SHA-256
 
 The standalone binary ships with CPU torch and downloads GPU acceleration (CUDA or ROCm) on first launch.
 
