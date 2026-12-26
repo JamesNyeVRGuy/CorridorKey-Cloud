@@ -43,6 +43,14 @@ class JobType(Enum):
 
 _WAITING_ENGINE_PREFIX = "Waiting for a node with "
 
+LOCAL_CLAIMER = "local"
+LOCAL_CLAIMER_PREFIX = "local:"
+
+
+def is_local_claimer(claimer_id: str | None) -> bool:
+    """True for local worker claims (legacy ``"local"`` or ``"local:<instance>"``)."""
+    return bool(claimer_id) and (claimer_id == LOCAL_CLAIMER or claimer_id.startswith(LOCAL_CLAIMER_PREFIX))
+
 
 class JobStatus(Enum):
     QUEUED = "queued"
@@ -288,7 +296,7 @@ class GPUJobQueue:
                 if job.preferred_node and job.preferred_node != claimer_id:
                     continue
                 # Extract/stitch must run locally (need source video on disk)
-                if claimer_id != "local" and job.job_type in _LOCAL_ONLY:
+                if not is_local_claimer(claimer_id) and job.job_type in _LOCAL_ONLY:
                     continue
                 # Skip jobs this claimer can't handle
                 if accepted_types and job.job_type.value not in accepted_types:

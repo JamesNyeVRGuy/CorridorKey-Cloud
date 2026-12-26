@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from backend.frame_ranges import inclusive_frame_slice
-from backend.job_queue import JobStatus
+from backend.job_queue import GPUJob, JobStatus
 from backend.natural_sort import natsorted
 
 from ..deps import get_node_state, get_queue, get_service
@@ -882,6 +882,13 @@ def report_job_warning(node_id: str, req: JobWarningRequest, request: Request):
     return {"status": "ok"}
 
 
+def _ignore_lost_claim(node_id: str, job: GPUJob) -> dict[str, str]:
+    """The job was requeued or finished elsewhere after the claim check: no credits, no next step."""
+    logger.warning("Node %s lost its claim on job %s while reporting; ignoring", node_id, job.id)
+    get_node_state().set_idle(node_id)
+    return {"status": "ignored"}
+
+
 @router.post("/{node_id}/job-result")
 def report_job_result(node_id: str, req: JobResultRequest, request: Request):
     """Node reports job completion or failure."""
@@ -923,7 +930,9 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
         req.status = "cancelled"
 
     if req.status == "completed" or req.status == "cancelled":
-        queue.complete_job(job) if req.status == "completed" else queue.mark_cancelled(job)
+        finished = queue.complete_job(job) if req.status == "completed" else queue.mark_cancelled(job)
+        if finished is False:
+            return _ignore_lost_claim(node_id, job)
         status_val = JobStatus.COMPLETED.value if req.status == "completed" else JobStatus.CANCELLED.value
         manager.send_job_status(job.id, status_val, org_id=oid, clip_name=job.clip_name)
 
@@ -955,7 +964,8 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
     else:
         # Failed — no credit charge (system fault)
         error_detail = _restore_clip_name(req.error_message or "Unknown error", job)
-        queue.fail_job(job, error_detail)
+        if queue.fail_job(job, error_detail) is False:
+            return _ignore_lost_claim(node_id, job)
         manager.send_job_status(
             job.id, JobStatus.FAILED.value, error="Remote processing error", org_id=oid, clip_name=job.clip_name
         )

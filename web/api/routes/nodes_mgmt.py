@@ -24,6 +24,7 @@ from ..deps import get_node_state
 from ..node_tokens import get_node_token_store
 from ..nodes import NodeInfo, NodeSchedule
 from ..orgs import get_org_store
+from ..replica_liveness import is_local_claimer
 from ..tier_guard import require_member
 from ..ws import manager
 
@@ -123,7 +124,7 @@ def _running_jobs_index() -> tuple[dict[str, object], dict[str, object]]:
     by_node: dict[str, object] = {}
     for job in queue.running_jobs:
         by_id[job.id] = job
-        if job.claimed_by and job.claimed_by != "local":
+        if job.claimed_by and not is_local_claimer(job.claimed_by):
             by_node.setdefault(job.claimed_by, job)
     return by_id, by_node
 

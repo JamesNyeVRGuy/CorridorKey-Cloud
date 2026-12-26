@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -26,6 +27,7 @@ from .distributed import LockTimeout, SharedLock, api_replicas
 from .legacy_state_import import check_no_legacy_state
 from .metrics import router as metrics_router
 from .reaper import start_reaper
+from .replica_liveness import delete_heartbeat, start_heartbeat
 from .routes import (
     admin,
     admin_users,
@@ -335,7 +337,9 @@ async def lifespan(app: FastAPI):
     queue.on_completion = _persist_history
     queue.on_error = _persist_history_err
 
-    worker_thread, stop_event = start_worker(service, queue, clips_dir)
+    stop_event = threading.Event()
+    heartbeat_thread = start_heartbeat(stop_event)
+    worker_thread, stop_event = start_worker(service, queue, clips_dir, stop_event=stop_event)
     reaper_thread = start_reaper(queue, state.nodes, stop_event)
 
     # One-shot heal for approved users who lost their personal org
@@ -389,6 +393,9 @@ async def lifespan(app: FastAPI):
     stop_event.set()
     worker_thread.join(timeout=5)
     reaper_thread.join(timeout=5)
+    if heartbeat_thread is not None:
+        heartbeat_thread.join(timeout=2)
+    delete_heartbeat()
     logger.info("Worker and reaper threads joined")
     media_sandbox.uninstall()
 
