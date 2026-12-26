@@ -36,36 +36,9 @@ services:
     stdin_open: true
     tty: true
 
-  # LEGACY (pre-split): this profile still describes the single FastAPI+UI
-  # container. web/Dockerfile.web now builds the Next.js server only (port
-  # 5173), so `--profile web` does not work. Use deploy/docker-compose.web.yml
-  # (via deploy/prod-up.sh) or deploy/docker-compose.dev.yml. The node
-  # profile's CK_MAIN_URL default below assumes the legacy service.
-  corridorkey-web:
-    profiles: ["web"]
-    build:
-      context: .
-      dockerfile: web/Dockerfile.web
-    image: corridorkey-web:latest
-    user: "${UID:-1000}:${GID:-1000}"
-    gpus: ${CK_GPUS:-all}
-    ports:
-      - "3000:3000"
-    environment:
-      - OPENCV_IO_ENABLE_OPENEXR=1
-      - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
-      - NVIDIA_DRIVER_CAPABILITIES=${NVIDIA_DRIVER_CAPABILITIES:-compute,utility,video}
-      - CK_CLIPS_DIR=/app/Projects
-      - CK_AUTH_ENABLED=${CK_AUTH_ENABLED:-false}
-      - CK_JWT_SECRET=${CK_JWT_SECRET:-}
-      - CK_SUPABASE_URL=${CK_SUPABASE_URL:-}
-      - CK_SENTRY_DSN=${CK_SENTRY_DSN:-}
-      - CK_METRICS_ENABLED=${CK_METRICS_ENABLED:-false}
-    volumes:
-      - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
-      - ./CorridorKeyModule/checkpoints:/app/CorridorKeyModule/checkpoints
-      - ./gvm_core/weights:/app/gvm_core/weights
-      - ./VideoMaMaInferenceModule/checkpoints:/app/VideoMaMaInferenceModule/checkpoints
+  # The web/API stack requires Postgres and lives under deploy/.
+  # Use deploy/docker-compose.web.yml (via deploy/prod-up.sh) or
+  # deploy/docker-compose.dev.yml instead of a root `web` profile.
 
   corridorkey-node:
     profiles: ["node"]
@@ -78,7 +51,7 @@ services:
       - OPENCV_IO_ENABLE_OPENEXR=1
       - NVIDIA_VISIBLE_DEVICES=${NVIDIA_VISIBLE_DEVICES:-all}
       - NVIDIA_DRIVER_CAPABILITIES=${NVIDIA_DRIVER_CAPABILITIES:-compute,utility,video}
-      # Assumes the legacy single-service layout above; set CK_MAIN_URL for the split stack.
+      # Set CK_MAIN_URL to the deployed edge/API URL (e.g. http://<host>:3000).
       - CK_MAIN_URL=${CK_MAIN_URL:-http://corridorkey-web:3000}
       - CK_NODE_NAME=${CK_NODE_NAME:-docker-node}
       - CK_NODE_GPUS=${CK_NODE_GPUS:-auto}
