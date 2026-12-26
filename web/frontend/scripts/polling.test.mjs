@@ -86,11 +86,30 @@ test("a job shown running toasts once when it finishes", () => {
   ]);
 });
 
-test("history never shown as running stays quiet", () => {
+test("pre-existing terminal history on the first snapshot stays quiet", () => {
   const { observe, toasts } = announcer();
-  observe([job("old", "completed"), job("q", "queued")]);
-  observe([job("q", "cancelled")]);
+  observe([job("old", "completed"), job("failed", "failed"), job("cancelled", "cancelled")]);
   assert.deepEqual(toasts, []);
+});
+
+test("terminal jobs first seen after baseline toast once", () => {
+  const { observe, toasts } = announcer();
+  observe([job("existing", "running")]);
+  const finished = [job("done", "completed"), job("bad", "failed", "boom"), job("stopped", "cancelled")];
+  observe(finished);
+  observe(finished);
+  assert.deepEqual(toasts, [
+    ["success", "Job completed: done"],
+    ["error", "Job failed: boom"],
+    ["warning", "Job cancelled: stopped"],
+  ]);
+});
+
+test("queued jobs that become terminal toast once", () => {
+  const { observe, toasts } = announcer();
+  observe([job("q1", "queued"), job("q2", "queued")]);
+  observe([job("q1", "completed"), job("q2", "cancelled")]);
+  assert.equal(toasts.length, 2);
 });
 
 test("a socket event and a later poll do not both toast", () => {
@@ -107,6 +126,14 @@ test("a poll and a later socket event do not both toast", () => {
   observe([job("a", "completed")]);
   announce("a", "completed");
   assert.equal(toasts.length, 1);
+});
+
+test("marking dismissed ids seen suppresses later history toasts", () => {
+  const { markSeen, observe, toasts } = announcer();
+  observe([]);
+  markSeen(["dismissed"]);
+  observe([job("dismissed", "completed")]);
+  assert.deepEqual(toasts, []);
 });
 
 test("a non-final status does not use up the job's toast", () => {
