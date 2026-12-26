@@ -6,10 +6,12 @@ import time
 
 import fakeredis
 import pytest
+import redis
+from fastapi.testclient import TestClient
 
 from web.api import distributed, redis_client
-from web.api.app import _check_replica_config
-from web.api.distributed import LockTimeout, SharedLock, SharedSemaphore
+from web.api.app import _check_replica_config, create_app
+from web.api.distributed import LockTimeout, LockUnavailable, SharedLock, SharedSemaphore
 
 
 @pytest.fixture
@@ -65,10 +67,87 @@ class TestSharedLock:
     def test_local_fallback(self):
         a, b = SharedLock("local-test"), SharedLock("local-test")
         with a:
+            assert not a.lost
             assert a.acquire(blocking=False)  # re-entrant like the old RLock
             a.release()
+        assert not a.lost
         assert b.acquire(blocking=False)
         b.release()
+
+    @pytest.mark.parametrize("wipe", [lambda c, k: c.delete(k), lambda c, _k: c.flushall()])
+    def test_lost_when_key_deleted_or_flushed(self, replicas, wipe):
+        mine, other = replicas
+        a = SharedLock("clip:lost", ttl=0.3, client=mine)
+        assert a.acquire()
+        assert not a.lost
+        wipe(other, a.key)
+        assert _wait_for(lambda: a.lost)
+        a.release()
+        assert not a.lost
+
+    def test_lost_when_max_hold_stops_renewal(self, replicas, monkeypatch):
+        monkeypatch.setattr(distributed, "MAX_HOLD_SECONDS", 0.1)
+        mine, _ = replicas
+        a = SharedLock("clip:maxhold", ttl=1.0, client=mine)
+        with a:
+            assert not a.lost
+            assert _wait_for(lambda: a.lost, timeout=0.5)
+
+    def test_lost_when_renewal_errors_exceed_ttl(self, replicas, monkeypatch):
+        mine, _ = replicas
+        orig_eval = mine.eval
+
+        def failing_eval(script, numkeys, *args):
+            if script == distributed._LUA_RENEW_LOCK:
+                raise redis.ConnectionError("redis down")
+            return orig_eval(script, numkeys, *args)
+
+        monkeypatch.setattr(mine, "eval", failing_eval)
+        a = SharedLock("clip:renew-err", ttl=0.25, client=mine)
+        assert a.acquire()
+        try:
+            assert not a.lost
+            assert _wait_for(lambda: a.lost, timeout=1.5)
+        finally:
+            a.release()
+
+    @pytest.mark.parametrize("exc", [redis.ConnectionError("down"), OSError("network")])
+    def test_acquire_redis_error_raises_lock_unavailable(self, replicas, monkeypatch, exc):
+        mine, _ = replicas
+
+        def fail(*args, **kwargs):
+            raise exc
+
+        monkeypatch.setattr(mine, "set", fail)
+        a = SharedLock("clip:unavail", client=mine)
+        with pytest.raises(LockUnavailable):
+            a.acquire()
+
+    @pytest.mark.parametrize("exc", [redis.ConnectionError("down"), OSError("network")])
+    def test_locked_redis_error_raises_lock_unavailable(self, replicas, monkeypatch, exc):
+        mine, _ = replicas
+
+        def fail(*args, **kwargs):
+            raise exc
+
+        monkeypatch.setattr(mine, "exists", fail)
+        a = SharedLock("clip:unavail", client=mine)
+        with pytest.raises(LockUnavailable):
+            a.locked()
+
+    def test_lock_unavailable_handler_returns_503(self, monkeypatch):
+        monkeypatch.setenv("CK_API_REPLICAS", "1")
+        app = create_app()
+
+        @app.get("/_test/lock-unavailable")
+        def _boom():
+            raise LockUnavailable("redis down")
+
+        client = TestClient(app, raise_server_exceptions=False)
+        resp = client.get("/_test/lock-unavailable")
+        assert resp.status_code == 503
+        assert resp.headers.get("retry-after") == "5"
+        assert resp.json() == {"detail": "Lock service temporarily unavailable, try again"}
 
 
 class TestSharedSemaphore:

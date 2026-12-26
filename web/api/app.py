@@ -22,7 +22,7 @@ from . import media_sandbox, shutdown
 from .cache_headers import APICacheControlMiddleware
 from .database import get_storage
 from .deps import get_service, get_state
-from .distributed import LockTimeout, SharedLock, api_replicas
+from .distributed import LockTimeout, LockUnavailable, SharedLock, api_replicas
 from .legacy_state_import import check_no_legacy_state
 from .metrics import router as metrics_router
 from .reaper import start_reaper
@@ -424,6 +424,14 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
     @app.exception_handler(LockTimeout)
     async def _lock_timeout(request, exc):
         return JSONResponse({"detail": "Resource is busy, try again"}, status_code=503, headers={"Retry-After": "5"})
+
+    @app.exception_handler(LockUnavailable)
+    async def _lock_unavailable(request, exc):
+        return JSONResponse(
+            {"detail": "Lock service temporarily unavailable, try again"},
+            status_code=503,
+            headers={"Retry-After": "5"},
+        )
 
     from .auth import AUTH_ENABLED, JWT_SECRET, AuthMiddleware
 
