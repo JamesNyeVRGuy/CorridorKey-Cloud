@@ -341,6 +341,7 @@ class NodeRegistry:
                     existing.owner_user_id = info.owner_user_id
                 existing.agent_version = info.agent_version
                 existing.build_number = info.build_number
+                existing.version_ok = info.version_ok
                 existing.status = "online"
                 existing.last_heartbeat = time.time()
                 # Preserve paused, schedule, visibility, and accepted_types on
