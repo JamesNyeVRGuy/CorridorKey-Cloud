@@ -22,6 +22,7 @@ import time
 from backend.job_queue import GPUJob, JobStatus
 
 from .distributed import run_once_per_interval
+from .replica_liveness import is_local_claimer, is_replica_alive, local_instance_id
 from .state import JobState, NodeState
 from .ws import manager
 
@@ -58,8 +59,24 @@ def _reap_once(queue: JobState, nodes: NodeState) -> None:
     for job in list(queue.running_jobs):
         if job.status != JobStatus.RUNNING or not job.claimed_by:
             continue
-        if job.claimed_by == "local":
-            continue  # local jobs are managed by the worker thread
+        if is_local_claimer(job.claimed_by):
+            instance_id = local_instance_id(job.claimed_by)
+            if instance_id is None:
+                continue  # legacy "local" jobs are managed by the worker thread
+            try:
+                alive = is_replica_alive(instance_id)
+            except Exception:
+                logger.warning(
+                    f"Skipping reaper check for local job [{job.id}] on replica '{instance_id}': Redis error",
+                    exc_info=True,
+                )
+                continue
+            if not alive:
+                outcome = release_job(queue, job)
+                logger.warning(
+                    f"Reaped orphan local job [{job.id}]: replica '{instance_id}' is dead, job is now {outcome.value}"
+                )
+            continue
 
         node = nodes.get_node(job.claimed_by)
 

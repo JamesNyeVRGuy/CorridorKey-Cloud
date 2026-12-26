@@ -83,7 +83,8 @@ for _, job_id in ipairs(job_ids) do
         if not is_null(job.preferred_node) and job.preferred_node ~= claimer_id then
             skip = true
         end
-        if not skip and claimer_id ~= "local" and contains(local_only, job.job_type) then
+        if not skip and claimer_id ~= "local" and string.sub(claimer_id, 1, 6) ~= "local:"
+            and contains(local_only, job.job_type) then
             skip = true
         end
         if not skip and #accepted_types > 0 and not contains(accepted_types, job.job_type) then
@@ -113,6 +114,62 @@ for _, job_id in ipairs(job_ids) do
     end
 end
 return nil
+"""
+
+_LUA_FINISH_JOB = """\
+local job_key = KEYS[1]
+local running_key = KEYS[2]
+local history_key = KEYS[3]
+local cancel_key = KEYS[4]
+local job_id = ARGV[1]
+local expected_claimer = ARGV[2]
+local new_job_json = ARGV[3]
+local score = tonumber(ARGV[4])
+
+local existing_json = redis.call('GET', job_key)
+if not existing_json then
+    return "missing"
+end
+local existing = cjson.decode(existing_json)
+local current_claimer = ""
+if existing.claimed_by ~= nil and existing.claimed_by ~= cjson.null then
+    current_claimer = tostring(existing.claimed_by)
+end
+if existing.status ~= "running" then
+    return "stale:" .. tostring(existing.status) .. ":" .. current_claimer
+end
+if expected_claimer ~= "" and current_claimer ~= expected_claimer then
+    return "stale:" .. tostring(existing.status) .. ":" .. current_claimer
+end
+
+redis.call('SREM', running_key, job_id)
+redis.call('ZADD', history_key, score, job_id)
+redis.call('SET', job_key, new_job_json)
+redis.call('DEL', cancel_key)
+return "ok"
+"""
+
+_LUA_UPDATE_JOB = """\
+local job_key = KEYS[1]
+local expected_claimer = ARGV[1]
+local new_job_json = ARGV[2]
+
+local existing_json = redis.call('GET', job_key)
+if not existing_json then
+    return "missing"
+end
+if expected_claimer ~= "" then
+    local existing = cjson.decode(existing_json)
+    local current_claimer = ""
+    if existing.claimed_by ~= nil and existing.claimed_by ~= cjson.null then
+        current_claimer = tostring(existing.claimed_by)
+    end
+    if existing.status ~= "running" or current_claimer ~= expected_claimer then
+        return "stale:" .. tostring(existing.status) .. ":" .. current_claimer
+    end
+end
+redis.call('SET', job_key, new_job_json)
+return "ok"
 """
 
 _LUA_SUBMIT_JOB = """\
@@ -449,37 +506,63 @@ class RedisJobState:
         pipe.execute()
         logger.info(f"Job started [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
-    def complete_job(self, job: GPUJob) -> None:
-        r = get_redis()
-        job.status = JobStatus.COMPLETED
-        job.completed_at = time.time()
-        pipe = r.pipeline()
-        pipe.srem("ck:jobs:running", job.id)
-        pipe.zadd("ck:jobs:history", {job.id: job.completed_at})
-        pipe.set(_job_key(job.id), _save_job(job))
-        pipe.delete(_cancel_key(job.id))
-        pipe.execute()
+    def _finish_job(
+        self,
+        job: GPUJob,
+        new_status: JobStatus,
+        *,
+        completed_at: float | None = None,
+        error: str | None = None,
+        score: float,
+    ) -> bool:
+        expected_claimer = job.claimed_by or ""
+        candidate = GPUJob.from_dict(job.to_dict())
+        candidate.status = new_status
+        if completed_at is not None:
+            candidate.completed_at = completed_at
+        if error is not None:
+            candidate.error_message = error
+        result = run_script(
+            "finish_job",
+            _LUA_FINISH_JOB,
+            keys=[_job_key(job.id), "ck:jobs:running", "ck:jobs:history", _cancel_key(job.id)],
+            args=[job.id, expected_claimer, _save_job(candidate), str(score)],
+        )
+        if result != "ok":
+            logger.warning(
+                "Skipped %s for job [%s]: claim %r is no longer active (%s)",
+                new_status.value,
+                job.id,
+                expected_claimer,
+                result,
+            )
+            self._progress_counters.pop(job.id, None)
+            return False
+        job.status = new_status
+        if completed_at is not None:
+            job.completed_at = completed_at
+        if error is not None:
+            job.error_message = error
         self._trim_history()
-        logger.info(f"Job completed [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
         self._progress_counters.pop(job.id, None)
+        return True
+
+    def complete_job(self, job: GPUJob) -> bool:
+        now = time.time()
+        if not self._finish_job(job, JobStatus.COMPLETED, completed_at=now, score=now):
+            return False
+        logger.info(f"Job completed [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
         if self.on_completion:
             self.on_completion(job.clip_name)
+        return True
 
-    def fail_job(self, job: GPUJob, error: str) -> None:
-        r = get_redis()
-        job.status = JobStatus.FAILED
-        job.error_message = error
-        pipe = r.pipeline()
-        pipe.srem("ck:jobs:running", job.id)
-        pipe.zadd("ck:jobs:history", {job.id: time.time()})
-        pipe.set(_job_key(job.id), _save_job(job))
-        pipe.delete(_cancel_key(job.id))
-        pipe.execute()
-        self._trim_history()
+    def fail_job(self, job: GPUJob, error: str) -> bool:
+        if not self._finish_job(job, JobStatus.FAILED, error=error, score=time.time()):
+            return False
         logger.error(f"Job failed [{job.id}]: {job.job_type.value} for '{job.clip_name}': {error}")
-        self._progress_counters.pop(job.id, None)
         if self.on_error:
             self.on_error(job.clip_name, error)
+        return True
 
     def move_job(self, job_id: str, position: int) -> bool:
         r = get_redis()
@@ -529,18 +612,11 @@ class RedisJobState:
         self._progress_counters.pop(job.id, None)
         logger.info(f"Job requeued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
-    def mark_cancelled(self, job: GPUJob) -> None:
-        r = get_redis()
-        job.status = JobStatus.CANCELLED
-        pipe = r.pipeline()
-        pipe.srem("ck:jobs:running", job.id)
-        pipe.zadd("ck:jobs:history", {job.id: time.time()})
-        pipe.set(_job_key(job.id), _save_job(job))
-        pipe.delete(_cancel_key(job.id))
-        pipe.execute()
-        self._trim_history()
-        self._progress_counters.pop(job.id, None)
+    def mark_cancelled(self, job: GPUJob) -> bool:
+        if not self._finish_job(job, JobStatus.CANCELLED, score=time.time()):
+            return False
         logger.info(f"Job cancelled [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
+        return True
 
     def cancel_job(self, job: GPUJob) -> None:
         r = get_redis()
@@ -640,11 +716,20 @@ class RedisJobState:
         (progress reports, cancellation flags) don't round-trip and are lost
         (CRKY-189: progress updates landed on an ephemeral copy and
         total_frames stayed 0 through to completion)."""
-        r = get_redis()
-        # Only persist if the job key still exists — avoids resurrecting
-        # a deleted job via a stale reference.
-        if r.exists(_job_key(job.id)):
-            r.set(_job_key(job.id), _save_job(job))
+        expected_claimer = job.claimed_by or ""
+        result = run_script(
+            "update_job",
+            _LUA_UPDATE_JOB,
+            keys=[_job_key(job.id)],
+            args=[expected_claimer, _save_job(job)],
+        )
+        if result not in ("ok", "missing"):
+            logger.warning(
+                "Skipped update for job [%s]: claim %r is no longer active (%s)",
+                job.id,
+                expected_claimer,
+                result,
+            )
 
     # --- Shard operations ---
 
