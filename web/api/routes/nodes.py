@@ -281,6 +281,7 @@ class NodeRegisterRequest(BaseModel):
     org_id: str | None = None
     accepted_types: list[str] = []
     security: NodeSecurityInfo = NodeSecurityInfo()
+    restarted: bool = False  # the node process just started, so it holds no jobs
 
 
 class NodeHeartbeatRequest(BaseModel):
@@ -293,7 +294,7 @@ class NodeHeartbeatRequest(BaseModel):
 
 class JobResultRequest(BaseModel):
     job_id: str
-    status: str  # "completed" or "failed"
+    status: str  # "completed", "cancelled" or "failed"
     error_message: str | None = None
     download_mbps: float | None = None
     upload_mbps: float | None = None
@@ -305,6 +306,22 @@ class JobWarningRequest(BaseModel):
 
 
 # --- Registration ---
+
+
+def _release_jobs_of_restarted_node(node_id: str) -> None:
+    """Free jobs a node was running when its process went away.
+
+    The node is alive again under the same id, so the reaper would only notice
+    once the job had made no progress for the whole stall timeout.
+    """
+    from ..reaper import release_job
+
+    queue = get_queue()
+    for job in list(queue.running_jobs):
+        if job.status == JobStatus.RUNNING and job.claimed_by == node_id:
+            outcome = release_job(queue, job)
+            logger.warning("Node %s restarted while running job %s; job is now %s", node_id, job.id, outcome.value)
+    get_node_state().set_idle(node_id)
 
 
 @router.post("/register")
@@ -403,6 +420,8 @@ def register_node(req: NodeRegisterRequest, request: Request):
         raise HTTPException(status_code=403, detail="This token is already bound to a different node")
 
     get_node_state().register(info)
+    if req.restarted:
+        _release_jobs_of_restarted_node(req.node_id)
     # Associate the per-node token with this node_id
     if node_token:
         from ..node_tokens import get_node_token_store
@@ -754,7 +773,11 @@ def report_job_progress(
             # alone doesn't round-trip. No-op on in-memory state.
             queue.update_job(job)
     oid = job.org_id if job else None
-    cancelled = job.status.value == "cancelled" if job else False
+    # A cancelled job stays RUNNING until its node stops, so the request itself
+    # is what tells the node to stop.
+    cancelled = job is not None and (
+        job.status == JobStatus.CANCELLED or (job.status == JobStatus.RUNNING and queue.is_cancel_requested(job))
+    )
     if current > 0 or total > 0 or has_phase:
         ws_current = job.current_frame if job else current
         ws_total = job.total_frames if job else total
@@ -825,6 +848,10 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
 
     node = get_node_state().get_node(node_id)
     elapsed = time.time() - job.started_at if job.started_at else 0
+
+    if req.status not in ("completed", "cancelled") and queue.is_cancel_requested(job):
+        # Older nodes report a job they stopped on request as failed.
+        req.status = "cancelled"
 
     if req.status == "completed" or req.status == "cancelled":
         queue.complete_job(job) if req.status == "completed" else queue.mark_cancelled(job)

@@ -106,6 +106,7 @@ for _, job_id in ipairs(job_ids) do
             job.status = "running"
             job.claimed_by = claimer_id
             job.started_at = now
+            job.last_progress_at = now  -- a requeued job must not inherit its old stall timer
             redis.call('SET', 'ck:job:' .. job_id, cjson.encode(job))
             return job_id
         end
@@ -562,6 +563,14 @@ class RedisJobState:
             except Exception:
                 logger.debug("Failed to publish cancel event", exc_info=True)
             logger.info(f"Job cancel requested [{job.id}]")
+
+    def is_cancel_requested(self, job: GPUJob) -> bool:
+        """True if the user cancelled this running job.
+
+        Jobs loaded from Redis are copies without the in-process cancel flag,
+        so the stored flag is the only one every instance can see.
+        """
+        return bool(get_redis().exists(_cancel_key(job.id)))
 
     def cancel_current(self) -> None:
         r = get_redis()
