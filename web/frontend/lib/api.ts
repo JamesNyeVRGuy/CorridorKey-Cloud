@@ -2,6 +2,7 @@
 
 import { getToken, refreshToken, logout, getActiveOrgId } from './auth';
 import { getFileTransferBase } from './fileTransfer';
+import { startStallTimer } from './stallTimer';
 export { getFileTransferBase } from './fileTransfer';
 import type { CacheJob, CacheRun, CacheStats, ClearMode } from './previewCache';
 
@@ -103,6 +104,9 @@ async function request<T>(method: string, path: string, body?: unknown, noConten
 /** Upload progress callback — called with (loaded, total) bytes */
 export type UploadProgressFn = (loaded: number, total: number) => void;
 
+/** Give up on an upload only when nothing has moved for this long, however long the whole takes. */
+const UPLOAD_STALL_MS = 600_000;
+
 async function uploadRequest<T>(path: string, form: FormData, onProgress?: UploadProgressFn): Promise<T> {
 	const headers: Record<string, string> = {};
 	await attachAuth(headers);
@@ -115,11 +119,15 @@ async function uploadRequest<T>(path: string, form: FormData, onProgress?: Uploa
 		for (const [k, v] of Object.entries(headers)) {
 			xhr.setRequestHeader(k, v);
 		}
-		if (onProgress) {
-			xhr.upload.onprogress = (e) => {
-				if (e.lengthComputable) onProgress(e.loaded, e.total);
-			};
-		}
+		const stall = startStallTimer(UPLOAD_STALL_MS, () => {
+			xhr.abort();
+			reject(new Error('Upload timed out'));
+		});
+		xhr.upload.onprogress = (e) => {
+			stall.touch();
+			if (e.lengthComputable) onProgress?.(e.loaded, e.total);
+		};
+		xhr.onloadend = () => stall.stop();
 		xhr.onload = () => {
 			if (xhr.status === 413) {
 				try {
@@ -154,8 +162,6 @@ async function uploadRequest<T>(path: string, form: FormData, onProgress?: Uploa
 			}
 		};
 		xhr.onerror = () => reject(new Error('Upload failed — network error'));
-		xhr.ontimeout = () => reject(new Error('Upload timed out'));
-		xhr.timeout = 600000; // 10 minute timeout
 		xhr.send(form);
 	});
 }
