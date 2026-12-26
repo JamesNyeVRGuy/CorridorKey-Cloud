@@ -58,7 +58,7 @@ def confine(policy: dict) -> dict:
         read=policy["read"], write=policy["write"], execute=policy["execute"], links=policy["links"]
     )
     try:
-        # CUDA does not start without Unix sockets; every network family is denied.
+        # CUDA needs to create Unix stream/seqpacket sockets; connect and other families are denied.
         media_confine.block_syscalls(allow_exec=True, allow_processes=True, allow_unix_sockets=True)
     except OSError as exc:
         logger.warning("Syscall filter unavailable: %s", exc)

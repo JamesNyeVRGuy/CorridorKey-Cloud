@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import struct
 import sys
 import threading
@@ -244,25 +245,34 @@ def test_callbacks_fire_and_the_worker_is_reused_within_a_scope(pool, events, tm
 
 @linux_only
 @needs_landlock
-def test_a_running_worker_holds_no_secrets_and_cannot_reach_out(pool, events, tmp_path):
+def test_a_running_worker_holds_no_secrets_and_cannot_reach_out(pool, events, tmp_path, tmp_path_factory):
     clip = _clip(tmp_path / "org-a")
     other = tmp_path / "org-b" / "private.bin"
     other.parent.mkdir()
     other.write_bytes(b"x")
+    sock_path = tmp_path_factory.mktemp("s") / "h.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(sock_path))
+    listener.listen(1)
     targets = {
         "other_org": str(other),
         "app_secret": str(_REPO / "pyproject.toml"),
         "outside": str(tmp_path / "outside.bin"),
+        "unix_socket": str(sock_path),
     }
-    queue = InMemoryJobState()
-    job = _submit(queue, fake="probe", targets=targets)
-    _run(queue, job, tmp_path / "org-a")
+    try:
+        queue = InMemoryJobState()
+        job = _submit(queue, fake="probe", targets=targets)
+        _run(queue, job, tmp_path / "org-a")
+    finally:
+        listener.close()
 
     assert job.status == JobStatus.COMPLETED, job.error_message
     assert len(events.send_job_warning.call_args.args[1]) == 2000  # worker text is bounded
     seen = json.loads((clip / "probe.json").read_text())
     assert not set(_SECRETS) & set(seen.pop("env"))
     assert seen.pop("write_clip") == "allowed"
+    assert seen.pop("unix_stream_pair") == "allowed"
     assert seen == dict.fromkeys(seen, "PermissionError")
     environ = Path(f"/proc/{pool._slots[0].worker.proc.pid}/environ").read_bytes()
     assert b"secret-" not in environ
