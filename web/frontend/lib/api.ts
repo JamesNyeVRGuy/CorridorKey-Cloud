@@ -2,9 +2,12 @@
 
 import { getToken, refreshToken, logout, getActiveOrgId } from './auth';
 import { getFileTransferBase } from './fileTransfer';
-import { startStallTimer } from './stallTimer';
 export { getFileTransferBase } from './fileTransfer';
 import type { CacheJob, CacheRun, CacheStats, ClearMode } from './previewCache';
+import { startStallTimer } from './stallTimer';
+
+/** Give up on an upload only when nothing has moved for this long, however long the whole takes. */
+const UPLOAD_STALL_MS = 600_000;
 
 const BASE = '';
 
@@ -103,9 +106,6 @@ async function request<T>(method: string, path: string, body?: unknown, noConten
 
 /** Upload progress callback — called with (loaded, total) bytes */
 export type UploadProgressFn = (loaded: number, total: number) => void;
-
-/** Give up on an upload only when nothing has moved for this long, however long the whole takes. */
-const UPLOAD_STALL_MS = 600_000;
 
 async function uploadRequest<T>(path: string, form: FormData, onProgress?: UploadProgressFn): Promise<T> {
 	const headers: Record<string, string> = {};
