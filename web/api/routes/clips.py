@@ -438,7 +438,14 @@ def upload_alpha_hint(name: str, request: Request, file: UploadFile):
                 json.dump({"kind": hint_kind}, metadata)
             target = os.path.join(clip.root_path, "AlphaHint")
             backup = os.path.join(clip.root_path, f".AlphaHint-backup-{threading.get_ident()}-{os.urandom(6).hex()}")
-            with _clip_lock(clip.root_path):
+            with _clip_lock(clip.root_path) as lock:
+                if lock.lost:
+                    logger.warning("Clip lock lost for %s before alpha hint replace", clip.root_path)
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Clip lock lost, try again",
+                        headers={"Retry-After": "5"},
+                    )
                 _atomic_replace_directory(outdir, target, backup)
         return _alpha_info(clip.root_path)
     finally:
@@ -454,7 +461,14 @@ def get_alpha_hint(name: str, request: Request):
 def delete_alpha_hint(name: str, request: Request):
     clip = _find_clip(request, name)
     path = os.path.join(clip.root_path, "AlphaHint")
-    with _clip_lock(clip.root_path):
+    with _clip_lock(clip.root_path) as lock:
+        if lock.lost:
+            logger.warning("Clip lock lost for %s before alpha hint delete", clip.root_path)
+            raise HTTPException(
+                status_code=503,
+                detail="Clip lock lost, try again",
+                headers={"Retry-After": "5"},
+            )
         if os.path.isdir(path) and not os.path.islink(path):
             shutil.rmtree(path, ignore_errors=True)
         elif os.path.lexists(path):
