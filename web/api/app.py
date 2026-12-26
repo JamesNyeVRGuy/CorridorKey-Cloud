@@ -19,7 +19,7 @@ from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import projects_root
 
 from . import media_sandbox, shutdown
-from .cache_headers import APICacheControlMiddleware
+from .cache_headers import APICacheControlMiddleware, install_api_error_cache_control
 from .database import get_storage
 from .deps import get_service, get_state
 from .distributed import LockTimeout, SharedLock, api_replicas
@@ -617,4 +617,5 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
     else:
         logger.warning(f"SPA build directory not found at {static_dir} — serving API only")
 
+    install_api_error_cache_control(app)
     return app
