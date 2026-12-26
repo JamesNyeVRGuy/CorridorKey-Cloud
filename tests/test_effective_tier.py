@@ -210,7 +210,7 @@ class TestWebSocket:
                 await sock.accept()
                 return True
 
-            def disconnect(self, sock):
+            async def disconnect_async(self, sock):
                 self.disconnected = True
 
         manager = Manager()

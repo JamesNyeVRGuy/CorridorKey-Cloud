@@ -174,7 +174,8 @@ class ConnectionManager:
         for user_id, slot in self._detach(ws):
             self._release_user_slot(user_id, slot)
 
-    async def _disconnect_async(self, ws: WebSocket) -> None:
+    async def disconnect_async(self, ws: WebSocket) -> None:
+        """disconnect() for async callers: the Redis call does not block the event loop."""
         for user_id, slot in self._detach(ws):
             await asyncio.to_thread(self._release_user_slot, user_id, slot)
 
@@ -202,7 +203,7 @@ class ConnectionManager:
                 await conn.ws.close(code=code, reason="Account suspended")
             except Exception:
                 logger.debug("Could not close banned user's WebSocket", exc_info=True)
-            await self._disconnect_async(conn.ws)
+            await self.disconnect_async(conn.ws)
 
     async def close_all(self, code: int = CLOSE_SERVICE_RESTART, reason: str = RESTART_REASON) -> None:
         """Close every socket, so clients reconnect to another replica."""
@@ -271,7 +272,7 @@ class ConnectionManager:
             except Exception:
                 dead.append(conn.ws)
         for ws in dead:
-            await self._disconnect_async(ws)
+            await self.disconnect_async(ws)
 
     def broadcast_sync(self, message: dict[str, Any], org_id: str | None = None) -> None:
         """Thread-safe broadcast from the worker thread."""
@@ -499,14 +500,6 @@ async def _receive_auth_token(ws: WebSocket) -> str:
     return token if isinstance(token, str) else ""
 
 
-async def _disconnect_ws(ws: WebSocket) -> None:
-    """Disconnect a socket without blocking the event loop on Redis slot release."""
-    if type(manager) is ConnectionManager and "disconnect" not in manager.__dict__:
-        await manager._disconnect_async(ws)
-    else:
-        manager.disconnect(ws)
-
-
 async def websocket_endpoint(ws: WebSocket) -> None:
     """WebSocket endpoint with optional JWT authentication.
 
@@ -580,7 +573,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             try:
                 await ws.close(code=4003, reason="Account suspended")
             finally:
-                await _disconnect_ws(ws)
+                await manager.disconnect_async(ws)
             return
 
     async def _expiry_watchdog():
@@ -613,4 +606,4 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     finally:
         if watchdog and not watchdog.done():
             watchdog.cancel()
-        await _disconnect_ws(ws)
+        await manager.disconnect_async(ws)
