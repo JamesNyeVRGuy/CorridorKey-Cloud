@@ -1,7 +1,33 @@
 export const CHUNK_RELOAD_KEY = 'ck:chunk_reload_at';
 export const CHUNK_RELOAD_COOLDOWN_MS = 60_000;
+export const CHUNK_RECOVERY_MOUNTED_FLAG = '__ckChunkRecoveryMounted';
 
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
+
+let reloadHoldCount = 0;
+
+/**
+ * Prevents automatic reloads until the returned release function is called
+ * (for example while a large upload is in flight). Safe to nest and idempotent.
+ */
+export function holdReloads(): () => void {
+	reloadHoldCount += 1;
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		reloadHoldCount = Math.max(0, reloadHoldCount - 1);
+	};
+}
+
+export function isReloadHeld(): boolean {
+	return reloadHoldCount > 0;
+}
+
+export function isStylesheetLink(rel: unknown): boolean {
+	if (typeof rel !== 'string') return false;
+	return rel.trim().toLowerCase() === 'stylesheet';
+}
 
 const CHUNK_ERROR_PATTERNS = [
 	/ChunkLoadError/i,
@@ -55,6 +81,8 @@ export function shouldReloadOnce(
 	storage?: StorageLike | null,
 	now: number = Date.now(),
 ): boolean {
+	if (reloadHoldCount > 0) return false;
+
 	const store = storage === undefined ? getDefaultStorage() : storage;
 	if (!store) return false;
 

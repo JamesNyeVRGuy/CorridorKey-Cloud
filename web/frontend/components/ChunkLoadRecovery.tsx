@@ -1,10 +1,23 @@
 'use client';
 
 import { useEffect } from 'react';
-import { isChunkLoadError, isNextStaticUrl, shouldReloadOnce } from '@/lib/chunkRecovery';
+import {
+	CHUNK_RECOVERY_MOUNTED_FLAG,
+	isChunkLoadError,
+	isNextStaticUrl,
+	isStylesheetLink,
+	shouldReloadOnce,
+} from '@/lib/chunkRecovery';
+
+type WindowWithFlag = Window & {
+	[CHUNK_RECOVERY_MOUNTED_FLAG]?: boolean;
+};
 
 export default function ChunkLoadRecovery() {
 	useEffect(() => {
+		const win = window as WindowWithFlag;
+		win[CHUNK_RECOVERY_MOUNTED_FLAG] = true;
+
 		const reloadIfAllowed = () => {
 			if (shouldReloadOnce()) {
 				window.location.reload();
@@ -23,7 +36,11 @@ export default function ChunkLoadRecovery() {
 				reloadIfAllowed();
 				return;
 			}
-			if (target instanceof HTMLLinkElement && isNextStaticUrl(target.href)) {
+			if (
+				target instanceof HTMLLinkElement &&
+				isStylesheetLink(target.rel) &&
+				isNextStaticUrl(target.href)
+			) {
 				reloadIfAllowed();
 				return;
 			}
@@ -38,6 +55,7 @@ export default function ChunkLoadRecovery() {
 		return () => {
 			window.removeEventListener('unhandledrejection', onUnhandledRejection);
 			window.removeEventListener('error', onError, true);
+			win[CHUNK_RECOVERY_MOUNTED_FLAG] = false;
 		};
 	}, []);
 

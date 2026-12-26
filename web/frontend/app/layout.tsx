@@ -44,7 +44,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
 				<script
 					dangerouslySetInnerHTML={{
 						__html:
-							"(function(){var K='ck:chunk_reload_at',C=60000;window.addEventListener('error',function(e){var t=e&&e.target;if(!t||!t.tagName)return;var tag=t.tagName;if(tag!=='SCRIPT'&&tag!=='LINK')return;var u=tag==='SCRIPT'?t.src:t.href;if(!u)return;var p;try{p=new URL(u,location.href).pathname;}catch(_){return;}if(p.indexOf('/_next/static/')!==0)return;try{var s=window.sessionStorage;if(!s)return;var raw=s.getItem(K);if(raw!==null&&raw!==''){var last=Number(raw);if(isFinite(last)&&Date.now()-last<C)return;}s.setItem(K,String(Date.now()));}catch(_){return;}location.reload();},true);})();",
+							"(function(){var K='ck:chunk_reload_at',C=60000;window.addEventListener('error',function(e){if(window.__ckChunkRecoveryMounted)return;var t=e&&e.target;if(!t||!t.tagName)return;var tag=t.tagName;if(tag==='LINK'){if(String(t.rel||'').trim().toLowerCase()!=='stylesheet')return;}else if(tag!=='SCRIPT'){return;}var u=tag==='SCRIPT'?t.src:t.href;if(!u)return;var p;try{p=new URL(u,location.href).pathname;}catch(_){return;}if(p.indexOf('/_next/static/')!==0)return;try{var s=window.sessionStorage;if(!s)return;var raw=s.getItem(K);if(raw!==null&&raw!==''){var last=Number(raw);if(isFinite(last)&&Date.now()-last<C)return;}s.setItem(K,String(Date.now()));}catch(_){return;}location.reload();},true);})();",
 					}}
 				></script>
 				<link rel="preconnect" href="https://fonts.googleapis.com" />

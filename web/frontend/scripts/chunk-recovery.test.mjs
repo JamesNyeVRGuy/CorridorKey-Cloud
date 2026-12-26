@@ -3,10 +3,14 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import {
+	CHUNK_RECOVERY_MOUNTED_FLAG,
 	CHUNK_RELOAD_COOLDOWN_MS,
 	CHUNK_RELOAD_KEY,
+	holdReloads,
 	isChunkLoadError,
 	isNextStaticUrl,
+	isReloadHeld,
+	isStylesheetLink,
 	shouldReloadOnce,
 } from '../lib/chunkRecovery.ts';
 
@@ -23,9 +27,10 @@ function createMemoryStorage() {
 	};
 }
 
-test('exports expected storage key and cooldown duration', () => {
+test('exports expected storage key, cooldown duration, and mounted flag', () => {
 	assert.equal(CHUNK_RELOAD_KEY, 'ck:chunk_reload_at');
 	assert.equal(CHUNK_RELOAD_COOLDOWN_MS, 60_000);
+	assert.equal(CHUNK_RECOVERY_MOUNTED_FLAG, '__ckChunkRecoveryMounted');
 });
 
 test('isNextStaticUrl matches /_next/static/ relative and absolute URLs', () => {
@@ -46,6 +51,20 @@ test('isNextStaticUrl rejects non-static and malformed URLs', () => {
 	assert.equal(isNextStaticUrl(undefined), false);
 	assert.equal(isNextStaticUrl(42), false);
 	assert.equal(isNextStaticUrl('http://[::1'), false);
+});
+
+test('isStylesheetLink accepts only rel=stylesheet', () => {
+	assert.equal(isStylesheetLink('stylesheet'), true);
+	assert.equal(isStylesheetLink('STYLESHEET'), true);
+	assert.equal(isStylesheetLink(' stylesheet '), true);
+	assert.equal(isStylesheetLink('prefetch'), false);
+	assert.equal(isStylesheetLink('preload'), false);
+	assert.equal(isStylesheetLink('modulepreload'), false);
+	assert.equal(isStylesheetLink('alternate stylesheet'), false);
+	assert.equal(isStylesheetLink('icon'), false);
+	assert.equal(isStylesheetLink(''), false);
+	assert.equal(isStylesheetLink(null), false);
+	assert.equal(isStylesheetLink(undefined), false);
 });
 
 test('isChunkLoadError detects known chunk and dynamic import errors', () => {
@@ -111,6 +130,31 @@ test('shouldReloadOnce recovers from corrupt stored values', () => {
 	assert.equal(shouldReloadOnce(storage, now + 100), false);
 });
 
+test('holdReloads blocks automatic reloads without consuming cooldown and nests safely', () => {
+	const storage = createMemoryStorage();
+	const start = 1_700_000_000_000;
+
+	assert.equal(isReloadHeld(), false);
+	const releaseA = holdReloads();
+	const releaseB = holdReloads();
+	assert.equal(isReloadHeld(), true);
+
+	assert.equal(shouldReloadOnce(storage, start), false);
+	assert.equal(storage.getItem(CHUNK_RELOAD_KEY), null);
+
+	// Double-releasing A must not release B.
+	releaseA();
+	releaseA();
+	assert.equal(isReloadHeld(), true);
+	assert.equal(shouldReloadOnce(storage, start + 1_000), false);
+	assert.equal(storage.getItem(CHUNK_RELOAD_KEY), null);
+
+	releaseB();
+	assert.equal(isReloadHeld(), false);
+	assert.equal(shouldReloadOnce(storage, start + 2_000), true);
+	assert.equal(storage.getItem(CHUNK_RELOAD_KEY), String(start + 2_000));
+});
+
 test('shouldReloadOnce fails closed when sessionStorage is unavailable or throws', () => {
 	assert.equal(shouldReloadOnce(null, 1_000), false);
 	assert.equal(
@@ -165,7 +209,26 @@ test('shouldReloadOnce fails closed when window.sessionStorage getter throws', (
 	}
 });
 
-test('layout.tsx inline head script catches static asset failures with shared key and cooldown', () => {
+test('api.ts holds reloads around uploadRequest and releases in finally', () => {
+	const apiSource = readFileSync(new URL('../lib/api.ts', import.meta.url), 'utf8');
+	assert.match(apiSource, /import\s+\{\s*holdReloads\s*\}\s+from\s+'\.\/chunkRecovery'/);
+	const fnMatch = apiSource.match(/async function uploadRequest[\s\S]*?\n\}/);
+	assert.ok(fnMatch, 'uploadRequest not found in lib/api.ts');
+	const fnBody = fnMatch[0];
+	assert.match(fnBody, /const release = holdReloads\(\);/);
+	assert.match(fnBody, /return await new Promise/);
+	assert.match(fnBody, /finally\s*\{\s*release\(\);\s*\}/);
+});
+
+test('ChunkLoadRecovery filters link elements to stylesheets and sets mounted flag', () => {
+	const source = readFileSync(new URL('../components/ChunkLoadRecovery.tsx', import.meta.url), 'utf8');
+	assert.match(source, /CHUNK_RECOVERY_MOUNTED_FLAG/);
+	assert.match(source, /isStylesheetLink\(target\.rel\)/);
+	assert.match(source, /win\[CHUNK_RECOVERY_MOUNTED_FLAG\]\s*=\s*true/);
+	assert.match(source, /win\[CHUNK_RECOVERY_MOUNTED_FLAG\]\s*=\s*false/);
+});
+
+test('layout.tsx inline head script filters links, respects mounted flag, and shares cooldown', () => {
 	const layoutSource = readFileSync(new URL('../app/layout.tsx', import.meta.url), 'utf8');
 	const match = layoutSource.match(/__html:\s*\n?\s*"([^"]*ck:chunk_reload_at[^"]*)"/);
 	assert.ok(match, 'inline chunk recovery script not found in app/layout.tsx');
@@ -204,6 +267,7 @@ test('layout.tsx inline head script catches static asset failures with shared ke
 		vm.runInNewContext(inlineScript, context);
 		assert.equal(capture, true, 'error listener must use capture phase');
 		return {
+			win,
 			dispatch(event) {
 				listener(event);
 			},
@@ -217,10 +281,14 @@ test('layout.tsx inline head script catches static asset failures with shared ke
 	const nowRef = { value: 1_700_000_000_000 };
 	const h = runHarness({ sessionStorage: storage, nowRef });
 
-	// Ignores non-script/link and non-static assets.
+	// Ignores non-script/link, non-stylesheet links, and non-static assets.
 	h.dispatch({ target: { tagName: 'IMG', src: 'https://corridorkey.cloud/_next/static/media/a.png' } });
 	h.dispatch({ target: { tagName: 'SCRIPT', src: 'https://example.com/other.js' } });
-	h.dispatch({ target: { tagName: 'LINK', href: 'https://example.com/page?next=/_next/static/a.css' } });
+	h.dispatch({ target: { tagName: 'LINK', rel: 'stylesheet', href: 'https://example.com/page?next=/_next/static/a.css' } });
+	h.dispatch({ target: { tagName: 'LINK', rel: 'prefetch', href: '/_next/static/chunks/next.js' } });
+	h.dispatch({ target: { tagName: 'LINK', rel: 'preload', href: '/_next/static/css/app.css' } });
+	h.dispatch({ target: { tagName: 'LINK', rel: 'modulepreload', href: '/_next/static/chunks/mod.js' } });
+	h.dispatch({ target: { tagName: 'LINK', rel: '', href: '/_next/static/css/app.css' } });
 	assert.equal(h.reloads, 0);
 
 	// Reloads once on /_next/static/ script failure.
@@ -230,13 +298,22 @@ test('layout.tsx inline head script catches static asset failures with shared ke
 
 	// Suppresses repeat failures during cooldown.
 	nowRef.value += CHUNK_RELOAD_COOLDOWN_MS - 1;
-	h.dispatch({ target: { tagName: 'LINK', href: 'https://corridorkey.cloud/_next/static/css/app.css' } });
+	h.dispatch({ target: { tagName: 'LINK', rel: 'stylesheet', href: 'https://corridorkey.cloud/_next/static/css/app.css' } });
 	assert.equal(h.reloads, 1);
 
-	// Retries once cooldown elapses.
+	// Retries once cooldown elapses for stylesheet links.
 	nowRef.value += 1;
-	h.dispatch({ target: { tagName: 'LINK', href: '/_next/static/css/app.css' } });
+	h.dispatch({ target: { tagName: 'LINK', rel: 'STYLESHEET', href: '/_next/static/css/app.css' } });
 	assert.equal(h.reloads, 2);
+
+	// Stops acting once ChunkLoadRecovery has mounted (without touching cooldown).
+	const freshStorage = createMemoryStorage();
+	const mounted = runHarness({ sessionStorage: freshStorage, nowRef });
+	mounted.win[CHUNK_RECOVERY_MOUNTED_FLAG] = true;
+	mounted.dispatch({ target: { tagName: 'SCRIPT', src: '/_next/static/chunks/app.js' } });
+	mounted.dispatch({ target: { tagName: 'LINK', rel: 'stylesheet', href: '/_next/static/css/app.css' } });
+	assert.equal(mounted.reloads, 0);
+	assert.equal(freshStorage.getItem(CHUNK_RELOAD_KEY), null);
 
 	// Fails closed when sessionStorage throws.
 	const blocked = runHarness({

@@ -1,6 +1,7 @@
 /** Typed fetch wrappers for the CorridorKey API. */
 
 import { getToken, refreshToken, logout, getActiveOrgId } from './auth';
+import { holdReloads } from './chunkRecovery';
 import { getFileTransferBase } from './fileTransfer';
 export { getFileTransferBase } from './fileTransfer';
 import type { CacheJob, CacheRun, CacheStats, ClearMode } from './previewCache';
@@ -104,60 +105,65 @@ async function request<T>(method: string, path: string, body?: unknown, noConten
 export type UploadProgressFn = (loaded: number, total: number) => void;
 
 async function uploadRequest<T>(path: string, form: FormData, onProgress?: UploadProgressFn): Promise<T> {
-	const headers: Record<string, string> = {};
-	await attachAuth(headers);
-	const base = getFileTransferBase();
+	const release = holdReloads();
+	try {
+		const headers: Record<string, string> = {};
+		await attachAuth(headers);
+		const base = getFileTransferBase();
 
-	// Use XMLHttpRequest for progress tracking
-	return new Promise<T>((resolve, reject) => {
-		const xhr = new XMLHttpRequest();
-		xhr.open('POST', `${base}${path}`);
-		for (const [k, v] of Object.entries(headers)) {
-			xhr.setRequestHeader(k, v);
-		}
-		if (onProgress) {
-			xhr.upload.onprogress = (e) => {
-				if (e.lengthComputable) onProgress(e.loaded, e.total);
-			};
-		}
-		xhr.onload = () => {
-			if (xhr.status === 413) {
-				try {
-					const body = JSON.parse(xhr.responseText);
-					if (body.detail) {
-						reject(new Error(body.detail));
-						return;
+		// Use XMLHttpRequest for progress tracking
+		return await new Promise<T>((resolve, reject) => {
+			const xhr = new XMLHttpRequest();
+			xhr.open('POST', `${base}${path}`);
+			for (const [k, v] of Object.entries(headers)) {
+				xhr.setRequestHeader(k, v);
+			}
+			if (onProgress) {
+				xhr.upload.onprogress = (e) => {
+					if (e.lengthComputable) onProgress(e.loaded, e.total);
+				};
+			}
+			xhr.onload = () => {
+				if (xhr.status === 413) {
+					try {
+						const body = JSON.parse(xhr.responseText);
+						if (body.detail) {
+							reject(new Error(body.detail));
+							return;
+						}
+					} catch {
+						// fall through to generic message
 					}
-				} catch {
-					// fall through to generic message
+					reject(new Error('File too large. The server or CDN may limit upload size (Cloudflare free: 100MB). Try compressing your video or using a ZIP of frames.'));
+					return;
 				}
-				reject(new Error('File too large. The server or CDN may limit upload size (Cloudflare free: 100MB). Try compressing your video or using a ZIP of frames.'));
-				return;
-			}
-			if (xhr.status === 401) {
-				reject(new Error('Session expired'));
-				return;
-			}
-			if (xhr.status >= 400) {
+				if (xhr.status === 401) {
+					reject(new Error('Session expired'));
+					return;
+				}
+				if (xhr.status >= 400) {
+					try {
+						const detail = JSON.parse(xhr.responseText);
+						reject(new Error(detail.detail || xhr.statusText));
+					} catch {
+						reject(new Error(xhr.statusText));
+					}
+					return;
+				}
 				try {
-					const detail = JSON.parse(xhr.responseText);
-					reject(new Error(detail.detail || xhr.statusText));
+					resolve(JSON.parse(xhr.responseText));
 				} catch {
-					reject(new Error(xhr.statusText));
+					reject(new Error('Invalid response'));
 				}
-				return;
-			}
-			try {
-				resolve(JSON.parse(xhr.responseText));
-			} catch {
-				reject(new Error('Invalid response'));
-			}
-		};
-		xhr.onerror = () => reject(new Error('Upload failed — network error'));
-		xhr.ontimeout = () => reject(new Error('Upload timed out'));
-		xhr.timeout = 600000; // 10 minute timeout
-		xhr.send(form);
-	});
+			};
+			xhr.onerror = () => reject(new Error('Upload failed — network error'));
+			xhr.ontimeout = () => reject(new Error('Upload timed out'));
+			xhr.timeout = 600000; // 10 minute timeout
+			xhr.send(form);
+		});
+	} finally {
+		release();
+	}
 }
 
 // --- Types ---
