@@ -197,8 +197,12 @@ class NodeAgent:
         with httpx.Client(timeout=30, headers=headers) as client:
             return getattr(client, method)(f"{self.main_url}{path}", **kwargs)
 
-    def _register(self) -> bool:
-        """Register this node with the main server."""
+    def _register(self, *, restarted: bool = False) -> bool:
+        """Register this node with the main server.
+
+        restarted: this process just started, so the server can take back any
+        job it still has down as running here.
+        """
         gpus_info = enumerate_gpus()
         gpu_slots = []
         for g in gpus_info:
@@ -226,6 +230,7 @@ class NodeAgent:
             "capabilities": ["cuda"] if gpu_slots else ["cpu"],
             "model_compiled": getattr(self, "_model_compiled", False),
             "shared_storage": self.shared_storage,
+            "restarted": restarted,
             "accepted_types": [t.strip() for t in config.ACCEPTED_TYPES.split(",") if t.strip()],
             "security": {
                 "running_as_root": getattr(os, "getuid", lambda: -1)() == 0,
@@ -359,9 +364,10 @@ class NodeAgent:
                 if data.get("status") == "cancelled":
                     logger.warning(f"Job {job_id} was cancelled by server")
                     return False
-            return True
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("Failed to report progress for job %s: %s", job_id, e)
+        # A lost report is not a cancel: keep working.
+        return True
 
     def _is_cancelled(self, job_id: str) -> bool:
         """Quick check if a job was cancelled server-side (reuses progress endpoint)."""
@@ -411,12 +417,17 @@ class NodeAgent:
 
     def _process_job_on_gpu(self, job_data: dict, gpu_index: int) -> None:
         """Process a job on a specific GPU, then release the GPU slot."""
+        from backend.errors import JobCancelledError
+
         from .file_transfer import TransferCancelled
 
         try:
             self._process_job(job_data, gpu_index)
         except TransferCancelled:
             logger.info(f"Job {job_data['id']} cancelled during file transfer")
+            self._report_result(job_data["id"], "cancelled")
+        except JobCancelledError:
+            logger.info(f"Job {job_data['id']} cancelled during processing")
             self._report_result(job_data["id"], "cancelled")
         except Exception as e:
             logger.exception(f"Job processing failed: {e}")
@@ -706,6 +717,7 @@ class NodeAgent:
         # Set CUDA_VISIBLE_DEVICES for this process
         os.environ["CUDA_VISIBLE_DEVICES"] = str(self._gpu_indices[0])
 
+        from backend.errors import JobCancelledError
         from backend.job_queue import GPUJob, JobType
         from backend.service import CorridorKeyService, InferenceParams, OutputConfig
 
@@ -816,6 +828,8 @@ class NodeAgent:
                 )
 
             # Don't report completed here — _process_job reports after upload
+        except JobCancelledError:
+            raise  # not a failure; _process_job_on_gpu reports it
         except Exception:
             # Log with job context then re-raise so _process_job_on_gpu
             # catches it and reports failed. Reporting "failed" inline
@@ -831,6 +845,7 @@ class NodeAgent:
 
     def _run_subprocess_gpu(self, job_data: dict, clips_dir: str, gpu_index: int) -> None:
         """Run job in a subprocess on a specific GPU."""
+        from backend.errors import JobCancelledError
         from web.shared.gpu_subprocess import gpu_worker_main
 
         task_queue = _mp.Queue()
@@ -841,6 +856,7 @@ class NodeAgent:
 
         job_id = job_data["id"]
         failure: str | None = None
+        cancelled = False
 
         try:
             # Wait for ready
@@ -860,7 +876,9 @@ class NodeAgent:
 
                     status = msg.get("status")
                     if status == "progress":
-                        self._report_progress(job_id, msg.get("current", 0), msg.get("total", 0))
+                        if not self._report_progress(job_id, msg.get("current", 0), msg.get("total", 0)):
+                            cancelled = True
+                            break
                     elif status == "warning":
                         self._report_warning(job_id, msg.get("message", ""))
                     elif status == "completed":
@@ -870,11 +888,16 @@ class NodeAgent:
                         failure = msg.get("error", "Unknown error")
                         break
         finally:
-            task_queue.put({"action": "stop"})
+            if cancelled:
+                proc.terminate()  # it only reads "stop" between jobs
+            else:
+                task_queue.put({"action": "stop"})
             proc.join(timeout=10)
             if proc.is_alive():
                 proc.terminate()
 
+        if cancelled:
+            raise JobCancelledError(job_data["clip_name"])
         if failure is not None:
             # Raise so _process_job_on_gpu catches it and reports failed.
             # Reporting inline here and returning normally would fall
@@ -940,7 +963,7 @@ class NodeAgent:
 
         # Register (retry until success)
         while not self._stop.is_set():
-            if self._register():
+            if self._register(restarted=True):
                 break
             logger.info(f"Retrying registration in {self.heartbeat_interval}s...")
             self._stop.wait(self.heartbeat_interval)
