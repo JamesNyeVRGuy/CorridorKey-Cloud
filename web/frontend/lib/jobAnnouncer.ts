@@ -13,8 +13,9 @@ export interface JobToasts {
 }
 
 export function createJobAnnouncer(toast: JobToasts) {
-	const shownRunning = new Set<string>();
 	const announced = new Set<string>();
+	let baselined = false;
+	const isTerminal = (status: string) => status === 'completed' || status === 'failed' || status === 'cancelled';
 
 	/** Toast a finished job unless it was already announced. Other states are ignored. */
 	function announce(id: string, status: string, error?: string | null) {
@@ -26,12 +27,14 @@ export function createJobAnnouncer(toast: JobToasts) {
 		announced.add(id);
 	}
 
-	/** Feed every job now on display: announces those last shown as running. */
+	/** Seed existing history quietly, then announce every newly observed terminal job. */
 	function observe(jobs: Iterable<AnnouncedJob>) {
-		for (const job of jobs) {
-			if (job.status === 'running') shownRunning.add(job.id);
-			else if (shownRunning.has(job.id)) announce(job.id, job.status, job.error_message);
+		if (!baselined) {
+			baselined = true;
+			for (const job of jobs) if (isTerminal(job.status)) announced.add(job.id);
+			return;
 		}
+		for (const job of jobs) if (isTerminal(job.status)) announce(job.id, job.status, job.error_message);
 	}
 
 	return { announce, observe };
