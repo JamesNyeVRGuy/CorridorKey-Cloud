@@ -7,6 +7,7 @@ badge) keeps it.
 
 from __future__ import annotations
 
+from starlette.applications import Starlette
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -57,7 +58,7 @@ class APIErrorCacheControlWrapper:
         await self.app(scope, receive, send_with_error_default)
 
 
-def install_api_error_cache_control(app: object) -> None:
+def install_api_error_cache_control(app: Starlette) -> None:
     """Wrap the built middleware stack while retaining the FastAPI instance."""
     build = app.build_middleware_stack
     app.build_middleware_stack = lambda: APIErrorCacheControlWrapper(build())
