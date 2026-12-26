@@ -95,18 +95,37 @@ class LockTimeout(Exception):
     """A shared lock could not be acquired in time."""
 
 
+class LockUnavailable(Exception):
+    """The backing lock store (Redis) could not be reached."""
+
+
+def _redis_error_types() -> tuple[type[BaseException], ...]:
+    try:
+        import redis
+    except ImportError:
+        return (OSError,)
+    return (OSError, redis.RedisError)
+
+
 class _Renewer:
     """One daemon thread that extends the TTL of everything currently held."""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
-        self._entries: dict[str, list] = {}  # id -> [next_due, interval, deadline, renew]
+        self._entries: dict[str, list] = {}  # id -> [next_due, interval, deadline, renew, on_lost]
         self._thread: threading.Thread | None = None
 
-    def add(self, entry_id: str, interval: float, renew: Callable[[], bool], max_hold: float) -> None:
+    def add(
+        self,
+        entry_id: str,
+        interval: float,
+        renew: Callable[[], bool],
+        max_hold: float,
+        on_lost: Callable[[], None] | None = None,
+    ) -> None:
         now = time.monotonic()
         with self._cond:
-            self._entries[entry_id] = [now + interval, interval, now + max_hold, renew]
+            self._entries[entry_id] = [now + interval, interval, now + max_hold, renew, on_lost]
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, daemon=True, name="redis-renewer")
                 self._thread.start()
@@ -118,17 +137,25 @@ class _Renewer:
 
     def _run(self) -> None:
         while True:
+            expired_callbacks: list[Callable[[], None]] = []
             with self._cond:
                 now = time.monotonic()
                 for entry_id in [k for k, e in self._entries.items() if now >= e[2]]:
-                    del self._entries[entry_id]
+                    entry = self._entries.pop(entry_id)
+                    logger.warning("Max hold reached for %s; stopping renewal", entry_id)
+                    if entry[4] is not None:
+                        expired_callbacks.append(entry[4])
                 due = [(k, e) for k, e in self._entries.items() if now >= e[0]]
                 if not due:
-                    wake = min((e[0] for e in self._entries.values()), default=None)
-                    self._cond.wait(None if wake is None else max(0.0, wake - now))
-                    continue
-                for _, entry in due:
-                    entry[0] = now + entry[1]
+                    if not expired_callbacks:
+                        wake = min((min(e[0], e[2]) for e in self._entries.values()), default=None)
+                        self._cond.wait(None if wake is None else max(0.0, wake - now))
+                        continue
+                else:
+                    for _, entry in due:
+                        entry[0] = now + entry[1]
+            for on_lost in expired_callbacks:
+                on_lost()
             for entry_id, entry in due:
                 with self._cond:
                     if self._entries.get(entry_id) is not entry:
@@ -139,10 +166,14 @@ class _Renewer:
                     logger.warning("Failed to renew %s", entry_id, exc_info=True)
                     continue
                 if not alive:
+                    on_lost = None
                     with self._cond:
                         # Still registered means it expired under us, not that it was released.
                         if self._entries.pop(entry_id, None) is not None:
                             logger.warning("Lost ownership of %s before release", entry_id)
+                            on_lost = entry[4]
+                    if on_lost is not None:
+                        on_lost()
 
 
 _renewer = _Renewer()
@@ -173,6 +204,8 @@ class SharedLock:
         self.timeout = timeout
         self._client = client if client is not None else shared_client()
         self._token: str | None = None
+        self._lost = threading.Event()
+        self._renewed_at: float | None = None
         self._local: threading.RLock | None = None
         if self._client is None:
             with _local_locks_guard:
@@ -189,21 +222,52 @@ class SharedLock:
         token = uuid.uuid4().hex
         deadline = None if timeout is None else time.monotonic() + timeout
         delay = _POLL_MIN
-        while not self._client.set(self.key, token, nx=True, px=self.ttl_ms):
+        error_types = _redis_error_types()
+        while True:
+            started = time.monotonic()
+            try:
+                acquired = self._client.set(self.key, token, nx=True, px=self.ttl_ms)
+            except error_types as exc:
+                raise LockUnavailable(f"Lock service unavailable while acquiring {self.name}") from exc
+            if acquired:
+                break
             if not blocking or (deadline is not None and time.monotonic() >= deadline):
                 return False
             time.sleep(delay)
             delay = min(delay * 2, _POLL_MAX)
 
         self._token = token
+        self._lost.clear()
+        self._renewed_at = started
         client, key, ttl_ms = self._client, self.key, self.ttl_ms
+
+        def _renew() -> bool:
+            renew_started = time.monotonic()
+            alive = bool(client.eval(_LUA_RENEW_LOCK, 1, key, token, ttl_ms))
+            if alive and self._token == token:
+                self._renewed_at = renew_started
+            return alive
+
         _renewer.add(
             f"{key}:{token}",
             ttl_ms / 3000,
-            lambda: bool(client.eval(_LUA_RENEW_LOCK, 1, key, token, ttl_ms)),
+            _renew,
             MAX_HOLD_SECONDS,
+            on_lost=self._lost.set,
         )
         return True
+
+    @property
+    def lost(self) -> bool:
+        """True in Redis mode once ownership is lost or the TTL elapses without renewal."""
+        if self._local is not None or self._token is None:
+            return False
+        if self._lost.is_set():
+            return True
+        if self._renewed_at is not None and time.monotonic() - self._renewed_at > self.ttl_ms / 1000:
+            self._lost.set()
+            return True
+        return False
 
     def release(self) -> None:
         if self._local is not None:
@@ -220,7 +284,12 @@ class SharedLock:
 
     def locked(self) -> bool:
         """True if any holder currently has the lock (Redis mode only)."""
-        return self._client is not None and bool(self._client.exists(self.key))
+        if self._client is None:
+            return False
+        try:
+            return bool(self._client.exists(self.key))
+        except _redis_error_types() as exc:
+            raise LockUnavailable(f"Lock service unavailable while checking {self.name}") from exc
 
     def __enter__(self) -> SharedLock:
         if not self.acquire():
