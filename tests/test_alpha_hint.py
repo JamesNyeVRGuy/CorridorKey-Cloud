@@ -308,7 +308,9 @@ def test_remote_inference_download_includes_hint_and_counts_size(monkeypatch, tm
     calls = []
 
     class FakeTransfer:
-        def download_pass(self, clip_name, pass_name, clip_dir, frame_range=None, is_cancelled=None, max_bytes=None):
+        def download_pass(
+            self, clip_name, pass_name, clip_dir, frame_range=None, is_cancelled=None, max_bytes=None, on_progress=None
+        ):
             calls.append((clip_name, pass_name, frame_range, clip_dir, max_bytes))
             return 1, TransferStats(bytes_transferred=8 if pass_name == "alpha" else 10, elapsed_seconds=0.01)
 
