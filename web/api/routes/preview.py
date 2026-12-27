@@ -628,7 +628,8 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
                     if png is not None:
                         with open(os.path.join(frames_dir, f"{i:06d}.png"), "wb") as f:
                             f.write(png)
-                    _set_encode_progress(key, {"status": "encoding", "current": i + 1, "total": total_frames})
+                    if not encode_lock.lost:
+                        _set_encode_progress(key, {"status": "encoding", "current": i + 1, "total": total_frames})
                 source = ["-framerate", str(fps), "-protocol_whitelist", "file,pipe"]
                 source += ["-i", os.path.join(frames_dir, "%06d.png")]
                 readable = [frames_dir]
@@ -638,7 +639,8 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
                 source = ["-f", "concat", "-safe", "0", "-protocol_whitelist", "file,pipe", "-i", concat_path]
                 readable = [concat_path, target_dir]
 
-            _set_encode_progress(key, {"status": "stitching", "current": total_frames, "total": total_frames})
+            if not encode_lock.lost:
+                _set_encode_progress(key, {"status": "stitching", "current": total_frames, "total": total_frames})
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -658,15 +660,26 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
                 raise RuntimeError(result.stderr.decode(errors="replace")[-300:])
             shutil.move(output, part_path)
 
+        if encode_lock.lost:
+            logger.warning("Encode lock lost for %s before commit; aborting preview write", key)
+            raise HTTPException(
+                status_code=503,
+                detail="Preview encode lock lost, try again",
+                headers={"Retry-After": "5"},
+            )
         os.replace(part_path, cache_path)
         _pop_encode_progress(key)
 
+    except HTTPException:
+        raise
     except media_sandbox.MediaError as e:
-        _set_encode_progress(key, {"status": "error", "detail": e.detail})
+        if not encode_lock.lost:
+            _set_encode_progress(key, {"status": "error", "detail": e.detail})
         raise
     except Exception as e:
         logger.error(f"Video stitch failed: {e}")
-        _set_encode_progress(key, {"status": "error", "detail": "Video encoding failed"})
+        if not encode_lock.lost:
+            _set_encode_progress(key, {"status": "error", "detail": "Video encoding failed"})
         raise HTTPException(status_code=500, detail="Failed to create preview video") from e
     finally:
         encode_lock.release()
