@@ -604,6 +604,11 @@ class RedisJobState:
                 pipe.zadd("ck:jobs:history", {qid: now})
         pipe.delete("ck:queue")
         pipe.execute()
+        for jid in running_ids:
+            try:
+                r.publish("ck:ws:cancel", json.dumps({"job_id": jid}))
+            except Exception:
+                logger.debug("Failed to publish cancel event", exc_info=True)
         self._trim_history()
         logger.info("All jobs cancelled")
 
