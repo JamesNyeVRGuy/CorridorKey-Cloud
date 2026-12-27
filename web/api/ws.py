@@ -428,7 +428,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     When CK_AUTH_ENABLED=true, requires an auth message carrying a JWT
     within AUTH_TIMEOUT_SECONDS. When disabled, accepts all connections.
     """
-    from .auth import AUTH_ENABLED, account_state
+    from .auth import AUTH_ENABLED, AccountStoreUnavailable, account_state
 
     user_id = ""
     org_ids: list[str] = []
@@ -463,7 +463,11 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             return
         expires_at = claims.get("exp", 0)
         app_metadata = claims.get("app_metadata", {})
-        tier, banned = account_state(user_id, claims)
+        try:
+            tier, banned = account_state(user_id, claims)
+        except AccountStoreUnavailable:
+            await ws.close(code=1013, reason="Try again later")  # clients reconnect
+            return
         if banned:
             await ws.close(code=4003, reason="Account suspended")
             return
@@ -490,10 +494,14 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     # A ban can land after the first account-state check and before connect()
     # registers the socket. Recheck after registration to close that window.
     if AUTH_ENABLED:
-        _, banned = account_state(user_id, claims)
+        code, reason = 4003, "Account suspended"
+        try:
+            _, banned = account_state(user_id, claims)
+        except AccountStoreUnavailable:
+            banned, code, reason = True, 1013, "Try again later"
         if banned:
             try:
-                await ws.close(code=4003, reason="Account suspended")
+                await ws.close(code=code, reason=reason)
             finally:
                 manager.disconnect(ws)
             return

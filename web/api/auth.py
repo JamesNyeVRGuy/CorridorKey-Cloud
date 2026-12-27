@@ -165,21 +165,26 @@ def require_tier(request: Request, min_tier: str) -> UserContext:
     return user
 
 
+class AccountStoreUnavailable(Exception):
+    """The user store can't be read, so nobody can be admitted or called banned."""
+
+
 def account_state(user_id: str, claims: dict) -> tuple[str, bool]:
     """Resolve ``(tier, banned)`` with a single local-store lookup.
 
     The local user store is authoritative. The JWT app_metadata tier only
     bootstraps users with no local record (e.g. created via create-admin.sh).
-    If the store raises, fail closed: an unavailable ban store cannot prove
-    that the account is safe to admit.
+    If the store raises, fail closed with AccountStoreUnavailable: it cannot
+    prove that the account is safe to admit, but that is not a ban either.
     """
     jwt_tier = (claims.get("app_metadata") or {}).get("tier", "pending")
     try:
         from .users import get_user_store
 
         local_user = get_user_store().get_user(user_id) if user_id else None
-    except Exception:
-        return jwt_tier, True
+    except Exception as e:
+        logger.warning("User store unavailable: %s", type(e).__name__)
+        raise AccountStoreUnavailable from e
     if local_user is None:
         return jwt_tier, False
     banned = bool(getattr(local_user, "banned_at", 0))
@@ -191,7 +196,10 @@ def effective_tier(user_id: str, claims: dict) -> str:
 
     Bans are separate from tier, see ``is_banned`` / ``account_state``.
     """
-    return account_state(user_id, claims)[0]
+    try:
+        return account_state(user_id, claims)[0]
+    except AccountStoreUnavailable:
+        return (claims.get("app_metadata") or {}).get("tier", "pending")
 
 
 def is_banned(user: Any) -> bool:
@@ -391,7 +399,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # local tier instead of the JWT one.
         _link_legacy_record(user_id, email)
 
-        tier, banned = account_state(user_id, claims)
+        try:
+            tier, banned = account_state(user_id, claims)
+        except AccountStoreUnavailable:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Service temporarily unavailable. Please try again."},
+                headers={"Retry-After": "2"},
+            )
 
         request.state.user = UserContext(
             user_id=user_id,
