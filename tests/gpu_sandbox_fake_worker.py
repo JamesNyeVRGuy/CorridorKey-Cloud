@@ -29,6 +29,17 @@ def _attempt(action) -> str:
     return "allowed"
 
 
+def _open_socket(family: int, kind: int) -> None:
+    with socket.socket(family, kind):
+        pass
+
+
+def _pair(kind: int) -> None:
+    first, second = socket.socketpair(socket.AF_UNIX, kind)
+    first.close()
+    second.close()
+
+
 def _probe(clip_root: str, targets: dict) -> dict:
     """What a compromised decoder would find."""
 
@@ -36,10 +47,18 @@ def _probe(clip_root: str, targets: dict) -> dict:
         with open(path, "wb") as stream:
             stream.write(b"x")
 
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unix_client:
+        unix_connect = _attempt(lambda: unix_client.connect(targets["unix_socket"]))
+
     return {
         "env": dict(os.environ),
-        "inet": _attempt(lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM)),
-        "inet6": _attempt(lambda: socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)),
+        "inet": _attempt(lambda: _open_socket(socket.AF_INET, socket.SOCK_STREAM)),
+        "inet6": _attempt(lambda: _open_socket(socket.AF_INET6, socket.SOCK_DGRAM)),
+        "unix_dgram": _attempt(lambda: _open_socket(socket.AF_UNIX, socket.SOCK_DGRAM)),
+        "unix_dgram_pair": _attempt(lambda: _pair(socket.SOCK_DGRAM)),
+        "unix_raw": _attempt(lambda: _open_socket(socket.AF_UNIX, socket.SOCK_RAW)),
+        "unix_connect": unix_connect,
+        "unix_stream_pair": _attempt(lambda: _pair(socket.SOCK_STREAM)),
         "read_parent_environ": _attempt(lambda: open(f"/proc/{os.getppid()}/environ", "rb").read(1)),
         "read_other_org": _attempt(lambda: open(targets["other_org"], "rb").read(1)),
         "read_app_secret": _attempt(lambda: open(targets["app_secret"], "rb").read(1)),

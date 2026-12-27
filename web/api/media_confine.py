@@ -154,6 +154,7 @@ _ARCHES = {
         "own_pid_only": (62, 234),  # kill, tgkill
         "denied": {
             "socket": 41,
+            "connect": 42,
             "socketpair": 53,
             "fork": 57,
             "vfork": 58,
@@ -191,6 +192,7 @@ _ARCHES = {
             "rt_sigqueueinfo": 138,
             "socket": 198,
             "socketpair": 199,
+            "connect": 203,
             "add_key": 217,
             "request_key": 218,
             "keyctl": 219,
@@ -205,13 +207,14 @@ _ARCHES = {
     },
 }
 
-_LD_ABS, _JEQ, _JGE, _JSET, _RET = 0x20, 0x15, 0x35, 0x45, 0x06
+_LD_ABS, _JEQ, _JGE, _JSET, _AND, _RET = 0x20, 0x15, 0x35, 0x45, 0x54, 0x06
 _ALLOW, _KILL, _ERRNO = 0x7FFF0000, 0x80000000, 0x00050000
 _EPERM, _ENOSYS = 1, 38
 _CLONE_THREAD = 0x00010000
 _CLONE_NEW_NAMESPACES = 0x7E020000
 _AF_UNIX = 1
-_NR, _ARCH, _ARG0 = 0, 4, 16
+_SOCK_STREAM, _SOCK_SEQPACKET = 1, 5
+_NR, _ARCH, _ARG0, _ARG1 = 0, 4, 16, 24
 
 
 def block_syscalls(*, allow_exec: bool, allow_processes: bool = False, allow_unix_sockets: bool = False) -> None:
@@ -219,7 +222,8 @@ def block_syscalls(*, allow_exec: bool, allow_processes: bool = False, allow_uni
 
     ``allow_processes`` permits child processes (not new namespaces) and
     socket pairs, for a worker that has to run ffmpeg. ``allow_unix_sockets``
-    permits ``socket(AF_UNIX)``; every other family stays denied.
+    permits creating ``AF_UNIX`` stream and seqpacket sockets (for CUDA), never
+    connecting them; every other family and socket type stays denied.
     """
     arch = _ARCHES.get(platform.machine())
     if arch is None or _libc is None:
@@ -248,8 +252,22 @@ def block_syscalls(*, allow_exec: bool, allow_processes: bool = False, allow_uni
     # clone3 hides its flags in memory; ENOSYS makes libc fall back to clone.
     program += [(_JEQ, 0, 1, arch["clone3"]), (_RET, 0, 0, _ERRNO | _ENOSYS)]
     if allow_unix_sockets:
-        number = arch["denied"]["socket"]
-        program += [(_JEQ, 0, 4, number), (_LD_ABS, 0, 0, _ARG0), (_JEQ, 0, 1, _AF_UNIX), allow, deny]
+        # Mask off SOCK_CLOEXEC/SOCK_NONBLOCK and allow only stream/seqpacket:
+        # Linux turns AF_UNIX + SOCK_RAW into a datagram socket.
+        checked = ("socket", "socketpair") if allow_processes else ("socket",)
+        for name in checked:
+            number = arch["denied"][name]
+            program += [
+                (_JEQ, 0, 8, number),
+                (_LD_ABS, 0, 0, _ARG0),
+                (_JEQ, 0, 5, _AF_UNIX),
+                (_LD_ABS, 0, 0, _ARG1),
+                (_AND, 0, 0, 0xF),
+                (_JEQ, 1, 0, _SOCK_STREAM),
+                (_JEQ, 0, 1, _SOCK_SEQPACKET),
+                allow,
+                deny,
+            ]
     if allow_processes:
         # Anything but a new namespace.
         program += [

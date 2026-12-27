@@ -631,8 +631,9 @@ the API process either. Each GPU has one worker process:
   and system libraries, the GPU devices and a private scratch directory. It
   cannot create symlinks or special files among the clips, and it may execute
   only `ffmpeg`;
-- a seccomp filter denies every socket family except Unix sockets (which CUDA
-  needs), new namespaces, ptrace and access to other processes' memory;
+- a seccomp filter denies every socket family except creating Unix stream and
+  seqpacket sockets (which CUDA needs), denies `connect`, and blocks new
+  namespaces, ptrace and access to other processes' memory;
 - input headers are checked (type, dimensions, size) before the engine opens a
   file.
 
@@ -645,9 +646,10 @@ multi-tenant server is limited to its own clip.
 
 Limits of this protection:
 
-- Unix sockets on the filesystem stay reachable. Do not mount the Docker socket
-  or other control sockets into the API container. A bare-metal API shares its
-  user's D-Bus and systemd sockets with the worker.
+- Do not mount the Docker socket or other control sockets into the API
+  container. The seccomp filter blocks `connect` and Unix datagram sockets
+  (so NVIDIA MPS, which connects to a control daemon, requires
+  `CK_LOCAL_GPU_SANDBOX=off`).
 - The worker shares the GPU and its driver with the host, and may read `/sys`.
 - There is no memory or CPU time limit on the worker; use container limits.
 - Without Landlock (Linux older than 5.13) the file restrictions are absent and
