@@ -13,6 +13,7 @@ from backend.job_queue import GPUJob, JobType
 from ..auth import get_current_user
 from ..credit_guard import check_credit_balance, estimate_gpu_seconds
 from ..deps import get_node_state, get_queue, get_service
+from ..replica_liveness import is_local_claimer
 from ..schemas import (
     EngineChoice,
     ExtractJobRequest,
@@ -91,7 +92,9 @@ def _submit_jobs(jobs: list[GPUJob], request: Request) -> list[GPUJob]:
 def _job_to_schema(job: GPUJob, is_admin: bool = False) -> JobSchema:
     # Resolve node ID to display name
     claimed = job.claimed_by
-    if claimed and claimed != "local":
+    if is_local_claimer(claimed):
+        claimed = "local"
+    elif claimed:
         node = get_node_state().get_node(claimed)
         claimed = node.name if node else claimed
 

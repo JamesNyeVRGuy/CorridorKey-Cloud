@@ -18,6 +18,7 @@ from web.shared.gpu_job import run_engine_job
 
 from . import gpu_sandbox, media_sandbox
 from .distributed import api_replicas
+from .replica_liveness import is_local_claimer, local_claimer_id
 from .shutdown import is_draining
 from .state import JobState
 from .ws import manager
@@ -459,7 +460,7 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
         next_job.org_id = job.org_id
         next_job.submitted_by = job.submitted_by
         # Pin to the same node for single (non-sharded) jobs only
-        if len(next_jobs) == 1 and job.claimed_by and job.claimed_by != "local":
+        if len(next_jobs) == 1 and job.claimed_by and not is_local_claimer(job.claimed_by):
             next_job.preferred_node = job.claimed_by
         if queue.submit(next_job):
             logger.info(
@@ -503,13 +504,15 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         else:
             _execute_gpu_job(service, job, job_clips_dir, queue=queue)
 
-        queue.complete_job(job)
+        if queue.complete_job(job) is False:
+            return
         manager.send_job_status(job.id, JobStatus.COMPLETED.value, org_id=job.org_id, clip_name=job.clip_name)
 
         # Auto-chain next pipeline step
         _chain_next_pipeline_step(job, queue, job_clips_dir, service)
     except JobCancelledError:
-        queue.mark_cancelled(job)
+        if queue.mark_cancelled(job) is False:
+            return
         manager.send_job_status(job.id, JobStatus.CANCELLED.value, org_id=job.org_id, clip_name=job.clip_name)
         # Credit partial GPU time consumed before cancellation
         if job.started_at > 0 and job.org_id:
@@ -529,7 +532,8 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         logger.exception(f"Job {job.id} failed: {error_msg}")
         # Map common errors to actionable user-facing messages
         client_msg = _friendly_error(e)
-        queue.fail_job(job, error_msg)  # full detail in server-side history
+        if queue.fail_job(job, error_msg) is False:  # full detail in server-side history
+            return
         manager.send_job_status(
             job.id, JobStatus.FAILED.value, error=client_msg, org_id=job.org_id, clip_name=job.clip_name
         )
@@ -643,7 +647,8 @@ def worker_loop(
             job = queue.find_job_by_id(job_id)
             if job:
                 oid = job.org_id
-                queue.complete_job(job)
+                if queue.complete_job(job) is False:
+                    return
                 manager.send_job_status(job_id, JobStatus.COMPLETED.value, org_id=oid, clip_name=clip_name)
                 manager.send_clip_state_changed(clip_name, clip_state, org_id=oid)
                 # Use org-scoped clips dir for pipeline chaining
@@ -663,7 +668,8 @@ def worker_loop(
             job = queue.find_job_by_id(job_id)
             if job:
                 oid = job.org_id
-                queue.fail_job(job, error)  # full detail in server-side history
+                if queue.fail_job(job, error) is False:  # full detail in server-side history
+                    return
                 manager.send_job_status(
                     job_id,
                     JobStatus.FAILED.value,
@@ -704,7 +710,7 @@ def worker_loop(
             continue
 
         # Always try CPU jobs first — they never block on GPU availability
-        cpu_job = queue.claim_job("local", accepted_types=_cpu_types)
+        cpu_job = queue.claim_job(local_claimer_id(), accepted_types=_cpu_types)
         if cpu_job:
             cpu_pool.submit(_run_job, service, cpu_job, queue, clips_dir)
             continue
@@ -743,7 +749,7 @@ def worker_loop(
                 stop_event.wait(0.5)
                 continue
             job = queue.claim_job(
-                "local",
+                local_claimer_id(),
                 accepted_types=_gpu_types,
             )
             if job is None:
@@ -760,7 +766,7 @@ def worker_loop(
             with _running_gpu_lock:
                 if _running_gpu_count < gpu_slots and (gpu_slots > 1 or _can_start_gpu_job()):
                     claimed_job = queue.claim_job(
-                        "local",
+                        local_claimer_id(),
                         accepted_types=_gpu_types,
                     )
                     if claimed_job is not None:
@@ -789,9 +795,11 @@ def start_worker(
     service: CorridorKeyService,
     queue: JobState,
     clips_dir: str,
+    stop_event: threading.Event | None = None,
 ) -> tuple[threading.Thread, threading.Event]:
     """Start the worker daemon thread. Returns (thread, stop_event)."""
-    stop_event = threading.Event()
+    if stop_event is None:
+        stop_event = threading.Event()
     thread = threading.Thread(
         target=worker_loop,
         args=(service, queue, clips_dir, stop_event),
