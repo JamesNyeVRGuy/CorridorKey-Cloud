@@ -25,6 +25,20 @@ uv sync --group dev    # installs all dependencies + dev tools (pytest, ruff)
 
 That's it. No manual virtualenv creation, no `pip install` — uv handles everything.
 
+### Running the Web Stack
+
+The root `docker-compose.yml` only defines the `gpu`, `cpu`, and `node` profiles and has no `web` profile. Use the compose files under `deploy/` instead (Postgres is required):
+
+```bash
+# Full development stack (builds from source, includes Supabase and Postgres)
+cd deploy
+cp .env.example .env
+docker compose -f docker-compose.dev.yml --env-file .env up -d --build
+# Or use ./dev-up.sh
+```
+
+For production/self-hosted deployments, use `deploy/docker-compose.supabase.yml` with `deploy/docker-compose.web.yml` (or `./prod-up.sh`). See [deploy/DEPLOY.md](deploy/DEPLOY.md) for configuration details.
+
 ### Running Tests
 
 ```bash

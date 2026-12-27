@@ -9,7 +9,7 @@ AI-powered green screen keying for professional VFX pipelines, running on a comm
 
 **[corridorkey.cloud](https://corridorkey.cloud)**
 
-Self-hosted deployments use two containers: `corridorkey-web` runs the Next.js UI server and proxies `/api` and `/ws` to `corridorkey-api`, which runs the FastAPI backend with GPU access. The web service is published on port 3000 by default, so browser and render-node URLs stay on the same origin. See [deploy/DEPLOY.md](deploy/DEPLOY.md) for setup details.
+Self-hosted deployments run from `deploy/` using `caddy-edge` (published on port 3000 by default, proxying `/api` and `/ws` to `corridorkey-api` and pages to `corridorkey-web`), along with Redis and Postgres. See [deploy/DEPLOY.md](deploy/DEPLOY.md) for setup details.
 
 ## How It Works
 
@@ -52,6 +52,8 @@ cp .env.example .env
 docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env up -d
 # Open http://localhost:3000
 ```
+
+For a shorthand launcher, run `./prod-up.sh` from `deploy/`. To build and run the full development stack from source, use `deploy/docker-compose.dev.yml` (or `./dev-up.sh`). The root `docker-compose.yml` only defines the `gpu`, `cpu`, and `node` profiles and does not include a `web` profile.
 
 **From source** (needs a running Postgres; the API does not start without one):
 ```bash
