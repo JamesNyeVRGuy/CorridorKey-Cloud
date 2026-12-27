@@ -457,6 +457,9 @@ def register_node(req: NodeRegisterRequest, request: Request):
         GPUSlot(index=g.index, name=g.name, vram_total_gb=g.vram_total_gb, vram_free_gb=g.vram_free_gb)
         for g in req.gpus
     ]
+    from ..version import MIN_NODE_BUILD, VERSION_STRING, node_version_ok
+
+    version_ok = node_version_ok(req.security.build_number, req.security.agent_version)
     info = NodeInfo(
         node_id=req.node_id,
         name=req.name,
@@ -473,6 +476,7 @@ def register_node(req: NodeRegisterRequest, request: Request):
         accepted_types=req.accepted_types,
         agent_version=req.security.agent_version,
         build_number=req.security.build_number,
+        version_ok=version_ok,
     )
     # Bind per-node token to this node_id (reject if already bound to different node)
     node_token = getattr(request.state, "node_token", None)
@@ -497,28 +501,9 @@ def register_node(req: NodeRegisterRequest, request: Request):
         # automatically (CRKY-197). In-memory state is a no-op here.
         get_node_state().update_node(req.node_id, node)
         manager.send_node_update(node.to_safe_dict(), org_id=node.org_id)
-    # Version comparison — use build_number for proper ordering
-    from ..version import BUILD_NUMBER, MIN_NODE_BUILD, VERSION_STRING
-
-    server_version = VERSION_STRING
-    node_build = req.security.build_number
-
-    # Version check: node must meet the minimum build requirement.
-    # MIN_NODE_BUILD defaults to the server's own BUILD_NUMBER (require latest),
-    # but can be set lower via CK_MIN_NODE_BUILD to accept older nodes.
-    if node_build > 0 and MIN_NODE_BUILD > 0:
-        version_ok = node_build >= MIN_NODE_BUILD
-    elif req.security.agent_version:
-        version_ok = req.security.agent_version == VERSION_STRING
-    else:
-        version_ok = False  # Unknown version — flag as outdated
-
-    if node:
-        node.version_ok = version_ok
-
     if not version_ok:
         logger.info(
-            f"Node {req.name} outdated: build {node_build} < server {BUILD_NUMBER} "
+            f"Node {req.name} outdated: build {req.security.build_number} < minimum {MIN_NODE_BUILD} "
             f"(node: {req.security.agent_version}, server: {VERSION_STRING})"
         )
 
@@ -526,7 +511,7 @@ def register_node(req: NodeRegisterRequest, request: Request):
         "status": "registered",
         "node_id": req.node_id,
         "security_warnings": security_warnings,
-        "server_version": server_version,
+        "server_version": VERSION_STRING,
         "version_match": version_ok,
     }
 
