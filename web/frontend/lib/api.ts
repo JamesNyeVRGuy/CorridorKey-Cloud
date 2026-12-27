@@ -1,6 +1,7 @@
 /** Typed fetch wrappers for the CorridorKey API. */
 
 import { getToken, refreshToken, logout, getActiveOrgId } from './auth';
+import { withReloadsHeld } from './chunkRecovery';
 import { getFileTransferBase } from './fileTransfer';
 export { getFileTransferBase } from './fileTransfer';
 import type { CacheJob, CacheRun, CacheStats, ClearMode } from './previewCache';
@@ -103,7 +104,12 @@ async function request<T>(method: string, path: string, body?: unknown, noConten
 /** Upload progress callback — called with (loaded, total) bytes */
 export type UploadProgressFn = (loaded: number, total: number) => void;
 
+/** Upload a form. Automatic page reloads wait until it ends, since a reload would cancel it. */
 async function uploadRequest<T>(path: string, form: FormData, onProgress?: UploadProgressFn): Promise<T> {
+	return withReloadsHeld(() => sendUpload<T>(path, form, onProgress));
+}
+
+async function sendUpload<T>(path: string, form: FormData, onProgress?: UploadProgressFn): Promise<T> {
 	const headers: Record<string, string> = {};
 	await attachAuth(headers);
 	const base = getFileTransferBase();
