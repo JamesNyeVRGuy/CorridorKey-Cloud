@@ -531,3 +531,20 @@ class TestNextJobGPUIndex:
         agent._prewarm()
         assert agent._prewarmed_service is None
         assert released == [1]
+
+    def test_agent_asks_for_every_ready_gpu(self):
+        from web.node.agent import NodeAgent
+
+        agent = NodeAgent.__new__(NodeAgent)
+        asked = []
+
+        def poll(gpu_index):
+            asked.append(gpu_index)
+            return {"id": "job-4k"} if gpu_index == 1 else None
+
+        agent._poll_job = poll
+        assert agent._poll_for_gpus([0, 1, 2]) == (1, {"id": "job-4k"})
+        assert asked == [0, 1]
+
+        agent._poll_job = lambda gpu_index: None
+        assert agent._poll_for_gpus([0, 1]) == (0, None)
