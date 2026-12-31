@@ -230,9 +230,7 @@ class InMemoryJobState:
         default_engine: str | None = None,
         vram_gb: float | None = None,
     ) -> GPUJob | None:
-        return self._queue.claim_job(
-            claimer_id, accepted_types, org_id, exclude_orgs, engines, default_engine, vram_gb
-        )
+        return self._queue.claim_job(claimer_id, accepted_types, org_id, exclude_orgs, engines, default_engine, vram_gb)
 
     def start_job(self, job: GPUJob) -> None:
         self._queue.start_job(job)

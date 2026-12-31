@@ -607,7 +607,13 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
         est += estimate_gpu_seconds("inference", _selected_count(frame_count, frame_range))
 
         for job in jobs:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=_selected_count(frame_count, frame_range), clip=clip)
+            _stamp_job(
+                job,
+                request,
+                estimated_seconds=est,
+                frame_count=_selected_count(frame_count, frame_range),
+                clip=clip,
+            )
             est = 0  # only charge once for the whole pipeline
             if queue.submit(job):
                 submitted.append(_job_to_schema(job))

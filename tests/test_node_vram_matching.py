@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
+
+import fakeredis
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-import fakeredis
-import json
-import pytest
 
 from backend.vram import (
     DEFAULT_MIN_NODE_VRAM_GB,
@@ -530,6 +531,3 @@ class TestNextJobGPUIndex:
         agent._prewarm()
         assert agent._prewarmed_service is None
         assert released == [1]
-
-
-
