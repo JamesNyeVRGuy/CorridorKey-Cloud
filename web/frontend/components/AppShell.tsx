@@ -35,6 +35,7 @@ const publicPaths = [
 	'/login',
 	'/signup',
 	'/pending',
+	'/auth/confirm',
 	'/status',
 	'/terms',
 	'/privacy',
@@ -376,6 +377,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 						token &&
 						isPublic &&
 						currentPath !== '/pending' &&
+						!currentPath.startsWith('/auth/confirm') &&
 						!currentPath.startsWith('/status') &&
 						!currentPath.startsWith('/terms') &&
 						!currentPath.startsWith('/privacy') &&

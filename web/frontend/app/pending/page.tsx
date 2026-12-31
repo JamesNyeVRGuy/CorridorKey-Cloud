@@ -4,6 +4,7 @@ import { Suspense, useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { getStoredUser, hasSession, logout, refreshToken } from '@/lib/auth';
+import { consumeAfterAuthPath } from '@/lib/entry';
 import styles from './page.module.css';
 
 type Status = 'pending' | 'confirmed' | 'banned';
@@ -72,7 +73,7 @@ function PendingView() {
 						u.tier = user.tier;
 						localStorage.setItem('ck:auth_user', JSON.stringify(u));
 					}
-					redirectTimer = setTimeout(() => router.push('/clips'), 1000);
+					redirectTimer = setTimeout(() => router.push(consumeAfterAuthPath()), 1000);
 				}
 			} catch {
 				// Network error — might be overloaded

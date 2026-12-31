@@ -4,6 +4,7 @@ import { Suspense, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { storeTokens } from '@/lib/auth';
+import { consumeAfterAuthPath } from '@/lib/entry';
 import ResetPasswordForm from './ResetPasswordForm';
 import styles from './page.module.css';
 
@@ -58,7 +59,7 @@ function ConfirmView() {
 					return;
 				}
 				storeTokens(data.access_token, data.refresh_token, data.user);
-				router.replace('/clips');
+				router.replace(consumeAfterAuthPath());
 			} catch {
 				fail('', 'We could not verify this link. Please try again.');
 			}
