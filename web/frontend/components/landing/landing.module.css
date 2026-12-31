@@ -134,6 +134,15 @@
 	animation: ckSliceDesktop 16s ease-in-out infinite;
 }
 
+/* Set by HeroStage while a section is expanded, and while it eases back. */
+.stage[data-held] {
+	animation: none;
+	transition:
+		--ck-slice-a 0.5s cubic-bezier(0.22, 1, 0.36, 1),
+		--ck-slice-m 0.5s cubic-bezier(0.22, 1, 0.36, 1),
+		--ck-slice-d 0.5s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @keyframes ckSliceDesktop {
 	0%, 12%, 100% {
 		--ck-slice-a: 31%;
@@ -148,7 +157,7 @@
 	56%, 68% {
 		--ck-slice-a: 58%;
 		--ck-slice-m: 74%;
-		--ck-slice-d: 90%;
+		--ck-slice-d: 88%;
 	}
 	84% {
 		--ck-slice-a: 22%;
@@ -240,6 +249,8 @@
 	background: rgba(0, 0, 0, 0.78);
 	padding: 4px 11px;
 	border-radius: 5px;
+	pointer-events: none;
+	transition: opacity 0.2s;
 }
 
 .lblPlate {
@@ -722,6 +733,14 @@
 		animation-name: ckSliceMobile;
 	}
 
+	/* Collapsed sections are too narrow for their labels here. */
+	.stage[data-active='0'] .passLabel:not([data-section='0']),
+	.stage[data-active='1'] .passLabel:not([data-section='1']),
+	.stage[data-active='2'] .passLabel:not([data-section='2']),
+	.stage[data-active='3'] .passLabel:not([data-section='3']) {
+		opacity: 0;
+	}
+
 	.passLabel {
 		font-size: 13px;
 		padding: 3px 7px;
@@ -851,7 +870,9 @@
 		animation-play-state: paused !important;
 	}
 
-	.stage {
+	.stage,
+	.stage[data-held] {
+		transition: none;
 		animation: none !important;
 	}
 

@@ -3,6 +3,7 @@
 import type { MouseEvent } from 'react';
 import Link from 'next/link';
 import { Button } from '@/components/ui/button';
+import HeroStage from './HeroStage';
 import styles from './landing.module.css';
 
 interface LandingHeroProps {
@@ -13,24 +14,7 @@ interface LandingHeroProps {
 export default function LandingHero({ onStartKeying, onJoinFarm }: LandingHeroProps) {
 	return (
 		<header>
-			<div className={styles.stage}>
-				<span className={styles.srOnly}>
-					Split view of a furry character shot on green screen showing the Plate, Matte, Foreground, and Comp passes.
-				</span>
-				<div className={styles.stageLayers} aria-hidden="true">
-					<i className={`${styles.stageLayer} ${styles.sliceGreen}`} />
-					<i className={`${styles.stageLayer} ${styles.sliceAlpha}`} />
-					<i className={`${styles.stageLayer} ${styles.sliceFg}`} />
-					<i className={`${styles.stageLayer} ${styles.sliceComp}`} />
-					<b className={`${styles.divider} ${styles.divA}`} />
-					<b className={`${styles.divider} ${styles.divM}`} />
-					<b className={`${styles.divider} ${styles.divD}`} />
-				</div>
-				<span className={`${styles.passLabel} ${styles.lblPlate}`}>Plate</span>
-				<span className={`${styles.passLabel} ${styles.lblMatte}`}>Matte</span>
-				<span className={`${styles.passLabel} ${styles.lblFg}`}>Foreground</span>
-				<span className={`${styles.passLabel} ${styles.lblComp}`}>Comp</span>
-			</div>
+			<HeroStage />
 
 			<div className={`${styles.wrap} ${styles.headlineGrid}`}>
 				<h1>
