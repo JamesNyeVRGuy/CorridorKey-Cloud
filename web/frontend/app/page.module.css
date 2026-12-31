@@ -48,6 +48,21 @@
 .nav-link:hover {
   color: var(--text-primary);
 }
+.nav-login {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 16px;
+  border: 1px solid var(--border-control);
+  border-radius: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.nav-login:hover {
+  border-color: var(--text-secondary);
+  background: var(--surface-3);
+}
 .nav-btn {
   font-size: 13px;
   font-weight: 600;
@@ -298,9 +313,12 @@
   .nav-actions .nav-link {
     display: none;
   }
+  /* "Start Keying" is right below, so the bar only needs the login button. */
   .nav-btn {
-    white-space: nowrap;
-    padding: 8px 12px;
+    display: none;
+  }
+  .nav-login {
+    min-height: 44px;
   }
   .landing-footer {
     align-items: flex-start;
@@ -332,8 +350,5 @@
   }
   .beta-badge {
     display: none;
-  }
-  .nav-btn {
-    padding-inline: 10px;
   }
 }

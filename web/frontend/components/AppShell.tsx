@@ -166,7 +166,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const user = mounted ? getStoredUser() : null;
 
 	const isPublicPage =
-		(pathname === '/' && !tokenPresent) || publicPaths.some((p) => pathname.startsWith(p));
+		pathname === '/' || publicPaths.some((p) => pathname.startsWith(p));
 
 	useEffect(() => {
 		if (!mounted || isPublicPage || !tokenPresent) return;
@@ -335,7 +335,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	// Re-check when navigating from public page (login/signup) to app page
 	useEffect(() => {
 		const isPublic =
-			(pathname === '/' && !hasToken()) || publicPaths.some((p) => pathname.startsWith(p));
+			pathname === '/' || publicPaths.some((p) => pathname.startsWith(p));
 		if (!isPublic && hasToken() && authChecked && !storesInitialized.current) {
 			initAppStores();
 		}
@@ -347,7 +347,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		const currentPath = window.location.pathname;
 		const token = !!window.localStorage.getItem('ck:auth_token');
 		const isPublic =
-			(currentPath === '/' && !token) || publicPaths.some((p) => currentPath.startsWith(p));
+			currentPath === '/' || publicPaths.some((p) => currentPath.startsWith(p));
 
 		// Quick path: if we have a token and we're on app pages, show the shell
 		// immediately without waiting for the auth status check. The API interceptor
@@ -379,10 +379,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
 						!currentPath.startsWith('/status') &&
 						!currentPath.startsWith('/terms') &&
 						!currentPath.startsWith('/privacy') &&
-						currentPath !== '/'
+						currentPath !== '/' // the landing page redirects on its own
 					) {
-						// Already logged in but on login/signup — redirect to home
-						router.push('/');
+						// Already logged in but on login/signup — go to the app
+						router.replace('/clips');
 						return;
 					}
 				}

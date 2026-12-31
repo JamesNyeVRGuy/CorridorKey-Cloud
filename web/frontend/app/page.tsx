@@ -1,7 +1,9 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type MouseEvent } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { appEntryPath } from '@/lib/entry';
 import styles from './page.module.css';
 
 interface FarmStats {
@@ -11,15 +13,30 @@ interface FarmStats {
 }
 
 export default function Home() {
-	// Auth state lives in localStorage, so render only after mount.
+	const router = useRouter();
+	// Auth state lives in localStorage, so render only once it has been checked.
 	const [ready, setReady] = useState(false);
-	const [loggedIn, setLoggedIn] = useState(false);
 	const [stats, setStats] = useState<FarmStats>({});
 
+	// Signed-in users never see the landing page.
 	useEffect(() => {
-		setLoggedIn(!!localStorage.getItem('ck:auth_token'));
-		setReady(true);
-	}, []);
+		let cancelled = false;
+		void appEntryPath().then((path) => {
+			if (cancelled) return;
+			if (path) router.replace(path);
+			else setReady(true);
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [router]);
+
+	// Checked again on click: the user may have signed in from another tab.
+	async function startKeying(e: MouseEvent<HTMLAnchorElement>) {
+		if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+		e.preventDefault();
+		router.push((await appEntryPath()) ?? '/signup');
+	}
 
 	useEffect(() => {
 		// The app shell sets body overflow:hidden; the landing page is a normal
@@ -57,35 +74,33 @@ export default function Home() {
 	return (
 		<div className={styles.landing}>
 			{/* Nav */}
-			{!loggedIn && (
-				<nav className={styles['landing-nav']}>
-					<Link href="/" className={styles['nav-logo']}>
-						<img
-							src="/Corridor_Digital_Logo.svg"
-							alt="Corridor Digital"
-							className={styles['nav-logo-img']}
-						/>
-						<span className={`${styles['nav-product']} mono`}>CORRIDORKEY</span>
-						<span className={`${styles['beta-badge']} mono`}>BETA</span>
+			<nav className={styles['landing-nav']}>
+				<Link href="/" className={styles['nav-logo']}>
+					<img
+						src="/Corridor_Digital_Logo.svg"
+						alt="Corridor Digital"
+						className={styles['nav-logo-img']}
+					/>
+					<span className={`${styles['nav-product']} mono`}>CORRIDORKEY</span>
+					<span className={`${styles['beta-badge']} mono`}>BETA</span>
+				</Link>
+				<div className={styles['nav-actions']}>
+					<a
+						href="https://discord.gg/nzz5ecPwCM"
+						target="_blank"
+						rel="noopener"
+						className={styles['nav-link']}
+					>
+						Discord
+					</a>
+					<Link href="/login" className={styles['nav-login']}>
+						Log In
 					</Link>
-					<div className={styles['nav-actions']}>
-						<a
-							href="https://discord.gg/nzz5ecPwCM"
-							target="_blank"
-							rel="noopener"
-							className={styles['nav-link']}
-						>
-							Discord
-						</a>
-						<Link href="/login" className={styles['nav-link']}>
-							Log In
-						</Link>
-						<Link href="/signup" className={styles['nav-btn']}>
-							Get Started
-						</Link>
-					</div>
-				</nav>
-			)}
+					<Link href="/signup" onClick={startKeying} className={styles['nav-btn']}>
+						Get Started
+					</Link>
+				</div>
+			</nav>
 
 			{/* Hero */}
 			<section className={styles.hero}>
@@ -100,7 +115,7 @@ export default function Home() {
 					and compositing-ready EXRs — processed on a community-powered GPU farm.
 				</p>
 				<div className={styles['hero-actions']}>
-					<Link href="/signup" className={styles['btn-primary']}>
+					<Link href="/signup" onClick={startKeying} className={styles['btn-primary']}>
 						Start Keying
 					</Link>
 					<a
@@ -178,37 +193,33 @@ export default function Home() {
 				</div>
 			</section>
 
-			{!loggedIn && (
-				<>
-					{/* CTA */}
-					<section className={`${styles.section} ${styles['cta-section']}`}>
-						<h2 className={styles['cta-title']}>Ready to key?</h2>
-						<p className={styles['cta-desc']}>Free to start. No credit card. No GPU needed.</p>
-						<Link href="/signup" className={`${styles['btn-primary']} ${styles['btn-lg']}`}>
-							Get Started
-						</Link>
-					</section>
+			{/* CTA */}
+			<section className={`${styles.section} ${styles['cta-section']}`}>
+				<h2 className={styles['cta-title']}>Ready to key?</h2>
+				<p className={styles['cta-desc']}>Free to start. No credit card. No GPU needed.</p>
+				<Link href="/signup" onClick={startKeying} className={`${styles['btn-primary']} ${styles['btn-lg']}`}>
+					Get Started
+				</Link>
+			</section>
 
-					{/* Footer */}
-					<footer className={styles['landing-footer']}>
-						<div className={styles['footer-links']}>
-							<Link href="/terms">Terms</Link>
-							<Link href="/privacy">Privacy</Link>
-							<a href="https://github.com/JamesNyeVRGuy/CorridorKey" target="_blank" rel="noopener">
-								GitHub
-							</a>
-							<a href="https://discord.gg/nzz5ecPwCM" target="_blank" rel="noopener">
-								Discord
-							</a>
-							<a href="https://buymeacoffee.com/dcrepublic" target="_blank" rel="noopener">
-								Support
-							</a>
-							<Link href="/status">Status</Link>
-						</div>
-						<span className={`${styles['footer-copy']} mono`}>CorridorKey — Corridor Digital</span>
-					</footer>
-				</>
-			)}
+			{/* Footer */}
+			<footer className={styles['landing-footer']}>
+				<div className={styles['footer-links']}>
+					<Link href="/terms">Terms</Link>
+					<Link href="/privacy">Privacy</Link>
+					<a href="https://github.com/JamesNyeVRGuy/CorridorKey" target="_blank" rel="noopener">
+						GitHub
+					</a>
+					<a href="https://discord.gg/nzz5ecPwCM" target="_blank" rel="noopener">
+						Discord
+					</a>
+					<a href="https://buymeacoffee.com/dcrepublic" target="_blank" rel="noopener">
+						Support
+					</a>
+					<Link href="/status">Status</Link>
+				</div>
+				<span className={`${styles['footer-copy']} mono`}>CorridorKey — Corridor Digital</span>
+			</footer>
 		</div>
 	);
 }
