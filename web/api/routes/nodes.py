@@ -660,7 +660,7 @@ def set_accepted_types(node_id: str, req: AcceptedTypesRequest, request: Request
 
 
 @router.get("/{node_id}/next-job")
-async def get_next_job(node_id: str, request: Request):
+async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Query(default=None)):
     """Get the next available job for a node to process.
 
     Uses reputation-weighted dispatch: low-reputation nodes are delayed
@@ -725,11 +725,14 @@ async def get_next_job(node_id: str, request: Request):
     owner_id = node.owner_user_id or _get_node_owner_id(request, node_id)
     if owner_id and _is_user_banned(owner_id):
         raise HTTPException(status_code=403, detail="Node token owner is suspended")
+    from backend.vram import node_vram_for_gpu
+
     job = queue.claim_job(
         node_id,
         accepted_types=node.accepted_types or None,
         org_id=claim_org,
         exclude_orgs=exclude_orgs or None,
+        vram_gb=node_vram_for_gpu(node, gpu_index),
     )
     if job is None:
         return {"job": None}

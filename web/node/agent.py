@@ -181,6 +181,8 @@ class NodeAgent:
             elapsed = _time.monotonic() - t0
             logger.info(f"Model pre-warmed in {elapsed:.1f}s (compiled={self._model_compiled})")
         except Exception as e:
+            self._prewarmed_service = None
+            self._release_gpu_memory()
             logger.warning(f"Pre-warm failed (will load on first job): {e}")
 
     @staticmethod
@@ -343,7 +345,8 @@ class NodeAgent:
         if not self._check_gpu_ready(gpu_index):
             return None
         try:
-            r = self._api("get", f"/api/nodes/{self.node_id}/next-job")
+            params = {"gpu_index": gpu_index} if gpu_index is not None else None
+            r = self._api("get", f"/api/nodes/{self.node_id}/next-job", params=params)
             if r.status_code == 404:
                 # Not registered — heartbeat will handle re-registration
                 return None

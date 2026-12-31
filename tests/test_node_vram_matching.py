@@ -415,3 +415,121 @@ class TestClaimVRAMFiltering:
         assert retried[0].min_vram_gb == 6.0
 
 
+class TestNextJobGPUIndex:
+    def test_next_job_uses_gpu_index_and_falls_back_to_smallest(self, monkeypatch):
+        from backend.job_queue import GPUJob, JobType
+
+        client, backend = _make_app(monkeypatch)
+        monkeypatch.setattr("web.api.routes.nodes.manager.send_job_status", lambda *a, **k: None)
+        monkeypatch.setattr("web.api.routes.nodes.get_service", lambda: type("S", (), {"scan_clips": lambda *_: []})())
+        monkeypatch.setattr("web.api.routes.nodes._node_clips_dir", lambda *a, **k: "/tmp")
+        monkeypatch.setattr("web.api.routes.admin.is_maintenance_active", lambda: False)
+        monkeypatch.setattr("web.api.auth.AUTH_ENABLED", False)
+        monkeypatch.setattr("web.api.version.node_version_ok", lambda *_: True)
+
+        reg = client.post(
+            "/api/nodes/register",
+            json={
+                "node_id": "multi-1",
+                "name": "multi-1",
+                "host": "127.0.0.1",
+                "gpus": [
+                    {"index": 0, "name": "small", "vram_total_gb": 4.0, "vram_free_gb": 4.0},
+                    {"index": 1, "name": "big", "vram_total_gb": 24.0, "vram_free_gb": 24.0},
+                ],
+                "vram_total_gb": 4.0,
+            },
+        )
+        assert reg.status_code == 200
+
+        gvm = GPUJob(JobType.GVM_ALPHA, "shot-gvm", min_vram_gb=10.0)
+        assert backend.jobs.submit(gvm)
+
+        # Small card cannot take the GVM job.
+        assert client.get("/api/nodes/multi-1/next-job?gpu_index=0").json() == {"job": None}
+        # Absent gpu_index (older node) falls back to smallest registered card (4 GB).
+        assert client.get("/api/nodes/multi-1/next-job").json() == {"job": None}
+        # Unknown gpu_index falls back to smallest registered card (4 GB), never 24 GB.
+        assert client.get("/api/nodes/multi-1/next-job?gpu_index=99").json() == {"job": None}
+        # Big card claims it.
+        claimed = client.get("/api/nodes/multi-1/next-job?gpu_index=1").json()["job"]
+        assert claimed is not None
+        assert claimed["id"] == gvm.id
+
+    def test_mixed_node_small_card_gets_no_job_it_cannot_run(self, monkeypatch):
+        from backend.job_queue import GPUJob, JobType
+
+        client, backend = _make_app(monkeypatch)
+        monkeypatch.setattr("web.api.routes.nodes.manager.send_job_status", lambda *a, **k: None)
+        monkeypatch.setattr("web.api.routes.nodes.get_service", lambda: type("S", (), {"scan_clips": lambda *_: []})())
+        monkeypatch.setattr("web.api.routes.nodes._node_clips_dir", lambda *a, **k: "/tmp")
+        monkeypatch.setattr("web.api.routes.admin.is_maintenance_active", lambda: False)
+        monkeypatch.setattr("web.api.auth.AUTH_ENABLED", False)
+        monkeypatch.setattr("web.api.version.node_version_ok", lambda *_: True)
+
+        reg = client.post(
+            "/api/nodes/register",
+            json={
+                "node_id": "mixed-2",
+                "name": "mixed-2",
+                "host": "127.0.0.1",
+                "gpus": [
+                    {"index": 0, "name": "tiny", "vram_total_gb": 2.0, "vram_free_gb": 2.0},
+                    {"index": 1, "name": "ok", "vram_total_gb": 4.0, "vram_free_gb": 4.0},
+                ],
+            },
+        )
+        assert reg.status_code == 200
+
+        job = GPUJob(JobType.INFERENCE, "shot-hd", min_vram_gb=4.0)
+        assert backend.jobs.submit(job)
+
+        assert client.get("/api/nodes/mixed-2/next-job?gpu_index=0").json() == {"job": None}
+        claimed = client.get("/api/nodes/mixed-2/next-job?gpu_index=1").json()["job"]
+        assert claimed is not None and claimed["id"] == job.id
+
+    def test_agent_poll_sends_gpu_index_and_prewarm_oom_survives(self, monkeypatch):
+        from web.node.agent import NodeAgent
+
+        calls = []
+        agent = NodeAgent.__new__(NodeAgent)
+        agent.node_id = "n-test"
+        agent._gpu_indices = [0, 1]
+        agent._prewarmed_service = object()
+
+        class _Resp:
+            status_code = 200
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"job": None}
+
+        monkeypatch.setattr(agent, "_check_gpu_ready", lambda *_: True)
+        monkeypatch.setattr(agent, "_api", lambda method, path, **kw: (calls.append((method, path, kw)), _Resp())[1])
+
+        assert agent._poll_job(1) is None
+        assert calls[-1] == ("get", "/api/nodes/n-test/next-job", {"params": {"gpu_index": 1}})
+
+        assert agent._poll_job(None) is None
+        assert calls[-1] == ("get", "/api/nodes/n-test/next-job", {"params": None})
+
+        # Prewarm failure (e.g. OOM) must not raise and must release GPU memory.
+        released = []
+
+        class _OOMService:
+            def detect_device(self):
+                return "cuda"
+
+            def _get_engine(self):
+                raise RuntimeError("CUDA out of memory")
+
+        monkeypatch.setattr("backend.service.CorridorKeyService", _OOMService)
+        monkeypatch.setattr(agent, "_release_gpu_memory", lambda: released.append(1))
+        agent._prewarm()
+        assert agent._prewarmed_service is None
+        assert released == [1]
+
+
+
