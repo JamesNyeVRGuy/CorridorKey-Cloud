@@ -90,13 +90,21 @@ class FileTransfer:
         self.timeout = timeout
         self._headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
 
-    def set_job_id(self, job_id: str | None) -> None:
-        """Set the current job_id for org-scoped file resolution."""
-        self._job_id = job_id
+    def set_job_id(self, job_id: str | None, *, job_routes: bool = False) -> None:
+        """Set the current job_id for org-scoped file resolution.
 
-    def _url(self, path: str) -> str:
-        base = f"{self.main_url}/api/nodes/{self.node_id}/files/{path}"
+        With ``job_routes`` files are addressed by the job alone; callers then
+        pass the job id wherever a clip name is expected, and it is only used
+        in local paths and log messages.
+        """
+        self._job_id = job_id
+        self._job_routes = job_routes
+
+    def _url(self, clip_name: str, path: str) -> str:
         job_id = getattr(self, "_job_id", None)
+        if getattr(self, "_job_routes", False):
+            return f"{self.main_url}/api/nodes/{self.node_id}/jobs/{job_id}/files/{path}"
+        base = f"{self.main_url}/api/nodes/{self.node_id}/files/{clip_name}/{path}"
         if job_id:
             sep = "&" if "?" in base else "?"
             base += f"{sep}job_id={job_id}"
@@ -109,7 +117,7 @@ class FileTransfer:
         subdirectory on the server (e.g. "Frames" or "Input").
         """
         with httpx.Client(timeout=30, headers=self._headers) as client:
-            r = client.get(self._url(f"{clip_name}/{pass_name}"))
+            r = client.get(self._url(clip_name, f"{pass_name}"))
             r.raise_for_status()
             data = r.json()
             return data.get("directory"), data.get("files", [])
@@ -122,6 +130,7 @@ class FileTransfer:
         frame_range: tuple[int, int] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
         max_bytes: int | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[int, TransferStats]:
         """Download files for a clip pass into the correct subdirectory.
 
@@ -134,12 +143,15 @@ class FileTransfer:
             clip_dir: Local clip root directory (files go into a subdirectory).
             frame_range: Optional (start, end) to only download frames in range.
             is_cancelled: Optional callback returning True if the job was cancelled.
+            on_progress: Optional callback receiving (downloaded_bytes, total_bytes).
 
         Returns (file_count, TransferStats).
         """
         # Try bundle download first
         try:
-            count, stats = self._download_bundle(clip_name, pass_name, clip_dir, frame_range, is_cancelled, max_bytes)
+            count, stats = self._download_bundle(
+                clip_name, pass_name, clip_dir, frame_range, is_cancelled, max_bytes, on_progress=on_progress
+            )
             if count > 0:
                 return count, stats
         except TransferCancelled:
@@ -149,7 +161,9 @@ class FileTransfer:
         except Exception as e:
             logger.debug(f"Bundle download failed, falling back to per-file: {e}")
 
-        return self._download_per_file(clip_name, pass_name, clip_dir, frame_range, is_cancelled, max_bytes)
+        return self._download_per_file(
+            clip_name, pass_name, clip_dir, frame_range, is_cancelled, max_bytes, on_progress=on_progress
+        )
 
     def _download_bundle(
         self,
@@ -159,6 +173,7 @@ class FileTransfer:
         frame_range: tuple[int, int] | None,
         is_cancelled: Callable[[], bool] | None = None,
         max_bytes: int | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[int, TransferStats]:
         """Download files as a tar stream (single HTTP request)."""
         params = {}
@@ -166,24 +181,44 @@ class FileTransfer:
             params["start"] = frame_range[0]
             params["end"] = frame_range[1]
 
-        url = self._url(f"{clip_name}/{pass_name}/bundle")
+        # Merge into the URL: passing params= to httpx replaces the query string, dropping job_id.
+        url = httpx.URL(self._url(clip_name, f"{pass_name}/bundle")).copy_merge_params(params)
         net_bytes = 0
         with _transfer_semaphore, httpx.Client(timeout=self.timeout, headers=self._headers) as client:
-            with client.stream("GET", url, params=params) as resp:
+            with client.stream("GET", url) as resp:
                 if resp.status_code != 200:
                     return 0, TransferStats()
+
+                raw_total = resp.headers.get("x-tar-bytes")
+                try:
+                    expected_bytes = int(raw_total) if raw_total is not None else 0
+                except ValueError:
+                    expected_bytes = 0
+                if expected_bytes < 0:
+                    expected_bytes = 0
 
                 # Stream tar data -- time only the network I/O
                 buf = io.BytesIO()
                 t0 = _time.monotonic()
-                for chunk in resp.iter_bytes(chunk_size=8 * 1024 * 1024):
+                last_report = t0
+                last_reported_bytes = 0
+                for chunk in resp.iter_bytes(chunk_size=2 * 1024 * 1024):
                     if is_cancelled and is_cancelled():
                         raise TransferCancelled(f"Download cancelled: {clip_name}/{pass_name}")
                     if max_bytes is not None and buf.tell() + len(chunk) > max_bytes:
                         raise TransferSizeExceeded(f"Job input transfer exceeded the {max_bytes}-byte limit")
                     buf.write(chunk)
+                    if on_progress:
+                        now = _time.monotonic()
+                        if now - last_report >= 0.5:
+                            downloaded = buf.tell()
+                            on_progress(downloaded, expected_bytes)
+                            last_reported_bytes = downloaded
+                            last_report = now
                 net_elapsed = _time.monotonic() - t0
                 net_bytes = buf.tell()
+                if on_progress and net_bytes > 0 and net_bytes != last_reported_bytes:
+                    on_progress(net_bytes, expected_bytes)
                 buf.seek(0)
 
                 # Extract tar (CPU work, not timed)
@@ -221,6 +256,7 @@ class FileTransfer:
         frame_range: tuple[int, int] | None,
         is_cancelled: Callable[[], bool] | None = None,
         max_bytes: int | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> tuple[int, TransferStats]:
         """Download files one at a time (fallback)."""
         directory, files = self.list_files(clip_name, pass_name)
@@ -234,6 +270,8 @@ class FileTransfer:
         count = 0
         total_bytes = 0
         total_elapsed = 0.0
+        last_report = _time.monotonic()
+        last_reported_bytes = 0
 
         for fname in files:
             if is_cancelled and is_cancelled():
@@ -244,12 +282,13 @@ class FileTransfer:
                 count += 1
                 continue
 
-            url = self._url(f"{clip_name}/{pass_name}/{fname}")
+            url = self._url(clip_name, f"{pass_name}/{fname}")
             tmp_path = dest_path + ".part"
             file_bytes = 0
 
             def _do_download(u=url, tp=tmp_path, dp=dest_path, current_total=total_bytes):
-                nonlocal file_bytes
+                nonlocal file_bytes, last_report, last_reported_bytes
+                file_bytes = 0
                 with _transfer_semaphore, httpx.Client(timeout=self.timeout, headers=self._headers) as client:
                     try:
                         with client.stream("GET", u) as resp:
@@ -262,6 +301,13 @@ class FileTransfer:
                                         )
                                     f.write(chunk)
                                     file_bytes += len(chunk)
+                                    if on_progress:
+                                        now = _time.monotonic()
+                                        if now - last_report >= 0.5:
+                                            reported = current_total + file_bytes
+                                            on_progress(reported, 0)
+                                            last_reported_bytes = reported
+                                            last_report = now
                         os.replace(tp, dp)
                     except Exception:
                         if os.path.isfile(tp):
@@ -274,6 +320,9 @@ class FileTransfer:
             total_bytes += file_bytes
             count += 1
 
+        if on_progress and total_bytes > 0 and total_bytes != last_reported_bytes:
+            on_progress(total_bytes, 0)
+
         stats = TransferStats(bytes_transferred=total_bytes, elapsed_seconds=total_elapsed)
         logger.info(f"Downloaded {count} files ({stats.mbps:.1f} MB/s) for {clip_name}/{pass_name} -> {directory}/")
         return count, stats
@@ -281,7 +330,7 @@ class FileTransfer:
     def upload_file(self, clip_name: str, pass_name: str, file_path: str) -> None:
         """Upload a single result file to the main machine."""
         fname = Path(file_path).name
-        url = self._url(f"{clip_name}/{pass_name}/{fname}")
+        url = self._url(clip_name, f"{pass_name}/{fname}")
 
         def _do():
             with _transfer_semaphore, httpx.Client(timeout=self.timeout, headers=self._headers) as client:
@@ -387,7 +436,7 @@ class FileTransfer:
         total_count = 0
         total_bytes = 0
         net_elapsed = 0.0
-        url = self._url(f"{clip_name}/{pass_name}/bundle")
+        url = self._url(clip_name, f"{pass_name}/bundle")
 
         for i, (compressed, chunk_files) in enumerate(chunks):
             if is_cancelled and is_cancelled():

@@ -8,13 +8,13 @@ import os
 import sys
 
 from alembic import context
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
 # Add project root to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
 # Migration URL — prefer CK_MIGRATION_URL (supabase_admin) over CK_DATABASE_URL (postgres)
-DATABASE_URL = os.environ.get("CK_MIGRATION_URL", os.environ.get("CK_DATABASE_URL", "").strip())
+DATABASE_URL = (os.environ.get("CK_MIGRATION_URL") or os.environ.get("CK_DATABASE_URL", "")).strip()
 
 if not DATABASE_URL:
     raise RuntimeError("CK_DATABASE_URL or CK_MIGRATION_URL environment variable is required for migrations")
@@ -41,6 +41,13 @@ def run_migrations_online():
         DATABASE_URL,
         connect_args={"options": "-c search_path=ck,public"},
     )
+
+    # Alembic creates its version table in ck before the first migration runs, so
+    # the schema has to exist already. Look first: CREATE SCHEMA IF NOT EXISTS
+    # needs the CREATE privilege even when the schema is there.
+    with engine.begin() as connection:
+        if not connection.scalar(text("SELECT 1 FROM pg_namespace WHERE nspname = 'ck'")):
+            connection.execute(text("CREATE SCHEMA IF NOT EXISTS ck"))
 
     with engine.connect() as connection:
         context.configure(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -18,14 +19,15 @@ from starlette.types import Message, Receive, Scope, Send
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.project import projects_root
 
-from . import shutdown
-from .cache_headers import APICacheControlMiddleware
+from . import media_sandbox, shutdown
+from .cache_headers import APICacheControlMiddleware, install_api_error_cache_control
 from .database import get_storage
 from .deps import get_service, get_state
-from .distributed import LockTimeout, SharedLock, api_replicas
+from .distributed import LockTimeout, LockUnavailable, SharedLock, api_replicas
 from .legacy_state_import import check_no_legacy_state
 from .metrics import router as metrics_router
 from .reaper import start_reaper
+from .replica_liveness import delete_heartbeat, start_heartbeat
 from .routes import (
     admin,
     admin_users,
@@ -242,6 +244,9 @@ async def lifespan(app: FastAPI):
 
     restore_settings()
 
+    # Decode user and node media only in the sandbox.
+    media_sandbox.install()
+
     service = get_service()
     device = service.detect_device()
     logger.info(f"Device: {device}, Clips dir: {clips_dir}")
@@ -332,7 +337,9 @@ async def lifespan(app: FastAPI):
     queue.on_completion = _persist_history
     queue.on_error = _persist_history_err
 
-    worker_thread, stop_event = start_worker(service, queue, clips_dir)
+    stop_event = threading.Event()
+    heartbeat_thread = start_heartbeat(stop_event)
+    worker_thread, stop_event = start_worker(service, queue, clips_dir, stop_event=stop_event)
     reaper_thread = start_reaper(queue, state.nodes, stop_event)
 
     # One-shot heal for approved users who lost their personal org
@@ -386,7 +393,11 @@ async def lifespan(app: FastAPI):
     stop_event.set()
     worker_thread.join(timeout=5)
     reaper_thread.join(timeout=5)
+    if heartbeat_thread is not None:
+        heartbeat_thread.join(timeout=2)
+    delete_heartbeat()
     logger.info("Worker and reaper threads joined")
+    media_sandbox.uninstall()
 
 
 def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None) -> FastAPI:
@@ -420,6 +431,14 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
     @app.exception_handler(LockTimeout)
     async def _lock_timeout(request, exc):
         return JSONResponse({"detail": "Resource is busy, try again"}, status_code=503, headers={"Retry-After": "5"})
+
+    @app.exception_handler(LockUnavailable)
+    async def _lock_unavailable(request, exc):
+        return JSONResponse(
+            {"detail": "Lock service temporarily unavailable, try again"},
+            status_code=503,
+            headers={"Retry-After": "5"},
+        )
 
     from .auth import AUTH_ENABLED, JWT_SECRET, AuthMiddleware
 
@@ -613,4 +632,5 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
     else:
         logger.warning(f"SPA build directory not found at {static_dir} — serving API only")
 
+    install_api_error_cache_control(app)
     return app

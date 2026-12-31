@@ -1,12 +1,9 @@
-"""Per-tier rate limiting middleware (CRKY-11).
+"""Per-tier REST rate limits, shared through Redis when configured.
 
-In-memory sliding window rate limiter keyed by user_id (from JWT) or
-client IP (for unauthenticated requests). Limits are configurable per
-trust tier.
-
-No external dependencies (Redis, etc.) — suitable for single-server
-deployments. For multi-server deployments, replace the in-memory store
-with Redis or a shared database.
+Uses a sliding window keyed by user_id (from JWT) or client IP (for
+unauthenticated requests), with limits configurable per trust tier.
+When Redis is unconfigured or temporarily unreachable, falls back to
+an in-memory sliding window.
 """
 
 from __future__ import annotations
@@ -15,6 +12,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from collections import defaultdict
 
 from fastapi import Request
@@ -22,6 +20,33 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import JSONResponse, Response
 
 logger = logging.getLogger(__name__)
+
+_LUA_CHECK_AND_RECORD = """\
+local t = redis.call('TIME')
+local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms - tonumber(ARGV[2]))
+local count = redis.call('ZCARD', KEYS[1])
+if count >= tonumber(ARGV[1]) then return {0, 0} end
+redis.call('ZADD', KEYS[1], now_ms, now_ms .. ':' .. ARGV[3])
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+return {1, tonumber(ARGV[1]) - count - 1}
+"""
+
+_LUA_CHECK_AND_RECORD_ALL = """\
+local t = redis.call('TIME')
+local now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local window_ms = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+for i = 1, #KEYS do
+    redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', now_ms - window_ms)
+    if redis.call('ZCARD', KEYS[i]) >= limit then return 0 end
+end
+for i = 1, #KEYS do
+    redis.call('ZADD', KEYS[i], now_ms, now_ms .. ':' .. ARGV[3] .. ':' .. i)
+    redis.call('PEXPIRE', KEYS[i], window_ms)
+end
+return 1
+"""
 
 # Rate limits per tier: (requests_per_minute, jobs_per_hour)
 # Set to (0, 0) for unlimited
@@ -105,12 +130,38 @@ EXEMPT_PREFIXES = (
 
 _CLEANUP_INTERVAL = 600  # run cleanup every 10 minutes
 _STALE_KEY_AGE = 3600  # remove keys with no activity for 1 hour
+_REDIS_FAILURE_COOLDOWN = 5.0
+_redis_failure_lock = threading.Lock()
+_redis_retry_after = 0.0
+
+
+def _redis_eval(script: str, keys: list[str], args: list[object]):
+    """Run a rate limit script, suppressing retries briefly after Redis errors."""
+    global _redis_retry_after
+    from . import distributed
+
+    with _redis_failure_lock:
+        now = time.monotonic()
+        if now < _redis_retry_after:
+            return None
+        try:
+            client = distributed.shared_client()
+            if client is None:
+                return None
+            result = client.eval(script, len(keys), *keys, *args)
+        except Exception:
+            _redis_retry_after = time.monotonic() + _REDIS_FAILURE_COOLDOWN
+            logger.warning("Redis rate limit check failed; using in-memory window", exc_info=True)
+            return None
+        _redis_retry_after = 0.0
+        return result
 
 
 class _SlidingWindow:
     """Thread-safe sliding window counter with automatic stale key cleanup."""
 
-    def __init__(self):
+    def __init__(self, namespace: str = "default"):
+        self.namespace = namespace
         self._lock = threading.Lock()
         # {key: [timestamp, timestamp, ...]}
         self._windows: dict[str, list[float]] = defaultdict(list)
@@ -123,6 +174,14 @@ class _SlidingWindow:
         """
         if limit <= 0:
             return True, 999  # Unlimited
+
+        result = _redis_eval(
+            _LUA_CHECK_AND_RECORD,
+            [f"ck:rl:{self.namespace}:{key}"],
+            [limit, int(window_seconds * 1000), uuid.uuid4().hex],
+        )
+        if result is not None:
+            return bool(result[0]), int(result[1])
 
         now = time.time()
         cutoff = now - window_seconds
@@ -151,6 +210,15 @@ class _SlidingWindow:
         """
         if limit <= 0:
             return True
+
+        redis_keys = [f"ck:rl:{self.namespace}:{key}" for key in keys]
+        result = _redis_eval(
+            _LUA_CHECK_AND_RECORD_ALL,
+            redis_keys,
+            [int(window_seconds * 1000), limit, uuid.uuid4().hex],
+        )
+        if result is not None:
+            return bool(result)
 
         now = time.time()
         cutoff = now - window_seconds
@@ -181,10 +249,10 @@ class _SlidingWindow:
 
 
 # Global counters
-_request_counter = _SlidingWindow()
-_job_counter = _SlidingWindow()
-_auth_counter = _SlidingWindow()
-_password_change_counter = _SlidingWindow()
+_request_counter = _SlidingWindow("req")
+_job_counter = _SlidingWindow("job")
+_auth_counter = _SlidingWindow("auth")
+_password_change_counter = _SlidingWindow("pw_change")
 
 
 def check_password_change_rate_limit(user_id: str, ip: str) -> bool:

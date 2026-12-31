@@ -367,7 +367,7 @@ Nothing is migrated automatically. Do these steps in order **before** starting t
 2. **Start the new version** as usual and check users, orgs, node tokens and settings.
 3. **Delete the `.imported` file and your backup** once you have checked the data: they contain node tokens and webhook URLs.
 
-How the migration treats existing data: data already in Postgres is never overwritten. If the file is newer than the last write to `ck.settings` (or that table is empty), the deployment was running on the file, so rows it has and Postgres lacks are added. An older file is treated as a leftover and only fills keys that have neither a `ck.settings` entry nor any rows in their own table; the others are listed in a summary at the end of the run. If you know such a file is newer than the database, rename the `.imported` file back, `touch` it and run the migration again; this also restores entries deleted from Postgres since the file was written. If the migration is interrupted it leaves `corridorkey_server_state.json.importing.<id>`: rename it back to `corridorkey_server_state.json` and run it again.
+How the migration treats existing data: data already in Postgres is never overwritten. Once a run succeeds it records `legacy_state_imported` in `ck.settings`, and later runs refuse to import another file unless `--force` is passed (which skips the marker check and leaves the existing marker unchanged). If the file is newer than the last write to `ck.settings` (or that table is empty), the deployment was running on the file, so rows it has and Postgres lacks are added. An older file is treated as a leftover and only fills keys that have neither a `ck.settings` entry nor any rows in their own table; the others are listed in a summary at the end of the run. If you know such a file is newer than the database, rename the `.imported` file back, `touch` it and run the migration again with `--force`; this also restores entries deleted from Postgres since the file was written. Installs migrated before the marker existed have no `legacy_state_imported` entry, so the timestamp and empty-table checks still apply. If the migration is interrupted it leaves `corridorkey_server_state.json.importing.<id>`: rename it back to `corridorkey_server_state.json` and run it again.
 
 **If the migration stops on a conflict** it exits 1, keeps the file in place and names the key, table and constraint (keys before it may already be imported; rerunning is safe): fix the clashing rows in Postgres and run it again. For `orgs` / `orgs_one_personal_per_owner`, Postgres already has a personal org for an owner whose personal org in the file has a different ID; list them with `SELECT org_id, owner_id, created_at FROM ck.orgs WHERE personal`, check that nothing is stored under `<projects-dir>/<org_id>` for the database's one, then delete that row so the file's org (which owns the existing clips) can be imported.
 
@@ -419,6 +419,49 @@ This creates the first `platform_admin` user via GoTrue's admin API, bypassing G
 2. Go to Admin → Users → Generate Invite Link
 3. Share the link with your team
 4. Approve users in the Admin → Users → Pending section
+
+## Node Release Signing
+
+The Windows node auto-updater (`web/node/updater.py`) only installs a release
+that verifies against a public key built into the node
+(`RELEASE_PUBLIC_KEYS` in `web/node/release_signing.py`). Hugging Face only
+mirrors the files, so someone who takes over the Hugging Face account or the
+`HF_TOKEN` secret still can't push code to nodes.
+
+For each `node-v*` tag, `.github/workflows/release-node.yml` writes
+`release.json` (tag, plus SHA-256 and size of every file) and signs it with
+Ed25519. It uploads `release.json` and `release.json.sig` after the binaries.
+The node checks that:
+
+- the signature verifies;
+- the manifest's tag matches the folder;
+- the version is newer than the running one;
+- the archive matches the listed size and hash.
+
+It checks the archive again right before applying it, and refuses archive
+paths that leave the install folder.
+
+**Setup (once):** store the Ed25519 private key (PEM) as the
+`NODE_RELEASE_SIGNING_KEY` Actions secret. The release job fails if the secret
+is missing or doesn't match a key in `RELEASE_PUBLIC_KEYS`. Keep an offline
+backup of the private key: losing it means shipping a new public key, which
+nodes can only receive through a manual reinstall or an update signed with the
+old key.
+
+```bash
+openssl genpkey -algorithm ed25519 -out node-release-signing.pem
+openssl pkey -in node-release-signing.pem -pubout -outform DER | tail -c 32 | base64   # goes in RELEASE_PUBLIC_KEYS
+gh secret set NODE_RELEASE_SIGNING_KEY < node-release-signing.pem
+```
+
+**Rotating the key:** add the new public key to `RELEASE_PUBLIC_KEYS` and ship
+a release signed with the old key. Then switch the secret, and remove the old
+key in a later release.
+
+Nodes installed before signing was added still run the old updater, so they
+take one more update without checking it; that update installs the check.
+Docker nodes update through Watchtower from the image registry, and image
+signing is not covered here.
 
 ## CDN
 
@@ -554,6 +597,84 @@ Two env vars control upload behavior on the backend:
 Both are forwarded into the `corridorkey-api` container by
 `docker-compose.web.yml` and read at import time by
 `web/api/routes/upload.py`.
+
+## Untrusted Media Sandbox
+
+Node owners can run modified agents and users can upload anything, so the API
+never decodes their files itself. Before any decoder runs, the file's magic
+bytes must match its extension and the dimensions in its header must be within
+limits. Decoding, preview rendering, ffmpeg and ffprobe then run in a confined
+child process:
+
+- an environment with no database, Redis, JWT, GoTrue, SMTP or storage secrets;
+- a seccomp filter that denies sockets (no network), new processes, ptrace and
+  signals to other processes;
+- Landlock rules that allow reading only the system libraries and the files of
+  that job, and writing only an ffmpeg job's own output directory;
+- limits on memory, CPU time, wall-clock time, file size and open files.
+
+No extra container privileges are needed. `unshare(CLONE_NEWNET)` is refused
+under Docker's default seccomp profile, which is why the network is blocked
+with a seccomp filter instead. Landlock needs Linux 5.13 or newer; on an older
+kernel the API logs a warning and the file restriction is absent (the API
+process is then made non-dumpable so the child cannot read its environment).
+
+### Local GPU jobs
+
+GPU jobs that run inside the API container (local processing) do not decode in
+the API process either. Each GPU has one worker process:
+
+- its environment is an allowlist (system paths, `CUDA_*`, `NVIDIA_*`, ROCm
+  settings, `CK_WEIGHTS_DIR`, `CK_VMS_DIR`, media limits), so it holds no
+  database, Redis, JWT, GoTrue, SMTP, storage, webhook or Hugging Face secret;
+- Landlock limits it to one organization's clips, the model weights, the Python
+  and system libraries, the GPU devices and a private scratch directory. It
+  cannot create symlinks or special files among the clips, and it may execute
+  only `ffmpeg`;
+- a seccomp filter denies every socket family except creating Unix stream and
+  seqpacket sockets (which CUDA needs), denies `connect`, and blocks new
+  namespaces, ptrace and access to other processes' memory;
+- input headers are checked (type, dimensions, size) before the engine opens a
+  file.
+
+The worker keeps the model loaded and serves following jobs of the same
+organization. A job for another organization gets a new process, which loads
+the model again (seconds to tens of seconds, depending on the disk). On a
+server where organizations alternate often, expect that cost per switch. A
+failed job also replaces the worker. A job with no organization on a
+multi-tenant server is limited to its own clip.
+
+Limits of this protection:
+
+- Do not mount the Docker socket or other control sockets into the API
+  container. The seccomp filter blocks `connect` and Unix datagram sockets
+  (so NVIDIA MPS, which connects to a control daemon, requires
+  `CK_LOCAL_GPU_SANDBOX=off`).
+- The worker shares the GPU and its driver with the host, and may read `/sys`.
+- There is no memory or CPU time limit on the worker; use container limits.
+- Without Landlock (Linux older than 5.13) the file restrictions are absent and
+  a warning is logged.
+- Clips must be real files below the organization folder. Projects that
+  reference a video elsewhere (`original_path`) cannot run while the sandbox is
+  on.
+- Worker log lines go to the container log, not the admin log viewer.
+
+`CK_LOCAL_GPU_SANDBOX=off` runs GPU jobs as before, with the API's secrets
+within reach of a decoder exploit. A warning is logged.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CK_MEDIA_SANDBOX` | `on` | `off` decodes in the API process. Local development and tests only. |
+| `CK_LOCAL_GPU_SANDBOX` | `on` | `off` runs local GPU jobs unconfined. |
+| `CK_MEDIA_SANDBOX_WORKERS` | `4` | Concurrent decode workers per API process. |
+| `CK_MEDIA_SANDBOX_MEMORY_MB` | `8192` | Address space limit per decode or ffmpeg run. |
+| `CK_MEDIA_SANDBOX_TIMEOUT` | `60` | Seconds allowed per image. |
+| `CK_MEDIA_MAX_FILE_MB` | `1024` | Largest image file that is decoded. |
+| `CK_MEDIA_MAX_DIMENSION` | `16384` | Largest width or height, images and video. |
+| `CK_MEDIA_MAX_PIXELS` | `200000000` | Largest pixel count. |
+
+A file whose content does not match its extension (for example a JPEG saved as
+`.png`) is now rejected, even though OpenCV used to open it.
 
 ## Custom Domain and CORS
 

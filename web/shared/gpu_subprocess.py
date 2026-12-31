@@ -30,6 +30,28 @@ def _serialize_job(job) -> dict[str, Any]:
     }
 
 
+def find_job_clip(service, clips_dir: str, clip_name: str, opaque: bool = False):
+    """Return the clip a job refers to, or None.
+
+    With *opaque*, *clip_name* is the job's handle and the folder of that name is
+    loaded directly, so the display name stored in the clip's metadata never
+    becomes the clip's name (and never reaches node logs or messages).
+    """
+    if not opaque:
+        return next((c for c in service.scan_clips(clips_dir) if c.name == clip_name), None)
+
+    from backend.clip_state import ClipEntry
+    from backend.errors import ClipScanError
+
+    clip = ClipEntry(name=clip_name, root_path=os.path.join(clips_dir, clip_name))
+    try:
+        clip.find_assets(use_display_name=False)
+    except ClipScanError as e:
+        logger.warning(str(e))
+        return None
+    return clip
+
+
 def gpu_worker_main(gpu_index: int, task_queue: Queue, result_queue: Queue) -> None:
     """Main function for a GPU worker subprocess.
 
@@ -73,9 +95,7 @@ def gpu_worker_main(gpu_index: int, task_queue: Queue, result_queue: Queue) -> N
             clip_name = job_dict["clip_name"]
             params = job_dict.get("params", {})
 
-            # Find the clip
-            clips = service.scan_clips(clips_dir)
-            clip = next((c for c in clips if c.name == clip_name), None)
+            clip = find_job_clip(service, clips_dir, clip_name, job_dict.get("opaque", False))
             if clip is None:
                 result_queue.put({"status": "failed", "job_id": job_id, "error": f"Clip '{clip_name}' not found"})
                 continue

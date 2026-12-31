@@ -58,9 +58,24 @@ BUILD_COMMIT = BUILD_COMMIT or "dev"
 
 VERSION_STRING = f"{API_VERSION}+{BUILD_COMMIT}"
 
+# Oldest node build that can do this server's jobs: the first one with the v2 models.
+# Older nodes only have the v1 models. Raise it when a node-side fix is critical (e.g. file
+# transfer changes), not on every release: node images are published separately.
+OLDEST_SUPPORTED_NODE_BUILD = 1797877119  # 4251af8, 2026-12-21
+
 # Minimum node build number required to accept jobs.
-# Set this to the BUILD_NUMBER of the oldest acceptable node image.
 # Nodes older than this are flagged as outdated and blocked from job dispatch.
-# Update this when a node-side fix is critical (e.g., file transfer changes).
-# 0 = no minimum enforced.
-MIN_NODE_BUILD = int(os.environ.get("CK_MIN_NODE_BUILD", str(BUILD_NUMBER)).strip() or "0")
+# 0 = no minimum enforced, the default for a server that has no build number itself.
+MIN_NODE_BUILD = int(
+    os.environ.get("CK_MIN_NODE_BUILD", "").strip() or (OLDEST_SUPPORTED_NODE_BUILD if BUILD_NUMBER else 0)
+)
+
+
+def node_version_ok(build_number: int, agent_version: str) -> bool:
+    """True if a node with this build may take jobs."""
+    if MIN_NODE_BUILD <= 0:
+        return True
+    if build_number > 0:
+        return build_number >= MIN_NODE_BUILD
+    # No build number: accept only the server's own version.
+    return bool(agent_version) and agent_version == VERSION_STRING

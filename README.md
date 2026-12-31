@@ -9,7 +9,7 @@ AI-powered green screen keying for professional VFX pipelines, running on a comm
 
 **[corridorkey.cloud](https://corridorkey.cloud)**
 
-Self-hosted deployments use two containers: `corridorkey-web` runs the Next.js UI server and proxies `/api` and `/ws` to `corridorkey-api`, which runs the FastAPI backend with GPU access. The web service is published on port 3000 by default, so browser and render-node URLs stay on the same origin. See [deploy/DEPLOY.md](deploy/DEPLOY.md) for setup details.
+Self-hosted deployments run from `deploy/` using `caddy-edge` (published on port 3000 by default, proxying `/api` and `/ws` to `corridorkey-api` and pages to `corridorkey-web`), along with Redis and Postgres. See [deploy/DEPLOY.md](deploy/DEPLOY.md) for setup details.
 
 ## How It Works
 
@@ -52,6 +52,8 @@ cp .env.example .env
 docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env up -d
 # Open http://localhost:3000
 ```
+
+For a shorthand launcher, run `./prod-up.sh` from `deploy/`. To build and run the full development stack from source, use `deploy/docker-compose.dev.yml` (or `./dev-up.sh`). The root `docker-compose.yml` only defines the `gpu`, `cpu`, and `node` profiles and does not include a `web` profile.
 
 **From source** (needs a running Postgres; the API does not start without one):
 ```bash
@@ -135,7 +137,7 @@ Download the installer from [GitHub Releases](https://github.com/JamesNyeVRGuy/C
 1. Run the installer
 2. Paste your server URL and auth token on first launch
 3. The node runs in the system tray — shows status, credits earned, and GPU info
-4. Auto-updates from GitHub Releases
+4. Auto-updates (Windows) from signed releases: an update is only installed if its manifest verifies against the key built into the node and the download matches the listed SHA-256
 
 The standalone binary ships with CPU torch and downloads GPU acceleration (CUDA or ROCm) on first launch.
 
@@ -150,6 +152,14 @@ The standalone binary ships with CPU torch and downloads GPU acceleration (CUDA 
 | `CK_SHARED_STORAGE` | | Path to shared NAS mount (skips HTTP transfer) |
 | `CK_NODE_PREWARM` | `true` | Pre-load model into VRAM on startup |
 | `CK_NODE_ACCEPTED_TYPES` | | Comma-separated job types to accept (empty = all) |
+
+### What a Node Can See
+
+A node may render jobs for other organizations, so it is given an opaque job ID instead of the clip name, and input files arrive under numbered aliases. Keep in mind:
+
+- **Older agents still receive clip and file names** until they are updated.
+- **Shared storage** is only used when the job belongs to the node's own organization, or a platform admin runs the node. For any other job the node gets no path and transfers files like a remote node, even with `CK_SHARED_STORAGE` set.
+- A machine with the storage mounted can still read it directly, names included. Only mount it on machines you trust with every project on it. Agent logs use the job ID.
 
 ### Render Farm Features
 

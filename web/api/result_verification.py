@@ -159,23 +159,13 @@ def compare_frames(frame_a_path: str, frame_b_path: str) -> tuple[bool, float]:
     Returns (passed, psnr_value). Passed if PSNR >= threshold.
     """
     try:
-        import cv2
-        import numpy as np
+        from . import media_sandbox
 
-        a = cv2.imread(frame_a_path, cv2.IMREAD_UNCHANGED)
-        b = cv2.imread(frame_b_path, cv2.IMREAD_UNCHANGED)
-
-        if a is None or b is None:
+        psnr = media_sandbox.frame_psnr(frame_a_path, frame_b_path)
+        if psnr is None:
             return False, 0.0
-        if a.shape != b.shape:
-            return False, 0.0
-
-        mse = np.mean((a.astype(float) - b.astype(float)) ** 2)
-        if mse == 0:
-            return True, float("inf")
-
-        max_val = 255.0 if a.dtype == np.uint8 else 65535.0
-        psnr = 10 * np.log10(max_val**2 / mse)
+        if psnr == float("inf"):
+            return True, psnr
 
         return psnr >= VERIFY_PSNR_THRESHOLD, float(psnr)
     except Exception as e:

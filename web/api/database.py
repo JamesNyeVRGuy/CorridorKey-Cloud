@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from contextlib import contextmanager
 from typing import Any, Generator
 from urllib.parse import quote, quote_plus, unquote, urlsplit
@@ -31,6 +32,17 @@ _PG_URL = os.environ.get("CK_DATABASE_URL", "").strip()
 # Connection pool parameters
 _POOL_MIN = int(os.environ.get("CK_DB_POOL_MIN", "2").strip())
 _POOL_MAX = int(os.environ.get("CK_DB_POOL_MAX", "10").strip())
+
+# Docker Swarm silently drops connections idle for 15 minutes. Keepalives stop
+# that, and the pool tests a connection that sat idle before handing it out.
+_KEEPALIVE = {
+    "keepalives": 1,
+    "keepalives_idle": 60,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 10_000,  # ms; a send into a dead connection fails instead of hanging
+}
+_CHECK_AFTER_IDLE = 5.0  # seconds
 
 _PG_REQUIRED = "CorridorKey needs Postgres: set CK_DATABASE_URL"
 
@@ -107,6 +119,40 @@ class StorageBackend:
         raise NotImplementedError
 
 
+def _create_pool(url: str):
+    """Connection pool that replaces connections which died while idle."""
+    import psycopg2
+    import psycopg2.pool
+
+    class CheckedPool(psycopg2.pool.ThreadedConnectionPool):
+        def __init__(self, *args, **kwargs):
+            self._returned_at: dict[int, float] = {}
+            super().__init__(*args, **kwargs)
+
+        def getconn(self, key=None):
+            while True:
+                conn = super().getconn(key)
+                # A connection made just now has no entry and needs no check.
+                returned_at = self._returned_at.pop(id(conn), None)
+                if returned_at is None or time.monotonic() - returned_at < _CHECK_AFTER_IDLE:
+                    return conn
+                try:
+                    conn.autocommit = True
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT 1")
+                    return conn
+                except psycopg2.Error:
+                    logger.info("Replacing a Postgres connection that died while idle")
+                    super().putconn(conn, close=True)
+
+        def putconn(self, conn, key=None, close=False):
+            if not close and not conn.closed:
+                self._returned_at[id(conn)] = time.monotonic()
+            super().putconn(conn, key, close)
+
+    return CheckedPool(minconn=_POOL_MIN, maxconn=_POOL_MAX, dsn=url, options="-c search_path=ck,public", **_KEEPALIVE)
+
+
 class PostgresBackend(StorageBackend):
     """PostgreSQL storage via Supabase Postgres with connection pooling.
 
@@ -122,14 +168,7 @@ class PostgresBackend(StorageBackend):
 
     def _init_pool(self):
         """Create the thread-safe connection pool."""
-        import psycopg2.pool
-
-        self._pool = psycopg2.pool.ThreadedConnectionPool(
-            minconn=_POOL_MIN,
-            maxconn=_POOL_MAX,
-            dsn=self._url,
-            options="-c search_path=ck,public",
-        )
+        self._pool = _create_pool(self._url)
         logger.info(f"Postgres connection pool created (min={_POOL_MIN}, max={_POOL_MAX})")
 
     @contextmanager

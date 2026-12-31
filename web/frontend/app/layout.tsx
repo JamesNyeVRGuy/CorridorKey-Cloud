@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import type { Metadata, Viewport } from 'next';
 import AppShell from '@/components/AppShell';
+import ChunkLoadRecovery from '@/components/ChunkLoadRecovery';
 import './globals.css';
 import './tailwind.css';
 
@@ -40,6 +41,15 @@ export default function RootLayout({ children }: { children: ReactNode }) {
 	return (
 		<html lang="en">
 			<head>
+				{/* Next emits its own script tags above this one, so a missing file can fail before the
+				    error listener exists. The check after load covers that: if the app never started,
+				    it asks the server whether any of those files are gone. */}
+				<script
+					dangerouslySetInnerHTML={{
+						__html:
+							"(function(){var K='ck:chunk_reload_at',C=60000,P='/_next/static/';function own(u){try{return new URL(u,location.href).pathname.indexOf(P)===0;}catch(_){return false;}}function reload(){try{var s=window.sessionStorage;if(!s)return;var raw=s.getItem(K);if(raw!==null&&raw!==''){var last=Number(raw);if(isFinite(last)&&Date.now()-last<C)return;}s.setItem(K,String(Date.now()));}catch(_){return;}location.reload();}window.addEventListener('error',function(e){if(window.__ckChunkRecoveryMounted)return;var t=e&&e.target;if(!t||!t.tagName)return;var tag=t.tagName;if(tag==='LINK'){if(String(t.rel||'').trim().toLowerCase()!=='stylesheet')return;}else if(tag!=='SCRIPT'){return;}var u=tag==='SCRIPT'?t.src:t.href;if(u&&own(u))reload();},true);window.addEventListener('load',function(){setTimeout(function(){if(window.__ckChunkRecoveryMounted)return;var list=document.querySelectorAll('script[src]');for(var i=0;i<list.length;i++){if(own(list[i].src))fetch(list[i].src,{method:'HEAD',cache:'no-store'}).then(function(r){if(r.status===404&&!window.__ckChunkRecoveryMounted)reload();}).catch(function(){});}},3000);});})();",
+					}}
+				></script>
 				<link rel="preconnect" href="https://fonts.googleapis.com" />
 				<link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
 				{/* eslint-disable-next-line @next/next/no-page-custom-font -- Google Fonts via <link> is intentional; next/font would add a build-time network dependency */}
@@ -64,6 +74,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
 				></script>
 			</head>
 			<body>
+				<ChunkLoadRecovery />
 				<AppShell>{children}</AppShell>
 			</body>
 		</html>

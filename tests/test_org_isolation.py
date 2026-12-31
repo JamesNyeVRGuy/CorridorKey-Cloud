@@ -171,3 +171,88 @@ class TestValidateClipAccess:
         with pytest.raises(Exception) as exc_info:
             validate_clip_access(request, clip_path)
         assert exc_info.value.status_code == 403
+
+
+class TestJobOrgMatchesClipsDir:
+    """CKC-87: a job's org must be the org whose clips folder held its clip."""
+
+    def _two_org_user(self, monkeypatch):
+        from web.api.orgs import get_org_store
+
+        store = get_org_store()
+        team = store.create_org("Team", "user-2")
+        personal = store.ensure_personal_org("user-2", "two@test.com")
+        # Pin the team org first, so list_user_orgs()[0] is not the personal org
+        # (the old job stamp took [0], which is how the bug showed up).
+        real_list = store.list_user_orgs
+        monkeypatch.setattr(
+            store,
+            "list_user_orgs",
+            lambda uid: sorted(real_list(uid), key=lambda o: o.org_id != team.org_id),
+        )
+        assert store.list_user_orgs("user-2")[0].org_id == team.org_id
+        user = UserContext(user_id="user-2", email="two@test.com", tier="member")
+        return user, team, personal
+
+    def _stamp(self, request, monkeypatch):
+        import web.api.routes.jobs as jobs_mod
+        import web.api.tier_limits as tier_limits_mod
+        from backend.job_queue import GPUJob, JobType
+
+        monkeypatch.setattr(jobs_mod, "check_credit_balance", lambda *a, **k: None)
+        monkeypatch.setattr(tier_limits_mod, "check_tier_limits", lambda *a, **k: None)
+        return jobs_mod._stamp_job(GPUJob(job_type=JobType.INFERENCE, clip_name="clip"), request)
+
+    def test_no_header_stamps_personal_org(self, setup_isolation, monkeypatch):
+        import web.api.org_isolation as mod
+
+        monkeypatch.setattr(mod, "AUTH_ENABLED", True)
+        user, _team, personal = self._two_org_user(monkeypatch)
+        request = _make_request(user=user)
+
+        clips_dir = resolve_clips_dir(request)
+        job = self._stamp(request, monkeypatch)
+
+        assert clips_dir == os.path.join(str(setup_isolation), personal.org_id)
+        assert job.org_id == personal.org_id
+
+    def test_stale_header_stamps_same_org_as_clips_dir(self, setup_isolation, monkeypatch):
+        import web.api.org_isolation as mod
+
+        monkeypatch.setattr(mod, "AUTH_ENABLED", True)
+        user, _team, personal = self._two_org_user(monkeypatch)
+        request = _make_request(user=user)
+        request.headers = {"X-Org-Id": "not-a-member-org"}
+
+        assert os.path.basename(resolve_clips_dir(request)) == personal.org_id
+        assert self._stamp(request, monkeypatch).org_id == personal.org_id
+
+    def test_query_param_org_used_for_both(self, setup_isolation, monkeypatch):
+        import web.api.org_isolation as mod
+
+        monkeypatch.setattr(mod, "AUTH_ENABLED", True)
+        user, team, _personal = self._two_org_user(monkeypatch)
+        request = _make_request(user=user)
+        request.query_params = {"org": team.org_id}
+
+        assert os.path.basename(resolve_clips_dir(request)) == team.org_id
+        assert self._stamp(request, monkeypatch).org_id == team.org_id
+
+    def test_header_org_used_for_both(self, setup_isolation, monkeypatch):
+        import web.api.org_isolation as mod
+
+        monkeypatch.setattr(mod, "AUTH_ENABLED", True)
+        user, team, _personal = self._two_org_user(monkeypatch)
+        request = _make_request(user=user)
+        request.headers = {"X-Org-Id": team.org_id}
+
+        assert os.path.basename(resolve_clips_dir(request)) == team.org_id
+        assert self._stamp(request, monkeypatch).org_id == team.org_id
+
+    def test_resolve_org_id_does_not_create_personal_org(self, setup_isolation, monkeypatch):
+        from web.api.org_isolation import resolve_org_id
+        from web.api.orgs import get_org_store
+
+        user = UserContext(user_id="lonely", email="l@test.com", tier="member")
+        assert resolve_org_id(_make_request(user=user)) is None
+        assert get_org_store().list_user_orgs("lonely") == []

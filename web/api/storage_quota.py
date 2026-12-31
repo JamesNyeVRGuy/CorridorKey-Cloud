@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 
 from fastapi import HTTPException, Request
 
+from . import distributed
 from .auth import AUTH_ENABLED, get_current_user
-from .distributed import SharedSemaphore
 from .org_isolation import get_base_clips_dir
 from .orgs import get_org_store
 
@@ -28,16 +30,31 @@ _usage_cache: dict[str, tuple[float, int]] = {}
 _CACHE_TTL = 30  # seconds — recompute at most every 30s
 _CACHE_MAX_SIZE = 500  # max org entries before eviction
 _CACHE_EVICT_AGE = 300  # evict entries older than 5 minutes
+_REDIS_WARN_INTERVAL = 60.0  # seconds between repeated Redis error warnings
+_last_redis_warn: float | None = None
+_redis_warn_lock = threading.Lock()
 # Max concurrent uploads per user
 _MAX_CONCURRENT_UPLOADS = int(os.environ.get("CK_MAX_CONCURRENT_UPLOADS", "3").strip())
 _UPLOAD_SLOT_TIMEOUT = 300  # without Redis: auto-release slots after 5 minutes
-_upload_semaphore = SharedSemaphore("upload", local_timeout=_UPLOAD_SLOT_TIMEOUT)
+_upload_semaphore = distributed.SharedSemaphore("upload", local_timeout=_UPLOAD_SLOT_TIMEOUT)
+
+
+def _usage_key(org_id: str) -> str:
+    return f"ck:quota:usage:{org_id}"
+
+
+def _warn_redis_error(action: str, org_id: str, exc: Exception) -> None:
+    global _last_redis_warn
+    now = time.monotonic()
+    with _redis_warn_lock:
+        if _last_redis_warn is not None and now - _last_redis_warn < _REDIS_WARN_INTERVAL:
+            return
+        _last_redis_warn = now
+    logger.warning("Redis %s failed for usage cache (%s); using local cache: %s", action, org_id, exc)
 
 
 def _evict_stale_cache() -> None:
     """Remove cache entries older than _CACHE_EVICT_AGE, or oldest if over _CACHE_MAX_SIZE."""
-    import time
-
     now = time.time()
     # Remove stale entries
     stale = [k for k, (ts, _) in _usage_cache.items() if now - ts > _CACHE_EVICT_AGE]
@@ -54,16 +71,26 @@ _QUOTA_EXCLUDED_DIRS = frozenset({".preview_cache", ".cache"})
 
 def get_org_disk_usage(org_id: str) -> int:
     """Calculate total disk usage for an org in bytes. Cached for 30s."""
-    import time
-
     now = time.time()
-    cached = _usage_cache.get(org_id)
-    if cached and now - cached[0] < _CACHE_TTL:
-        return cached[1]
+    client = distributed.shared_client()
+    redis_ok = client is not None
+    if client is not None:
+        try:
+            raw = client.get(_usage_key(org_id))
+        except Exception as exc:
+            _warn_redis_error("get", org_id, exc)
+            redis_ok = False
+        else:
+            if raw is not None:
+                try:
+                    return int(raw)
+                except (TypeError, ValueError) as exc:
+                    _warn_redis_error("parse", org_id, exc)
 
-    # Evict stale entries before adding new ones
-    if len(_usage_cache) >= _CACHE_MAX_SIZE:
-        _evict_stale_cache()
+    if not redis_ok:
+        cached = _usage_cache.get(org_id)
+        if cached and now - cached[0] < _CACHE_TTL:
+            return cached[1]
 
     base = get_base_clips_dir()
     if not base:
@@ -79,13 +106,30 @@ def get_org_disk_usage(org_id: str) -> int:
                 total += os.path.getsize(os.path.join(dirpath, f))
             except OSError:
                 pass
-    _usage_cache[org_id] = (now, total)
+
+    if redis_ok:
+        try:
+            client.set(_usage_key(org_id), str(total), ex=_CACHE_TTL)
+        except Exception as exc:
+            _warn_redis_error("set", org_id, exc)
+            redis_ok = False
+    if not redis_ok:
+        # Evict stale entries before adding new ones
+        if len(_usage_cache) >= _CACHE_MAX_SIZE:
+            _evict_stale_cache()
+        _usage_cache[org_id] = (now, total)
     return total
 
 
 def invalidate_usage_cache(org_id: str) -> None:
     """Clear cached usage after upload completes."""
     _usage_cache.pop(org_id, None)
+    client = distributed.shared_client()
+    if client is not None:
+        try:
+            client.delete(_usage_key(org_id))
+        except Exception as exc:
+            _warn_redis_error("delete", org_id, exc)
 
 
 def get_org_quota(org_id: str) -> int:

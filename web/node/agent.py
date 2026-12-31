@@ -112,6 +112,8 @@ def _get_local_build_number() -> int:
 class NodeAgent:
     """Lightweight agent that connects to the main CorridorKey server."""
 
+    _prewarmed_service = None  # Loaded at startup, used by the first job
+
     def __init__(self, tray=None):
         self.node_id = config.NODE_ID
         self.name = config.NODE_NAME
@@ -174,10 +176,26 @@ class NodeAgent:
             logger.info("Pre-warming CorridorKey 2.0")
             engine = svc._get_engine()
             self._model_compiled = getattr(engine, "compiled", False)
+            # The first job takes this over. Loading a second copy would run it out of VRAM.
+            self._prewarmed_service = svc
             elapsed = _time.monotonic() - t0
             logger.info(f"Model pre-warmed in {elapsed:.1f}s (compiled={self._model_compiled})")
         except Exception as e:
             logger.warning(f"Pre-warm failed (will load on first job): {e}")
+
+    @staticmethod
+    def _release_gpu_memory() -> None:
+        """Free what the last job left behind, so the next one sees the real free VRAM."""
+        try:
+            import gc
+
+            import torch
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as e:
+            logger.debug(f"GPU memory cleanup failed: {e}")
 
     def _host_ip(self) -> str:
         """Best-effort local IP for registration."""
@@ -197,8 +215,12 @@ class NodeAgent:
         with httpx.Client(timeout=30, headers=headers) as client:
             return getattr(client, method)(f"{self.main_url}{path}", **kwargs)
 
-    def _register(self) -> bool:
-        """Register this node with the main server."""
+    def _register(self, *, restarted: bool = False) -> bool:
+        """Register this node with the main server.
+
+        restarted: this process just started, so the server can take back any
+        job it still has down as running here.
+        """
         gpus_info = enumerate_gpus()
         gpu_slots = []
         for g in gpus_info:
@@ -223,9 +245,11 @@ class NodeAgent:
             "gpu_name": first_gpu.get("name", ""),
             "vram_total_gb": first_gpu.get("vram_total_gb", 0),
             "vram_free_gb": first_gpu.get("vram_free_gb", 0),
-            "capabilities": ["cuda"] if gpu_slots else ["cpu"],
+            # opaque_job_files_v1: takes jobs without clip names and uses the job-keyed file routes.
+            "capabilities": ["cuda" if gpu_slots else "cpu", "opaque_job_files_v1"],
             "model_compiled": getattr(self, "_model_compiled", False),
             "shared_storage": self.shared_storage,
+            "restarted": restarted,
             "accepted_types": [t.strip() for t in config.ACCEPTED_TYPES.split(",") if t.strip()],
             "security": {
                 "running_as_root": getattr(os, "getuid", lambda: -1)() == 0,
@@ -359,9 +383,10 @@ class NodeAgent:
                 if data.get("status") == "cancelled":
                     logger.warning(f"Job {job_id} was cancelled by server")
                     return False
-            return True
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("Failed to report progress for job %s: %s", job_id, e)
+        # A lost report is not a cancel: keep working.
+        return True
 
     def _is_cancelled(self, job_id: str) -> bool:
         """Quick check if a job was cancelled server-side (reuses progress endpoint)."""
@@ -411,6 +436,8 @@ class NodeAgent:
 
     def _process_job_on_gpu(self, job_data: dict, gpu_index: int) -> None:
         """Process a job on a specific GPU, then release the GPU slot."""
+        from backend.errors import JobCancelledError
+
         from .file_transfer import TransferCancelled
 
         try:
@@ -418,10 +445,15 @@ class NodeAgent:
         except TransferCancelled:
             logger.info(f"Job {job_data['id']} cancelled during file transfer")
             self._report_result(job_data["id"], "cancelled")
+        except JobCancelledError:
+            logger.info(f"Job {job_data['id']} cancelled during processing")
+            self._report_result(job_data["id"], "cancelled")
         except Exception as e:
             logger.exception(f"Job processing failed: {e}")
             self._report_result(job_data["id"], "failed", str(e))
         finally:
+            # A failed job's traceback keeps its tensors alive until here.
+            self._release_gpu_memory()
             with self._busy_lock:
                 self._busy_gpus.discard(gpu_index)
 
@@ -453,20 +485,32 @@ class NodeAgent:
         from .file_transfer import TransferStats
 
         job_id = job_data["id"]
-        clip_name = job_data["clip_name"]
         use_shared = job_data.get("use_shared_storage", False)
+        # A server that knows this agent's capability sends no clip name; the
+        # job id then names every local folder, log line and message. Older
+        # servers still send the name and only have the clip-name routes.
+        opaque = "clip_name" not in job_data
+        if opaque:
+            job_data = {**job_data, "clip_name": job_id, "opaque": True}
+        clip_name = job_data["clip_name"]
 
         logger.info(f"Processing job {job_id}: {job_data['job_type']} for '{clip_name}' on GPU {gpu_index}")
 
         # Set job context for org-scoped file resolution (survives server restarts)
-        self.file_transfer.set_job_id(job_id)
+        if opaque:
+            self.file_transfer.set_job_id(job_id, job_routes=True)
+        else:
+            self.file_transfer.set_job_id(job_id)
 
         dl_stats = TransferStats()
         ul_stats = TransferStats()
 
         clips_dir = None
+        alias_dir = None
         try:
-            if use_shared:
+            if use_shared and opaque:
+                alias_dir = clips_dir = self._alias_shared_clip(job_data.get("shared_clip_root"), job_id)
+            elif use_shared:
                 clips_dir = str(Path(job_data.get("shared_clip_root", "")).parent)
             else:
                 clips_dir, dl_stats = self._download_job_files(job_data)
@@ -513,6 +557,38 @@ class NodeAgent:
         finally:
             if not use_shared and clips_dir:
                 self._cleanup_temp(clips_dir)
+            if alias_dir:
+                # Removes the link only; rmtree never follows it into shared storage.
+                self._cleanup_temp(alias_dir)
+
+    def _alias_shared_clip(self, clip_root: str | None, job_id: str) -> str:
+        """Link a shared-storage clip folder under the job id and return the link's parent.
+
+        The folder path carries the clip name, so rendering goes through the
+        link to keep that name out of logs and messages. Errors here must not
+        echo the path either.
+        """
+        if not clip_root or not os.path.isdir(clip_root):
+            raise RuntimeError(f"Shared clip folder for job {job_id} is not reachable from this node")
+        alias_dir = tempfile.mkdtemp(prefix=f"ck-node-{job_id}-", dir=config.TEMP_DIR or None)
+        link = os.path.join(alias_dir, job_id)
+        try:
+            try:
+                os.symlink(clip_root, link, target_is_directory=True)
+            except OSError:
+                if os.name != "nt":
+                    raise
+                # Windows without the symlink privilege: a junction needs none.
+                import _winapi
+
+                _winapi.CreateJunction(os.path.abspath(clip_root), link)
+        except OSError:
+            shutil.rmtree(alias_dir, ignore_errors=True)
+            raise RuntimeError(
+                f"Could not create a folder link for job {job_id}. On Windows, shared storage must be a "
+                "local or mapped NTFS path, or enable Developer Mode to allow symbolic links."
+            ) from None
+        return alias_dir
 
     def _download_job_files(self, job_data: dict) -> tuple:
         """Download input files for a job. Returns (clips_dir, TransferStats).
@@ -549,13 +625,52 @@ class NodeAgent:
 
         job_id = job_data["id"]
 
-        def cancel_fn() -> bool:
-            return self._is_cancelled(job_id)
-
         max_input_bytes = int(os.environ.get("CK_MAX_NODE_INPUT_BYTES", str(10 * 1024**3)))
         total_bytes = 0
         last_report = time.monotonic()
+        last_reported_bytes = 0
+        last_cancel_check = 0.0
+        cancelled = False
         t0 = time.monotonic()
+
+        def cancel_fn() -> bool:
+            nonlocal cancelled, last_cancel_check
+            if cancelled:
+                return True
+            if not job_id:
+                return False
+            now = time.monotonic()
+            if last_cancel_check and now - last_cancel_check < 0.5:
+                return False
+            last_cancel_check = now
+            if self._is_cancelled(job_id):
+                cancelled = True
+            return cancelled
+
+        def on_download_progress(pass_current: int, pass_total: int) -> None:
+            nonlocal last_report, last_reported_bytes, last_cancel_check, cancelled
+            if not job_id or pass_current <= 0:
+                return
+            raw_current = total_bytes + pass_current
+            phase_total = (total_bytes + pass_total) if pass_total > 0 else 0
+            phase_current = min(raw_current, phase_total) if phase_total > 0 else raw_current
+            last_reported_bytes = max(last_reported_bytes, raw_current)
+            now = time.monotonic()
+            last_report = now
+            last_cancel_check = now
+            if (
+                self._report_progress(
+                    job_id,
+                    0,
+                    0,
+                    phase="downloading",
+                    phase_current=phase_current,
+                    phase_total=phase_total,
+                )
+                is False
+            ):
+                cancelled = True
+
         if job_id:
             self._report_progress(
                 job_id,
@@ -579,24 +694,31 @@ class NodeAgent:
                     frame_range=pass_fr,
                     is_cancelled=cancel_fn,
                     max_bytes=remaining,
+                    on_progress=on_download_progress if job_id else None,
                 )
                 total_bytes += stats.bytes_transferred
                 if total_bytes > max_input_bytes:
                     raise RuntimeError(
                         f"Job input transfer including alpha hints exceeds limit ({max_input_bytes} bytes)"
                     )
-                if job_id and total_bytes > 0:
+                if job_id and total_bytes > 0 and total_bytes > last_reported_bytes:
                     now = time.monotonic()
                     if now - last_report >= 0.5 or i == len(passes) - 1:
-                        self._report_progress(
-                            job_id,
-                            0,
-                            0,
-                            phase="downloading",
-                            phase_current=total_bytes,
-                            phase_total=0,
-                        )
+                        if (
+                            self._report_progress(
+                                job_id,
+                                0,
+                                0,
+                                phase="downloading",
+                                phase_current=total_bytes,
+                                phase_total=0,
+                            )
+                            is False
+                        ):
+                            cancelled = True
+                        last_reported_bytes = total_bytes
                         last_report = now
+                        last_cancel_check = now
         except Exception:
             shutil.rmtree(base_dir, ignore_errors=True)
             raise
@@ -706,18 +828,22 @@ class NodeAgent:
         # Set CUDA_VISIBLE_DEVICES for this process
         os.environ["CUDA_VISIBLE_DEVICES"] = str(self._gpu_indices[0])
 
+        from backend.errors import JobCancelledError
         from backend.job_queue import GPUJob, JobType
         from backend.service import CorridorKeyService, InferenceParams, OutputConfig
 
-        service = CorridorKeyService()
-        service.detect_device()
+        service, self._prewarmed_service = self._prewarmed_service, None
+        if service is None:
+            service = CorridorKeyService()
+            service.detect_device()
 
         job_type = JobType(job_data["job_type"])
         clip_name = job_data["clip_name"]
         params = job_data.get("params", {})
 
-        clips = service.scan_clips(clips_dir)
-        clip = next((c for c in clips if c.name == clip_name), None)
+        from web.shared.gpu_subprocess import find_job_clip
+
+        clip = find_job_clip(service, clips_dir, clip_name, job_data.get("opaque", False))
         if clip is None:
             # Raise so _process_job_on_gpu catches it and reports failed.
             # Reporting failed inline and returning normally would fall
@@ -816,6 +942,8 @@ class NodeAgent:
                 )
 
             # Don't report completed here — _process_job reports after upload
+        except JobCancelledError:
+            raise  # not a failure; _process_job_on_gpu reports it
         except Exception:
             # Log with job context then re-raise so _process_job_on_gpu
             # catches it and reports failed. Reporting "failed" inline
@@ -831,6 +959,7 @@ class NodeAgent:
 
     def _run_subprocess_gpu(self, job_data: dict, clips_dir: str, gpu_index: int) -> None:
         """Run job in a subprocess on a specific GPU."""
+        from backend.errors import JobCancelledError
         from web.shared.gpu_subprocess import gpu_worker_main
 
         task_queue = _mp.Queue()
@@ -841,6 +970,7 @@ class NodeAgent:
 
         job_id = job_data["id"]
         failure: str | None = None
+        cancelled = False
 
         try:
             # Wait for ready
@@ -860,7 +990,9 @@ class NodeAgent:
 
                     status = msg.get("status")
                     if status == "progress":
-                        self._report_progress(job_id, msg.get("current", 0), msg.get("total", 0))
+                        if not self._report_progress(job_id, msg.get("current", 0), msg.get("total", 0)):
+                            cancelled = True
+                            break
                     elif status == "warning":
                         self._report_warning(job_id, msg.get("message", ""))
                     elif status == "completed":
@@ -870,11 +1002,16 @@ class NodeAgent:
                         failure = msg.get("error", "Unknown error")
                         break
         finally:
-            task_queue.put({"action": "stop"})
+            if cancelled:
+                proc.terminate()  # it only reads "stop" between jobs
+            else:
+                task_queue.put({"action": "stop"})
             proc.join(timeout=10)
             if proc.is_alive():
                 proc.terminate()
 
+        if cancelled:
+            raise JobCancelledError(job_data["clip_name"])
         if failure is not None:
             # Raise so _process_job_on_gpu catches it and reports failed.
             # Reporting inline here and returning normally would fall
@@ -934,13 +1071,14 @@ class NodeAgent:
         except Exception as e:
             logger.warning(f"Weight sync failed (will try to proceed): {e}")
 
-        # Pre-warm model into VRAM
-        if config.PREWARM:
+        # Pre-warm model into VRAM. With several GPUs, jobs run in subprocesses that load their
+        # own model, so a copy in this process would only take up memory.
+        if config.PREWARM and len(self._gpu_indices) == 1:
             self._prewarm()
 
         # Register (retry until success)
         while not self._stop.is_set():
-            if self._register():
+            if self._register(restarted=True):
                 break
             logger.info(f"Retrying registration in {self.heartbeat_interval}s...")
             self._stop.wait(self.heartbeat_interval)

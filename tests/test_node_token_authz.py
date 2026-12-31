@@ -25,6 +25,9 @@ class _Queue:
     def __init__(self, jobs):
         self.jobs = {j.id: j for j in jobs}
 
+    def is_cancel_requested(self, job):
+        return job.is_cancelled
+
     def find_job_by_id(self, job_id):
         return self.jobs.get(job_id)
 

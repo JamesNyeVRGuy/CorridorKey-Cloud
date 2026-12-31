@@ -72,6 +72,15 @@ _TRANSITIONS: dict[ClipState, set[ClipState]] = {
 }
 
 
+# The API installs a sandboxed counter so clip scans never open user video in-process.
+_video_frame_counter = None
+
+
+def set_video_frame_counter(counter) -> None:
+    global _video_frame_counter
+    _video_frame_counter = counter
+
+
 @dataclass
 class ClipAsset:
     """Represents an input source — either an image sequence directory or a video file."""
@@ -89,6 +98,14 @@ class ClipAsset:
                 files = [f for f in os.listdir(self.path) if _is_image_file(f)]
                 self.frame_count = len(files)
             else:
+                self.frame_count = 0
+        elif self.asset_type == "video" and _video_frame_counter is not None:
+            try:
+                self.frame_count = _video_frame_counter(self.path)
+                if self.frame_count == 0:
+                    logger.warning(f"Video reports 0 frames, file may be corrupted: {self.path}")
+            except Exception as e:
+                logger.debug(f"Video frame count detection failed for {self.path}: {e}")
                 self.frame_count = 0
         elif self.asset_type == "video":
             try:
@@ -290,11 +307,13 @@ class ClipEntry:
             return path
         return None
 
-    def find_assets(self) -> None:
+    def find_assets(self, *, use_display_name: bool = True) -> None:
         """Scan the clip directory for Input, AlphaHint, and mask assets.
 
         Updates state accordingly. Supports both new format (Frames/, Source/)
         and legacy format (Input/, Input.*) for backward compatibility.
+        With ``use_display_name=False`` the clip keeps the name it was created
+        with, in results, logs and errors.
         """
         # Input asset — check new names first, fall back to legacy
         frames_dir = os.path.join(self.root_path, "Frames")
@@ -333,7 +352,7 @@ class ClipEntry:
         from .project import get_display_name
 
         display = get_display_name(self.root_path)
-        if display != os.path.basename(self.root_path):
+        if use_display_name and display != os.path.basename(self.root_path):
             self.name = display
 
         # Alpha hint asset

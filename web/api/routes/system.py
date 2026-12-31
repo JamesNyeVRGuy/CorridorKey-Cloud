@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 
-from .. import distributed
+from .. import distributed, gpu_sandbox
 from ..deps import get_service
 from ..schemas import DeviceResponse, VRAMResponse
 from ..tier_guard import require_admin, require_member
@@ -273,6 +273,7 @@ def get_schedule_tz():
 def unload_engines():
     service = get_service()
     service.unload_engines()
+    gpu_sandbox.unload()
     return {"status": "unloaded"}
 
 
@@ -385,9 +386,15 @@ def _run_download(name: str, cmd: list[str], target_dir: str) -> None:
 
         if result.returncode != 0:
             error = result.stderr.strip()[-500:] if result.stderr else "Unknown error"
+            if lock.lost:
+                logger.warning("Download lock lost for %s; skipping failed status write", name)
+                return
             logger.error(f"Weight download failed for {name}: {error}")
             _set_download_status(name, "failed", error)
         else:
+            if lock.lost:
+                logger.warning("Download lock lost for %s; skipping complete status write", name)
+                return
             logger.info(f"Weight download complete: {name}")
             from ..worker import invalidate_local_gpu_capability
 
@@ -395,8 +402,14 @@ def _run_download(name: str, cmd: list[str], target_dir: str) -> None:
             _set_download_status(name, "complete")
 
     except subprocess.TimeoutExpired:
+        if lock.lost:
+            logger.warning("Download lock lost for %s; skipping timeout status write", name)
+            return
         _set_download_status(name, "failed", "Download timed out (1 hour)")
     except Exception as e:
+        if lock.lost:
+            logger.warning("Download lock lost for %s; skipping failed status write", name)
+            return
         _set_download_status(name, "failed", str(e))
     finally:
         lock.release()

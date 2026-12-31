@@ -434,15 +434,46 @@ class TestRedisJobState:
         # Cancel flag should be set in Redis
         assert fake_redis.get(f"ck:job:{claimed.id}:cancel") == "1"
 
-    def test_cancel_all(self, job_state):
-        job_state.submit(_make_job("a"))
-        job_state.submit(_make_job("b"))
-        job_state.claim_job("local")
+    def test_cancel_all(self, job_state, fake_redis):
+        first = _make_job("a")
+        queued = _make_job("b")
+        job_state.submit(first)
+        job_state.submit(queued)
+        running = job_state.claim_job("local")
+        pubsub = fake_redis.pubsub()
+        pubsub.subscribe("ck:ws:cancel")
+        pubsub.get_message()
         job_state.cancel_all()
         # Queued jobs moved to history
         assert not job_state.has_pending
-        # Running job has cancel flag
+        assert fake_redis.get(f"ck:job:{running.id}:cancel") == "1"
+        event = pubsub.get_message()
+        assert json.loads(event["data"]) == {"job_id": running.id}
         assert len(job_state.history_snapshot) >= 1
+
+    def test_cancel_all_notifies_another_replica(self, monkeypatch):
+        from web.api import redis_client, worker
+        from web.api.redis_pubsub import _handle_cancel
+        from web.api.redis_state import RedisJobState
+
+        server = fakeredis.FakeServer()
+        replica_a = fakeredis.FakeRedis(server=server, decode_responses=True)
+        replica_b = fakeredis.FakeRedis(server=server, decode_responses=True)
+        monkeypatch.setattr(redis_client, "_client", replica_b)
+        monkeypatch.setattr(redis_client, "_REDIS_URL", "redis://fake:6379/0")
+        redis_client._script_shas.clear()
+        state = RedisJobState()
+        job = _make_job("running")
+        job.status = JobStatus.RUNNING
+        replica_b.sadd("ck:jobs:running", job.id)
+        monkeypatch.setitem(worker._active_local_jobs, job.id, job)
+        pubsub = replica_a.pubsub()
+        pubsub.subscribe("ck:ws:cancel")
+        pubsub.get_message()
+        state.cancel_all()
+        event = pubsub.get_message()
+        _handle_cancel(json.loads(event["data"]))
+        assert job.is_cancelled
 
     def test_properties(self, job_state):
         assert not job_state.has_pending

@@ -110,10 +110,65 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/node-v')
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+
       - uses: actions/download-artifact@v4
 
       - name: Install HuggingFace SDK
         run: pip install huggingface-hub
+
+      # Nodes only install a build whose release.json verifies against the
+      # public key in web/node/release_signing.py, and whose archive matches
+      # the SHA-256 listed there. Without the key there is no release.
+      - name: Write and sign the release manifest
+        env:
+          NODE_RELEASE_SIGNING_KEY: ${{ secrets.NODE_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_RELEASE_SIGNING_KEY}" ]; then
+            echo "::error::NODE_RELEASE_SIGNING_KEY is not set; refusing to publish an unsigned node release"
+            exit 1
+          fi
+          python - << 'PYEOF'
+          import hashlib, json, os
+          tag = os.environ["GITHUB_REF_NAME"]
+          files = {}
+          for variant in ["nvidia", "amd"]:
+              d = f"corridorkey-node-{variant}-win-x64"
+              for src, name in [(f"{d}/{d}.zip", f"{d}.zip"),
+                                (f"{d}/dist/corridorkey-node-setup.exe", f"corridorkey-node-{variant}-setup.exe")]:
+                  if os.path.isfile(src):
+                      h = hashlib.sha256()
+                      with open(src, "rb") as f:
+                          for chunk in iter(lambda: f.read(1 << 20), b""):
+                              h.update(chunk)
+                      files[name] = {"sha256": h.hexdigest(), "size": os.path.getsize(src)}
+          if not files:
+              raise SystemExit("no release files found to sign")
+          with open("release.json", "w") as f:
+              json.dump({"format": 1, "tag": tag, "files": files}, f, indent=2, sort_keys=True)
+          print(json.dumps(files, indent=2))
+          PYEOF
+          umask 077
+          printf '%s\n' "${NODE_RELEASE_SIGNING_KEY}" > "${RUNNER_TEMP}/release-key.pem"
+          openssl pkeyutl -sign -inkey "${RUNNER_TEMP}/release-key.pem" -rawin -in release.json -out release.sig.bin
+          openssl pkey -in "${RUNNER_TEMP}/release-key.pem" -pubout -out release-pub.pem
+          rm -f "${RUNNER_TEMP}/release-key.pem"
+          openssl pkeyutl -verify -pubin -inkey release-pub.pem -rawin -in release.json -sigfile release.sig.bin
+          base64 -w0 release.sig.bin > release.json.sig
+          # The key in the secret must match the one built into the node.
+          python - << 'PYEOF'
+          import base64, re, subprocess
+          der = subprocess.run(["openssl", "pkey", "-pubin", "-in", "release-pub.pem", "-outform", "DER"],
+                               check=True, capture_output=True).stdout
+          pub = base64.b64encode(der[-32:]).decode()
+          src = open("src/web/node/release_signing.py").read()
+          keys = re.search(r"RELEASE_PUBLIC_KEYS[^=]*=\s*\(([^)]*)\)", src).group(1)
+          if pub not in keys:
+              raise SystemExit("NODE_RELEASE_SIGNING_KEY does not match RELEASE_PUBLIC_KEYS in web/node/release_signing.py")
+          PYEOF
 
       - name: Upload to HuggingFace
         env:
@@ -151,4 +206,11 @@ jobs:
                           repo_id=repo_id,
                       )
                       print(f"Uploaded {exe_path} -> {prefix}/corridorkey-node-{variant}-setup.exe")
+
+          # Upload the signed manifest last: until it exists, nodes ignore the
+          # new folder instead of installing a half-published release.
+          for prefix in [version, "latest"]:
+              for name in ["release.json", "release.json.sig"]:
+                  api.upload_file(path_or_fileobj=name, path_in_repo=f"{prefix}/{name}", repo_id=repo_id)
+                  print(f"Uploaded {name} -> {prefix}/{name}")
           PYEOF

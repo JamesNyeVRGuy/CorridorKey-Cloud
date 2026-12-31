@@ -35,6 +35,41 @@ def get_base_clips_dir() -> str:
     return _base_clips_dir
 
 
+def _active_org_for(request: Request, user, org_id: str | None, create_personal: bool) -> str | None:
+    """Pick the request's active org for *user*.
+
+    Order: explicit *org_id* > X-Org-Id header > ?org query param > personal org
+    > first org. A requested org the user isn't a member of (usually a stale
+    X-Org-Id in localStorage after a membership change, CRKY-196) falls back to
+    the personal org instead of a hard 403. With *create_personal*, a user with
+    no orgs gets a personal org created; otherwise None is returned.
+    """
+    store = get_org_store()
+
+    if not org_id:
+        org_id = request.headers.get("X-Org-Id", "").strip() or None
+    if not org_id:
+        org_id = request.query_params.get("org", "").strip() or None
+
+    if org_id and not user.is_admin and not store.is_member(org_id, user.user_id):
+        logger.warning(
+            "User %s sent X-Org-Id=%s but is not a member; falling back to personal org",
+            user.user_id,
+            org_id,
+        )
+        org_id = None
+    if org_id:
+        return org_id
+
+    user_orgs = store.list_user_orgs(user.user_id)
+    if not user_orgs:
+        if not create_personal:
+            return None
+        return store.ensure_personal_org(user.user_id, user.email).org_id
+    personal = store.get_personal_org(user.user_id)
+    return personal.org_id if personal else user_orgs[0].org_id
+
+
 def resolve_clips_dir(request: Request, org_id: str | None = None) -> str:
     """Resolve the clips directory for the current request.
 
@@ -51,40 +86,7 @@ def resolve_clips_dir(request: Request, org_id: str | None = None) -> str:
     if user is None:
         return _base_clips_dir
 
-    store = get_org_store()
-
-    # Accept org_id from: explicit param > X-Org-Id header > ?org query param > default (personal org)
-    if not org_id:
-        org_id = request.headers.get("X-Org-Id", "").strip() or None
-    if not org_id:
-        org_id = request.query_params.get("org", "").strip() or None
-
-    if org_id:
-        # Validate user is a member of the requested org. If not — usually a
-        # stale X-Org-Id in localStorage after an org membership change — fall
-        # back to the user's personal org instead of a hard 403. Vapyr hit this
-        # (CRKY-196): settings page showed membership (from the JWT tier) while
-        # uploads failed with "Not a member" because the frontend was sending
-        # an org_id he'd been removed from / never joined.
-        if not user.is_admin and not store.is_member(org_id, user.user_id):
-            logger.warning(
-                "User %s sent X-Org-Id=%s but is not a member; falling back to personal org",
-                user.user_id,
-                org_id,
-            )
-            org_id = None  # fall through to personal-org resolution below
-    if not org_id:
-        # Default to first org (personal org)
-        user_orgs = store.list_user_orgs(user.user_id)
-        if not user_orgs:
-            # User has no orgs — create personal org
-            personal = store.ensure_personal_org(user.user_id, user.email)
-            org_id = personal.org_id
-        else:
-            # Prefer personal org, fall back to first
-            personal = store.get_personal_org(user.user_id)
-            org_id = personal.org_id if personal else user_orgs[0].org_id
-
+    org_id = _active_org_for(request, user, org_id, create_personal=True)
     org_dir = os.path.join(_base_clips_dir, org_id)
     os.makedirs(org_dir, exist_ok=True)
     return org_dir
@@ -106,18 +108,14 @@ def resolve_node_clips_dir(node_org_id: str | None) -> str:
 def resolve_org_id(request: Request) -> str | None:
     """Resolve the active org ID for the current request.
 
-    Returns the org ID from the X-Org-Id header, or falls back to the user's
-    first org. Returns None when auth is disabled or the user has no orgs.
+    Uses the same rules as resolve_clips_dir, so anything stamped with this org
+    (jobs, presets) lands in the org whose clips folder the request reads from.
+    Returns None when there is no user or the user has no orgs.
     """
     user = get_current_user(request)
     if not user:
         return None
-    store = get_org_store()
-    active_org = request.headers.get("X-Org-Id", "").strip()
-    if active_org and (user.is_admin or store.is_member(active_org, user.user_id)):
-        return active_org
-    user_orgs = store.list_user_orgs(user.user_id)
-    return user_orgs[0].org_id if user_orgs else None
+    return _active_org_for(request, user, None, create_personal=False)
 
 
 def validate_clip_access(request: Request, clip_root_path: str) -> bool:

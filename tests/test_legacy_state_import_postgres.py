@@ -12,7 +12,14 @@ import pytest
 
 from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import database
-from web.api.legacy_state_import import STATE_FILE, MigrationConflict, import_legacy_state, main
+from web.api.legacy_state_import import (
+    IMPORTED_MARKER,
+    STATE_FILE,
+    LegacyStateAlreadyImported,
+    MigrationConflict,
+    import_legacy_state,
+    main,
+)
 from web.api.migrate import run_migrations
 
 
@@ -158,6 +165,7 @@ def test_cli_stops_on_a_personal_org_conflict_and_keeps_the_file(tmp_path, backe
     assert _rows("SELECT org_id FROM ck.orgs") == [("auto",)]
     assert _rows("SELECT count(*) FROM ck.org_members") == [(0,)]
     assert not backend.has_setting("orgs") and not backend.has_setting("vram_limit_gb")
+    assert not backend.has_setting(IMPORTED_MARKER)
     assert "users -> ck.users: 1 in file, 1 inserted, 0 already existed" in caplog.text
     assert "'orgs' conflicts with table ck.orgs, constraint orgs_one_personal_per_owner" in caplog.text
     for value in ("secret@example.test", "Secret name", "u1"):
@@ -174,12 +182,14 @@ def test_cli_stops_on_a_personal_org_conflict_and_keeps_the_file(tmp_path, backe
     assert "orgs -> ck.orgs: 1 in file, 1 inserted, 0 already existed" in caplog.text
     assert "org_members -> ck.org_members: 1 in file, 1 inserted, 0 already existed" in caplog.text
     assert _rows("SELECT org_id, user_id FROM ck.org_members") == [("mine", "u1")]
+    assert backend.has_setting(IMPORTED_MARKER)
 
 
 def test_missing_required_value_stops_the_import(tmp_path, backend):
     with pytest.raises(MigrationConflict, match="table ck.credit_grants, constraint not-null on org_id"):
         _run_import(tmp_path, backend, {"credit_grants": {"g": {"seconds": 1}}})
     assert [p.name for p in tmp_path.glob(f"{STATE_FILE}*")] == [STATE_FILE]
+    assert not backend.has_setting(IMPORTED_MARKER)
 
 
 def test_counts_orphaned_memberships_and_allowlist_entries(tmp_path, backend, caplog):
@@ -210,16 +220,50 @@ def test_cli_summarizes_held_keys_and_a_touched_file_merges(tmp_path, backend, c
 
     summary = caplog.records[-1].getMessage()
     assert "NOT imported" in summary and "node_tokens, vram_limit_gb" in summary
-    assert f"{STATE_FILE}.imported back to {STATE_FILE}, `touch` it" in summary
+    assert (
+        f"{STATE_FILE}.imported back to {STATE_FILE}, `touch` it "
+        "and run `python -m web.api.legacy_state_import --force`"
+    ) in summary
     assert _rows("SELECT token FROM ck.node_tokens") == [("current",)]
+    assert backend.has_setting(IMPORTED_MARKER)
 
-    # Following the instructions treats the file as live.
+    # Without --force, rerunning is refused even after touching the file.
     (tmp_path / f"{STATE_FILE}.imported").rename(path)
     os.utime(path, (time.time() + 60,) * 2)
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="web.api.legacy_state_import"):
-        assert main(["--clips-dir", str(tmp_path)]) == 0
+        assert main(["--clips-dir", str(tmp_path)]) == 1
+    assert "--force" in caplog.text
+    assert _rows("SELECT token FROM ck.node_tokens") == [("current",)]
+
+    # Following the instructions with --force treats the file as live.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="web.api.legacy_state_import"):
+        assert main(["--clips-dir", str(tmp_path), "--force"]) == 0
 
     assert "NOT imported" not in caplog.text
     assert _rows("SELECT token FROM ck.node_tokens ORDER BY token") == [("current",), ("older",)]
     assert backend.get_setting("vram_limit_gb") == 24
+
+
+def test_marker_prevents_restoring_deleted_rows_unless_forced(tmp_path, backend):
+    state = {"users": {"u1": {"email": "a@example.test", "tier": "member"}}}
+    assert _run_import(tmp_path, backend, state) == ["users"]
+    marker = backend.get_setting(IMPORTED_MARKER)
+    assert marker is not None
+
+    # Delete the user row (leaving ck.users empty) and drop its settings blob.
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM ck.users")
+        cur.execute("DELETE FROM ck.settings WHERE key = 'users'")
+    assert _rows("SELECT count(*) FROM ck.users") == [(0,)]
+
+    # A stale copy with a fresh mtime is still refused while the marker exists.
+    with pytest.raises(LegacyStateAlreadyImported):
+        _run_import(tmp_path, backend, state, age=-60)
+    assert _rows("SELECT count(*) FROM ck.users") == [(0,)]
+
+    # Forced recovery runs and leaves the original marker intact.
+    assert import_legacy_state(str(tmp_path), backend, force=True) == ["users"]
+    assert _rows("SELECT user_id FROM ck.users") == [("u1",)]
+    assert backend.get_setting(IMPORTED_MARKER) == marker
