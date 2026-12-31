@@ -18,7 +18,13 @@ ARG NVIDIA_PYTORCH_CONTAINER_VERSION=25.09
 
 # NVIDIA / AMD
 FROM ghcr.io/astral-sh/uv:0.7-python3.11-bookworm-slim AS base-nvidia
-FROM rocm/dev-ubuntu-22.04 AS base-amd
+# The ROCm PyTorch wheels bundle the ROCm runtime they use (HIP, rocBLAS, MIOpen, hipBLASLt),
+# so AMD needs only the host's amdgpu driver and /dev/kfd + /dev/dri, not a ROCm base image.
+# rocm/dev-ubuntu was ~9.4 GB compressed on its own and filled the CI runner's disk.
+FROM ghcr.io/astral-sh/uv:0.7-python3.11-bookworm-slim AS base-amd
+# No /opt/rocm in this image, so tell device_utils.is_rocm_system() explicitly.
+# Without amd-smi/rocm-smi, GPU enumeration and free VRAM come from torch (HIP).
+ENV CORRIDORKEY_ROCM=1
 # NVIDIA NGC Container
 FROM nvcr.io/nvidia/pytorch:${NVIDIA_PYTORCH_CONTAINER_VERSION}-py3 AS base-nvidia-ngc
 # Inject uv to manage the dependency graph in this runtime
@@ -30,20 +36,12 @@ ARG GPU_VENDOR
 
 WORKDIR /app
 
-# Install uv in AMD base image (rocm/dev does not ship it by default)
-RUN if [ "$GPU_VENDOR" = "amd" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && \
-        curl -Ls https://astral.sh/uv/install.sh | sh && \
-        ln -sf /root/.local/bin/uv /usr/local/bin/uv && \
-        rm -rf /var/lib/apt/lists/*; \
-    fi
-
 # Create non-root user
 RUN if [ "$GPU_VENDOR" = "nvidia-ngc" ]; then \
         # Let system pick UID to avoid collision with user created in base NGC container
         useradd --create-home nodeuser; \
     else \
-        # ROCm base images may already have uid 1000; fall back to any free uid.
+        # Some base images already have uid 1000; fall back to any free uid.
         if id -u nodeuser >/dev/null 2>&1; then \
             :; \
         elif getent passwd 1000 >/dev/null 2>&1; then \
@@ -65,15 +63,13 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies — GPU vendor determines torch wheel source
+# Install Python dependencies — GPU vendor determines torch wheel source.
+# AMD uses the locked rocm extra: ROCm torch/torchvision and pytorch-triton-rocm, and none of
+# the NVIDIA CUDA wheels (cuBLAS, cuDNN, NCCL, ...) that the default torch pulls in.
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     if [ "$GPU_VENDOR" = "amd" ]; then \
-        uv sync --frozen --no-dev --no-install-project \
-            --inexact \
-            --no-install-package torch --no-install-package torchvision && \
-        uv pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/rocm6.3 && \
-        uv pip install pyrsmi; \
+        uv sync --frozen --no-dev --extra rocm --no-install-project; \
     elif [ "$GPU_VENDOR" = "nvidia-ngc" ]; then \
         # Creates venv with system package access
         # Installs project dependencies and reconciles environment with uv dependency graph ignoring torch and torchvision
@@ -98,8 +94,7 @@ COPY --chown=nodeuser:nodeuser README.md ./
 # Install the project itself (without re-installing torch)
 RUN --mount=type=cache,target=/root/.cache/uv \
     if [ "$GPU_VENDOR" = "amd" ]; then \
-        uv sync --frozen --no-dev --inexact \
-            --no-install-package torch --no-install-package torchvision; \
+        uv sync --frozen --no-dev --extra rocm; \
     elif [ "$GPU_VENDOR" = "nvidia-ngc" ]; then \
         # Should match dependency installation sync without --no-install-package
         uv sync --no-dev \
