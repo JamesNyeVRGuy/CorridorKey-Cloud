@@ -39,7 +39,13 @@ class JobType(Enum):
     PREVIEW_REPROCESS = "preview_reprocess"
     VIDEO_EXTRACT = "video_extract"
     VIDEO_STITCH = "video_stitch"
+    # An inference job rendered again on another owner's node to check the first
+    # result. Nodes see it as plain "inference"; the local worker never runs it.
+    VERIFY_INFERENCE = "verify_inference"
 
+
+# Job param listing the claimer tags that may not claim a verification job.
+VERIFY_NOT_BY = "_verify_not_by"
 
 _WAITING_ENGINE_PREFIX = "Waiting for a node with "
 
@@ -275,6 +281,7 @@ class GPUJobQueue:
         exclude_orgs: set[str] | None = None,
         engines: list[str] | None = None,
         default_engine: str | None = None,
+        claimer_tags: list[str] | None = None,
     ) -> GPUJob | None:
         """Atomically pop the next job and mark it as running.
 
@@ -283,6 +290,8 @@ class GPUJobQueue:
             accepted_types: Job types this claimer can handle. None or empty = all types.
             org_id: Org filter — only claim jobs from this org. None = any org (CRKY-19).
             exclude_orgs: Skip jobs from these orgs (shared node opt-out).
+            claimer_tags: Who the claimer is (node, owner, org). Verification jobs
+                skip claimers sharing a tag with the node being checked.
 
         Returns:
             The claimed job, or None if no claimable job is available.
@@ -299,7 +308,15 @@ class GPUJobQueue:
                 if not is_local_claimer(claimer_id) and job.job_type in _LOCAL_ONLY:
                     continue
                 # Skip jobs this claimer can't handle
-                if accepted_types and job.job_type.value not in accepted_types:
+                is_verify = job.job_type == JobType.VERIFY_INFERENCE
+                seen_type = JobType.INFERENCE.value if is_verify else job.job_type.value
+                if accepted_types and seen_type not in accepted_types:
+                    continue
+                if is_verify and (
+                    is_local_claimer(claimer_id)
+                    or not claimer_tags
+                    or set(claimer_tags) & set(job.params.get(VERIFY_NOT_BY, []))
+                ):
                     continue
                 # Skip jobs from other orgs (CRKY-19)
                 if org_id and job.org_id and job.org_id != org_id:

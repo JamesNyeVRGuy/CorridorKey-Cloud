@@ -71,6 +71,7 @@ class JobState(Protocol):
         exclude_orgs: set[str] | None = None,
         engines: list[str] | None = None,
         default_engine: str | None = None,
+        claimer_tags: list[str] | None = None,
     ) -> GPUJob | None: ...
     def start_job(self, job: GPUJob) -> None: ...
     def complete_job(self, job: GPUJob) -> None: ...
@@ -227,8 +228,11 @@ class InMemoryJobState:
         exclude_orgs: set[str] | None = None,
         engines: list[str] | None = None,
         default_engine: str | None = None,
+        claimer_tags: list[str] | None = None,
     ) -> GPUJob | None:
-        return self._queue.claim_job(claimer_id, accepted_types, org_id, exclude_orgs, engines, default_engine)
+        return self._queue.claim_job(
+            claimer_id, accepted_types, org_id, exclude_orgs, engines, default_engine, claimer_tags
+        )
 
     def start_job(self, job: GPUJob) -> None:
         self._queue.start_job(job)

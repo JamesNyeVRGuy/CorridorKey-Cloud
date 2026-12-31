@@ -676,6 +676,36 @@ within reach of a decoder exploit. A warning is logged.
 A file whose content does not match its extension (for example a JPEG saved as
 `.png`) is now rejected, even though OpenCV used to open it.
 
+## Checking Results From Untrusted Nodes
+
+A node owner can run a modified agent that returns altered frames. The server
+therefore renders a random share of jobs a second time, on a node with a
+different owner and organization, and compares a few random frames. The nodes
+can't tell a check from a normal job.
+
+- Only jobs finished by untrusted nodes are checked. An organization's own nodes
+  and platform admins' nodes are trusted.
+- Checks follow the same rules as normal jobs: organizations that opted out of
+  shared nodes stay opted out. The second node sees the same footage as the first.
+- A check renders the whole job again. The organization isn't charged; the node
+  that does the work earns its usual credits.
+- Results are at `GET /api/admin/verifications` (platform admins), optionally
+  with `?status=failed`. `failed` means the two nodes disagree, not which one is
+  wrong. It is also logged as a warning. No node is paused or penalized for it.
+- `inconclusive` means there was nothing fair to compare: the inputs changed, the
+  second render failed, or no other node was available.
+- Honest nodes don't match exactly: the engine sizes its frame window to the
+  GPU's free memory. The default threshold allows for that, so it catches wrong,
+  blank, swapped or degraded frames, but not a small or subtle edit. Look at
+  `worst_psnr` in passed checks before raising it.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CK_VERIFY_PERCENT` | `5` | Share of eligible jobs to check. `0` turns it off. |
+| `CK_VERIFY_FRAMES` | `8` | Frames compared per output pass. |
+| `CK_VERIFY_PSNR_THRESHOLD` | `30` | Lowest PSNR (dB) that still counts as a match. |
+| `CK_VERIFY_MAX_WAIT_HOURS` | `24` | Give up when no other node takes the check. |
+
 ## Custom Domain and CORS
 
 `CK_SITE_URL` drives most of the "what is my site's URL" logic (password
