@@ -38,4 +38,9 @@ export const NO_STORE_CACHE_CONTROL = 'private, no-store';
 // Unversioned files in public/.
 export const BRAND_CACHE_CONTROL = 'public, max-age=86400, stale-while-revalidate=604800';
 
-export const BRAND_ASSETS = ['/Corridor_Digital_Logo.svg', '/favicon.svg', '/og-image.png'];
+export const BRAND_ASSETS = [
+	'/Corridor_Digital_Logo.svg',
+	'/favicon.svg',
+	'/og-image.png',
+	'/landing/:path*',
+];
