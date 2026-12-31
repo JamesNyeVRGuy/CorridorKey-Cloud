@@ -28,6 +28,7 @@ from enum import Enum
 from typing import Any, Callable
 
 from .errors import JobCancelledError
+from .vram import vram_meets_requirement
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +279,7 @@ class GPUJobQueue:
         exclude_orgs: set[str] | None = None,
         engines: list[str] | None = None,
         default_engine: str | None = None,
+        vram_gb: float | None = None,
     ) -> GPUJob | None:
         """Atomically pop the next job and mark it as running.
 
@@ -286,6 +288,7 @@ class GPUJobQueue:
             accepted_types: Job types this claimer can handle. None or empty = all types.
             org_id: Org filter — only claim jobs from this org. None = any org (CRKY-19).
             exclude_orgs: Skip jobs from these orgs (shared node opt-out).
+            vram_gb: Total VRAM (GB) of the claiming GPU. None or <= 0 disables VRAM filtering.
 
         Returns:
             The claimed job, or None if no claimable job is available.
@@ -309,6 +312,9 @@ class GPUJobQueue:
                     continue
                 # Skip jobs from orgs that opted out of shared nodes
                 if exclude_orgs and job.org_id and job.org_id in exclude_orgs:
+                    continue
+                # Skip jobs that need more VRAM than this GPU has
+                if vram_gb is not None and vram_gb > 0 and not vram_meets_requirement(vram_gb, job.min_vram_gb):
                     continue
 
                 del self._queue[i]

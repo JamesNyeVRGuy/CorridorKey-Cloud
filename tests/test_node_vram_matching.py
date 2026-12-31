@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import fakeredis
+import json
+import pytest
 
 from backend.vram import (
     DEFAULT_MIN_NODE_VRAM_GB,
@@ -271,4 +274,144 @@ class TestGPUJobMinVRAM:
         queued = q.next_job()
         assert queued is not None
         assert queued.min_vram_gb == 6.0
+
+
+@pytest.fixture(params=["memory", "redis"])
+def job_queue(request, monkeypatch):
+    if request.param == "memory":
+        from backend.job_queue import GPUJobQueue
+
+        yield GPUJobQueue()
+        return
+
+    server = fakeredis.FakeServer()
+    client = fakeredis.FakeRedis(server=server, decode_responses=True)
+    monkeypatch.setattr("web.api.redis_client._client", client)
+    monkeypatch.setattr("web.api.redis_client._REDIS_URL", "redis://fake:6379/0")
+    import web.api.redis_client as rc
+
+    rc._script_shas.clear()
+    from web.api.redis_state import RedisJobState
+
+    yield RedisJobState()
+
+
+class TestClaimVRAMFiltering:
+    def test_4gb_node_skips_4k_and_takes_1080p_behind_it(self, job_queue):
+        from backend.job_queue import GPUJob, JobType
+
+        job_4k = GPUJob(JobType.INFERENCE, "shot-4k", priority=10, min_vram_gb=6.0)
+        job_hd = GPUJob(JobType.INFERENCE, "shot-1080p", priority=0, min_vram_gb=4.0)
+        assert job_queue.submit(job_4k)
+        assert job_queue.submit(job_hd)
+
+        claimed = job_queue.claim_job("node-4g", vram_gb=4.0)
+        assert claimed is not None
+        assert claimed.id == job_hd.id
+
+        # The 4K job remains queued for a larger node.
+        remaining = job_queue.queue_snapshot
+        assert [j.id for j in remaining] == [job_4k.id]
+
+        # A 6 GB node (or 5.8 GB with tolerance) can claim it.
+        assert job_queue.claim_job("node-5g", vram_gb=5.0) is None
+        claimed_4k = job_queue.claim_job("node-58g", vram_gb=5.8)
+        assert claimed_4k is not None
+        assert claimed_4k.id == job_4k.id
+
+    def test_gvm_job_waits_for_10gb_node(self, job_queue):
+        from backend.job_queue import _WAITING_ENGINE_PREFIX, GPUJob, JobType
+
+        gvm = GPUJob(
+            JobType.GVM_ALPHA,
+            "shot-gvm",
+            min_vram_gb=10.0,
+            error_message=f"{_WAITING_ENGINE_PREFIX}at least 10 GB VRAM",
+        )
+        assert job_queue.submit(gvm)
+        assert job_queue.claim_job("node-4g", vram_gb=4.0) is None
+        assert job_queue.claim_job("node-8g", vram_gb=8.0) is None
+        assert job_queue.pending_count == 1
+
+        claimed = job_queue.claim_job("node-10g", vram_gb=9.8)
+        assert claimed is not None
+        assert claimed.id == gvm.id
+        assert claimed.error_message is None
+
+    def test_tolerance_and_unfiltered_claimer(self, job_queue):
+        from backend.job_queue import GPUJob, JobType
+
+        job_4g = GPUJob(JobType.INFERENCE, "shot-a", min_vram_gb=4.0)
+        assert job_queue.submit(job_4g)
+
+        assert job_queue.claim_job("node-35", vram_gb=3.5) is None
+        claimed = job_queue.claim_job("node-38", vram_gb=3.8)
+        assert claimed is not None and claimed.id == job_4g.id
+
+        # None / local claimer is unfiltered.
+        gvm = GPUJob(JobType.GVM_ALPHA, "shot-b", min_vram_gb=10.0)
+        assert job_queue.submit(gvm)
+        claimed_local = job_queue.claim_job("local", vram_gb=None)
+        assert claimed_local is not None and claimed_local.id == gvm.id
+
+        # vram_gb=0 means no VRAM reported -> unfiltered.
+        job_6g = GPUJob(JobType.INFERENCE, "shot-c", min_vram_gb=6.0)
+        assert job_queue.submit(job_6g)
+        claimed_unreported = job_queue.claim_job("node-no-vram", vram_gb=0.0)
+        assert claimed_unreported is not None and claimed_unreported.id == job_6g.id
+
+    def test_redis_legacy_job_without_min_vram_is_claimable(self, monkeypatch):
+        server = fakeredis.FakeServer()
+        client = fakeredis.FakeRedis(server=server, decode_responses=True)
+        monkeypatch.setattr("web.api.redis_client._client", client)
+        monkeypatch.setattr("web.api.redis_client._REDIS_URL", "redis://fake:6379/0")
+        import web.api.redis_client as rc
+
+        rc._script_shas.clear()
+        from web.api.redis_state import RedisJobState
+
+        legacy_job = {
+            "id": "legacy01",
+            "job_type": "inference",
+            "clip_name": "old-shot",
+            "params": {},
+            "status": "queued",
+        }
+        client.set("ck:job:legacy01", json.dumps(legacy_job))
+        client.zadd("ck:queue", {"legacy01": -100})
+
+        state = RedisJobState()
+        claimed = state.claim_job("node-4g", vram_gb=4.0)
+        assert claimed is not None
+        assert claimed.id == "legacy01"
+        assert claimed.min_vram_gb == 0
+
+    def test_redis_retry_failed_shards_preserves_min_vram(self, monkeypatch):
+        server = fakeredis.FakeServer()
+        client = fakeredis.FakeRedis(server=server, decode_responses=True)
+        monkeypatch.setattr("web.api.redis_client._client", client)
+        monkeypatch.setattr("web.api.redis_client._REDIS_URL", "redis://fake:6379/0")
+        import web.api.redis_client as rc
+
+        rc._script_shas.clear()
+        from backend.job_queue import GPUJob, JobType
+        from web.api.redis_state import RedisJobState
+
+        state = RedisJobState()
+        shard = GPUJob(
+            job_type=JobType.INFERENCE,
+            clip_name="shot4k",
+            shard_group="sg-redis",
+            shard_index=0,
+            shard_total=1,
+            min_vram_gb=6.0,
+        )
+        assert state.submit(shard)
+        claimed = state.claim_job("node-8g", vram_gb=8.0)
+        assert claimed is not None
+        state.fail_job(claimed, "boom")
+        retried = state.retry_failed_shards("sg-redis")
+        assert len(retried) == 1
+        assert retried[0].min_vram_gb == 6.0
+
 
