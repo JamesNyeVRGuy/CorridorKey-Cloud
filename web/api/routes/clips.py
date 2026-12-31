@@ -305,7 +305,23 @@ def _clip_dimensions(clip) -> tuple[int, int] | None:
                 return media_sandbox.image_size(os.path.join(asset.path, names[0]))
     except Exception:
         logger.debug("Could not determine clip dimensions", exc_info=True)
-    return None
+    return None
+
+def set_job_min_vram(job, clip=None) -> float:
+    """Compute and assign ``job.min_vram_gb`` using cached/header clip dimensions.
+
+    Only probes dimensions for inference jobs; matte and CPU jobs need no probe.
+    """
+    from backend.job_queue import JobType
+    from backend.vram import job_min_vram_gb
+
+    width = height = None
+    if job.job_type == JobType.INFERENCE and clip is not None:
+        dims = _clip_dimensions(clip)
+        if dims is not None:
+            width, height = dims
+    job.min_vram_gb = job_min_vram_gb(job.job_type, width, height)
+    return job.min_vram_gb
 
 
 def _check_exr_windows(path: str) -> None:

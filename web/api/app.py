@@ -282,6 +282,7 @@ async def lifespan(app: FastAPI):
             job.completed_at = jd.get("completed_at", 0)
             job.submitted_by = jd.get("submitted_by")
             job.org_id = jd.get("org_id")
+            job.min_vram_gb = float(jd.get("min_vram_gb", 0) or 0)
             restored.append(job)
         queue.restore_history(restored)
         logger.info(f"Restored {len(saved_history)} jobs from history")

@@ -167,3 +167,108 @@ class TestNodeRegistrationVRAM:
             },
         )
         assert resp.status_code == 200, resp.text
+
+
+class TestGPUJobMinVRAM:
+    def test_serialization_and_legacy_json(self):
+        from backend.job_queue import GPUJob, JobType
+
+        job = GPUJob(job_type=JobType.INFERENCE, clip_name="shot1", min_vram_gb=6.0)
+        data = job.to_dict()
+        assert data["min_vram_gb"] == 6.0
+        restored = GPUJob.from_dict(data)
+        assert restored.min_vram_gb == 6.0
+
+        # Legacy JSON stored before min_vram_gb existed loads with 0.
+        legacy_data = {k: v for k, v in data.items() if k != "min_vram_gb"}
+        legacy = GPUJob.from_dict(legacy_data)
+        assert legacy.min_vram_gb == 0
+
+    def test_set_job_min_vram_uses_dimensions_only_for_inference(self, monkeypatch):
+        from backend.job_queue import GPUJob, JobType
+        from web.api.routes.clips import set_job_min_vram
+
+        probed = []
+
+        def fake_dims(clip):
+            probed.append(clip)
+            return clip
+
+        monkeypatch.setattr("web.api.routes.clips._clip_dimensions", fake_dims)
+
+        gvm = GPUJob(JobType.GVM_ALPHA, "c1")
+        assert set_job_min_vram(gvm, (3840, 2160)) == 10.0
+        assert gvm.min_vram_gb == 10.0
+        assert probed == []  # no probe for matte jobs
+
+        vm = GPUJob(JobType.VIDEOMAMA_ALPHA, "c2")
+        assert set_job_min_vram(vm, (1920, 1080)) == 10.0
+        assert probed == []
+
+        ext = GPUJob(JobType.VIDEO_EXTRACT, "c3")
+        assert set_job_min_vram(ext, (3840, 2160)) == 0.0
+        assert probed == []
+
+        portrait_1440p = GPUJob(JobType.INFERENCE, "c4")
+        assert set_job_min_vram(portrait_1440p, (1440, 2560)) == 4.0
+        assert portrait_1440p.min_vram_gb == 4.0
+
+        uhd = GPUJob(JobType.INFERENCE, "c5")
+        assert set_job_min_vram(uhd, (3840, 2160)) == 6.0
+
+        unknown = GPUJob(JobType.INFERENCE, "c6")
+        assert set_job_min_vram(unknown, None) == 6.0
+
+    def test_waiting_message_when_only_small_nodes_connected(self, monkeypatch):
+        from backend.job_queue import _WAITING_ENGINE_PREFIX, GPUJob, JobType
+        from web.api.routes.jobs import _stamp_job
+
+        backend = create_in_memory_backend()
+        backend.nodes.register(
+            NodeInfo(node_id="small", name="small", host="127.0.0.1", vram_total_gb=4.0, vram_free_gb=4.0)
+        )
+        monkeypatch.setattr("web.api.routes.jobs.get_node_state", lambda: backend.nodes)
+        monkeypatch.setattr("web.api.worker.get_local_gpu_enabled", lambda: False)
+        monkeypatch.setattr("web.api.routes.clips._clip_dimensions", lambda clip: clip)
+
+        gvm = GPUJob(JobType.GVM_ALPHA, "shot-gvm")
+        _stamp_job(gvm, None, clip=(1920, 1080))
+        assert gvm.min_vram_gb == 10.0
+        assert gvm.error_message == f"{_WAITING_ENGINE_PREFIX}at least 10 GB VRAM"
+
+        hd = GPUJob(JobType.INFERENCE, "shot-1080p")
+        _stamp_job(hd, None, clip=(1920, 1080))
+        assert hd.min_vram_gb == 4.0
+        assert hd.error_message is None
+
+    def test_retry_failed_shards_preserves_min_vram(self):
+        from backend.job_queue import GPUJob, GPUJobQueue, JobType
+
+        q = GPUJobQueue()
+        shard = GPUJob(
+            job_type=JobType.INFERENCE,
+            clip_name="shot4k",
+            shard_group="sg-1",
+            shard_index=0,
+            shard_total=1,
+            min_vram_gb=6.0,
+        )
+        assert q.submit(shard)
+        claimed = q.claim_job("local")
+        q.fail_job(claimed, "boom")
+        retried = q.retry_failed_shards("sg-1")
+        assert len(retried) == 1
+        assert retried[0].min_vram_gb == 6.0
+
+    def test_requeue_preserves_min_vram(self):
+        from backend.job_queue import GPUJob, GPUJobQueue, JobType
+
+        q = GPUJobQueue()
+        job = GPUJob(job_type=JobType.INFERENCE, clip_name="shot4k", min_vram_gb=6.0)
+        assert q.submit(job)
+        claimed = q.claim_job("node-1")
+        q.requeue_job(claimed)
+        queued = q.next_job()
+        assert queued is not None
+        assert queued.min_vram_gb == 6.0
+

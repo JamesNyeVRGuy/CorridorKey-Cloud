@@ -837,6 +837,7 @@ class RedisJobState:
                 shard_total=old.shard_total,
                 org_id=old.org_id,
                 submitted_by=old.submitted_by,
+                min_vram_gb=old.min_vram_gb,
             )
             if self.submit(job):
                 submitted.append(job)
