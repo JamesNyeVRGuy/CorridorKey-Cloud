@@ -143,12 +143,14 @@ def estimate_wall_clock_seconds(job_type: str, frame_count: int) -> float:
 
 
 def _effective_billable_frames(job, clip_frame_count: int | None = None) -> int:
-    billable = int(getattr(job, "billable_frames", 0) or 0)
-    if billable > 0:
-        return billable
-    # Jobs created before billable_frames existed fall back to total_frames,
-    # clamped to frame_range or the clip's frame count when known.
-    frames = max(0, int(getattr(job, "total_frames", 0) or 0))
+    raw = getattr(job, "billable_frames", None)
+    if raw is not None:
+        return max(0, int(raw))
+    # Legacy jobs (billable_frames is None) are priced from a server-side frame count
+    # only — never from node-reported total_frames or current_frame.
+    if clip_frame_count is None or clip_frame_count <= 0:
+        return 0
+    frames = int(clip_frame_count)
     params = getattr(job, "params", None) or {}
     fr = params.get("frame_range")
     if isinstance(fr, (list, tuple)) and len(fr) == 2:
@@ -158,12 +160,16 @@ def _effective_billable_frames(job, clip_frame_count: int | None = None) -> int:
                 frames = min(frames, end - start + 1)
         except (TypeError, ValueError):
             pass
-    if clip_frame_count is not None and clip_frame_count > 0:
-        frames = min(frames, int(clip_frame_count))
     return max(0, frames)
 
 
-def job_price_for_job(job, *, status: str | None = None, clip_frame_count: int | None = None) -> float:
+def job_price_for_job(
+    job,
+    *,
+    status: str | None = None,
+    clip_frame_count: int | None = None,
+    max_frames: int | None = None,
+) -> float:
     """Credit price in GPU-seconds for a job given its status."""
     effective_status = status if status is not None else job.status.value
     if effective_status == "failed":
@@ -175,6 +181,8 @@ def job_price_for_job(job, *, status: str | None = None, clip_frame_count: int |
     if SECONDS_PER_FRAME.get(job_type_val, 0.0) <= 0:
         return 0.0
     billable = _effective_billable_frames(job, clip_frame_count=clip_frame_count)
+    if max_frames is not None:
+        billable = min(billable, max(0, int(max_frames)))
     if effective_status == "cancelled":
         if (getattr(job, "phase", "") or "") in _PRE_KEYING_PHASES:
             return 0.0
@@ -190,12 +198,18 @@ def charge_job(
     node=None,
     node_id: str | None = None,
     clip_frame_count: int | None = None,
+    max_frames: int | None = None,
 ) -> float:
     """Charge a job's org at the fixed per-frame rate and credit the node's org the same amount."""
     effective_status = status if status is not None else job.status.value
     if effective_status not in ("completed", "cancelled"):
         return 0.0
-    amount = job_price_for_job(job, status=effective_status, clip_frame_count=clip_frame_count)
+    amount = job_price_for_job(
+        job,
+        status=effective_status,
+        clip_frame_count=clip_frame_count,
+        max_frames=max_frames,
+    )
     if amount <= 0:
         return 0.0
     if job.org_id:
@@ -274,6 +288,19 @@ def org_credits_with_available(org_id: str) -> dict:
     }
 
 
+def owner_credit_lock(org_id: str | None):
+    """Per-owner lock protecting credit check + job submit across all orgs of an owner."""
+    from contextlib import nullcontext
+
+    from .distributed import SharedLock
+
+    if not org_id:
+        return nullcontext()
+    org = get_org_store().get_org(org_id)
+    key = org.owner_id if org and org.owner_id else org_id
+    return SharedLock(f"credits:{key}")
+
+
 def _pending_seconds_by_org(
     org_ids: set[str],
     exclude_job_ids: set[str] | None = None,
@@ -291,12 +318,21 @@ def _pending_seconds_by_org(
         return {}
 
     totals: dict[str, float] = {}
+    seen_ids: set[str] = set()
     for job in jobs:
+        if job.id in seen_ids:
+            continue
+        seen_ids.add(job.id)
         if not job.org_id or job.org_id not in org_ids:
             continue
         if exclude_job_ids and job.id in exclude_job_ids:
             continue
-        price = job_price_for_job(job, status="queued")
+        job_type_val = job.job_type.value if hasattr(job.job_type, "value") else str(job.job_type)
+        params = getattr(job, "params", None) or {}
+        if job_type_val == "video_extract" and params.get("pipeline"):
+            price = job_price("inference", int(params.get("_estimated_billable_frames") or 0))
+        else:
+            price = job_price_for_job(job, status="queued")
         if price > 0:
             totals[job.org_id] = totals.get(job.org_id, 0.0) + price
     return totals

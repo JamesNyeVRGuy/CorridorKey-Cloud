@@ -606,6 +606,7 @@ class RedisJobState:
 
     def requeue_job(self, job: GPUJob) -> None:
         r = get_redis()
+        previous = GPUJob.from_dict(job.to_dict())
         job.status = JobStatus.QUEUED
         job.claimed_by = None
         job.current_frame = 0
@@ -621,6 +622,12 @@ class RedisJobState:
         pipe.set(_job_key(job.id), _save_job(job))
         pipe.delete(_cancel_key(job.id))
         pipe.execute()
+        try:
+            from .routes.nodes import clear_uploaded_frames
+
+            clear_uploaded_frames(previous)
+        except Exception:
+            logger.debug("Failed to clear uploaded frame tracking on requeue", exc_info=True)
         self._progress_counters.pop(job.id, None)
         logger.info(f"Job requeued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 

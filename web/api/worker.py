@@ -319,11 +319,34 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
     manager.send_clip_state_changed(clip.name, "RAW", org_id=job.org_id)
 
 
-def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, queue: JobState | None = None) -> None:
-    """Execute a GPU job (inference, GVM, VideoMaMa)."""
+def verify_clip_frame_count(job: GPUJob, clip) -> str | None:
+    """Return an error message if a clip's frame count changed after submission."""
+    if job.job_type not in (JobType.INFERENCE, JobType.GVM_ALPHA, JobType.VIDEOMAMA_ALPHA):
+        return None
+    if job.billable_frames is None or job.billable_frames <= 0:
+        return None
+    if clip is None or clip.input_asset is None:
+        return None
+    actual = int(clip.input_asset.frame_count or 0)
+    raw_expected = (job.params or {}).get("_clip_frame_count")
+    expected = int(raw_expected) if raw_expected is not None else int(job.billable_frames)
+    if expected > 0 and actual != expected:
+        return (
+            f"Clip '{job.clip_name}' changed after submission "
+            f"(expected {expected} frames, found {actual}). Please resubmit."
+        )
+    return None
+
+
+def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, queue: JobState | None = None) -> int:
+    """Execute a GPU job (inference, GVM, VideoMaMa). Returns the clip's frame count."""
     clip = _find_clip(service, clips_dir, job.clip_name)
     if clip is None:
         raise CorridorKeyError(f"Clip '{job.clip_name}' not found")
+    mismatch = verify_clip_frame_count(job, clip)
+    if mismatch:
+        raise CorridorKeyError(mismatch)
+    clip_frames = int(clip.input_asset.frame_count or 0) if clip.input_asset else 0
     sandboxed = gpu_sandbox.enabled()
 
     def check_cancelled() -> None:
@@ -331,6 +354,8 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, q
             job.check_cancelled()
 
     def on_progress(clip_name: str, current: int, total: int) -> None:
+        if current > 0 and job.phase in ("", "downloading", "first_pass"):
+            job.phase = "keying"
         job.current_frame = current
         job.total_frames = total
         if sandboxed and queue is not None:
@@ -391,6 +416,7 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, q
         pass
 
     manager.send_clip_state_changed(job.clip_name, state, org_id=job.org_id)
+    return clip_frames
 
 
 def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, service: CorridorKeyService) -> None:
@@ -434,40 +460,48 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
             return
 
     next_jobs: list[GPUJob] = []
-    frame_count = clip.input_asset.frame_count if clip.input_asset else 0
+    frame_count = int(clip.input_asset.frame_count or 0) if clip.input_asset else 0
     frame_range = params.get("frame_range")
+    next_params = dict(params)
+    if not (isinstance(frame_range, (list, tuple)) and len(frame_range) == 2):
+        inf_params = params.get("inference_params") or {}
+        fs, fe = inf_params.get("frame_start"), inf_params.get("frame_end")
+        if fs is not None or fe is not None:
+            start = 0 if fs is None else int(fs)
+            end = frame_count - 1 if fe is None else int(fe)
+            if frame_count <= 0 or start < 0 or start > end or end >= frame_count:
+                logger.warning(
+                    "Pipeline chain: invalid frame range %s..%s for '%s' (%d frames)",
+                    start,
+                    end,
+                    job.clip_name,
+                    frame_count,
+                )
+                manager.send_job_warning(
+                    job.id,
+                    f"Pipeline stopped: invalid frame range {start}..{end} for {frame_count} frames.",
+                    org_id=job.org_id,
+                    clip_name=job.clip_name,
+                )
+                return
+            frame_range = [start, end]
+            next_params["frame_range"] = frame_range
     if isinstance(frame_range, (list, tuple)) and len(frame_range) == 2:
         selected_frames = max(0, int(frame_range[1]) - int(frame_range[0]) + 1)
     else:
         selected_frames = frame_count
+    next_params["_clip_frame_count"] = frame_count
     if state in ("RAW", "MASKED", "READY") and job.job_type != JobType.INFERENCE:
         next_jobs = [
             GPUJob(
                 job_type=JobType.INFERENCE,
                 clip_name=job.clip_name,
-                params=params,
+                params=next_params,
                 billable_frames=selected_frames,
             )
         ]
 
-    # Check credit balance before chaining (the initial pipeline submission
-    # estimated the cost, but the balance or clip frame count may have changed)
-    if next_jobs and job.org_id:
-        try:
-            from .credit_guard import check_credit_balance_by_org, job_price_for_job
-
-            est = sum(job_price_for_job(j, status="queued") for j in next_jobs)
-            check_credit_balance_by_org(job.org_id, est, exclude_job_ids={job.id})
-        except Exception as e:
-            logger.warning(f"Pipeline chain: credit check failed for '{job.clip_name}': {e}")
-            manager.send_job_warning(
-                job.id,
-                "Pipeline stopped: insufficient GPU credits for next step.",
-                org_id=job.org_id,
-                clip_name=job.clip_name,
-            )
-            return
-
+    from .credit_guard import check_credit_balance_by_org, job_price_for_job, owner_credit_lock
     from .routes.clips import set_job_min_vram
 
     for next_job in next_jobs:
@@ -477,11 +511,33 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
         # Pin to the same node for single (non-sharded) jobs only
         if len(next_jobs) == 1 and job.claimed_by and not is_local_claimer(job.claimed_by):
             next_job.preferred_node = job.claimed_by
-        if queue.submit(next_job):
-            logger.info(
-                f"Pipeline chain: {job.job_type.value} → {next_job.job_type.value} "
-                f"for '{job.clip_name}' (pinned to {next_job.preferred_node or 'any'})"
-            )
+
+    if not next_jobs:
+        return
+
+    with owner_credit_lock(job.org_id):
+        # Check credit balance before chaining (the initial pipeline submission
+        # estimated the cost, but the balance or clip frame count may have changed)
+        if job.org_id:
+            try:
+                est = sum(job_price_for_job(j, status="queued") for j in next_jobs)
+                check_credit_balance_by_org(job.org_id, est, exclude_job_ids={job.id})
+            except Exception as e:
+                logger.warning(f"Pipeline chain: credit check failed for '{job.clip_name}': {e}")
+                manager.send_job_warning(
+                    job.id,
+                    "Pipeline stopped: insufficient GPU credits for next step.",
+                    org_id=job.org_id,
+                    clip_name=job.clip_name,
+                )
+                return
+
+        for next_job in next_jobs:
+            if queue.submit(next_job):
+                logger.info(
+                    f"Pipeline chain: {job.job_type.value} → {next_job.job_type.value} "
+                    f"for '{job.clip_name}' (pinned to {next_job.preferred_node or 'any'})"
+                )
 
 
 def _run_job(service: CorridorKeyService, job: GPUJob, queue: JobState, clips_dir: str) -> None:
@@ -509,6 +565,7 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
             job_clips_dir = scoped
 
     try:
+        clip_frames: int | None = None
         if job.job_type == JobType.VIDEO_EXTRACT:
             clip = _find_clip(service, job_clips_dir, job.clip_name)
             if clip is None:
@@ -517,10 +574,14 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         elif job.job_type in _CPU_JOB_TYPES:
             raise CorridorKeyError(f"CPU job type '{job.job_type.value}' not yet implemented")
         else:
-            _execute_gpu_job(service, job, job_clips_dir, queue=queue)
+            clip_frames = _execute_gpu_job(service, job, job_clips_dir, queue=queue)
 
         if queue.complete_job(job) is False:
             return
+        if job.org_id:
+            from .credit_guard import charge_job
+
+            charge_job(job, status=JobStatus.COMPLETED.value, clip_frame_count=clip_frames)
         manager.send_job_status(job.id, JobStatus.COMPLETED.value, org_id=job.org_id, clip_name=job.clip_name)
 
         # Auto-chain next pipeline step
@@ -534,9 +595,12 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
             from .credit_guard import charge_job
 
             charge_job(job, status=JobStatus.CANCELLED.value)
-        from .app import _save_history_snapshot
+        try:
+            from .app import _save_history_snapshot
 
-        _save_history_snapshot(queue)
+            _save_history_snapshot(queue)
+        except Exception:
+            logger.warning("Failed to save job history snapshot", exc_info=True)
     except Exception as e:
         error_msg = str(e)
         logger.exception(f"Job {job.id} failed: {error_msg}")
@@ -630,6 +694,8 @@ def worker_loop(
             job = queue.find_job_by_id(job_id)
             oid = job.org_id if job else None
             if job:
+                if current > 0 and (phase is None or phase == "") and job.phase in ("", "downloading", "first_pass"):
+                    job.phase = "keying"
                 if current > 0 or total > 0:
                     job.current_frame = current
                     job.total_frames = total
@@ -662,6 +728,10 @@ def worker_loop(
                 oid = job.org_id
                 if queue.complete_job(job) is False:
                     return
+                if oid:
+                    from .credit_guard import charge_job
+
+                    charge_job(job, status=JobStatus.COMPLETED.value)
                 manager.send_job_status(job_id, JobStatus.COMPLETED.value, org_id=oid, clip_name=clip_name)
                 manager.send_clip_state_changed(clip_name, clip_state, org_id=oid)
                 # Use org-scoped clips dir for pipeline chaining

@@ -441,6 +441,10 @@ def test_job_result_from_non_claiming_node_changes_nothing(report_env, status, c
 
 def test_job_result_replay_does_not_double_charge(report_env):
     env = report_env
+    # Record uploaded frames for the enabled output passes so completion is paid.
+    names = [f"frame_{i:04d}.png" for i in range(env.job_a.billable_frames)]
+    for pass_name in nodes_routes._enabled_output_passes(env.job_a):
+        nodes_routes._record_uploaded_frames(env.job_a, pass_name, names)
     body = {"job_id": env.job_a.id, "status": "completed"}
     hdr = {"Authorization": f"Bearer {TOKEN_A}"}
     assert env.client.post("/api/nodes/node-a/job-result", json=body, headers=hdr).json()["status"] == "ok"

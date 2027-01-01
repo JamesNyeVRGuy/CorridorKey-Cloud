@@ -83,7 +83,7 @@ class GPUJob:
     shard_index: int = 0  # which shard this is (0-based)
     shard_total: int = 1  # total number of shards
     min_vram_gb: float = 0.0  # minimum GPU VRAM required to run this job (0 = any)
-    billable_frames: int = 0  # server-set frame count used for billing; never modified by nodes
+    billable_frames: int | None = None  # server-set frame count (None = legacy, 0 = zero); never modified by nodes
 
     # Progress tracking
     current_frame: int = 0
@@ -157,7 +157,8 @@ class GPUJob:
         job.shard_index = d.get("shard_index", 0)
         job.shard_total = d.get("shard_total", 1)
         job.min_vram_gb = float(d.get("min_vram_gb", 0) or 0)
-        job.billable_frames = max(0, int(d.get("billable_frames", 0) or 0))
+        raw_billable = d.get("billable_frames")
+        job.billable_frames = None if raw_billable is None else max(0, int(raw_billable))
         job.current_frame = d.get("current_frame", 0)
         job.total_frames = d.get("total_frames", 0)
         job.phase = d.get("phase", "")
@@ -342,31 +343,35 @@ class GPUJobQueue:
                 self._running_jobs.append(job)
             logger.info(f"Job started [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
-    def complete_job(self, job: GPUJob) -> None:
-        """Mark a job as successfully completed."""
+    def complete_job(self, job: GPUJob) -> bool:
+        """Mark a running job as successfully completed. Returns False if not running."""
         with self._lock:
+            if job.status != JobStatus.RUNNING or job not in self._running_jobs:
+                return False
             job.status = JobStatus.COMPLETED
             job.completed_at = time.time()
-            if job in self._running_jobs:
-                self._running_jobs.remove(job)
+            self._running_jobs.remove(job)
             self._add_to_history(job)
             logger.info(f"Job completed [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
         # Emit AFTER lock release (Codex: no deadlock risk)
         if self.on_completion:
             self.on_completion(job.clip_name)
+        return True
 
-    def fail_job(self, job: GPUJob, error: str) -> None:
-        """Mark a job as failed."""
+    def fail_job(self, job: GPUJob, error: str) -> bool:
+        """Mark a running job as failed. Returns False if not running."""
         with self._lock:
+            if job.status != JobStatus.RUNNING or job not in self._running_jobs:
+                return False
             job.status = JobStatus.FAILED
             job.error_message = error
-            if job in self._running_jobs:
-                self._running_jobs.remove(job)
+            self._running_jobs.remove(job)
             self._add_to_history(job)
             logger.error(f"Job failed [{job.id}]: {job.job_type.value} for '{job.clip_name}': {error}")
         # Emit AFTER lock release
         if self.on_error:
             self.on_error(job.clip_name, error)
+        return True
 
     def move_job(self, job_id: str, position: int) -> bool:
         """Move a queued job to a specific position (0 = front). Returns False if not found."""
@@ -396,14 +401,16 @@ class GPUJobQueue:
             self._queue.appendleft(job)
             logger.info(f"Job requeued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
-    def mark_cancelled(self, job: GPUJob) -> None:
-        """Mark a running job as cancelled AND remove from running list."""
+    def mark_cancelled(self, job: GPUJob) -> bool:
+        """Mark a running job as cancelled AND remove from running list. Returns False if not running."""
         with self._lock:
+            if job.status != JobStatus.RUNNING or job not in self._running_jobs:
+                return False
             job.status = JobStatus.CANCELLED
-            if job in self._running_jobs:
-                self._running_jobs.remove(job)
+            self._running_jobs.remove(job)
             self._add_to_history(job)
             logger.info(f"Job cancelled [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
+            return True
 
     def cancel_job(self, job: GPUJob) -> None:
         """Request cancellation of a specific job."""
