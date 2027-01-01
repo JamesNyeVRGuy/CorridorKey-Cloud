@@ -49,7 +49,7 @@ def _create(tier: str, name: str = "Team"):
 
 
 class TestTeamOrgLimit:
-    @pytest.mark.parametrize(("tier", "limit"), [("member", 1), ("contributor", 2), ("org_admin", 3)])
+    @pytest.mark.parametrize(("tier", "limit"), [("member", 0), ("contributor", 2), ("org_admin", 3)])
     def test_limit_per_tier(self, store, tier, limit):
         store.ensure_personal_org("u1", "a@example.test")  # does not count
         for _ in range(limit):
@@ -57,6 +57,10 @@ class TestTeamOrgLimit:
         with pytest.raises(HTTPException) as exc:
             _create(tier)
         assert exc.value.status_code == 403
+        if limit == 0:
+            assert exc.value.detail == "Team organizations are for contributors. Contribute a GPU to create one."
+        else:
+            assert "contribute a GPU" not in exc.value.detail
         listed = org_routes.list_my_orgs(_request(tier=tier))
         assert (listed["team_orgs_owned"], listed["team_orgs_limit"]) == (limit, limit)
 
@@ -66,12 +70,34 @@ class TestTeamOrgLimit:
     def test_other_peoples_orgs_do_not_count(self, store):
         other = store.create_org("Theirs", "u2")
         store.add_member(other.org_id, "u1", role="admin")
-        _create("member")
+        _create("contributor", "Team 1")
+        _create("contributor", "Team 2")
 
     def test_deleting_frees_the_slot(self, store):
-        org = _create("member")
-        org_routes.delete_org(org["org_id"], _request())
-        _create("member")
+        first = _create("contributor", "Team 1")
+        _create("contributor", "Team 2")
+        org_routes.delete_org(first["org_id"], _request(tier="contributor"))
+        _create("contributor", "Team 3")
+
+    def test_member_keeps_existing_owned_team(self, store):
+        store.ensure_personal_org("u1", "a@example.test")
+        team = store.create_org("Legacy Team", "u1")
+        listed = org_routes.list_my_orgs(_request(tier="member"))
+        assert team.org_id in {o["org_id"] for o in listed["orgs"]}
+        assert (listed["team_orgs_owned"], listed["team_orgs_limit"]) == (1, 0)
+        assert org_routes.get_org(team.org_id, _request(tier="member"))["org_id"] == team.org_id
+        credit_guard.check_credit_balance(_request(team.org_id, tier="member"), 60)
+        assert org_routes.delete_org(team.org_id, _request(tier="member")) == {"status": "deleted"}
+        assert store.get_org(team.org_id) is None
+
+    def test_member_sees_and_can_leave_invited_team(self, store):
+        team = store.create_org("Invited Team", "u2")
+        store.add_member(team.org_id, "u1", role="member")
+        listed = org_routes.list_my_orgs(_request(tier="member"))
+        assert team.org_id in {o["org_id"] for o in listed["orgs"]}
+        assert org_routes.get_org(team.org_id, _request(tier="member"))["org_id"] == team.org_id
+        assert org_routes.remove_member(team.org_id, "u1", _request(tier="member")) == {"status": "removed"}
+        assert team.org_id not in {o["org_id"] for o in org_routes.list_my_orgs(_request(tier="member"))["orgs"]}
 
     def test_parallel_requests_cannot_pass_the_limit(self, backend):  # noqa: F811
         def create(_):
@@ -132,12 +158,12 @@ class TestSharedFreeHours:
 
     def test_deleting_an_org_does_not_reset_use(self, store):
         home = store.ensure_personal_org("u1", "a@example.test")
-        team = _create("member")
+        team = _create("contributor")
         add_contributed(team["org_id"], HOUR)
         add_consumed(team["org_id"], 3 * HOUR)  # 2 h earned budget + the free hour
-        org_routes.delete_org(team["org_id"], _request())
+        org_routes.delete_org(team["org_id"], _request(tier="contributor"))
         assert get_org_credits(home.org_id).consumed_seconds == HOUR
-        again = store.get_org(_create("member")["org_id"])
+        again = store.get_org(_create("contributor")["org_id"])
         assert not self._allowed(again, 60)
 
     def test_single_org_keeps_its_old_limit(self, store):
@@ -152,6 +178,91 @@ class TestSharedFreeHours:
         home = store.ensure_personal_org("u1", "a@example.test")
         add_consumed(home.org_id, HOUR / 2)
         assert org_routes.get_credits(home.org_id, _request())["available_seconds"] == HOUR / 2
+
+
+class TestAdminCreditsAndActivity:
+    def _patch_admin(self, monkeypatch, store, jobs=()):
+        from web.api.routes import admin
+
+        user = SimpleNamespace(user_id="u1", to_dict=lambda: {"user_id": "u1", "tier": "contributor"})
+        user_store = SimpleNamespace(
+            get_user=lambda uid: user if uid == "u1" else None, get_legacy_approval=lambda _: None
+        )
+        monkeypatch.setattr(admin, "get_user_store", lambda: user_store)
+        monkeypatch.setattr(admin, "get_org_store", lambda: store)
+        monkeypatch.setattr(admin, "audit_from_request", lambda *a, **k: None)
+        running = [j for j in jobs if j.status.value == "running"]
+        queued = [j for j in jobs if j.status.value == "queued"]
+        history = [j for j in jobs if j.status.value not in ("running", "queued")]
+        queue = SimpleNamespace(running_jobs=running, queue_snapshot=queued, history_snapshot=history)
+        monkeypatch.setattr("web.api.deps.get_queue", lambda: queue)
+        return admin
+
+    @staticmethod
+    def _job(submitted_by: str, status: str, current_frame: int, total_frames: int):
+        return SimpleNamespace(
+            submitted_by=submitted_by,
+            status=SimpleNamespace(value=status),
+            current_frame=current_frame,
+            total_frames=total_frames,
+        )
+
+    def test_activity_reports_available_seconds_ratio_and_frames(self, store, monkeypatch):
+        home = store.ensure_personal_org("u1", "a@example.test")
+        team = store.create_org("Team", "u1")
+        add_contributed(home.org_id, HOUR)  # 2h earned budget
+        add_consumed(home.org_id, HOUR / 2)
+        jobs = [
+            self._job("u1", "completed", 90, 100),
+            self._job("u1", "running", 25, 200),
+            self._job("u1", "failed", 10, 50),
+            self._job("other", "completed", 500, 500),
+        ]
+        admin = self._patch_admin(monkeypatch, store, jobs=jobs)
+
+        body = admin.get_user_activity("u1")
+        assert body["credit_ratio"] == credit_guard.CREDIT_RATIO
+        assert body["jobs"] == {"total": 3, "completed": 1, "failed": 1, "running": 1, "frames": 135}
+        by_org = {c["org_id"]: c for c in body["credits"]}
+        assert by_org[home.org_id]["personal"] is True
+        assert by_org[team.org_id]["personal"] is False
+        assert by_org[home.org_id]["available_seconds"] == 1.5 * HOUR
+        assert by_org[team.org_id]["available_seconds"] == 0.5 * HOUR
+
+        monkeypatch.setattr(credit_guard, "CREDIT_RATIO", 0)
+        off = admin.get_user_activity("u1")
+        assert off["credit_ratio"] == 0
+        assert all(c["available_seconds"] is None for c in off["credits"])
+
+    def test_grant_and_bulk_grant_return_available_seconds(self, store, monkeypatch):
+        home = store.ensure_personal_org("u1", "a@example.test")
+        team = store.create_org("Team", "u1")
+        add_consumed(home.org_id, 2 * HOUR)  # grace hour exhausted
+        admin = self._patch_admin(monkeypatch, store)
+        req = _request()
+
+        granted = admin.grant_credits(admin.GrantCreditsRequest(org_id=home.org_id, hours=2.0), req)
+        assert granted["org_id"] == home.org_id
+        assert granted["contributed_hours"] == 2.0
+        assert granted["consumed_hours"] == 2.0
+        assert granted["available_seconds"] == 2 * HOUR * credit_guard.CREDIT_RATIO - 2 * HOUR
+
+        before = admin.get_user_activity("u1")["credits"]
+        home_before = next(c["available_seconds"] for c in before if c["org_id"] == home.org_id)
+        more = admin.grant_credits(admin.GrantCreditsRequest(org_id=home.org_id, hours=1.5), req)
+        assert more["available_seconds"] == round(home_before + 1.5 * HOUR * credit_guard.CREDIT_RATIO, 1)
+
+        bulk = admin.grant_credits_bulk(
+            admin.BulkGrantCreditsRequest(org_ids=[home.org_id, team.org_id, "missing"], hours=1.0),
+            req,
+        )
+        assert bulk["granted"] == 2 and bulk["failed"] == 1
+        by_id = {r["org_id"]: r for r in bulk["results"]}
+        assert by_id[home.org_id]["balance"]["available_seconds"] == round(
+            more["available_seconds"] + HOUR * credit_guard.CREDIT_RATIO, 1
+        )
+        assert by_id[team.org_id]["balance"]["available_seconds"] == HOUR * credit_guard.CREDIT_RATIO
+        assert by_id["missing"]["ok"] is False
 
 
 class TestSharedStorage:

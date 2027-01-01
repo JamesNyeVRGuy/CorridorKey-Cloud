@@ -120,6 +120,21 @@ def get_budget(org_id: str) -> Budget:
     return Budget(org=credits[0], others=credits[1:])
 
 
+def available_seconds(budget: Budget) -> float | None:
+    """Round a budget's available seconds to 0.1, keeping None when enforcement is off."""
+    available = budget.available()
+    return None if available is None else round(available, 1)
+
+
+def org_credits_with_available(org_id: str) -> dict:
+    """Org credit balance dict plus available_seconds (None when enforcement is off)."""
+    budget = get_budget(org_id)
+    return {
+        **budget.org.to_dict(),
+        "available_seconds": available_seconds(budget),
+    }
+
+
 def check_credit_balance(request: Request, estimated_seconds: float = 0) -> None:
     """Check if the user's org has sufficient GPU credits.
 

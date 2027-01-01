@@ -59,7 +59,7 @@ TIER_LIMITS = {
 # Team orgs one account may own, besides its personal org. None = no limit.
 MAX_TEAM_ORGS: dict[str, int | None] = {
     "pending": 0,
-    "member": 1,
+    "member": 0,
     "contributor": 2,
     "org_admin": 3,
     "platform_admin": None,

@@ -64,7 +64,7 @@ def list_my_orgs(request: Request):
 
 @router.post("", dependencies=[Depends(require_member)])
 def create_org(req: CreateOrgRequest, request: Request):
-    """Create a new team org. Requires at least member tier, and a free slot for that tier."""
+    """Create a new team org if the user's tier has a free slot."""
     if not AUTH_ENABLED:
         raise HTTPException(status_code=400, detail="Auth is not enabled")
     user = _get_user(request)
@@ -75,11 +75,15 @@ def create_org(req: CreateOrgRequest, request: Request):
     try:
         org = store.create_team_org(req.name.strip(), user.user_id, limit)
     except OrgLimitReached:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Your account can own {limit} team organization{'' if limit == 1 else 's'}. "
-            "Delete one first, or contribute a GPU to raise the limit.",
-        ) from None
+        if limit == 0:
+            detail = "Team organizations are for contributors. Contribute a GPU to create one."
+        else:
+            # Tiers are changed by admins, not automatically on GPU contribution.
+            detail = (
+                f"Your account can own {limit} team organization{'' if limit == 1 else 's'}. "
+                "Delete one first, or ask an admin to raise your limit."
+            )
+        raise HTTPException(status_code=403, detail=detail) from None
     return org.to_dict()
 
 
@@ -217,15 +221,9 @@ def get_credits(org_id: str, request: Request):
         raise HTTPException(status_code=404, detail="Org not found")
     if not user.is_admin and not store.is_member(org_id, user.user_id):
         raise HTTPException(status_code=403, detail="Not a member of this org")
-    from ..credit_guard import get_budget
+    from ..credit_guard import org_credits_with_available
 
-    budget = get_budget(org_id)
-    available = budget.available()
-    return {
-        **budget.org.to_dict(),
-        # What the org can still use, with the owner's shared free hours. None = not limited.
-        "available_seconds": None if available is None else round(available, 1),
-    }
+    return org_credits_with_available(org_id)
 
 
 @router.get("/{org_id}/storage", dependencies=[Depends(require_authenticated)])
