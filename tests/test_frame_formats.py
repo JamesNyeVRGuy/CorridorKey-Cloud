@@ -46,6 +46,8 @@ def _file(name: str, data: bytes = b"x") -> UploadFile:
 def uploads(tmp_path, monkeypatch):
     monkeypatch.setattr(upload_routes, "check_storage_quota", lambda request: None)
     monkeypatch.setattr(upload_routes, "finish_upload", lambda request: None)
+    # These tests have no request to read the org from.
+    monkeypatch.setattr(upload_routes, "resolve_org_id", lambda request: None, raising=False)
     root = tmp_path / "uploads"
     root.mkdir()
     monkeypatch.setattr(upload_routes, "resolve_clips_dir", lambda request: str(root))
