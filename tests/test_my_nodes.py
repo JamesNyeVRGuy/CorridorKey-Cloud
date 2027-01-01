@@ -23,7 +23,7 @@ from web.api import email as email_mod
 from web.api import orgs as orgs_mod
 from web.api.auth import UserContext
 from web.api.migrate import run_migrations
-from web.api.node_config_store import load_node_config
+from web.api.node_config_store import load_node_config, save_node_config
 from web.api.reaper import _reap_once
 from web.api.routes import admin as admin_routes
 from web.api.routes import nodes as nodes_routes
@@ -462,6 +462,41 @@ def test_deleting_a_user_takes_all_their_tokens_and_nodes_along(env, leaving):
     assert leaving.delete("/api/admin/users/creator", "platform").status_code == 200
     assert env.users.get_user("creator") is None
     assert _live_tokens(env, leaving) == _live_nodes(env) == {"rig-member"}
+
+
+def test_user_with_a_token_can_be_deleted_while_sign_in_is_off(env, leaving, monkeypatch):
+    monkeypatch.setattr("web.api.auth.AUTH_ENABLED", False)
+    monkeypatch.setattr("web.api.tier_guard.AUTH_ENABLED", False)
+    assert env.client.delete("/api/admin/users/creator").status_code == 200
+    assert _live_tokens(env, leaving) == {"rig-member"}
+
+
+def test_leaving_forgets_the_settings_of_a_node_that_is_not_listed(env, leaving):
+    save_node_config("rig", {"visibility": "shared"})
+    env.nodes.unregister("rig")  # as after an API restart without Redis
+    assert leaving.delete(leaving.member_path, "orgadmin").status_code == 200
+    assert load_node_config("rig") is None
+
+
+def test_repeated_removal_revokes_a_token_the_first_one_missed(env, leaving, monkeypatch):
+    real, late = env.orgs.remove_member, []
+
+    def fail(*_a):
+        raise RuntimeError("broken")
+
+    with monkeypatch.context() as broken, pytest.raises(RuntimeError):
+
+        def remove_member(org_id, user_id):
+            late.append(env.new())
+            broken.setattr(env.tokens, "revoke", fail)
+            return real(org_id, user_id)
+
+        broken.setattr(env.orgs, "remove_member", remove_member)
+        leaving.delete(leaving.member_path, "orgadmin")
+    assert _valid(env, late[0])
+
+    assert leaving.delete(leaving.member_path, "orgadmin").status_code == 404
+    assert not _valid(env, late[0])
 
 
 def test_simultaneous_rerolls_have_one_winner(env):

@@ -511,13 +511,12 @@ def _token_not_found() -> HTTPException:
     return HTTPException(status_code=404, detail="Token not found")
 
 
-def _audit_token(action: str, request: Request, user: UserContext, token: NodeToken, **details: str) -> None:
-    from ..audit import audit_log
+def _audit_token(action: str, request: Request, token: NodeToken, **details: str) -> None:
+    from ..audit import audit_from_request
 
-    client = request.client
-    audit_log(
+    audit_from_request(
         action,
-        actor=user.user_id,
+        request,
         target_type="node_token",
         target_id=token.token_preview,
         details={
@@ -527,22 +526,25 @@ def _audit_token(action: str, request: Request, user: UserContext, token: NodeTo
             "node_id": token.node_id,
             **details,
         },
-        ip_address=client.host if client else "",
     )
 
 
-def _revoke(token: NodeToken, request: Request, user: UserContext) -> None:
+def _revoke(token: NodeToken, request: Request) -> None:
     get_node_token_store().revoke(token.token_hash)
     if not token.revoked:
-        _audit_token("node_token.revoked", request, user, token)
+        _audit_token("node_token.revoked", request, token)
 
 
 def remove_nodes_of_user(user_id: str, request: Request, *, org_id: str | None = None) -> None:
     """Revoke a user's node tokens and remove their nodes, in one org or in all. Safe to repeat."""
+    from ..node_config_store import delete_node_config
+
     # Tokens first, so that a node cannot register again.
     for token in get_node_token_store().list_for_creator(user_id):
         if not token.revoked and org_id in (None, token.org_id):
-            _revoke(token, request, _signed_in_user(request))
+            _revoke(token, request)
+            if token.node_id:
+                delete_node_config(token.node_id)
     for node in list(get_node_state().list_nodes()):
         if node.owner_user_id == user_id and org_id in (None, node.org_id):
             _remove_node(node)
@@ -553,7 +555,7 @@ def revoke_node_token(token_preview: str, request: Request):
     """Revoke a node token by its preview (first 8 chars). For its creator and org admins."""
     user = _signed_in_user(request)
     target = _find_token(token_preview, lambda t: _can_revoke_token(user, t))
-    _revoke(target, request, user)
+    _revoke(target, request)
     return {"status": "revoked"}
 
 
@@ -569,7 +571,7 @@ def reroll_node_token(token_preview: str, request: Request):
     token = get_node_token_store().reroll(target.token_hash)
     if token is None:
         raise _token_not_found()
-    _audit_token("node_token.rerolled", request, user, target, new_token_preview=token.token_preview)
+    _audit_token("node_token.rerolled", request, target, new_token_preview=token.token_preview)
     return token.to_dict()
 
 
