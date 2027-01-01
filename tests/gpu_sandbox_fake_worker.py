@@ -62,6 +62,18 @@ def _hold(clip_root: str, own_mb: int, child_mb: int) -> None:
     del data
 
 
+def _fill_requests() -> None:
+    """Fill the worker's own request pipe, so the parent cannot write to it."""
+    fd = os.open("/proc/self/fd/0", os.O_WRONLY | os.O_NONBLOCK)
+    os.write(fd, b"x\n")  # not a request: ends the thread that reads them
+    time.sleep(0.2)
+    try:
+        while True:
+            os.write(fd, b"x" * 4096)
+    except BlockingIOError:
+        os.close(fd)
+
+
 def _probe(clip_root: str, targets: dict) -> dict:
     """What a compromised decoder would find."""
 
@@ -117,7 +129,16 @@ class FakeService:
             on_warning("probed " * 1000)
         on_phase_progress(clip.name, "first_pass", 1, 1)
         on_progress(clip.name, 0, 20)
-        if mode == "hang":
+        if mode in ("jam", "jam_hang"):
+            _fill_requests()
+        if mode == "die_after_cancel":
+            while not job.is_cancelled:
+                time.sleep(0.02)
+            os._exit(7)
+        if mode == "lower_oom":
+            with open(f"/proc/self/task/{os.getpid()}/oom_score_adj", "w", encoding="ascii") as stream:
+                stream.write(str(job.params["score"]))
+        if mode in ("hang", "jam_hang", "lower_oom"):
             _hold(clip.root_path, job.params.get("own_mb", 0), job.params.get("child_mb", 0))
         deadline = time.monotonic() + 30
         while mode == "wait" and time.monotonic() < deadline:

@@ -62,7 +62,7 @@ def confine(policy: dict) -> dict:
     from web.api import media_confine
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    prefer_oom_kill()  # Landlock makes the file unwritable
+    prefer_oom_kill()  # a compromised worker can lower it again; the parent watches for that
     applied = {"landlock": False, "seccomp": True}
     applied["landlock"] = media_confine.restrict_filesystem(
         read=policy["read"], write=policy["write"], execute=policy["execute"], links=policy["links"]

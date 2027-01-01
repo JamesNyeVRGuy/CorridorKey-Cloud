@@ -665,6 +665,9 @@ Limits of this protection:
 - The worker shares the GPU and its driver with the host, and may read `/sys`.
 - GPU memory, disk use and the number of processes are not limited. There is no
   separate CPU time limit; the time limit below covers it.
+- The memory limit below counts process memory. It does not see files held in
+  memory (`memfd`, tmpfs). Give the API container a memory limit (`mem_limit`
+  in compose) to cover those too.
 - Without Landlock (Linux older than 5.13) the file restrictions are absent and
   a warning is logged.
 - Clips must be real files below the organization folder. Projects that
@@ -678,9 +681,10 @@ the next job, when:
 - the worker has not stopped 30 seconds after a cancel;
 - the job runs longer than 1800 seconds plus `CK_LOCAL_GPU_SECONDS_PER_FRAME`
   for each frame, at most 24 hours;
-- the worker and its child processes together hold more host memory than
-  `CK_LOCAL_GPU_MEMORY_MB`. It is checked once a second, and the worker is also
-  the kernel OOM killer's first choice.
+- the worker and its child processes together hold more host memory, including
+  swap, than `CK_LOCAL_GPU_MEMORY_MB`. It is checked once a second;
+- the worker or a child process lowers its `oom_score_adj`. The worker is the
+  kernel OOM killer's first choice.
 
 `CK_LOCAL_GPU_SANDBOX=off` runs GPU jobs as before, with the API's secrets
 within reach of a decoder exploit and without these limits. A warning is logged.
@@ -690,7 +694,7 @@ within reach of a decoder exploit and without these limits. A warning is logged.
 | `CK_MEDIA_SANDBOX` | `on` | `off` decodes in the API process. Local development and tests only. |
 | `CK_LOCAL_GPU_SANDBOX` | `on` | `off` runs local GPU jobs unconfined. |
 | `CK_LOCAL_GPU_SECONDS_PER_FRAME` | `30` | Time allowed per frame of a local GPU job, on top of 1800 seconds. `0` turns the limit off. |
-| `CK_LOCAL_GPU_MEMORY_MB` | `0` | Host memory for a local GPU job. `0` means 75% of the host or container limit. |
+| `CK_LOCAL_GPU_MEMORY_MB` | `0` | Host memory for a local GPU job. `0` means 75% of the host or container limit, divided by the number of local GPUs. |
 | `CK_MEDIA_SANDBOX_WORKERS` | `4` | Concurrent decode workers per API process. |
 | `CK_MEDIA_SANDBOX_MEMORY_MB` | `8192` | Address space limit per decode or ffmpeg run. |
 | `CK_MEDIA_SANDBOX_TIMEOUT` | `60` | Seconds allowed per image. |
