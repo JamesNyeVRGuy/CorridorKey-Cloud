@@ -850,6 +850,7 @@ class RedisJobState:
                 org_id=old.org_id,
                 submitted_by=old.submitted_by,
                 min_vram_gb=old.min_vram_gb,
+                billable_frames=old.billable_frames,
             )
             if self.submit(job):
                 submitted.append(job)

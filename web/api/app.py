@@ -16,7 +16,7 @@ from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipResponder
 from starlette.types import Message, Receive, Scope, Send
 
-from backend.job_queue import GPUJob, JobStatus, JobType
+from backend.job_queue import GPUJob, JobStatus, JobType, is_local_claimer
 from backend.project import projects_root
 
 from . import media_sandbox, shutdown
@@ -118,33 +118,26 @@ def _resolve_cors_origins() -> list[str]:
 
 
 def _track_consumed_credits(queue) -> None:
-    """Track GPU-seconds consumed by the most recently completed job (CRKY-6)."""
-    import time as _t
-
+    """Charge GPU credits for the most recently completed local job (CRKY-6)."""
     try:
         history = queue.history_snapshot
         if not history:
             return
-        # Most recent completed job
         job = history[-1]
         if job.status.value != "completed":
-            logger.info(f"Credit tracking: job {job.id} status={job.status.value}, skipping")
+            logger.info("Credit tracking: job %s status=%s, skipping", job.id, job.status.value)
+            return
+        if job.claimed_by and not is_local_claimer(job.claimed_by):
+            # Remote node completions are charged (and credited) in report_job_result.
             return
         if not job.org_id:
-            logger.info(f"Credit tracking: job {job.id} has no org_id, skipping")
+            logger.info("Credit tracking: job %s has no org_id, skipping", job.id)
             return
-        if not job.started_at:
-            logger.info(f"Credit tracking: job {job.id} has no started_at, skipping")
-            return
-        elapsed = _t.time() - job.started_at
-        if elapsed <= 0:
-            return
-        from .gpu_credits import add_consumed
+        from .credit_guard import charge_job
 
-        add_consumed(job.org_id, elapsed)
-        logger.info(f"Credit tracking: {elapsed:.1f}s consumed by org {job.org_id} (job {job.id})")
+        charge_job(job, status="completed")
     except Exception as e:
-        logger.debug(f"Credit tracking failed: {e}")
+        logger.debug("Credit tracking failed: %s", e)
 
 
 def _save_history_snapshot(queue) -> None:
@@ -161,6 +154,7 @@ def _save_history_snapshot(queue) -> None:
                 "claimed_by": j.claimed_by,
                 "current_frame": j.current_frame,
                 "total_frames": j.total_frames,
+                "billable_frames": j.billable_frames,
                 "started_at": j.started_at,
                 "completed_at": j.completed_at,
                 "submitted_by": j.submitted_by,
@@ -278,6 +272,7 @@ async def lifespan(app: FastAPI):
             job.claimed_by = jd.get("claimed_by")
             job.current_frame = jd.get("current_frame", 0)
             job.total_frames = jd.get("total_frames", 0)
+            job.billable_frames = max(0, int(jd.get("billable_frames", 0) or 0))
             job.started_at = jd.get("started_at", 0)
             job.completed_at = jd.get("completed_at", 0)
             job.submitted_by = jd.get("submitted_by")

@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from backend.job_queue import GPUJob, JobType
 
 from ..auth import get_current_user
-from ..credit_guard import check_credit_balance, estimate_gpu_seconds
+from ..credit_guard import check_credit_balance, estimate_wall_clock_seconds, job_price, job_price_for_job
 from ..deps import get_node_state, get_queue, get_service
 from ..replica_liveness import is_local_claimer
 from ..schemas import (
@@ -178,23 +178,24 @@ def _job_to_schema(job: GPUJob, is_admin: bool = False) -> JobSchema:
 
 @router.get("/estimate", summary="Estimate GPU cost")
 def estimate_job_cost(job_type: str = "inference", frame_count: int = 0, num_shards: int = 1):
-    """Estimate GPU cost for a job based on historical data (CRKY-34)."""
+    """Price a job at the fixed per-frame rate and estimate wall-clock time from history."""
     from ..credit_guard import _DEFAULT_SPF
 
     if job_type not in _DEFAULT_SPF:
         raise HTTPException(status_code=400, detail=f"Unknown job type: {job_type}")
 
-    estimated_seconds = estimate_gpu_seconds(job_type, frame_count)
-    avg_spf = estimated_seconds / max(1, frame_count)
-    wall_clock = estimated_seconds / max(1, num_shards)
+    price_seconds = job_price(job_type, frame_count)
+    wall_seconds = estimate_wall_clock_seconds(job_type, frame_count)
+    avg_spf = wall_seconds / max(1, frame_count)
+    wall_clock = wall_seconds / max(1, num_shards)
 
     return {
         "job_type": job_type,
         "frame_count": frame_count,
         "num_shards": num_shards,
         "avg_seconds_per_frame": round(avg_spf, 3),
-        "estimated_gpu_seconds": round(estimated_seconds, 1),
-        "estimated_gpu_minutes": round(estimated_seconds / 60, 1),
+        "estimated_gpu_seconds": round(price_seconds, 1),
+        "estimated_gpu_minutes": round(price_seconds / 60, 1),
         "estimated_wall_clock_seconds": round(wall_clock, 1),
     }
 
@@ -287,11 +288,12 @@ def submit_inference(req: InferenceJobRequest, request: Request):
         if clip is not None:
             _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
         selected_frames = _selected_count(frame_count, frame_range)
-        est = estimate_gpu_seconds("inference", selected_frames)
+        est = job_price("inference", selected_frames)
 
         job = GPUJob(
             job_type=JobType.INFERENCE,
             clip_name=clip_name,
+            billable_frames=selected_frames,
             params={
                 "inference_params": _inference_params_dict(params, req.engine),
                 "output_config": output_config.model_dump(),
@@ -404,16 +406,19 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
         if req.params.alpha_hint and req.params.alpha_hint.enabled:
             _validate_alpha_hint_for_clip(clip_name, clip.root_path, req.params, frame_count, frame_range)
 
+        selected_frames = _selected_count(frame_count, frame_range)
+        est = job_price("inference", selected_frames)
         job = GPUJob(
             job_type=JobType.INFERENCE,
             clip_name=clip_name,
+            billable_frames=selected_frames,
             params={
                 "inference_params": _inference_params_dict(req.params, req.engine),
                 "output_config": req.output_config.model_dump(),
                 "frame_range": list(frame_range) if frame_range else None,
             },
         )
-        _stamp_job(job, request, frame_count=_selected_count(frame_count, frame_range), clip=clip)
+        _stamp_job(job, request, estimated_seconds=est, frame_count=selected_frames, clip=clip)
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
 
@@ -445,7 +450,9 @@ def retry_shard_group(group_id: str, request: Request):
     """Re-submit failed shards from a group. Only the submitter or platform admin."""
     queue = get_queue()
     _check_shard_group_ownership(queue, group_id, request)
-    check_credit_balance(request)
+    failed_shards = [j for j in queue.history_snapshot if j.shard_group == group_id and j.status.value == "failed"]
+    retry_price = sum(job_price_for_job(j, status="queued") for j in failed_shards)
+    check_credit_balance(request, estimated_seconds=retry_price)
     new_jobs = queue.retry_failed_shards(group_id)
     return {
         "status": "retried",
@@ -511,8 +518,8 @@ def submit_gvm(req: GVMJobRequest, request: Request):
         if clip is None:
             continue
         frame_count = clip.input_asset.frame_count if clip.input_asset else 0
-        est = estimate_gpu_seconds("gvm_alpha", frame_count)
-        job = GPUJob(job_type=JobType.GVM_ALPHA, clip_name=clip_name)
+        est = job_price("gvm_alpha", frame_count)
+        job = GPUJob(job_type=JobType.GVM_ALPHA, clip_name=clip_name, billable_frames=frame_count)
         _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count, clip=clip)
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
@@ -537,11 +544,12 @@ def submit_videomama(req: VideoMaMaJobRequest, request: Request):
     for clip_name in req.clip_names:
         clip = clip_map.get(clip_name)
         frame_count = clip.input_asset.frame_count if clip and clip.input_asset else 0
-        est = estimate_gpu_seconds("videomama_alpha", frame_count)
+        est = job_price("videomama_alpha", frame_count)
 
         job = GPUJob(
             job_type=JobType.VIDEOMAMA_ALPHA,
             clip_name=clip_name,
+            billable_frames=frame_count,
             params={"chunk_size": req.chunk_size},
         )
         _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count, clip=clip)
@@ -581,6 +589,9 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
         "output_config": output_config.model_dump(),
     }
     submitted = []
+    # Extract jobs cost 0 in the queue, so track their future inference price
+    # within the same request without double-counting already-queued inference jobs.
+    batch_extra_seconds = 0.0
     for clip_name in req.clip_names:
         clip = clip_map.get(clip_name)
         if not clip:
@@ -593,30 +604,46 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
         if params.alpha_hint and params.alpha_hint.enabled:
             _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
         clip_pipeline_params = {**pipeline_params, "frame_range": list(frame_range) if frame_range else None}
+        selected_frames = _selected_count(frame_count, frame_range)
 
         if state == "EXTRACTING":
-            jobs = [GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, params=clip_pipeline_params)]
+            jobs = [
+                GPUJob(
+                    job_type=JobType.VIDEO_EXTRACT,
+                    clip_name=clip_name,
+                    billable_frames=0,
+                    params=clip_pipeline_params,
+                )
+            ]
         elif state in ("RAW", "MASKED", "READY", "COMPLETE"):
-            jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=clip_name, params=clip_pipeline_params)]
+            jobs = [
+                GPUJob(
+                    job_type=JobType.INFERENCE,
+                    clip_name=clip_name,
+                    billable_frames=selected_frames,
+                    params=clip_pipeline_params,
+                )
+            ]
         else:
             continue
 
-        # Estimate the FULL remaining pipeline cost, not just this step.
-        # The pipeline auto-chains, so we need to project the total.
-        est = 0.0
-        est += estimate_gpu_seconds("inference", _selected_count(frame_count, frame_range))
+        # Check the GPU step price once for this clip's pipeline.
+        step_price = job_price("inference", selected_frames)
+        est = batch_extra_seconds + step_price
 
         for job in jobs:
             _stamp_job(
                 job,
                 request,
                 estimated_seconds=est,
-                frame_count=_selected_count(frame_count, frame_range),
+                frame_count=selected_frames,
                 clip=clip,
             )
             est = 0  # only charge once for the whole pipeline
             if queue.submit(job):
                 submitted.append(_job_to_schema(job))
+                if job.job_type == JobType.VIDEO_EXTRACT:
+                    batch_extra_seconds += step_price
 
     if not submitted:
         raise HTTPException(status_code=409, detail="No jobs submitted (clips may already be complete or duplicates)")
@@ -630,7 +657,7 @@ def submit_extract(req: ExtractJobRequest, request: Request):
     queue = get_queue()
     submitted = []
     for clip_name in req.clip_names:
-        job = GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name)
+        job = GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, billable_frames=0)
         _stamp_job(job, request)
         if queue.submit(job):
             submitted.append(_job_to_schema(job))

@@ -83,6 +83,7 @@ class GPUJob:
     shard_index: int = 0  # which shard this is (0-based)
     shard_total: int = 1  # total number of shards
     min_vram_gb: float = 0.0  # minimum GPU VRAM required to run this job (0 = any)
+    billable_frames: int = 0  # server-set frame count used for billing; never modified by nodes
 
     # Progress tracking
     current_frame: int = 0
@@ -125,6 +126,7 @@ class GPUJob:
             "shard_index": self.shard_index,
             "shard_total": self.shard_total,
             "min_vram_gb": self.min_vram_gb,
+            "billable_frames": self.billable_frames,
             "current_frame": self.current_frame,
             "total_frames": self.total_frames,
             "phase": self.phase,
@@ -155,6 +157,7 @@ class GPUJob:
         job.shard_index = d.get("shard_index", 0)
         job.shard_total = d.get("shard_total", 1)
         job.min_vram_gb = float(d.get("min_vram_gb", 0) or 0)
+        job.billable_frames = max(0, int(d.get("billable_frames", 0) or 0))
         job.current_frame = d.get("current_frame", 0)
         job.total_frames = d.get("total_frames", 0)
         job.phase = d.get("phase", "")
@@ -549,6 +552,7 @@ class GPUJobQueue:
                     org_id=old.org_id,
                     submitted_by=old.submitted_by,
                     min_vram_gb=old.min_vram_gb,
+                    billable_frames=old.billable_frames,
                 )
                 new_jobs.append(job)
         # Submit outside lock

@@ -1,6 +1,7 @@
 """GPU credit tracking — contributed vs consumed per org (CRKY-6).
 
-Tracks GPU-seconds contributed by nodes and consumed by jobs per org.
+Tracks GPU credits (expressed in GPU-seconds at fixed per-frame rates, not
+wall-clock time) contributed by nodes and consumed by jobs per org.
 Used by the credit enforcement system (CRKY-37) to ensure fair
 resource sharing.
 

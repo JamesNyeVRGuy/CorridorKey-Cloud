@@ -924,20 +924,12 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
         status_val = JobStatus.COMPLETED.value if req.status == "completed" else JobStatus.CANCELLED.value
         manager.send_job_status(job.id, status_val, org_id=oid, clip_name=job.clip_name)
 
-        # Credit/charge GPU time for completed AND cancelled (user got partial output).
+        # Charge the fixed per-frame price for completed and cancelled jobs
+        # (cancelled jobs only pay for frames keyed before stopping).
         # Failed jobs are not charged — system fault, no usable output.
-        if elapsed > 0:
-            if job.org_id:
-                from ..gpu_credits import add_consumed
+        from ..credit_guard import charge_job
 
-                add_consumed(job.org_id, elapsed)
-                logger.info(f"Credit: {elapsed:.1f}s consumed by org {job.org_id} ({req.status})")
-            if node and node.org_id:
-                if not job.org_id or job.org_id == node.org_id or node.visibility == "shared":
-                    from ..gpu_credits import add_contributed
-
-                    add_contributed(node.org_id, elapsed)
-                    logger.info(f"Credit: +{elapsed:.1f}s by node {node_id} -> org {node.org_id}")
+        charge_job(job, status=req.status, node=node, node_id=node_id)
 
         if req.status == "completed":
             from ..node_reputation import record_job_completed

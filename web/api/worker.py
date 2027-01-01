@@ -435,17 +435,29 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
 
     next_jobs: list[GPUJob] = []
     frame_count = clip.input_asset.frame_count if clip.input_asset else 0
+    frame_range = params.get("frame_range")
+    if isinstance(frame_range, (list, tuple)) and len(frame_range) == 2:
+        selected_frames = max(0, int(frame_range[1]) - int(frame_range[0]) + 1)
+    else:
+        selected_frames = frame_count
     if state in ("RAW", "MASKED", "READY") and job.job_type != JobType.INFERENCE:
-        next_jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=job.clip_name, params=params)]
+        next_jobs = [
+            GPUJob(
+                job_type=JobType.INFERENCE,
+                clip_name=job.clip_name,
+                params=params,
+                billable_frames=selected_frames,
+            )
+        ]
 
     # Check credit balance before chaining (the initial pipeline submission
-    # estimated the full cost, but the estimate may have been wrong)
+    # estimated the cost, but the balance or clip frame count may have changed)
     if next_jobs and job.org_id:
         try:
-            from .credit_guard import check_credit_balance_by_org, estimate_gpu_seconds
+            from .credit_guard import check_credit_balance_by_org, job_price_for_job
 
-            est = sum(estimate_gpu_seconds(j.job_type.value, frame_count) for j in next_jobs)
-            check_credit_balance_by_org(job.org_id, est)
+            est = sum(job_price_for_job(j, status="queued") for j in next_jobs)
+            check_credit_balance_by_org(job.org_id, est, exclude_job_ids={job.id})
         except Exception as e:
             logger.warning(f"Pipeline chain: credit check failed for '{job.clip_name}': {e}")
             manager.send_job_warning(
@@ -517,16 +529,11 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         if queue.mark_cancelled(job) is False:
             return
         manager.send_job_status(job.id, JobStatus.CANCELLED.value, org_id=job.org_id, clip_name=job.clip_name)
-        # Credit partial GPU time consumed before cancellation
-        if job.started_at > 0 and job.org_id:
-            import time as _t
+        # Charge only for frames really completed before cancellation
+        if job.org_id:
+            from .credit_guard import charge_job
 
-            elapsed = _t.time() - job.started_at
-            if elapsed > 0:
-                from .gpu_credits import add_consumed
-
-                add_consumed(job.org_id, elapsed)
-                logger.info(f"Credit tracking (cancelled): {elapsed:.1f}s consumed by org {job.org_id}")
+            charge_job(job, status=JobStatus.CANCELLED.value)
         from .app import _save_history_snapshot
 
         _save_history_snapshot(queue)

@@ -1,8 +1,8 @@
 """GPU credit enforcement — blocks job submission if over ratio (CRKY-37).
 
-Checks the requesting user's org credit balance before allowing job
-submission. Projects the estimated cost of the new job into the ratio
-calculation — if the job would push the org over the limit, it's rejected.
+Jobs are priced at a fixed rate of GPU-seconds per frame (not wall-clock time),
+so the same clip costs the same on every node. Credit checks count the new job
+plus every queued or running job across all orgs of the same owner.
 
 Settings:
 - CK_CREDIT_RATIO: max consumed/contributed ratio (default 2.0).
@@ -11,6 +11,13 @@ Settings:
 - CK_CREDIT_GRACE: free GPU-seconds before enforcement kicks in
   (default 3600 = 1 hour). Allows new orgs to submit jobs before
   they've set up nodes.
+- CK_CREDIT_SECONDS_PER_FRAME_INFERENCE: credit GPU-seconds per frame for
+  inference jobs (default 1.5).
+- CK_CREDIT_SECONDS_PER_FRAME_GVM: credit GPU-seconds per frame for
+  gvm_alpha jobs (default 2.5).
+- CK_CREDIT_SECONDS_PER_FRAME_VIDEOMAMA: credit GPU-seconds per frame for
+  videomama_alpha jobs (default 1.5).
+Invalid, negative, or non-finite rate overrides fall back to their defaults.
 
 Hours an org earns with its nodes, or gets from an admin, are its own. Free
 hours (the grace period, starter and monthly credits) belong to the owner's
@@ -21,6 +28,7 @@ mean more free hours.
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass
 
@@ -38,7 +46,22 @@ CREDIT_RATIO = float(os.environ.get("CK_CREDIT_RATIO", "2.0").strip())
 # Grace period: free GPU-seconds before enforcement (default 1 hour)
 CREDIT_GRACE = float(os.environ.get("CK_CREDIT_GRACE", "3600").strip())
 
-# Default seconds-per-frame estimates when no history is available
+# Fixed credit rates (GPU-seconds per frame) by job type. CPU jobs are free.
+_DEFAULT_RATES: dict[str, float] = {
+    "inference": 1.5,
+    "gvm_alpha": 2.5,
+    "videomama_alpha": 1.5,
+    "video_extract": 0.0,
+    "video_stitch": 0.0,
+}
+
+_RATE_ENV_VARS: dict[str, str] = {
+    "inference": "CK_CREDIT_SECONDS_PER_FRAME_INFERENCE",
+    "gvm_alpha": "CK_CREDIT_SECONDS_PER_FRAME_GVM",
+    "videomama_alpha": "CK_CREDIT_SECONDS_PER_FRAME_VIDEOMAMA",
+}
+
+# Default wall-clock seconds-per-frame estimates when no history is available.
 _DEFAULT_SPF = {
     "inference": 1.5,
     "gvm_alpha": 2.5,
@@ -47,15 +70,51 @@ _DEFAULT_SPF = {
     "video_stitch": 0.02,
 }
 
+# Phases where no frames have been keyed yet (current_frame must not be billed).
+_PRE_KEYING_PHASES = frozenset({"downloading", "first_pass"})
+
+
+def _load_rate(job_type: str, default: float) -> float:
+    env_var = _RATE_ENV_VARS.get(job_type)
+    if not env_var:
+        return default
+    raw = os.environ.get(env_var, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Invalid %s=%r; using default %s", env_var, raw, default)
+        return default
+    if not math.isfinite(value) or value < 0:
+        logger.warning("Invalid %s=%r (must be finite and >= 0); using default %s", env_var, raw, default)
+        return default
+    return value
+
+
+def _load_rates() -> dict[str, float]:
+    return {job_type: _load_rate(job_type, default) for job_type, default in _DEFAULT_RATES.items()}
+
+
+SECONDS_PER_FRAME: dict[str, float] = _load_rates()
+
+
+def job_price(job_type: str, frames: int) -> float:
+    """Fixed credit price in GPU-seconds for a job type and frame count."""
+    count = max(0, int(frames or 0))
+    return SECONDS_PER_FRAME.get(job_type, 0.0) * count
+
 
 def estimate_gpu_seconds(job_type: str, frame_count: int) -> float:
-    """Estimate GPU-seconds for a job based on historical data.
+    """Return the fixed credit price in GPU-seconds for a job."""
+    return job_price(job_type, frame_count)
 
-    Uses median seconds-per-frame from completed jobs of the same type.
-    Falls back to default estimates when no history is available.
-    """
+
+def estimate_wall_clock_seconds(job_type: str, frame_count: int) -> float:
+    """Estimate wall-clock runtime from historical median seconds per frame."""
     from .deps import get_queue
 
+    count = max(0, int(frame_count or 0))
     queue = get_queue()
     history = queue.history_snapshot
 
@@ -78,9 +137,85 @@ def estimate_gpu_seconds(job_type: str, frame_count: int) -> float:
                 spf_values.append(spf)
         if spf_values:
             spf_values.sort()
-            return spf_values[len(spf_values) // 2] * frame_count
+            return spf_values[len(spf_values) // 2] * count
 
-    return _DEFAULT_SPF.get(job_type, 1.0) * frame_count
+    return _DEFAULT_SPF.get(job_type, 1.0) * count
+
+
+def _effective_billable_frames(job, clip_frame_count: int | None = None) -> int:
+    billable = int(getattr(job, "billable_frames", 0) or 0)
+    if billable > 0:
+        return billable
+    # Jobs created before billable_frames existed fall back to total_frames,
+    # clamped to frame_range or the clip's frame count when known.
+    frames = max(0, int(getattr(job, "total_frames", 0) or 0))
+    params = getattr(job, "params", None) or {}
+    fr = params.get("frame_range")
+    if isinstance(fr, (list, tuple)) and len(fr) == 2:
+        try:
+            start, end = int(fr[0]), int(fr[1])
+            if 0 <= start <= end:
+                frames = min(frames, end - start + 1)
+        except (TypeError, ValueError):
+            pass
+    if clip_frame_count is not None and clip_frame_count > 0:
+        frames = min(frames, int(clip_frame_count))
+    return max(0, frames)
+
+
+def job_price_for_job(job, *, status: str | None = None, clip_frame_count: int | None = None) -> float:
+    """Credit price in GPU-seconds for a job given its status."""
+    effective_status = status if status is not None else job.status.value
+    if effective_status == "failed":
+        return 0.0
+    job_type = getattr(job, "job_type", None)
+    if job_type is None:
+        return 0.0
+    job_type_val = job_type.value if hasattr(job_type, "value") else str(job_type)
+    if SECONDS_PER_FRAME.get(job_type_val, 0.0) <= 0:
+        return 0.0
+    billable = _effective_billable_frames(job, clip_frame_count=clip_frame_count)
+    if effective_status == "cancelled":
+        if (getattr(job, "phase", "") or "") in _PRE_KEYING_PHASES:
+            return 0.0
+        done = max(0, int(getattr(job, "current_frame", 0) or 0))
+        return job_price(job_type_val, min(done, billable))
+    return job_price(job_type_val, billable)
+
+
+def charge_job(
+    job,
+    *,
+    status: str | None = None,
+    node=None,
+    node_id: str | None = None,
+    clip_frame_count: int | None = None,
+) -> float:
+    """Charge a job's org at the fixed per-frame rate and credit the node's org the same amount."""
+    effective_status = status if status is not None else job.status.value
+    if effective_status not in ("completed", "cancelled"):
+        return 0.0
+    amount = job_price_for_job(job, status=effective_status, clip_frame_count=clip_frame_count)
+    if amount <= 0:
+        return 0.0
+    if job.org_id:
+        from .gpu_credits import add_consumed
+
+        add_consumed(job.org_id, amount)
+        logger.info("Credit: %.1fs consumed by org %s (job %s, %s)", amount, job.org_id, job.id, effective_status)
+    if node and node.org_id:
+        if not job.org_id or job.org_id == node.org_id or node.visibility == "shared":
+            from .gpu_credits import add_contributed
+
+            add_contributed(node.org_id, amount)
+            logger.info(
+                "Credit: +%.1fs by node %s -> org %s (job %s)",
+                amount,
+                node_id or getattr(node, "node_id", "?"),
+                node.org_id,
+                job.id,
+            )
+    return amount
 
 
 @dataclass
@@ -135,15 +270,68 @@ def org_credits_with_available(org_id: str) -> dict:
     }
 
 
-def check_credit_balance(request: Request, estimated_seconds: float = 0) -> None:
+def _pending_seconds_by_org(
+    org_ids: set[str],
+    exclude_job_ids: set[str] | None = None,
+) -> dict[str, float]:
+    """Total price of queued and running jobs per org, reading the queue once."""
+    if not org_ids:
+        return {}
+    from .deps import get_queue
+
+    try:
+        queue = get_queue()
+        jobs = list(queue.queue_snapshot) + list(queue.running_jobs)
+    except Exception:
+        logger.warning("Could not read queued jobs for credit check", exc_info=True)
+        return {}
+
+    totals: dict[str, float] = {}
+    for job in jobs:
+        if not job.org_id or job.org_id not in org_ids:
+            continue
+        if exclude_job_ids and job.id in exclude_job_ids:
+            continue
+        price = job_price_for_job(job, status="queued")
+        if price > 0:
+            totals[job.org_id] = totals.get(job.org_id, 0.0) + price
+    return totals
+
+
+def _with_pending(budget: Budget, pending: dict[str, float]) -> Budget:
+    """Return a budget with each org's queued and running work counted as consumed."""
+
+    def _add(credits: OrgCredits) -> OrgCredits:
+        extra = pending.get(credits.org_id, 0.0)
+        if extra <= 0:
+            return credits
+        return OrgCredits(
+            org_id=credits.org_id,
+            contributed_seconds=credits.contributed_seconds,
+            consumed_seconds=credits.consumed_seconds + extra,
+            free_seconds=credits.free_seconds,
+        )
+
+    return Budget(org=_add(budget.org), others=[_add(o) for o in budget.others])
+
+
+def _project_budget(budget: Budget, exclude_job_ids: set[str] | None = None) -> tuple[Budget, float]:
+    org_ids = {budget.org.org_id, *(o.org_id for o in budget.others)}
+    pending = _pending_seconds_by_org(org_ids, exclude_job_ids=exclude_job_ids)
+    return _with_pending(budget, pending), sum(pending.values())
+
+
+def check_credit_balance(
+    request: Request,
+    estimated_seconds: float = 0,
+    *,
+    exclude_job_ids: set[str] | None = None,
+) -> None:
     """Check if the user's org has sufficient GPU credits.
 
-    Projects the estimated cost of the new job into the ratio calculation.
-    If submitting this job would push the org over the ratio limit, it's
-    rejected before the job even starts.
-
-    Raises HTTP 402 (Payment Required) if the org would exceed their
-    earn-to-use ratio. No-op when:
+    Counts the new job plus queued and running jobs across all orgs of the same
+    owner. Raises HTTP 402 if the projected total would exceed the limit.
+    No-op when:
     - Auth is disabled
     - Credit enforcement is disabled (CK_CREDIT_RATIO=0)
     - User is platform_admin
@@ -164,8 +352,20 @@ def check_credit_balance(request: Request, estimated_seconds: float = 0) -> None
         return
 
     budget = get_budget(org_id)
-    if budget.allows(estimated_seconds):
+    projected, total_pending = _project_budget(budget, exclude_job_ids=exclude_job_ids)
+    if projected.allows(estimated_seconds):
         return
+
+    remaining = max(0.0, projected.available() or 0.0)
+    if total_pending > 0 and budget.allows(estimated_seconds):
+        raise HTTPException(
+            status_code=402,
+            detail=(
+                f"This job would exceed your GPU credit limit once queued and running jobs "
+                f"({total_pending / 60:.0f} GPU-minutes) are counted. "
+                f"Remaining budget: ~{remaining / 60:.0f} GPU-minutes."
+            ),
+        )
 
     credits = budget.org
     if credits.contributed_seconds <= 0 and not any(o.free for o in budget.others):
@@ -177,19 +377,32 @@ def check_credit_balance(request: Request, estimated_seconds: float = 0) -> None
     raise HTTPException(
         status_code=402,
         detail=f"This job would exceed your GPU credit limit. "
-        f"Remaining budget: ~{budget.available() / 60:.0f} GPU-minutes. "
+        f"Remaining budget: ~{remaining / 60:.0f} GPU-minutes. "
         f"Free hours are shared by all organizations with the same owner. Add more nodes to earn credits.",
     )
 
 
-def check_credit_balance_by_org(org_id: str, estimated_seconds: float = 0) -> None:
+def check_credit_balance_by_org(
+    org_id: str,
+    estimated_seconds: float = 0,
+    *,
+    exclude_job_ids: set[str] | None = None,
+) -> None:
     """Check credits for a specific org (used by pipeline chaining, no Request needed).
 
+    Counts queued and running jobs across all orgs of the same owner.
     Raises ValueError if over budget. No-op when enforcement is disabled.
     """
     if CREDIT_RATIO <= 0:
         return
 
     budget = get_budget(org_id)
-    if not budget.allows(estimated_seconds):
-        raise ValueError(f"Org {org_id} has {budget.available() / 60:.0f} GPU-minutes left")
+    projected, total_pending = _project_budget(budget, exclude_job_ids=exclude_job_ids)
+    if not projected.allows(estimated_seconds):
+        available = max(0.0, projected.available() or 0.0)
+        if total_pending > 0 and budget.allows(estimated_seconds):
+            raise ValueError(
+                f"Org {org_id} has {available / 60:.0f} GPU-minutes left "
+                f"after {total_pending / 60:.0f} GPU-minutes of queued and running jobs"
+            )
+        raise ValueError(f"Org {org_id} has {available / 60:.0f} GPU-minutes left")
