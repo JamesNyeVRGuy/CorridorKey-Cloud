@@ -11,12 +11,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi import HTTPException
 
 from backend.job_queue import GPUJob, GPUJobQueue, JobStatus, JobType
-from tests.test_legacy_state_import_postgres import _rows, backend  # noqa: F401  (fixture)
+from tests.test_legacy_state_import_postgres import _rows, backend, downgrade_to  # noqa: F401  (fixture)
 from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import (
     clip_retention,
@@ -535,8 +533,7 @@ class TestPurge:
 
 
 def test_migration_018_and_legacy_import(tmp_path, backend):  # noqa: F811
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    command.downgrade(Config(os.path.join(root, "alembic.ini")), "017")
+    downgrade_to("017")
     assert run_migrations()
 
     from web.api.legacy_state_import import import_legacy_state

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from tests.test_legacy_state_import_postgres import backend  # noqa: F401
+from tests.test_legacy_state_import_postgres import backend, downgrade_to  # noqa: F401
 from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401
 from web.api import clip_retention, credit_guard, database, gpu_credits
 from web.api import orgs as orgs_mod
@@ -116,16 +116,15 @@ class TestOneToOneGrants:
 
 
 def test_migration_019_preserves_available_hours(backend, postgres_dsn):  # noqa: F811
+    downgrade_to("018")
     with database.get_pg_conn() as conn, conn.cursor() as cur:
         cur.execute("""
             DELETE FROM ck.gpu_credits;
-            ALTER TABLE ck.gpu_credits DROP COLUMN IF EXISTS granted_seconds;
             INSERT INTO ck.gpu_credits (org_id, contributed_seconds, consumed_seconds, free_seconds)
             VALUES
                 ('both', 7200, 5000, 3600),
                 ('free_only', 3600, 5000, 3600),
                 ('earned_only', 3600, 1000, 0);
-            UPDATE ck.alembic_version SET version_num = '018';
         """)
 
     # Under the pre-019 formula (free * ratio):

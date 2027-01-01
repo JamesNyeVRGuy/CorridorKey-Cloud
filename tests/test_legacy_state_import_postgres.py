@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 
 import psycopg2
 import pytest
@@ -39,6 +40,14 @@ def backend(postgres_dsn, monkeypatch):  # noqa: F811
     monkeypatch.setattr(database, "_backend", pg)
     yield pg
     pg._pool.closeall()
+
+
+def downgrade_to(revision: str) -> None:
+    """Take the test database back to an older schema, through the real migrations."""
+    from alembic import command
+    from alembic.config import Config
+
+    command.downgrade(Config(str(Path(__file__).resolve().parents[1] / "alembic.ini")), revision)
 
 
 def _rows(sql: str) -> list[tuple]:

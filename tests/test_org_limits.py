@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from tests.test_legacy_state_import_postgres import _rows, backend  # noqa: F401  (fixture)
+from tests.test_legacy_state_import_postgres import _rows, backend, downgrade_to  # noqa: F401  (fixture)
 from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import credit_guard, database, gpu_credits, org_isolation, storage_quota, usage_log
 from web.api import orgs as orgs_mod
@@ -367,14 +367,13 @@ class TestUsageLog:
 
 
 def test_migration_marks_and_dates_earlier_grants(backend, postgres_dsn):  # noqa: F811
+    downgrade_to("016")
     with database.get_pg_conn() as conn, conn.cursor() as cur:
         cur.execute("""
-            DROP TABLE ck.usage_daily; ALTER TABLE ck.gpu_credits DROP COLUMN free_seconds;
             INSERT INTO ck.gpu_credits (org_id, contributed_seconds) VALUES ('o1', 9000), ('o2', 100);
             INSERT INTO ck.credit_grants (org_id, grant_type, period, granted_at, seconds)
             VALUES ('o1', 'monthly', '2026-11', '2026-11-01T05:00Z', 3600),
-                   ('o1', 'monthly', '2026-12', '2026-12-01T05:00Z', 3600);
-            UPDATE ck.alembic_version SET version_num = '016'""")
+                   ('o1', 'monthly', '2026-12', '2026-12-01T05:00Z', 3600)""")
     assert run_migrations()
     # Migration 017 marks 7200 free_seconds; migration 019 doubles free_seconds
     # (and its share of contributed_seconds) so available hours stay unchanged.
