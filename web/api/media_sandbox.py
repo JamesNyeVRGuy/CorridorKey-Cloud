@@ -44,7 +44,7 @@ _EXEC_SCRIPT = os.path.join(_HERE, "media_exec.py")
 
 _ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "TZ")
 _MAX_REPLY_HEADER = 1 << 20
-_FFMPEG_CPU_SECONDS = 3600
+_FFMPEG_CPU_SECONDS = 3600 * (os.cpu_count() or 1)  # an hour on every core; 4K frames cost about 1 s each
 _FFMPEG_FILE_BYTES = 20 * 1024**3
 _PROBE_CACHE_SIZE = 1024
 

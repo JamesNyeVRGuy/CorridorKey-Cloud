@@ -75,7 +75,8 @@ def _describe_failure(url: str, error: Exception) -> str:
 class StorageBackend:
     """Abstract storage interface."""
 
-    def get_setting(self, key: str, default: Any = None) -> Any:
+    def get_setting(self, key: str, default: Any = None, *, strict: bool = False) -> Any:
+        """Return a setting. *strict* raises when storage fails, instead of returning *default*."""
         raise NotImplementedError
 
     def set_setting(self, key: str, value: Any) -> None:
@@ -332,7 +333,7 @@ class PostgresBackend(StorageBackend):
                 cur.close()
                 raise RuntimeError(f"Postgres initialization failed: {e}") from e
 
-    def get_setting(self, key: str, default: Any = None) -> Any:
+    def get_setting(self, key: str, default: Any = None, *, strict: bool = False) -> Any:
         try:
             with self._conn() as conn:
                 cur = conn.cursor()
@@ -341,6 +342,8 @@ class PostgresBackend(StorageBackend):
                 cur.close()
                 return row[0] if row else default
         except Exception:
+            if strict:
+                raise
             return default
 
     def set_setting(self, key: str, value: Any) -> None:

@@ -35,14 +35,14 @@ export default function VramMeter({ nodes }: { nodes: NodeInfo[] }) {
 	return (
 		<div className={styles.vram}>
 			<div className={styles['vram-header']}>
-				<span className={`${styles['vram-title']} mono`}>VRAM</span>
+				<span className={styles['vram-title']}>VRAM</span>
 				{info && info.available ? (
-					<span className={`${styles['vram-readout']} mono`}>
+					<span className={styles['vram-readout']}>
 						{allocGb}
 						<span className={styles.dim}>/{totalGb} GB</span>
 					</span>
 				) : (
-					<span className={`${styles['vram-readout']} mono ${styles.dim}`}>N/A</span>
+					<span className={`${styles['vram-readout']} ${styles.dim}`}>N/A</span>
 				)}
 			</div>
 			<div className={styles['vram-track']}>
@@ -52,7 +52,7 @@ export default function VramMeter({ nodes }: { nodes: NodeInfo[] }) {
 				<div className={styles.tick} style={{ left: '50%' }} />
 				<div className={styles.tick} style={{ left: '75%' }} />
 			</div>
-			{info?.name ? <span className={`${styles['vram-gpu']} mono`}>{info.name}</span> : null}
+			{info?.name ? <span className={styles['vram-gpu']}>{info.name}</span> : null}
 		</div>
 	);
 }

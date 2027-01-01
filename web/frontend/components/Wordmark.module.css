@@ -1,0 +1,13 @@
+.wordmark {
+	font-family: var(--font-sans);
+	font-weight: 700;
+	line-height: 1;
+	letter-spacing: -0.03em;
+	white-space: nowrap;
+	color: var(--text-primary);
+}
+
+.cloud {
+	font-weight: 400;
+	color: var(--text-secondary);
+}

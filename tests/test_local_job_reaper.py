@@ -319,7 +319,7 @@ class TestLocalClaimDisplayAndChaining:
         assert submitted[0].preferred_node is None
 
         submitted.clear()
-        remote_job = GPUJob(JobType.GVM_ALPHA, "clip-1", params={"pipeline": True})
+        remote_job = GPUJob(JobType.VIDEO_EXTRACT, "clip-1", params={"pipeline": True})
         remote_job.claimed_by = "node-1"
         worker._chain_next_pipeline_step(remote_job, fake_queue, "/tmp", None)
         assert len(submitted) == 1
@@ -420,7 +420,7 @@ def test_node_result_that_loses_its_claim_midway_has_no_side_effects(two_replica
     monkeypatch.setattr(worker, "_chain_next_pipeline_step", lambda *a: chained.append(a))
 
     request = nodes_routes.JobResultRequest(job_id=claimed.id, status=status, error_message="boom")
-    assert nodes_routes.report_job_result("node-1", request, None) == {"status": "ignored"}
+    assert nodes_routes.report_job_result("node-1", request, None, None) == {"status": "ignored"}
 
     assert (charged, chained, env.status_events, env.failures) == ([], [], [], [])
     assert env.idle_calls == ["node-1"]

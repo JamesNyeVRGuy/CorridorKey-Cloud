@@ -12,7 +12,6 @@ DEFAULT_MIN_NODE_VRAM_GB = 4.0
 
 MIN_VRAM_INFERENCE_1440P_GB = 4.0
 MIN_VRAM_INFERENCE_HIGH_RES_GB = 6.0
-MIN_VRAM_MATTE_GB = 10.0
 
 # Total pixel budget for 1440p (2560x1440 = 3,686,400 px), independent of orientation.
 MAX_1440P_PIXELS = 2560 * 1440
@@ -66,14 +65,11 @@ def node_vram_for_gpu(node: Any, gpu_index: int | None = None) -> float | None:
 def job_min_vram_gb(job_type: Any, width: int | None = None, height: int | None = None) -> float:
     """Return the minimum VRAM (GB) required to run a job of *job_type*.
 
-    - GVM and VideoMaMa matte jobs: 10 GB.
     - Inference: 4 GB up to 2560x1440 total pixels (orientation-independent),
       6 GB above that or when resolution is unknown.
     - Preview reprocess, extract, stitch, and anything else: 0 GB.
     """
     value = job_type.value if hasattr(job_type, "value") else str(job_type)
-    if value in ("gvm_alpha", "videomama_alpha"):
-        return MIN_VRAM_MATTE_GB
     if value == "inference":
         if width is None or height is None or width <= 0 or height <= 0:
             return MIN_VRAM_INFERENCE_HIGH_RES_GB

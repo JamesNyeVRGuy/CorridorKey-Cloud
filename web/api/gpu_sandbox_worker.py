@@ -1,4 +1,4 @@
-"""Long-lived GPU worker for one organization's clips.
+"""Long-lived GPU worker for one clip, or for one folder of clips (see ``job_scope``).
 
 Started by ``gpu_sandbox`` with an allowlisted environment as
 ``python -I gpu_sandbox_worker.py``. The first line on stdin is the
@@ -24,8 +24,6 @@ import traceback
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _PACKAGES = ("web", "backend", "device_utils", "corridorkey")
-# The suffixes the engine reads from a frame directory.
-_FRAME_SUFFIXES = (".exr", ".png", ".jpg", ".jpeg")
 
 logger = logging.getLogger("web.api.gpu_sandbox_worker")
 
@@ -48,11 +46,21 @@ class _PinnedFinder(importlib.abc.MetaPathFinder):
         return self.specs.get(fullname)
 
 
+def prefer_oom_kill() -> None:
+    """Have the kernel kill this process, not the API, when memory runs out. Children inherit it."""
+    try:
+        with open("/proc/self/oom_score_adj", "w", encoding="ascii") as stream:
+            stream.write("1000")
+    except OSError:
+        pass
+
+
 def confine(policy: dict) -> dict:
     """Restrict this process. Returns which kernel features took effect."""
     from web.api import media_confine
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    prefer_oom_kill()  # a compromised worker can lower it again; the parent watches for that
     applied = {"landlock": False, "seccomp": True}
     applied["landlock"] = media_confine.restrict_filesystem(
         read=policy["read"], write=policy["write"], execute=policy["execute"], links=policy["links"]
@@ -85,6 +93,7 @@ def count_video_frames(path: str) -> int:
 
 def validate_inputs(clip, params: dict) -> None:
     """Check every file the engine is about to decode. Raises InvalidMedia."""
+    from backend.frame_numbers import FRAME_EXTS
     from web.api.media_validate import Limits, image_size, video_format
 
     limits = Limits.from_env()
@@ -94,7 +103,7 @@ def validate_inputs(clip, params: dict) -> None:
             video_format(asset.path)
         else:
             for name in os.listdir(asset.path):
-                if name.lower().endswith(_FRAME_SUFFIXES):
+                if os.path.splitext(name)[1].lower() in FRAME_EXTS:
                     image_size(os.path.join(asset.path, name), limits)
     hint_dir = os.path.join(clip.root_path, "AlphaHint")
     if params.get("inference_params", {}).get("alpha_hint") and os.path.isdir(hint_dir):
@@ -204,8 +213,12 @@ def serve(service, jobs: Jobs, send) -> None:
         job.id = data["id"]
         jobs.start(job)
         result = {"type": "done"}
+
+        def reply(message: dict, job_id: str = job.id) -> None:
+            send({**message, "job_id": job_id})  # so the parent can tell jobs apart
+
         try:
-            result.update(status="completed", clip_state=run_job(service, request, job, send))
+            result.update(status="completed", clip_state=run_job(service, request, job, reply))
         except JobCancelledError:
             result.update(status="cancelled")
         except Exception as exc:
@@ -217,11 +230,11 @@ def serve(service, jobs: Jobs, send) -> None:
             )
         finally:
             jobs.finish()
-        send({**result, "reserved_bytes": _reserved_bytes()})
+        reply({**result, "reserved_bytes": _reserved_bytes()})
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")  # the API adds the time
     requests = sys.stdin.buffer
     reply = os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)  # engine prints go to the log, not the reply stream

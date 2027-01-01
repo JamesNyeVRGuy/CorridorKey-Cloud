@@ -26,7 +26,6 @@ import dataclasses
 import json
 import logging
 import os
-import re
 import shutil
 import sys
 import tempfile
@@ -56,6 +55,7 @@ from corridorkey.video_io import corridorkey_despill_average_srgb, make_checker
 
 from .engine import ClipRun, FrameResult, safe_offload
 from .errors import CorridorKeyError, FrameReadError, JobCancelledError
+from .frame_numbers import FRAME_EXTS, resolve_frame_numbers, unique_trailing_numbers
 from .validators import ensure_output_dirs, validate_write
 
 logger = logging.getLogger(__name__)
@@ -163,25 +163,50 @@ def build_inference_config(params, output_config, scratch_dir: Path) -> Inferenc
     )
 
 
-def _source_frames(input_path: str | os.PathLike, frame_range, destination: Path) -> list[int]:
+def _dir_frame_numbers(
+    names: list[str],
+    *,
+    source_frame_offset: int = 0,
+    frame_numbering: str | None = None,
+) -> list[int]:
+    if frame_numbering == "position":
+        return [source_frame_offset + index for index in range(len(names))]
+    trailing = unique_trailing_numbers(names)
+    if trailing is not None:
+        return trailing
+    if source_frame_offset:
+        return [source_frame_offset + index for index in range(len(names))]
+    return resolve_frame_numbers(names)
+
+
+def _source_frames(
+    input_path: str | os.PathLike,
+    frame_range,
+    destination: Path,
+    *,
+    source_frame_offset: int = 0,
+    frame_numbering: str | None = None,
+) -> list[int]:
     """Stage a selected positional range and return original output frame numbers."""
     from backend.natural_sort import natsorted
 
     source = Path(input_path)
     destination.mkdir(parents=True, exist_ok=True)
     if source.is_dir():
-        paths = [
-            source / name
-            for name in natsorted(
-                path.name for path in source.iterdir() if path.suffix.lower() in {".exr", ".png", ".jpg", ".jpeg"}
-            )
-        ]
-        selected = paths if frame_range is None else paths[frame_range[0] : frame_range[1] + 1]
-        source_numbers = []
+        names = natsorted(path.name for path in source.iterdir() if path.suffix.lower() in FRAME_EXTS)
+        all_numbers = _dir_frame_numbers(
+            names, source_frame_offset=source_frame_offset, frame_numbering=frame_numbering
+        )
+        if frame_range is None:
+            selected_names = names
+            source_numbers = all_numbers
+        else:
+            start, end = frame_range
+            selected_names = names[start : end + 1]
+            source_numbers = all_numbers[start : end + 1]
+        selected = [source / name for name in selected_names]
         mixed_extensions = len({path.suffix.lower() for path in selected}) > 1
         for index, path in enumerate(selected):
-            match = re.search(r"(\d+)$", path.stem)
-            source_numbers.append(int(match.group(1)) if match else (frame_range[0] if frame_range else 0) + index)
             if mixed_extensions:
                 target = destination / f"{index:06d}.exr"
                 image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
@@ -477,6 +502,7 @@ def run_clip_inference(
     frame_range=None,
     on_warning: Callable[[str], None] | None = None,
     source_frame_offset: int = 0,
+    frame_numbering: str | None = None,
     device: str | None = None,
 ) -> list[int]:
     """Run CorridorKey v2 on one clip into ``scratch_dir``.
@@ -513,7 +539,7 @@ def run_clip_inference(
         extensions = {
             Path(name).suffix.lower()
             for name in natsorted(path.name for path in source.iterdir())
-            if Path(name).suffix.lower() in {".exr", ".png", ".jpg", ".jpeg"}
+            if Path(name).suffix.lower() in FRAME_EXTS
         }
         mixed_frame_extensions = len(extensions) > 1
     adjust_linear = bool(getattr(params, "input_is_linear", False)) and (
@@ -521,7 +547,13 @@ def run_clip_inference(
     )
     if frame_range is not None or (source.is_dir() and (adjust_linear or mixed_frame_extensions)):
         frame_dir = scratch_dir / "selected_input_frames"
-        frame_numbers = _source_frames(input_path, frame_range, frame_dir)
+        frame_numbers = _source_frames(
+            input_path,
+            frame_range,
+            frame_dir,
+            source_frame_offset=source_frame_offset,
+            frame_numbering=frame_numbering,
+        )
         if not frame_numbers:
             raise RuntimeError("The selected frame range contains no readable input frames")
         if adjust_linear:
@@ -535,16 +567,10 @@ def run_clip_inference(
     if source.is_dir() and frame_range is None and input_for_runtime == source:
         from backend.natural_sort import natsorted
 
-        filenames = [
-            source / name
-            for name in natsorted(
-                path.name for path in source.iterdir() if path.suffix.lower() in {".exr", ".png", ".jpg", ".jpeg"}
-            )
-        ]
-        frame_numbers = []
-        for index, path in enumerate(filenames):
-            match = re.search(r"(\d+)$", path.stem)
-            frame_numbers.append(int(match.group(1)) if match else source_frame_offset + index)
+        names = natsorted(path.name for path in source.iterdir() if path.suffix.lower() in FRAME_EXTS)
+        frame_numbers = _dir_frame_numbers(
+            names, source_frame_offset=source_frame_offset, frame_numbering=frame_numbering
+        )
     elif input_for_runtime == source:
         cap = cv2.VideoCapture(str(source))
         count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if cap.isOpened() else 0
@@ -771,6 +797,7 @@ class V2InferenceEngine:
         is_downloaded_subset = bool(job and job.params.get("_frame_range_subset"))
         start = requested_range[0] if requested_range else 0
         end = start + total - 1 if is_downloaded_subset else (requested_range[1] if requested_range else total - 1)
+        frame_numbering = job.params.get("_frame_numbering") if is_downloaded_subset and job else None
         selected_count = max(0, end - start + 1)
         keying_started = False
         # Each shard/job builds its own Hann windows. Overlaps therefore provide
@@ -816,6 +843,7 @@ class V2InferenceEngine:
                     frame_range=None if is_downloaded_subset else requested_range,
                     on_warning=on_warning,
                     source_frame_offset=start if is_downloaded_subset else 0,
+                    frame_numbering=frame_numbering,
                     device=self._device,
                 )
         except BaseException:
