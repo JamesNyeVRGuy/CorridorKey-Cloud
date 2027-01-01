@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from web.api import auth, ws
+from web.api.session_cookies import access_cookie_name
 
 SECRET = "test-secret-key-that-is-long-enough-for-hs256"
 
@@ -82,11 +83,21 @@ SITE = {"Host": "ck.example", "Origin": "https://ck.example"}
 
 
 def _with_cookie(headers, token=None):
-    return {**headers, "Cookie": f"ck_access={token or _token()}"}
+    return {**headers, "Cookie": f"{access_cookie_name()}={token or _token()}"}
 
 
 def test_session_cookie_is_used_for_an_empty_token(client, manager, auth_on):
     with client.websocket_connect("/ws", headers=_with_cookie(SITE)) as sock:
+        sock.send_json({"type": "auth", "token": ""})
+        assert sock.receive_json()["type"] == "ready"
+        assert [c.user_id for c in manager._connections] == ["u1"]
+
+
+def test_another_deployments_cookie_is_not_used(client, manager, auth_on, monkeypatch):
+    main = _with_cookie(SITE, _token(sub="main-user"))["Cookie"]
+    monkeypatch.setenv("CK_SITE_URL", "https://beta.ck.example")
+    own = _with_cookie(SITE)["Cookie"]
+    with client.websocket_connect("/ws", headers={**SITE, "Cookie": f"{own}; {main}"}) as sock:
         sock.send_json({"type": "auth", "token": ""})
         assert sock.receive_json()["type"] == "ready"
         assert [c.user_id for c in manager._connections] == ["u1"]

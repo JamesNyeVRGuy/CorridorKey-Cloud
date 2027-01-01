@@ -25,7 +25,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
 from .pii import mask_email
-from .session_cookies import bad_origin, has_bearer, session_token, warn_if_file_host_uncovered
+from .session_cookies import bad_origin, has_bearer, session_token, warn_if_domain_does_not_fit
 
 logger = logging.getLogger(__name__)
 
@@ -339,6 +339,27 @@ def _decode_media_token(token: str) -> dict[str, Any]:
     return claims
 
 
+def _resolve_user(claims: dict[str, Any]) -> tuple[UserContext, bool]:
+    """Build ``(user, banned)`` from verified claims.
+
+    Supabase JWTs contain: sub (user_id), email, role, app_metadata, user_metadata.
+    Raises HTTPException, TokenRevoked or AccountStoreUnavailable.
+    """
+    user_id = claims.get("sub", "")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid token: missing subject")
+    email = claims.get("email", "")
+
+    # Re-key a legacy email-keyed signup record to the real UUID (CRKY-61)
+    # BEFORE resolving the tier, so the first request already sees the
+    # local tier instead of the JWT one.
+    _link_legacy_record(user_id, email)
+
+    tier, banned = account_state(user_id, claims)
+    org_ids = claims.get("app_metadata", {}).get("org_ids", [])
+    return UserContext(user_id=user_id, email=email, tier=tier, org_ids=org_ids, raw_claims=claims), banned
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     """FastAPI middleware that validates JWTs and injects user context.
 
@@ -352,7 +373,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
     def __init__(self, app: ASGIApp) -> None:
         super().__init__(app)
         if AUTH_ENABLED:
-            warn_if_file_host_uncovered()
+            warn_if_domain_does_not_fit()
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         request.state.user = None
@@ -411,50 +432,36 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # under /api/preview also accept the narrowly scoped HttpOnly media cookie.
         # Other routes and methods require the session itself.
         token, _ = session_token(request)
-        media_cookie = False
-        if not token and not has_bearer(request) and request.method == "GET" and path.startswith("/api/preview/"):
-            token = request.cookies.get(MEDIA_COOKIE_NAME, "")
-            media_cookie = bool(token)
+        credentials = [(_decode_jwt, token)] if token else []
+        if request.method == "GET" and path.startswith("/api/preview/") and not has_bearer(request):
+            # Also tried when the session cookie turns out to be unusable.
+            media_token = request.cookies.get(MEDIA_COOKIE_NAME, "")
+            if media_token:
+                credentials.append((_decode_media_token, media_token))
 
-        if not token:
-            return JSONResponse(status_code=401, content={"detail": "Missing Authorization header"})
-        try:
-            claims = _decode_media_token(token) if media_cookie else _decode_jwt(token)
-        except HTTPException as e:
-            return JSONResponse(status_code=e.status_code, content={"detail": e.detail})
+        refused = None
+        for decode, credential in credentials:
+            try:
+                user, banned = _resolve_user(decode(credential))
+                break
+            except HTTPException as e:
+                response = JSONResponse(status_code=e.status_code, content={"detail": e.detail})
+            except TokenRevoked:
+                response = JSONResponse(
+                    status_code=401, content={"detail": SESSION_REVOKED_DETAIL, "code": "session_revoked"}
+                )
+            except AccountStoreUnavailable:
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": "Service temporarily unavailable. Please try again."},
+                    headers={"Retry-After": "2"},
+                )
+            refused = refused or response
+        else:
+            return refused or JSONResponse(status_code=401, content={"detail": "Missing Authorization header"})
 
-        # Build user context from JWT claims
-        # Supabase JWTs contain: sub (user_id), email, role, app_metadata, user_metadata
-        app_metadata = claims.get("app_metadata", {})
-
-        user_id = claims.get("sub", "")
-        if not user_id:
-            return JSONResponse(status_code=401, content={"detail": "Invalid token: missing subject"})
-        email = claims.get("email", "")
-
-        # Re-key a legacy email-keyed signup record to the real UUID (CRKY-61)
-        # BEFORE resolving the tier, so the first request already sees the
-        # local tier instead of the JWT one.
-        _link_legacy_record(user_id, email)
-
-        try:
-            tier, banned = account_state(user_id, claims)
-        except TokenRevoked:
-            return JSONResponse(status_code=401, content={"detail": SESSION_REVOKED_DETAIL, "code": "session_revoked"})
-        except AccountStoreUnavailable:
-            return JSONResponse(
-                status_code=503,
-                content={"detail": "Service temporarily unavailable. Please try again."},
-                headers={"Retry-After": "2"},
-            )
-
-        request.state.user = UserContext(
-            user_id=user_id,
-            email=email,
-            tier=tier,
-            org_ids=app_metadata.get("org_ids", []),
-            raw_claims=claims,
-        )
+        request.state.user = user
+        user_id, email, tier = user.user_id, user.email, user.tier
 
         # Block banned users at the middleware level (tier is untouched)
         if banned:

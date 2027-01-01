@@ -72,7 +72,8 @@ curl -X POST /api/auth/refresh \\
 
 Send `X-CK-Session: cookie` with `POST /api/auth/login`, `/api/auth/verify` or
 `/api/auth/refresh`. The API then stores the session in the HttpOnly cookies
-`ck_access` and `ck_refresh`, and the response body has `expires_at` but no tokens.
+`ck_access_<id>` and `ck_refresh_<id>`, and the response body has `expires_at` but no
+tokens. `<id>` is fixed for each deployment.
 The browser sends the cookies by itself, also when it opens `/ws`: send
 `{"type": "auth", "token": ""}` as the first message there.
 

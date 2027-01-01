@@ -53,9 +53,9 @@ from ..email import email_confirmation_required, is_smtp_configured, site_url
 from ..gotrue_admin import GoTrueError
 from ..pii import mask_email
 from ..session_cookies import (
-    REFRESH_COOKIE_NAME,
     clear_session_cookies,
     cookie_body,
+    refresh_cookie_name,
     session_token,
     set_session_cookies,
     wants_cookies,
@@ -561,7 +561,7 @@ def refresh_proxy(request: Request, response: Response):
     refresh_token = request.headers.get("X-Refresh-Token", "")
     use_cookies = not refresh_token or wants_cookies(request)
     if not refresh_token:
-        refresh_token = request.cookies.get(REFRESH_COOKIE_NAME, "")
+        refresh_token = request.cookies.get(refresh_cookie_name(), "")
     if not refresh_token:
         if wants_cookies(request):
             raise HTTPException(status_code=401, detail=SESSION_REVOKED_DETAIL)
@@ -599,17 +599,17 @@ def logout(request: Request):
     if GoTrue cannot be reached, the cookies are cleared anyway.
     """
     token, _ = session_token(request)
+    refresh_token = request.headers.get("X-Refresh-Token", "") or request.cookies.get(refresh_cookie_name(), "")
     try:
         try:
             if not token:
-                raise HTTPException(status_code=401)
-            auth_core._decode_jwt(token)
-        except HTTPException:
-            # Expired or gone. GoTrue only ends a session for a valid access token.
-            refresh_token = request.headers.get("X-Refresh-Token", "") or request.cookies.get(REFRESH_COOKIE_NAME, "")
-            token = _refresh_grant(refresh_token)["access_token"] if refresh_token else ""
-        if token:
+                raise GoTrueError(401, "No access token")
             gotrue_admin.logout(token, scope="local")
+        except GoTrueError as e:
+            # GoTrue only ends a session for a valid access token, so get a new one if this expired.
+            if e.status not in (401, 403) or not refresh_token:
+                raise
+            gotrue_admin.logout(_refresh_grant(refresh_token)["access_token"], scope="local")
     except Exception as e:
         logger.warning("logout: could not end the GoTrue session: %s", e)
     response = Response(status_code=204)

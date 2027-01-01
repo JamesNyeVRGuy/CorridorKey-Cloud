@@ -571,7 +571,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     When disabled, accepts all connections.
     """
     from .auth import AUTH_ENABLED, AccountStoreUnavailable, TokenRevoked, account_state
-    from .session_cookies import ACCESS_COOKIE_NAME, origin_allowed
+    from .session_cookies import access_cookie_name, origin_allowed
 
     user_id = ""
     org_ids: list[str] = []
@@ -593,7 +593,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         finally:
             _pending_auth -= 1
         if token == "" and origin_allowed(ws):
-            token = ws.cookies.get(ACCESS_COOKIE_NAME, "")
+            token = ws.cookies.get(access_cookie_name(), "")
         if not token:
             logger.debug("WebSocket rejected: no auth message")
             await ws.close(code=4001, reason="Missing token")
