@@ -117,6 +117,29 @@ def _resolve_cors_origins() -> list[str]:
     return result
 
 
+def _add_cors(app: FastAPI) -> None:
+    """Allow the configured origins. "*" never comes with credentials."""
+    from fastapi.middleware.cors import CORSMiddleware
+
+    origins = _resolve_cors_origins()
+    if not origins:
+        return
+    any_origin = "*" in origins
+    if any_origin:
+        logger.warning(
+            "CK_CORS_ORIGINS contains *: cookies are not accepted from other origins, so previews on a "
+            "separate file host won't load. List the allowed origins instead."
+        )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"] if any_origin else origins,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        # With credentials, "*" would let any site on a shared domain read a signed-in user's data.
+        allow_credentials=not any_origin,
+    )
+
+
 def _save_history_snapshot(queue) -> None:
     """Serialize and persist the job history."""
     history = queue.history_snapshot
@@ -439,8 +462,6 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
     # RateLimit reads user context injected by Auth, so Auth must run before
     # RateLimit on the inbound path. Add RateLimit first (innermost), then
     # Auth. GZip, CORS, APIVersion, and TrustedEdgeHeaders are added afterwards.
-    from fastapi.middleware.cors import CORSMiddleware
-
     from .rate_limit import RateLimitMiddleware
 
     app.add_middleware(shutdown.DrainMiddleware)  # innermost: after auth and CORS
@@ -448,15 +469,7 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
     app.add_middleware(AuthMiddleware)
     app.add_middleware(_MediaAwareGZipMiddleware, minimum_size=1000)
 
-    cors_origins = _resolve_cors_origins()
-    if cors_origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=cors_origins,
-            allow_methods=["*"],
-            allow_headers=["*"],
-            allow_credentials=True,
-        )
+    _add_cors(app)
 
     if AUTH_ENABLED:
         logger.info("Auth enabled — JWT validation active on API routes")

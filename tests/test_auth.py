@@ -8,6 +8,7 @@ import pytest
 from web.api.auth import (
     UserContext,
     _decode_jwt,
+    _jwt_cache,
 )
 
 # Test JWT secret for testing only
@@ -70,6 +71,14 @@ class TestDecodeJWT:
     def test_expired_token(self, monkeypatch):
         monkeypatch.setattr("web.api.auth.JWT_SECRET", TEST_SECRET)
         token = _make_token({"sub": "user-123"}, exp_delta=-3600)
+        with pytest.raises(Exception, match="Token expired"):
+            _decode_jwt(token)
+
+    def test_cached_token_is_refused_once_it_expires(self, monkeypatch):
+        monkeypatch.setattr("web.api.auth.JWT_SECRET", TEST_SECRET)
+        token = _make_token({}, exp_delta=-1)
+        # As if it was decoded and cached just before it expired.
+        monkeypatch.setitem(_jwt_cache, token, (time.time() - 2, {"exp": time.time() - 1}))
         with pytest.raises(Exception, match="Token expired"):
             _decode_jwt(token)
 

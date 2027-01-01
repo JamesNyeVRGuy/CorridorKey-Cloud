@@ -247,6 +247,11 @@ export interface JobListResponse {
 	history: Job[];
 }
 
+export interface JobBatch {
+	queued: Job[];
+	left_out: { clip_name: string; reason: string }[];
+}
+
 export interface InferenceParams {
 	input_is_linear: boolean;
 	despill_strength: number;
@@ -357,7 +362,7 @@ export const api = {
 			output_config?: Partial<OutputConfig>,
 			frame_range?: [number, number] | null
 		) =>
-			request<Job[]>('POST', '/api/jobs/inference', {
+			request<JobBatch>('POST', '/api/jobs/inference', {
 				clip_names,
 				params: params ?? {},
 				output_config: output_config ?? {},
@@ -365,18 +370,16 @@ export const api = {
 			}),
 		submitPipeline: (
 			clip_names: string[],
-			alpha_method = 'gvm',
 			params?: Partial<InferenceParams>,
 			output_config?: Partial<OutputConfig>
 		) =>
-			request<Job[]>('POST', '/api/jobs/pipeline', {
+			request<JobBatch>('POST', '/api/jobs/pipeline', {
 				clip_names,
-				alpha_method,
 				params: params ?? {},
 				output_config: output_config ?? {}
 			}),
 		submitExtract: (clip_names: string[]) =>
-			request<Job[]>('POST', '/api/jobs/extract', { clip_names }),
+			request<JobBatch>('POST', '/api/jobs/extract', { clip_names }),
 		estimate: (jobType: string, frameCount: number, numShards = 1) =>
 			request<{ estimated_gpu_minutes: number; estimated_wall_clock_seconds: number; avg_seconds_per_frame: number; based_on_history: number }>(
 				'GET', `/api/jobs/estimate?job_type=${jobType}&frame_count=${frameCount}&num_shards=${numShards}`),

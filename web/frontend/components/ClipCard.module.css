@@ -72,9 +72,8 @@
 	top: var(--sp-2);
 	right: var(--sp-2);
 	padding: 3px 8px;
-	font-size: 12px;
+	font-size: 13px;
 	font-weight: 600;
-	letter-spacing: 0.08em;
 	color: var(--badge-color);
 	background: rgba(0, 0, 0, 0.75);
 	border: 1px solid var(--badge-color);
@@ -96,7 +95,7 @@
 
 .card-name {
 	font-weight: 600;
-	font-size: 14px;
+	font-size: 15px;
 	color: var(--text-primary);
 	white-space: nowrap;
 	overflow: hidden;
@@ -104,7 +103,7 @@
 }
 
 .card-meta {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-secondary);
 	display: flex;
 	align-items: center;
@@ -116,7 +115,7 @@
 }
 
 .card-error {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--state-error);
 	white-space: nowrap;
 	overflow: hidden;

@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from web.api import clip_retention, preview_cache, storage_quota
 from web.api.auth import UserContext
+from web.api.distributed import SharedLock
 from web.api.org_isolation import set_base_clips_dir
 from web.api.routes import preview
 
@@ -342,3 +343,56 @@ def test_cleanup_loop_sweeps_even_when_retention_disabled(tmp_path: Path):
 
     mock_sweep.assert_called_once_with(str(tmp_path), should_stop=ANY)
     mock_release.assert_called_once_with("tok")
+
+
+def _held_elsewhere(key: str):
+    """Hold the encode lock from another thread, as an encoding request would."""
+    taken, done = threading.Event(), threading.Event()
+
+    def _hold():
+        with SharedLock(f"encode:{key}"):
+            taken.set()
+            done.wait(10)
+
+    thread = threading.Thread(target=_hold)
+    thread.start()
+    assert taken.wait(5)
+
+    def _release():
+        done.set()
+        thread.join()
+
+    return _release
+
+
+@pytest.mark.parametrize("action", ["clear", "sweep"])
+def test_videos_being_encoded_are_kept(tmp_path: Path, action: str):
+    vdir = tmp_path / ".cache" / "preview_videos"
+    old = time.time() - 30 * 86400
+    held = [
+        _write_file(vdir / "shot_input_0123456789ab.mp4", 10, old),
+        _write_file(vdir / f"shot_input_0123456789ab.{'c' * 32}.part.mp4", 20, old),
+    ]
+    free = _write_file(vdir / "shot_input_ba9876543210.mp4", 40, old)
+
+    release = _held_elsewhere("0123456789ab")
+    try:
+        if action == "clear":
+            res = preview_cache.clear_preview_cache(str(tmp_path))
+        else:
+            res = preview_cache.sweep_preview_cache(str(tmp_path), ttl_seconds=60, max_bytes=1)
+    finally:
+        release()
+
+    assert all(p.is_file() for p in held) and not free.exists()
+    assert (res.video_files, res.video_bytes, res.remaining_bytes, res.failed_removals) == (2, 30, 30, 0)
+
+
+def test_fresh_part_files_are_left_alone(tmp_path: Path):
+    vdir = tmp_path / ".cache" / "preview_videos"
+    fresh = _write_file(vdir / f"shot_input_0123456789ab.{'c' * 32}.part.mp4", 10, time.time())
+    stale = _write_file(vdir / f"shot_input_ba9876543210.{'d' * 32}.part.mp4", 10, time.time() - 7200)
+
+    preview_cache.clear_preview_cache(str(tmp_path))
+
+    assert fresh.is_file() and not stale.exists()

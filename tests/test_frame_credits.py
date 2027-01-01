@@ -8,7 +8,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 
 from backend.clip_state import ClipEntry, ClipState
 from backend.errors import JobCancelledError
@@ -21,6 +21,8 @@ from web.api.nodes import NodeInfo
 from web.api.routes import jobs as jobs_routes
 from web.api.routes import nodes as nodes_routes
 from web.api.state import InMemoryJobState
+
+_REQUEST = SimpleNamespace(state=SimpleNamespace())
 
 
 @pytest.fixture
@@ -71,8 +73,6 @@ def _upload_frames(job: GPUJob, count: int, passes: list[str] | None = None) -> 
 class TestRatesAndEnvOverrides:
     def test_defaults(self):
         assert credit_guard.job_price("inference", 100) == 150.0
-        assert credit_guard.job_price("gvm_alpha", 100) == 150.0
-        assert credit_guard.job_price("videomama_alpha", 100) == 150.0
         assert credit_guard.job_price("video_extract", 100) == 0.0
         assert credit_guard.job_price("video_stitch", 100) == 0.0
         assert credit_guard.job_price("inference", -10) == 0.0
@@ -81,8 +81,6 @@ class TestRatesAndEnvOverrides:
         monkeypatch.setenv("CK_CREDIT_SECONDS_PER_FRAME_INFERENCE", "2.0")
         rates = credit_guard._load_rates()
         assert rates["inference"] == 2.0
-        assert rates["gvm_alpha"] == 2.0
-        assert rates["videomama_alpha"] == 2.0
         assert rates["video_extract"] == 0.0
         assert rates["video_stitch"] == 0.0
 
@@ -145,8 +143,8 @@ class TestNodePricingAndCharging:
 
         req_fast = nodes_routes.JobResultRequest(job_id=fast_job.id, status="completed")
         req_slow = nodes_routes.JobResultRequest(job_id=slow_job.id, status="completed")
-        nodes_routes.report_job_result("fast", req_fast, None)
-        nodes_routes.report_job_result("slow", req_slow, None)
+        nodes_routes.report_job_result("fast", req_fast, _REQUEST, BackgroundTasks())
+        nodes_routes.report_job_result("slow", req_slow, _REQUEST, BackgroundTasks())
 
         assert consumed == [("user-org", 150.0), ("user-org", 150.0)]
         assert contributed == [("node-org", 150.0), ("node-org", 150.0)]
@@ -162,7 +160,9 @@ class TestNodePricingAndCharging:
         claimed = queue.claim_job("priv")
         _upload_frames(claimed, 40)
 
-        nodes_routes.report_job_result("priv", nodes_routes.JobResultRequest(job_id=job.id, status="completed"), None)
+        nodes_routes.report_job_result(
+            "priv", nodes_routes.JobResultRequest(job_id=job.id, status="completed"), _REQUEST, BackgroundTasks()
+        )
         assert consumed == [("user-org", 60.0)]
         assert contributed == []
 
@@ -178,7 +178,8 @@ class TestNodePricingAndCharging:
         nodes_routes.report_job_result(
             "n1",
             nodes_routes.JobResultRequest(job_id=job.id, status="failed", error_message="oom"),
-            None,
+            _REQUEST,
+            BackgroundTasks(),
         )
         assert consumed == []
         assert contributed == []
@@ -200,7 +201,9 @@ class TestNodePricingAndCharging:
         assert job.billable_frames == 100
         assert job.total_frames == reported_total
 
-        nodes_routes.report_job_result("n1", nodes_routes.JobResultRequest(job_id=job.id, status="completed"), None)
+        nodes_routes.report_job_result(
+            "n1", nodes_routes.JobResultRequest(job_id=job.id, status="completed"), _REQUEST, BackgroundTasks()
+        )
         assert consumed == [("user-org", 150.0)]
         assert contributed == [("node-org", 150.0)]
 
@@ -209,14 +212,14 @@ class TestNodePricingAndCharging:
         node = _node("n1", "node-org", visibility="shared")
         consumed, contributed, _, _ = self._patch_node_result(monkeypatch, queue, {"n1": node})
 
-        job = GPUJob(JobType.GVM_ALPHA, "shot1", org_id="user-org", billable_frames=40)
+        job = GPUJob(JobType.INFERENCE, "shot1", org_id="user-org", billable_frames=40)
         queue.submit(job)
         claimed = queue.claim_job("n1")
         _upload_frames(claimed, 40)
 
         req = nodes_routes.JobResultRequest(job_id=job.id, status="completed")
-        assert nodes_routes.report_job_result("n1", req, None) == {"status": "ok"}
-        assert nodes_routes.report_job_result("n1", req, None) == {"status": "ignored"}
+        assert nodes_routes.report_job_result("n1", req, _REQUEST, BackgroundTasks()) == {"status": "ok"}
+        assert nodes_routes.report_job_result("n1", req, _REQUEST, BackgroundTasks()) == {"status": "ignored"}
 
         assert consumed == [("user-org", 60.0)]
         assert contributed == [("node-org", 60.0)]
@@ -230,7 +233,7 @@ class TestNodePricingAndCharging:
         queue.submit(no_upload)
         queue.claim_job("n1")
         nodes_routes.report_job_result(
-            "n1", nodes_routes.JobResultRequest(job_id=no_upload.id, status="completed"), None
+            "n1", nodes_routes.JobResultRequest(job_id=no_upload.id, status="completed"), _REQUEST, BackgroundTasks()
         )
         assert no_upload.status == JobStatus.FAILED
         assert consumed == [] and contributed == [] and len(failed_logged) == 1
@@ -254,7 +257,9 @@ class TestNodePricingAndCharging:
         # 20 frames in processed, only 10 in fg -> billed for min(10, 20) = 10 frames.
         _upload_frames(claimed, 20, passes=["processed"])
         _upload_frames(claimed, 10, passes=["fg"])
-        nodes_routes.report_job_result("n1", nodes_routes.JobResultRequest(job_id=partial.id, status="completed"), None)
+        nodes_routes.report_job_result(
+            "n1", nodes_routes.JobResultRequest(job_id=partial.id, status="completed"), _REQUEST, BackgroundTasks()
+        )
         assert consumed == [("user-org", 15.0)]
         assert contributed == [("node-org", 15.0)]
 
@@ -280,7 +285,9 @@ class TestNodePricingAndCharging:
         job = GPUJob(JobType.INFERENCE, "shot", org_id="user-org", billable_frames=10)
         queue.submit(job)
         queue.claim_job("s1")
-        nodes_routes.report_job_result("s1", nodes_routes.JobResultRequest(job_id=job.id, status="completed"), None)
+        nodes_routes.report_job_result(
+            "s1", nodes_routes.JobResultRequest(job_id=job.id, status="completed"), _REQUEST, BackgroundTasks()
+        )
         assert consumed == [("user-org", 6.0)]
         assert contributed == [("user-org", 6.0)]
 
@@ -298,7 +305,9 @@ class TestNodePricingAndCharging:
         )
         queue.submit(job)
         queue.claim_job("n1")
-        nodes_routes.report_job_result("n1", nodes_routes.JobResultRequest(job_id=job.id, status="cancelled"), None)
+        nodes_routes.report_job_result(
+            "n1", nodes_routes.JobResultRequest(job_id=job.id, status="cancelled"), _REQUEST, BackgroundTasks()
+        )
         assert job.status == JobStatus.FAILED
         assert consumed == [] and contributed == [] and len(failed_logged) == 1
 
@@ -315,7 +324,9 @@ class TestNodePricingAndCharging:
         assert claimed.phase == "keying"
 
         queue.cancel_job(claimed)
-        nodes_routes.report_job_result("n1", nodes_routes.JobResultRequest(job_id=job.id, status="cancelled"), None)
+        nodes_routes.report_job_result(
+            "n1", nodes_routes.JobResultRequest(job_id=job.id, status="cancelled"), _REQUEST, BackgroundTasks()
+        )
         assert consumed == [("user-org", 99 * 1.5)]
         assert contributed == [("node-org", 99 * 1.5)]
 
@@ -352,7 +363,7 @@ class TestNodePricingAndCharging:
         _upload_frames(claimed, 20)
 
         assert nodes_routes.report_job_result(
-            "n1", nodes_routes.JobResultRequest(job_id=job.id, status="completed"), None
+            "n1", nodes_routes.JobResultRequest(job_id=job.id, status="completed"), _REQUEST, BackgroundTasks()
         ) == {"status": "ok"}
         assert consumed == [("user-org", 30.0)]
         assert contributed == [("node-org", 30.0)]
@@ -605,18 +616,6 @@ class TestSubmissionsAndQueuedWork:
         with pytest.raises(HTTPException) as exc:
             jobs_routes.submit_inference(jobs_routes.InferenceJobRequest(clip_names=["empty"]), _req(home.org_id))
         assert exc.value.status_code == 422
-        with pytest.raises(HTTPException) as exc:
-            jobs_routes.submit_gvm(jobs_routes.GVMJobRequest(clip_names=["missing"]), _req(home.org_id))
-        assert exc.value.status_code == 404
-        with pytest.raises(HTTPException) as exc:
-            jobs_routes.submit_gvm(jobs_routes.GVMJobRequest(clip_names=["empty"]), _req(home.org_id))
-        assert exc.value.status_code == 422
-        with pytest.raises(HTTPException) as exc:
-            jobs_routes.submit_videomama(jobs_routes.VideoMaMaJobRequest(clip_names=["missing"]), _req(home.org_id))
-        assert exc.value.status_code == 404
-        with pytest.raises(HTTPException) as exc:
-            jobs_routes.submit_videomama(jobs_routes.VideoMaMaJobRequest(clip_names=["empty"]), _req(home.org_id))
-        assert exc.value.status_code == 422
 
     def test_queued_and_running_jobs_count_across_two_orgs_and_lookup_once(self, org_env, monkeypatch):
         store, queue = org_env
@@ -791,7 +790,7 @@ class TestPersistenceRoundTrip:
     def test_history_save_and_restore(self, memory_storage):
         queue = GPUJobQueue()
         job = GPUJob(
-            JobType.GVM_ALPHA, "shot", status=JobStatus.COMPLETED, billable_frames=88, total_frames=5, org_id="org-1"
+            JobType.INFERENCE, "shot", status=JobStatus.COMPLETED, billable_frames=88, total_frames=5, org_id="org-1"
         )
         queue._history.append(job)
         app_mod._save_history_snapshot(queue)

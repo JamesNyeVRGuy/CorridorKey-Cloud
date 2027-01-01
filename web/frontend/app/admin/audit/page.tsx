@@ -243,7 +243,7 @@ function AdminAuditContent() {
 		<>
 			<div className={styles['audit-controls']}>
 				<select
-					className={`${styles['filter-select']} mono`}
+					className={styles['filter-select']}
 					aria-label="Action"
 					value={filters.action}
 					onChange={(e) => updateFilter({ action: e.target.value })}
@@ -256,7 +256,7 @@ function AdminAuditContent() {
 					))}
 				</select>
 				<input
-					className={`${styles['filter-input']} mono`}
+					className={styles['filter-input']}
 					type="text"
 					list="audit-actor-options"
 					aria-label="Actor"
@@ -270,27 +270,27 @@ function AdminAuditContent() {
 					))}
 				</datalist>
 				<input
-					className={`${styles['filter-input']} mono`}
+					className={styles['filter-input']}
 					type="search"
 					aria-label="Search"
 					placeholder="Search target, details, IP"
 					value={filters.q}
 					onChange={(e) => updateFilter({ q: e.target.value })}
 				/>
-				<label className={`${styles['date-label']} mono`}>
+				<label className={styles['date-label']}>
 					From
 					<input
-						className={`${styles['filter-input']} mono`}
+						className={styles['filter-input']}
 						type="date"
 						value={filters.from}
 						max={filters.to || undefined}
 						onChange={(e) => updateFilter({ from: e.target.value })}
 					/>
 				</label>
-				<label className={`${styles['date-label']} mono`}>
+				<label className={styles['date-label']}>
 					To
 					<input
-						className={`${styles['filter-input']} mono`}
+						className={styles['filter-input']}
 						type="date"
 						value={filters.to}
 						min={filters.from || undefined}
@@ -298,11 +298,11 @@ function AdminAuditContent() {
 					/>
 				</label>
 				{hasFilters && (
-					<button type="button" className={`${styles['btn-reset']} mono`} onClick={resetFilters}>
+					<button type="button" className={styles['btn-reset']} onClick={resetFilters}>
 						Reset filters
 					</button>
 				)}
-				<span className={`${styles['audit-total']} mono`}>{total} entries</span>
+				<span className={styles['audit-total']}>{total} entries</span>
 			</div>
 
 			{error && <LoadError title="Unable to load audit log" message={error} onRetry={() => setRetryTick((t) => t + 1)} />}
@@ -312,18 +312,18 @@ function AdminAuditContent() {
 			) : (
 				<div className={styles['audit-list']}>
 					<div className={styles['audit-header']}>
-						<span className="mono">TIME</span>
-						<span className="mono">ACTOR</span>
-						<span className="mono">ACTION</span>
-						<span className="mono">TARGET</span>
-						<span className="mono">DETAILS</span>
+						<span>Time</span>
+						<span>Actor</span>
+						<span>Action</span>
+						<span>Target</span>
+						<span>Details</span>
 					</div>
 					{entries.length === 0 && !error && !loading && (
 						<div className={styles['audit-empty']}>
 							{hasFilters ? (
 								<>
 									<p>No audit entries match these filters</p>
-									<button type="button" className={`${styles['btn-reset']} mono`} onClick={resetFilters}>
+									<button type="button" className={styles['btn-reset']} onClick={resetFilters}>
 										Reset filters
 									</button>
 								</>
@@ -334,17 +334,17 @@ function AdminAuditContent() {
 					)}
 					{entries.map((entry) => (
 						<div className={styles['audit-row']} key={entry.id}>
-							<span className={`${styles['col-time']} mono`}>
+							<span className={styles['col-time']}>
 								<time dateTime={entry.timestamp} title={formatFullTime(entry.timestamp)}>
 									{formatTime(entry.timestamp)}
 								</time>
 							</span>
 							<span className={styles['col-actor']}>{resolveUser(entry.actor_user_id)}</span>
 							<span className={`${styles['col-action']} mono`}>{entry.action}</span>
-							<span className={`${styles['col-target']} mono`}>
+							<span className={styles['col-target']}>
 								{entry.target_type ? `${entry.target_type}:${entry.target_id ?? ''}` : '—'}
 							</span>
-							<span className={`${styles['col-detail']} mono`}>
+							<span className={styles['col-detail']}>
 								<Details details={entry.details} ip={entry.ip_address} />
 							</span>
 						</div>
@@ -355,21 +355,21 @@ function AdminAuditContent() {
 			{total > PAGE_SIZE && (
 				<div className={styles.pagination}>
 					<button
-						className={`${styles['btn-page']} mono`}
+						className={styles['btn-page']}
 						disabled={currentPage === 0}
 						onClick={() => setCurrentPage(currentPage - 1)}
 					>
-						PREV
+						Prev
 					</button>
-					<span className={`mono ${styles['page-info']}`}>
+					<span className={styles['page-info']}>
 						{currentPage * PAGE_SIZE + 1}–{Math.min((currentPage + 1) * PAGE_SIZE, total)} of {total}
 					</span>
 					<button
-						className={`${styles['btn-page']} mono`}
+						className={styles['btn-page']}
 						disabled={(currentPage + 1) * PAGE_SIZE >= total}
 						onClick={() => setCurrentPage(currentPage + 1)}
 					>
-						NEXT
+						Next
 					</button>
 				</div>
 			)}

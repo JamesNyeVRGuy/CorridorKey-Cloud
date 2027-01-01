@@ -67,6 +67,7 @@ services:
       dockerfile: develop/Dockerfile.api
       args:
         WITH_CUDA: ${WITH_CUDA:-false}
+    init: true  # reaps processes left behind by killed workers
     restart: unless-stopped
     user: "${UID:-1000}:${GID:-1000}"
     depends_on:

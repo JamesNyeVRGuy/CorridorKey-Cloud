@@ -8,6 +8,7 @@
 		"build": "next build",
 		"start": "node .next/standalone/server.js",
 		"lint": "eslint .",
+		"test": "node --test scripts/*.test.mjs",
 		"typecheck": "tsc --noEmit",
 		"check": "tsc --noEmit",
 		"check:static-routes": "node scripts/check-static-routes.mjs",

@@ -11,10 +11,9 @@
 }
 
 .section-title {
-	font-size: 12px;
+	font-size: var(--text-section);
 	font-weight: 600;
-	letter-spacing: 0.12em;
-	color: var(--accent);
+	color: var(--text-primary);
 	padding-bottom: var(--sp-2);
 	border-bottom: 1px solid var(--border);
 }
@@ -26,7 +25,7 @@
 }
 
 .field-label {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-secondary);
 }
 
@@ -42,7 +41,7 @@
 	appearance: none;
 	height: 3px;
 	background: var(--surface-4);
-	border-radius: 2px;
+	border-radius: var(--radius-sm);
 	cursor: pointer;
 }
 
@@ -68,7 +67,7 @@
 .num-input {
 	width: 52px;
 	padding: 3px 6px;
-	font-size: 12px;
+	font-size: 13px;
 	text-align: right;
 	background: var(--surface-3);
 	border: 1px solid var(--border);
@@ -99,7 +98,7 @@
 	display: flex;
 	align-items: center;
 	gap: var(--sp-2);
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-secondary);
 	cursor: pointer;
 }
@@ -109,7 +108,7 @@
 	appearance: none;
 	width: 28px;
 	height: 14px;
-	border-radius: 7px;
+	border-radius: var(--radius-md);
 	background: var(--surface-4);
 	position: relative;
 	cursor: pointer;
@@ -153,10 +152,10 @@
 
 .format-select {
 	padding: 2px 6px;
-	font-size: 12px;
+	font-size: 13px;
 	background: var(--surface-3);
 	border: 1px solid var(--border);
-	border-radius: 4px;
+	border-radius: var(--radius-sm);
 	color: var(--text-secondary);
 	cursor: pointer;
 }

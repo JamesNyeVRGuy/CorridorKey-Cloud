@@ -22,17 +22,17 @@ from ..credit_guard import (
 )
 from ..deps import get_node_state, get_queue, get_service
 from ..replica_liveness import is_local_claimer
+from ..result_verification import abandon, is_verification
 from ..schemas import (
     EngineChoice,
     ExtractJobRequest,
-    GVMJobRequest,
     InferenceJobRequest,
     InferenceParamsSchema,
+    JobBatchResponse,
     JobListResponse,
     JobSchema,
     OutputConfigSchema,
     PipelineJobRequest,
-    VideoMaMaJobRequest,
 )
 from ..tier_guard import require_admin, require_member
 
@@ -144,6 +144,26 @@ def _submit_jobs(jobs: list[GPUJob], request: Request) -> list[GPUJob]:
     return jobs
 
 
+def _stamp_or_leave_out(job: GPUJob, request: Request, left_out: list[dict], **stamp_kwargs) -> bool:
+    """Stamp a job of a batch; a clip over a credit or tier limit is left out instead of failing the batch."""
+    try:
+        _stamp_job(job, request, **stamp_kwargs)
+    except HTTPException as exc:
+        if exc.status_code not in (402, 403, 429):
+            raise
+        left_out.append({"clip_name": job.clip_name, "reason": str(exc.detail), "error": exc})
+        return False
+    return True
+
+
+def _batch_result(queued: list[JobSchema], left_out: list[dict], nothing_queued: str) -> dict:
+    if queued:
+        return {"queued": queued, "left_out": left_out}
+    if left_out:
+        raise left_out[0]["error"]
+    raise HTTPException(status_code=409, detail=nothing_queued)
+
+
 def _job_to_schema(job: GPUJob, is_admin: bool = False) -> JobSchema:
     # Resolve node ID to display name
     claimed = job.claimed_by
@@ -228,6 +248,8 @@ def list_jobs(request: Request):
 
     def _visible(job):
         """Filter jobs by org — admins see all, members see their org's jobs only."""
+        if is_verification(job):
+            return False  # listed under /api/admin/verifications instead
         if not user or user.is_admin:
             return True
         if not job.org_id:
@@ -293,7 +315,7 @@ def _submit_lock(request: Request):
     return owner_credit_lock(resolve_org_id(request))
 
 
-@router.post("/inference", response_model=list[JobSchema], summary="Submit inference job")
+@router.post("/inference", response_model=JobBatchResponse, summary="Submit inference job")
 def submit_inference(req: InferenceJobRequest, request: Request):
     """Submit CorridorKey inference for one or more clips. Requires alpha hints to be ready."""
     _check_maintenance()
@@ -336,14 +358,16 @@ def submit_inference(req: InferenceJobRequest, request: Request):
         prepared.append((job, est, selected_frames, clip))
 
     submitted = []
+    left_out = []
     with _submit_lock(request):
         for job, est, selected_frames, clip in prepared:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=selected_frames, clip=clip)
+            if not _stamp_or_leave_out(
+                job, request, left_out, estimated_seconds=est, frame_count=selected_frames, clip=clip
+            ):
+                continue
             if queue.submit(job):
                 submitted.append(_job_to_schema(job))
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
+    return _batch_result(submitted, left_out, "All jobs rejected (duplicates)")
 
 
 def _inference_params_dict(params: InferenceParamsSchema, engine: str | None) -> dict:
@@ -565,80 +589,7 @@ def _get_available_gpus(job_type: str, org_id: str | None = None) -> list[str]:
     return gpu_names
 
 
-@router.post("/gvm", response_model=list[JobSchema], summary="Submit GVM alpha generation")
-def submit_gvm(req: GVMJobRequest, request: Request):
-    """Generate alpha hints using Generative Video Matting."""
-    _check_maintenance()
-    queue = get_queue()
-    service = get_service()
-    submitted = []
-
-    from ..org_isolation import resolve_clips_dir
-
-    clips = service.scan_clips(resolve_clips_dir(request))
-    clip_map = {c.name: c for c in clips}
-
-    prepared = []
-    for clip_name in req.clip_names:
-        clip = clip_map.get(clip_name)
-        frame_count = _require_clip_with_frames(clip, clip_name)
-        est = job_price("gvm_alpha", frame_count)
-        job = GPUJob(
-            job_type=JobType.GVM_ALPHA,
-            clip_name=clip_name,
-            billable_frames=frame_count,
-            params={"_clip_frame_count": frame_count},
-        )
-        prepared.append((job, est, frame_count, clip))
-
-    with _submit_lock(request):
-        for job, est, frame_count, clip in prepared:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count, clip=clip)
-            if queue.submit(job):
-                submitted.append(_job_to_schema(job))
-
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
-
-
-@router.post("/videomama", response_model=list[JobSchema], summary="Submit VideoMaMa alpha generation")
-def submit_videomama(req: VideoMaMaJobRequest, request: Request):
-    """Generate alpha hints using VideoMaMa mask-driven matting for one or more clips."""
-    _check_maintenance()
-    from ..org_isolation import resolve_clips_dir
-
-    queue = get_queue()
-    service = get_service()
-    clips = service.scan_clips(resolve_clips_dir(request))
-    clip_map = {c.name: c for c in clips}
-
-    prepared = []
-    for clip_name in req.clip_names:
-        clip = clip_map.get(clip_name)
-        frame_count = _require_clip_with_frames(clip, clip_name)
-        est = job_price("videomama_alpha", frame_count)
-
-        job = GPUJob(
-            job_type=JobType.VIDEOMAMA_ALPHA,
-            clip_name=clip_name,
-            billable_frames=frame_count,
-            params={"chunk_size": req.chunk_size, "_clip_frame_count": frame_count},
-        )
-        prepared.append((job, est, frame_count, clip))
-
-    submitted = []
-    with _submit_lock(request):
-        for job, est, frame_count, clip in prepared:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count, clip=clip)
-            if queue.submit(job):
-                submitted.append(_job_to_schema(job))
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
-
-
-@router.post("/pipeline", response_model=list[JobSchema])
+@router.post("/pipeline", response_model=JobBatchResponse)
 def submit_pipeline(req: PipelineJobRequest, request: Request):
     """Submit the first step of a full pipeline.
 
@@ -662,7 +613,6 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
     # Pipeline params stored on each job so the worker can chain the next step
     pipeline_params = {
         "pipeline": True,
-        "alpha_method": req.alpha_method,
         "inference_params": _inference_params_dict(params, req.engine),
         "output_config": output_config.model_dump(),
     }
@@ -709,40 +659,44 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
         prepared.append((jobs, step_price, selected_frames, clip))
 
     submitted = []
+    left_out = []
     with _submit_lock(request):
         for jobs, step_price, selected_frames, clip in prepared:
             est = step_price
             for job in jobs:
-                _stamp_job(
+                if not _stamp_or_leave_out(
                     job,
                     request,
+                    left_out,
                     estimated_seconds=est,
                     frame_count=selected_frames,
                     clip=clip,
-                )
+                ):
+                    continue
                 est = 0  # only charge once for the whole pipeline
                 if queue.submit(job):
                     submitted.append(_job_to_schema(job))
 
-    if not submitted:
-        raise HTTPException(status_code=409, detail="No jobs submitted (clips may already be complete or duplicates)")
-    return submitted
+    return _batch_result(submitted, left_out, "No jobs submitted (clips may already be complete or duplicates)")
 
 
-@router.post("/extract", response_model=list[JobSchema], summary="Submit frame extraction")
+@router.post("/extract", response_model=JobBatchResponse, summary="Submit frame extraction")
 def submit_extract(req: ExtractJobRequest, request: Request):
     """Extract frames from video source files for one or more clips."""
+    from ..org_isolation import resolve_clips_dir
+
     _check_maintenance()
+    resolve_clips_dir(request)  # creates a new user's personal org, which the jobs are stamped with
     queue = get_queue()
     submitted = []
+    left_out = []
     for clip_name in req.clip_names:
         job = GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, billable_frames=0)
-        _stamp_job(job, request)
+        if not _stamp_or_leave_out(job, request, left_out):
+            continue
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
+    return _batch_result(submitted, left_out, "All jobs rejected (duplicates)")
 
 
 def _check_job_ownership(job: GPUJob, request: Request) -> None:
@@ -807,9 +761,8 @@ def set_job_priority(job_id: str, priority: int, request: Request):
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
     _check_job_ownership(job, request)
-    if job.status.value != "queued":
+    if job.status.value != "queued" or not queue.set_job_priority(job_id, priority):
         raise HTTPException(status_code=409, detail="Can only set priority on queued jobs")
-    job.priority = priority
     return {"status": "ok", "job_id": job_id, "priority": priority}
 
 
@@ -836,5 +789,8 @@ def get_job_log(job_id: str, request: Request):
 def cancel_all():
     """Cancel all running and queued jobs. Requires platform_admin."""
     queue = get_queue()
+    checks = [j for j in queue.queue_snapshot if is_verification(j)]
     queue.cancel_all()
+    for check in checks:
+        abandon(check, "cancelled by an admin")
     return {"status": "all_cancelled"}

@@ -7,8 +7,9 @@ import { toast } from '@/lib/stores/toasts';
 import type { CacheRun, CacheStats } from '@/lib/previewCache';
 import { CacheActions } from './CacheActions';
 import { CacheCard, LastRuns } from './CacheOverview';
+import { RetentionCard } from './RetentionCard';
 import { RunHistory } from './RunHistory';
-import styles from './page.module.css';
+import { CardGrid } from '@/components/page';
 
 /** How often to check whether someone else's run (or a scheduled one) has ended. */
 const BUSY_REFRESH_MS = 5000;
@@ -67,12 +68,13 @@ export default function AdminStoragePage() {
 	let content;
 	if (data) {
 		content = (
-			<div className={styles.grid}>
+			<CardGrid>
 				<CacheCard stats={data.stats} />
 				<LastRuns stats={data.stats} />
 				<CacheActions stats={data.stats} onChanged={refresh} />
+				<RetentionCard />
 				<RunHistory runs={data.runs} totals={data.stats.totals} />
-			</div>
+			</CardGrid>
 		);
 	} else if (loadError) {
 		content = (

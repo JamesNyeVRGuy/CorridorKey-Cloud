@@ -66,13 +66,13 @@
 }
 
 .error-title {
-	font-size: 14px;
+	font-size: 15px;
 	font-weight: 600;
 	color: var(--text-primary);
 }
 
 .error-message {
-	font-size: 13px;
+	font-size: 14px;
 	color: var(--text-secondary);
 }
 
@@ -80,7 +80,7 @@
 	margin-top: var(--sp-1);
 	padding: var(--sp-1) var(--sp-3);
 	font-family: inherit;
-	font-size: 13px;
+	font-size: 14px;
 	color: var(--text-primary);
 	background: var(--surface-4);
 	border: none;
@@ -108,11 +108,11 @@
 }
 
 .empty-title {
-	font-size: 15px;
+	font-size: 16px;
 	color: var(--text-secondary);
 }
 
 .empty-hint {
-	font-size: 13px;
+	font-size: 14px;
 	color: var(--text-tertiary);
 }

@@ -46,7 +46,7 @@
 	display: flex;
 	align-items: center;
 	gap: var(--sp-2);
-	font-size: 12px;
+	font-size: 13px;
 	font-weight: 500;
 	color: var(--text-secondary);
 }
@@ -66,7 +66,7 @@
 }
 
 .job-clip {
-	font-size: 13px;
+	font-size: 14px;
 	font-weight: 600;
 	color: var(--text-primary);
 	white-space: nowrap;
@@ -75,8 +75,7 @@
 }
 
 .job-status {
-	font-size: 12px;
-	letter-spacing: 0.06em;
+	font-size: 13px;
 	font-weight: 500;
 }
 .queue-eta {
@@ -88,14 +87,14 @@
 	display: flex;
 	align-items: center;
 	gap: var(--sp-1);
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 	flex-wrap: wrap;
 }
 
 .stat-sep {
 	opacity: 0.3;
-	font-size: 12px;
+	font-size: 13px;
 }
 
 .job-actions {
@@ -105,25 +104,25 @@
 }
 
 .shard-badge {
-	font-size: 12px;
+	font-size: 13px;
 	padding: 1px 4px;
 	background: var(--secondary-muted);
 	color: var(--secondary);
-	border-radius: 3px;
+	border-radius: var(--radius-sm);
 	font-weight: 600;
 }
 
 .job-node {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--secondary);
 	padding: 1px 5px;
 	border: 1px solid var(--secondary-muted);
-	border-radius: 3px;
+	border-radius: var(--radius-sm);
 	white-space: nowrap;
 }
 
 .job-id {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 }
 
@@ -133,7 +132,7 @@
 	justify-content: center;
 	width: 20px;
 	height: 20px;
-	border-radius: 3px;
+	border-radius: var(--radius-sm);
 	border: 1px solid var(--border);
 	background: var(--surface-3);
 	color: var(--text-tertiary);
@@ -199,7 +198,7 @@
 	justify-content: center;
 	width: 20px;
 	height: 20px;
-	border-radius: 3px;
+	border-radius: var(--radius-sm);
 	border: none;
 	background: transparent;
 	color: var(--text-tertiary);
@@ -218,7 +217,7 @@
 
 .job-error {
 	grid-column: 1 / -1;
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--state-error);
 	padding: var(--sp-1) 0 0 calc(110px + var(--sp-3));
 	display: flex;
@@ -227,14 +226,14 @@
 }
 
 .expand-hint {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 	flex-shrink: 0;
 }
 
 .job-log {
 	grid-column: 1 / -1;
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-secondary);
 	background: var(--surface-1);
 	padding: var(--sp-3);

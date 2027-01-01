@@ -270,7 +270,7 @@ def _decode_jwt(token: str) -> dict[str, Any]:
     # Check cache first (avoids HMAC verification on every request)
     with _jwt_cache_lock:
         cached = _jwt_cache.get(token)
-        if cached and now - cached[0] < _JWT_CACHE_TTL:
+        if cached and now - cached[0] < _JWT_CACHE_TTL and now < cached[1].get("exp", float("inf")):
             return cached[1]
 
     try:

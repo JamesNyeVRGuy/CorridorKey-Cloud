@@ -39,7 +39,7 @@ def _upload(monkeypatch, root, filename, data):
     return clips_routes.upload_alpha_hint("shot", _request(), UploadFile(filename=filename, file=io.BytesIO(data)))
 
 
-@pytest.mark.parametrize("ext", [".png", ".jpg", ".tiff", ".exr"])
+@pytest.mark.parametrize("ext", [".png", ".jpg", ".jpeg", ".exr"])
 def test_alpha_hint_image_upload_types(tmp_path, monkeypatch, ext):
     root = tmp_path / "shot"
     root.mkdir()
