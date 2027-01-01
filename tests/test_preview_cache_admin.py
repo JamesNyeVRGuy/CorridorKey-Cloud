@@ -177,8 +177,9 @@ def test_cleanup_loop_records_both_jobs(env, monkeypatch):
     real = cache_runs.run_sweep
 
     def _sweep_then_stop(path, **kwargs):
-        real(path, **kwargs)
+        run = real(path, **kwargs)
         stop.set()
+        return run
 
     monkeypatch.setattr(cache_runs, "run_sweep", _sweep_then_stop)
     clip_retention.cleanup_loop(str(base), stop)
@@ -510,18 +511,59 @@ def test_lost_lock_stops_retention(env, monkeypatch):
     assert [(clip / "Output").exists() for clip in clips] == [False, True, True]
 
 
-@pytest.mark.parametrize(("attempted", "walks"), [(0, 1), (1, 2)])
-def test_retention_remeasures_after_delete_attempt(env, monkeypatch, attempted, walks):
+def test_standalone_retention_walks_once(env, monkeypatch):
     base, _, _ = env
     calls = []
     monkeypatch.setattr(
-        preview_cache, "measure_preview_cache", lambda _base: calls.append(1) or preview_cache.SweepResult()
+        preview_cache,
+        "measure_preview_cache",
+        lambda _base: calls.append(1) or preview_cache.SweepResult(preview_bytes=1000),
     )
     monkeypatch.setattr(
-        clip_retention, "cleanup_once", lambda _base, *, stats, should_stop: stats.update(attempted=attempted)
+        clip_retention,
+        "cleanup_once",
+        lambda _base, *, stats, should_stop: stats.update(attempted=1, deleted=1, cache_bytes_freed=300),
     )
-    cache_runs.run_retention(str(base))
-    assert len(calls) == walks
+
+    run = cache_runs.run_retention(str(base))
+
+    assert len(calls) == 1
+    assert (run["size_before"], run["size_after"]) == (1000, 700)
+
+
+@pytest.mark.parametrize("delete_mode", ["outputs", "full"])
+def test_cleanup_loop_takes_retention_sizes_from_sweep(env, monkeypatch, delete_mode):
+    base, _, _ = env
+    clip = base / "org" / "proj" / "clips" / "done"
+    _file(clip / "Output" / "Comp" / "frame.png", 7)
+    _file(clip / ".preview_cache" / "comp" / "r1" / "512" / "000001.webp", 40)
+    _file(clip / ".preview_cache" / "input" / "r1" / "512" / "000001.webp", 5)
+    (base / "org" / "proj" / "project.json").write_text('{"created": "2020-01-01T00:00:00"}')
+    cache_freed = 40 if delete_mode == "outputs" else 45
+
+    class _Clip:
+        name, root_path = "done", str(clip)
+
+    policy = clip_retention.RetentionPolicy(enabled=True, delete_mode=delete_mode, check_interval=0)
+    monkeypatch.setattr(clip_retention, "get_retention_policy", lambda: policy)
+    monkeypatch.setattr("backend.clip_state.scan_clips_dir", lambda *a, **k: [_Clip()])
+    monkeypatch.setattr(clip_retention, "_get_org_tier", lambda _org: "member")
+    measured, scans = [], []
+    monkeypatch.setattr(preview_cache, "measure_preview_cache", lambda _base: measured.append(1))
+    real_scan = preview_cache._scan_cache
+    monkeypatch.setattr(preview_cache, "_scan_cache", lambda *a: scans.append(1) or real_scan(*a))
+    stop = threading.Event()
+    monkeypatch.setattr(stop, "wait", lambda _timeout: None)
+    monkeypatch.setattr(clip_retention, "purge_deleted_orgs", lambda *a, **k: stop.set())
+
+    clip_retention.cleanup_loop(str(base), stop)
+
+    assert (measured, len(scans)) == ([], 1)
+    retention, sweep = cache_runs.list_runs(JOB_RETENTION)[0], cache_runs.list_runs(JOB_SWEEP)[0]
+    assert (retention["size_before"], retention["size_after"]) == (45, 45 - cache_freed)
+    assert (sweep["size_before"], sweep["size_after"], sweep["bytes_freed"]) == (45 - cache_freed,) * 2 + (0,)
+    assert retention["bytes_freed"] == 7 + cache_freed
+    assert "cache_bytes_freed" not in retention
 
 
 def test_manual_run_releases_lock_when_worker_raises(env, monkeypatch):

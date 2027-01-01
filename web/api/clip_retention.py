@@ -271,8 +271,13 @@ def load_retention_context(org_id: str | None = None) -> RetentionContext:
     return RetentionContext(policy, default_org_id=org_id)
 
 
-def _delete_clip_outputs(clip_root: str, *, base_clips_dir: str | None = None) -> int:
-    """Delete Output/ and output-pass preview caches. Returns bytes freed."""
+def _delete_clip_outputs(
+    clip_root: str, *, base_clips_dir: str | None = None, cache_freed: list[int] | None = None
+) -> int:
+    """Delete Output/ and output-pass preview caches. Returns bytes freed.
+
+    The preview cache share of that total is also appended to *cache_freed*.
+    """
     from .preview_cache import remove_output_preview_caches
 
     output_dir = os.path.join(clip_root, "Output")
@@ -280,7 +285,10 @@ def _delete_clip_outputs(clip_root: str, *, base_clips_dir: str | None = None) -
         return 0
     freed = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fns in os.walk(output_dir) for f in fns)
     shutil.rmtree(output_dir)
-    freed += remove_output_preview_caches(clip_root, base_clips_dir=base_clips_dir)
+    cache_bytes = remove_output_preview_caches(clip_root, base_clips_dir=base_clips_dir)
+    freed += cache_bytes
+    if cache_freed is not None:
+        cache_freed.append(cache_bytes)
     return freed
 
 
@@ -395,11 +403,12 @@ def cleanup_once(
     """Scan all orgs and delete expired clips. Returns {org_id: [deleted_clip_names]}.
 
     *stats*, when given, is filled as the run progresses with ``bytes_freed``,
-    ``attempted``, ``deleted`` and ``errors``. *should_stop* is checked between
-    orgs and clips.
+    ``cache_bytes_freed`` (preview cache only), ``attempted``, ``deleted`` and
+    ``errors``. *should_stop* is checked between orgs and clips.
     """
     from backend.clip_state import scan_clips_dir
 
+    from .preview_cache import PREVIEW_CACHE_DIRNAME, _dir_size_no_follow
     from .storage_quota import invalidate_usage_cache
     from .ws import manager
 
@@ -411,7 +420,7 @@ def cleanup_once(
         return {}
 
     stats = {} if stats is None else stats
-    stats.update(bytes_freed=0, attempted=0, deleted=0, errors=[])
+    stats.update(bytes_freed=0, cache_bytes_freed=0, attempted=0, deleted=0, errors=[])
     result: dict[str, list[str]] = {}
     total_freed = 0
     cas_removed = 0
@@ -464,9 +473,14 @@ def cleanup_once(
                 if decision["deletes"] == "clip" or os.path.isdir(os.path.join(clip.root_path, "Output")):
                     stats["attempted"] += 1
                 if decision["deletes"] == "clip":
+                    cache_root = os.path.join(clip.root_path, PREVIEW_CACHE_DIRNAME)
+                    cache_bytes = 0 if os.path.islink(cache_root) else _dir_size_no_follow(cache_root)
                     freed = _delete_clip_full(clip.root_path)
+                    stats["cache_bytes_freed"] += cache_bytes
                 else:
-                    freed = _delete_clip_outputs(clip.root_path, base_clips_dir=base_clips_dir)
+                    cache_freed: list[int] = []
+                    freed = _delete_clip_outputs(clip.root_path, base_clips_dir=base_clips_dir, cache_freed=cache_freed)
+                    stats["cache_bytes_freed"] += sum(cache_freed)
 
                 if freed > 0:
                     total_freed += freed
@@ -931,7 +945,7 @@ def purge_deleted_orgs(
 
 def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
     """Background thread: run cleanup on interval."""
-    from .cache_runs import run_retention, run_sweep
+    from .cache_runs import run_scheduled
 
     logger.info("Clip cleanup daemon started")
     while not stop_event.is_set():
@@ -950,9 +964,7 @@ def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
             continue
         lease = _keep_lock_alive(token)
         try:
-            run_retention(base_clips_dir, should_stop=lease.lost)
-            if not lease.lost():
-                run_sweep(base_clips_dir, should_stop=lease.lost)
+            run_scheduled(base_clips_dir, should_stop=lease.lost)
             if not lease.lost():
                 enforce_deleted_org_stops(should_stop=lease.lost)
             if not lease.lost():
