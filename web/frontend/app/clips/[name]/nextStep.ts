@@ -105,7 +105,7 @@ export function getNextStep(
 		};
 	}
 	if (clip.has_outputs) {
-		return { kind: 'download', title: 'Outputs ready', description: 'Download the processed EXR sequence.', estimateTypes: [] };
+		return { kind: 'download', title: 'Outputs ready', description: 'Download the processed EXR sequence.', estimateTypes: ['inference'] };
 	}
 	switch (clip.state) {
 		case 'EXTRACTING':
@@ -159,4 +159,10 @@ export function advancedSteps(flags: ActionFlags, primaryKind: NextStepKind): St
 	if (flags.hasOutputs && flags.canRunPipeline) steps.push('pipeline');
 	const primary = primaryStepId(primaryKind);
 	return steps.filter((s) => s !== primary);
+}
+
+/** The step behind the Re-run button next to Download (null = no button). */
+export function rerunStep(steps: StepId[], primaryKind: NextStepKind): StepId | null {
+	if (primaryKind !== 'download') return null;
+	return steps.find((step) => step !== 'extract') ?? null;
 }

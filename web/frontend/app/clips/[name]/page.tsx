@@ -9,6 +9,7 @@ import {
   Download,
   MoreHorizontal,
   Play,
+  RotateCcw,
   Trash2,
 } from "lucide-react";
 import AlphaHintSection from "@/components/clip-inspector/AlphaHintSection";
@@ -62,7 +63,7 @@ import {
 import { toast } from "@/lib/stores/toasts";
 import { useLiveUpdates } from "@/lib/useLiveUpdates";
 import { cn, stateLabel } from "@/lib/utils";
-import { advancedSteps, getNextStep } from "./nextStep";
+import { advancedSteps, getNextStep, rerunStep } from "./nextStep";
 import type { StepId } from "./nextStep";
 import styles from "./page.module.css";
 
@@ -409,6 +410,8 @@ export default function ClipDetailPage() {
         nextStep.kind,
       )
     : [];
+  const rerun = rerunStep(advancedList, nextStep.kind);
+  const menuSteps = advancedList.filter((id) => id !== rerun);
   const shared = { params, onChange: patchParams };
   // One line above the run button: what blocks the run, else the next step.
   const showProblem = Boolean(
@@ -636,6 +639,17 @@ export default function ClipDetailPage() {
                     </a>
                   </Button>
                 )}
+                {rerun && (
+                  <Button
+                    variant="outline"
+                    onClick={() => void stepActions[rerun]()}
+                    disabled={submitting || problem != null}
+                    title="Key the clip again with these settings. New frames replace the current ones."
+                  >
+                    <RotateCcw aria-hidden="true" />
+                    Re-run
+                  </Button>
+                )}
                 {(nextStep.kind === "pipeline" ||
                   nextStep.kind === "inference") && (
                   <Button
@@ -671,7 +685,7 @@ export default function ClipDetailPage() {
                       title="More actions"
                       data-tour={
                         [
-                          advancedList.length > 0 && "clip-individual",
+                          menuSteps.length > 0 && "clip-individual",
                           hasDownloadableOutputs && "clip-download",
                         ]
                           .filter(Boolean)
@@ -696,14 +710,15 @@ export default function ClipDetailPage() {
                       }
                     }}
                   >
-                    {advancedList.length > 0 && (
+                    {menuSteps.length > 0 && (
                       <>
                         <DropdownMenuLabel>Steps</DropdownMenuLabel>
-                        {advancedList.map((id) => (
+                        {menuSteps.map((id) => (
                           <DropdownMenuItem
                             key={id}
                             disabled={
                               submitting ||
+                              activeJobForClip != null ||
                               (id !== "extract" && problem != null)
                             }
                             onSelect={() => void stepActions[id]()}
