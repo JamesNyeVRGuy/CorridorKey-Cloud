@@ -150,6 +150,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const storesFetchedAt = useRef(0);
 
 	const userOrgs = useOrgs((s) => s.userOrgs);
+	const deletedOrgs = useOrgs((s) => s.deletedOrgs);
 	const userOrgIds = new Set(userOrgs.map((org) => org.org_id));
 	const activeOrgId = useOrgs((s) => s.activeOrgId);
 	const activeOrg = userOrgs.find((org) => org.org_id === activeOrgId);
@@ -188,7 +189,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		{ href: '/nodes', label: 'Nodes', icon: 'server' },
 		{ href: '/settings', label: 'Settings', icon: 'sliders' },
 	];
-	if (authEnabled && canShowOrgsNav(user?.tier, userOrgs))
+	if (authEnabled && canShowOrgsNav(user?.tier, userOrgs, deletedOrgs))
 		navItems.push({ href: '/orgs', label: 'Orgs', icon: 'org' });
 	if (authEnabled && user?.tier === 'platform_admin')
 		navItems.push({ href: '/admin', label: 'Admin', icon: 'shield' });

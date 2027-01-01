@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { LoadError, LoadingState } from '@/components/AsyncState';
 import { getStoredUser } from '@/lib/auth';
+import { formatDeletedStorageHint, formatPurgeNotice } from '@/lib/orgs';
 import { loadUserOrgs } from '@/lib/stores/orgs';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -21,10 +22,18 @@ interface OrgCredits {
 	available_seconds: number | null;
 }
 
+interface DeletedOrg {
+	org_id: string;
+	name: string;
+	deleted_at: number;
+	purge_at: number;
+}
+
 interface OrgStorage {
 	used_gb: number;
 	quota_gb: number;
 	percent_used: number;
+	deleted_gb?: number;
 }
 
 interface OrgMembers {
@@ -45,17 +54,21 @@ async function authFetch<T>(path: string, opts?: RequestInit): Promise<T> {
 			((await res.json().catch(() => ({}))) as { detail?: string }).detail || res.statusText,
 		);
 	}
-	return res.json() as Promise<T>;
+	const text = await res.text();
+	return (text ? JSON.parse(text) : undefined) as T;
 }
 
 export default function OrgsPage() {
 	const [orgs, setOrgs] = useState<OrgInfo[]>([]);
+	const [deletedOrgs, setDeletedOrgs] = useState<DeletedOrg[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
 	const [newOrgName, setNewOrgName] = useState('');
 	const [teams, setTeams] = useState<{ owned: number; limit: number | null }>({ owned: 0, limit: null });
 	const [creating, setCreating] = useState(false);
 	const [createError, setCreateError] = useState('');
+	const [restoringId, setRestoringId] = useState<string | null>(null);
+	const [restoreError, setRestoreError] = useState('');
 	const [orgCredits, setOrgCredits] = useState<Map<string, OrgCredits>>(new Map());
 	const [orgStorage, setOrgStorage] = useState<Map<string, OrgStorage>>(new Map());
 	const [orgMembers, setOrgMembers] = useState<Map<string, number>>(new Map());
@@ -65,9 +78,15 @@ export default function OrgsPage() {
 	const loadOrgs = useCallback(async () => {
 		setError(null);
 		try {
-			const res = await authFetch<{ orgs: OrgInfo[]; team_orgs_owned: number; team_orgs_limit: number | null }>('/api/orgs');
+			const res = await authFetch<{
+				orgs: OrgInfo[];
+				deleted_orgs?: DeletedOrg[];
+				team_orgs_owned: number;
+				team_orgs_limit: number | null;
+			}>('/api/orgs');
 			const list = res.orgs;
 			setOrgs(list);
+			setDeletedOrgs(Array.isArray(res.deleted_orgs) ? res.deleted_orgs : []);
 			setTeams({ owned: res.team_orgs_owned, limit: res.team_orgs_limit });
 			for (const org of list) {
 				authFetch<OrgCredits>(`/api/orgs/${org.org_id}/credits`)
@@ -108,6 +127,22 @@ export default function OrgsPage() {
 		}
 	};
 
+	const restoreOrg = async (orgId: string) => {
+		setRestoringId(orgId);
+		setRestoreError('');
+		try {
+			await authFetch(`/api/orgs/${encodeURIComponent(orgId)}/restore`, {
+				method: 'POST',
+			});
+			await loadOrgs();
+			await loadUserOrgs();
+		} catch (e) {
+			setRestoreError(e instanceof Error ? e.message : 'Failed to restore organization');
+		} finally {
+			setRestoringId(null);
+		}
+	};
+
 	const full = teams.limit !== null && teams.owned >= teams.limit;
 	const isOwner = (org: OrgInfo): boolean => org.owner_id === userId;
 
@@ -138,6 +173,7 @@ export default function OrgsPage() {
 					{orgs.map((org) => {
 						const credits = orgCredits.get(org.org_id);
 						const storage = orgStorage.get(org.org_id);
+						const deletedHint = !org.personal ? formatDeletedStorageHint(storage?.deleted_gb) : null;
 						return (
 							<Card
 								key={org.org_id}
@@ -151,11 +187,17 @@ export default function OrgsPage() {
 								}
 							>
 								<Rows>
-									<Row label="Members">{orgMembers.get(org.org_id) ?? '—'}</Row>
-									<Row label="GPU hours left">
-										{!credits ? '—' : credits.available_seconds === null ? 'No limit' : `${(Math.max(0, credits.available_seconds) / 3600).toFixed(1)}h`}
+									<Row label="Members">
+										<span className="tabular-nums">{orgMembers.get(org.org_id) ?? '—'}</span>
 									</Row>
-									<Row label="Storage">{storage ? `${storage.used_gb} of ${storage.quota_gb} GB` : '—'}</Row>
+									<Row label="GPU hours left">
+										<span className="tabular-nums">
+											{!credits ? '—' : credits.available_seconds === null ? 'No limit' : `${(Math.max(0, credits.available_seconds) / 3600).toFixed(1)}h`}
+										</span>
+									</Row>
+									<Row label="Storage" hint={deletedHint ?? undefined}>
+										<span className="tabular-nums">{storage ? `${storage.used_gb} of ${storage.quota_gb} GB` : '—'}</span>
+									</Row>
 								</Rows>
 								{storage && <Meter percent={storage.percent_used} />}
 							</Card>
@@ -181,6 +223,26 @@ export default function OrgsPage() {
 									{creating ? 'Creating…' : 'Create'}
 								</Button>
 							</InlineForm>)}
+						</Card>
+					)}
+					{deletedOrgs.length > 0 && (
+						<Card title="Recently deleted" wide>
+							{restoreError && <Message>{restoreError}</Message>}
+							<Rows>
+								{deletedOrgs.map((org) => (
+									<Row key={org.org_id} label={org.name} hint={formatPurgeNotice(org.purge_at)}>
+										<Button
+											type="button"
+											variant="outline"
+											size="sm"
+											disabled={restoringId !== null}
+											onClick={() => void restoreOrg(org.org_id)}
+										>
+											{restoringId === org.org_id ? 'Restoring…' : 'Restore'}
+										</Button>
+									</Row>
+								))}
+							</Rows>
 						</Card>
 					)}
 				</CardGrid>

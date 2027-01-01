@@ -4,7 +4,8 @@ const ORG_TIERS = new Set(['contributor', 'org_admin', 'platform_admin']);
 export function canShowOrgsNav(
 	tier: string | null | undefined,
 	orgs: readonly { personal: boolean }[],
+	deletedOrgs: readonly unknown[] = [],
 ): boolean {
 	if (tier != null && ORG_TIERS.has(tier)) return true;
-	return orgs.some((org) => !org.personal);
+	return orgs.some((org) => !org.personal) || deletedOrgs.length > 0;
 }

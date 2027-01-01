@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatCreditsLeft, formatGrantResult } from '../lib/credits.ts';
+import {
+	countSelectedFrames,
+	formatCreditsLeft,
+	formatGrantResult,
+	scaleEstimateMinutes,
+} from '../lib/credits.ts';
 
 test('returns null when there is no limit', () => {
 	assert.equal(formatCreditsLeft(null), null);
@@ -30,4 +35,27 @@ test('formats positive and negative grant results with remaining credits', () =>
 	assert.equal(formatGrantResult(-1.5, 45 * 60), '1.5h removed. 45 min left.');
 	assert.equal(formatGrantResult(2, null), '+2h granted. No limit.');
 	assert.equal(formatGrantResult(-2, null), '2h removed. No limit.');
+});
+
+test('counts selected frames for full and partial inclusive ranges', () => {
+	assert.equal(countSelectedFrames(null, null, 100), 100);
+	assert.equal(countSelectedFrames(10, 19, 100), 10);
+	assert.equal(countSelectedFrames(10, null, 100), 90);
+	assert.equal(countSelectedFrames(null, 9, 100), 10);
+	assert.equal(countSelectedFrames(5, 5, 100), 1);
+	assert.equal(countSelectedFrames(20, 10, 100), null);
+	assert.equal(countSelectedFrames(-1, 10, 100), null);
+	assert.equal(countSelectedFrames(0, 100, 100), null);
+	assert.equal(countSelectedFrames(null, null, 0), null);
+});
+
+test('scales estimate minutes by frame ratio and handles invalid inputs', () => {
+	assert.equal(scaleEstimateMinutes(10, 100, 100), 10);
+	assert.equal(scaleEstimateMinutes(10, 100, 25), 2.5);
+	assert.equal(scaleEstimateMinutes(10, 100, 1), 0.1);
+	assert.equal(scaleEstimateMinutes(0, 100, 50), 0);
+	assert.equal(scaleEstimateMinutes(10, 0, 50), null);
+	assert.equal(scaleEstimateMinutes(10, 100, 0), null);
+	assert.equal(scaleEstimateMinutes(-1, 100, 50), null);
+	assert.equal(scaleEstimateMinutes(Number.NaN, 100, 50), null);
 });

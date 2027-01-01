@@ -22,3 +22,9 @@ test('members invited to any non-personal org see Orgs nav', () => {
 	assert.equal(canShowOrgsNav('member', [{ personal: false }]), true);
 	assert.equal(canShowOrgsNav('pending', [{ personal: false }]), true);
 });
+
+test('accounts with only deleted orgs to restore still see Orgs nav', () => {
+	assert.equal(canShowOrgsNav('member', [{ personal: true }], [{ org_id: 'del-1' }]), true);
+	assert.equal(canShowOrgsNav('pending', [], [{ org_id: 'del-1' }]), true);
+	assert.equal(canShowOrgsNav('member', [{ personal: true }], []), false);
+});

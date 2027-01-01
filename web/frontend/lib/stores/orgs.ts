@@ -9,9 +9,18 @@ export interface OrgSummary {
 	personal: boolean;
 }
 
+export interface DeletedOrgSummary {
+	org_id: string;
+	name: string;
+	deleted_at: number;
+	purge_at: number;
+}
+
 interface OrgsState {
 	/** The user's org list (fetched from /api/orgs). */
 	userOrgs: OrgSummary[];
+	/** Soft-deleted team orgs owned by the user that can still be restored. */
+	deletedOrgs: DeletedOrgSummary[];
 	/** The currently active org_id. */
 	activeOrgId: string;
 }
@@ -22,6 +31,7 @@ interface OrgsState {
  */
 export const useOrgs = create<OrgsState>(() => ({
 	userOrgs: [],
+	deletedOrgs: [],
 	activeOrgId: typeof window !== 'undefined' ? (getActiveOrgId() ?? '') : '',
 }));
 
@@ -45,7 +55,15 @@ export async function loadUserOrgs(fetchFn: typeof fetch = fetch): Promise<void>
 			name: o.name as string,
 			personal: o.personal as boolean,
 		}));
-		useOrgs.setState({ userOrgs: orgs });
+		const deletedOrgs: DeletedOrgSummary[] = Array.isArray(data.deleted_orgs)
+			? (data.deleted_orgs as Record<string, unknown>[]).map((o) => ({
+					org_id: o.org_id as string,
+					name: o.name as string,
+					deleted_at: o.deleted_at as number,
+					purge_at: o.purge_at as number,
+				}))
+			: [];
+		useOrgs.setState({ userOrgs: orgs, deletedOrgs });
 
 		// Validate active org — if not set or no longer a member, default to personal
 		const current = getActiveOrgId();

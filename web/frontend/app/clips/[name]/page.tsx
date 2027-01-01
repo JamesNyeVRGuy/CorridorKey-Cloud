@@ -45,7 +45,11 @@ import {
   paramsProblem,
   withV2Defaults,
 } from "@/lib/inferenceDefaults";
-import { formatCreditsLeft } from "@/lib/credits";
+import {
+  countSelectedFrames,
+  formatCreditsLeft,
+  scaleEstimateMinutes,
+} from "@/lib/credits";
 import { refreshClips, useClips } from "@/lib/stores/clips";
 import { useCredits } from "@/lib/stores/credits";
 import { refreshJobs, useJobs } from "@/lib/stores/jobs";
@@ -63,7 +67,11 @@ import styles from "./page.module.css";
 
 type CostEstimates = Record<
   string,
-  { estimated_gpu_minutes: number; estimated_wall_clock_seconds: number }
+  {
+    estimated_gpu_minutes: number;
+    estimated_wall_clock_seconds: number;
+    frame_count: number;
+  }
 >;
 
 const STEP_BUTTONS: Record<StepId, string> = {
@@ -178,11 +186,8 @@ export default function ClipDetailPage() {
     const estimates: CostEstimates = {};
     if (c.frame_count > 0) {
       try {
-        estimates.inference = await api.jobs.estimate(
-          "inference",
-          c.frame_count,
-          1,
-        );
+        const est = await api.jobs.estimate("inference", c.frame_count, 1);
+        estimates.inference = { ...est, frame_count: c.frame_count };
       } catch {
         /* the estimate is optional */
       }
@@ -335,14 +340,30 @@ export default function ClipDetailPage() {
       : { state: "RAW", has_outputs: false, error_message: null },
     activeJobForClip,
   );
+  const frameTotal = clip?.frame_count ?? 0;
+  const ranged = params.frame_start != null || params.frame_end != null;
+  const selectedFrames = ranged
+    ? (params.frame_end ?? frameTotal - 1) - (params.frame_start ?? 0) + 1
+    : frameTotal;
+  const billableFrames = countSelectedFrames(
+    params.frame_start,
+    params.frame_end,
+    frameTotal,
+  );
   const estimateMinutes = (() => {
-    if (!clip || clip.frame_count <= 0 || nextStep.estimateTypes.length === 0)
+    if (!clip || billableFrames == null || nextStep.estimateTypes.length === 0)
       return null;
     let total = 0;
     for (const t of nextStep.estimateTypes) {
       const est = costEstimates[t];
       if (!est) return null;
-      total += est.estimated_gpu_minutes;
+      const scaled = scaleEstimateMinutes(
+        est.estimated_gpu_minutes,
+        est.frame_count,
+        billableFrames,
+      );
+      if (scaled == null) return null;
+      total += scaled;
     }
     return total;
   })();
@@ -371,11 +392,6 @@ export default function ClipDetailPage() {
     : [];
   const shared = { params, onChange: patchParams };
   // One line above the run button: what blocks the run, else the next step.
-  const frameTotal = clip?.frame_count ?? 0;
-  const ranged = params.frame_start != null || params.frame_end != null;
-  const selectedFrames = ranged
-    ? (params.frame_end ?? frameTotal - 1) - (params.frame_start ?? 0) + 1
-    : frameTotal;
   const showProblem = Boolean(
     problem &&
       (nextStep.kind === "pipeline" ||
@@ -571,13 +587,13 @@ export default function ClipDetailPage() {
                       exceedsCredits ? "text-destructive" : "text-muted-foreground",
                     )}
                     data-tour="clip-cost"
-                    title="Estimated GPU time"
+                    title="Cost: fixed price per frame on any GPU"
                   >
                     {creditsLabel
                       ? exceedsCredits
-                        ? `~${estimateMinutes.toFixed(1)} GPU min, only ${creditsLabel}`
-                        : `~${estimateMinutes.toFixed(1)} GPU min · ${creditsLabel}`
-                      : `~${estimateMinutes.toFixed(1)} GPU min`}
+                        ? `${estimateMinutes.toFixed(1)} GPU min, only ${creditsLabel}`
+                        : `${estimateMinutes.toFixed(1)} GPU min · ${creditsLabel}`
+                      : `${estimateMinutes.toFixed(1)} GPU min`}
                   </span>
                 )}
               </div>

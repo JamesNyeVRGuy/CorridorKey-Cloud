@@ -14,3 +14,38 @@ export function formatGrantResult(hours: number, availableSeconds: number | null
 	const action = hours < 0 ? `${Math.abs(hours)}h removed` : `+${hours}h granted`;
 	return `${action}. ${leftText}.`;
 }
+
+/** Number of frames covered by an optional inclusive 0-based range, or null if invalid or empty. */
+export function countSelectedFrames(
+	frameStart: number | null | undefined,
+	frameEnd: number | null | undefined,
+	frameCount: number,
+): number | null {
+	if (!Number.isFinite(frameCount) || frameCount <= 0) return null;
+	const ranged = frameStart != null || frameEnd != null;
+	if (!ranged) return frameCount;
+	const start = frameStart ?? 0;
+	const end = frameEnd ?? frameCount - 1;
+	if (start < 0 || end >= frameCount || start > end) return null;
+	return end - start + 1;
+}
+
+/** Scale a GPU-minute quote to the selected frame count using the quoted price per frame. */
+export function scaleEstimateMinutes(
+	quotedMinutes: number,
+	quotedFrames: number,
+	selectedFrames: number,
+): number | null {
+	if (
+		!Number.isFinite(quotedMinutes) ||
+		quotedMinutes < 0 ||
+		!Number.isFinite(quotedFrames) ||
+		quotedFrames <= 0 ||
+		!Number.isFinite(selectedFrames) ||
+		selectedFrames <= 0
+	) {
+		return null;
+	}
+	if (selectedFrames === quotedFrames) return quotedMinutes;
+	return (quotedMinutes / quotedFrames) * selectedFrames;
+}

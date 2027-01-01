@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { LoadError, LoadingState } from '@/components/AsyncState';
 import { getStoredUser } from '@/lib/auth';
 import { canShowOrgsNav } from '@/lib/orgAccess';
+import { formatDeletedStorageHint } from '@/lib/orgs';
 import { loadUserOrgs, useOrgs } from '@/lib/stores/orgs';
 import { toast } from '@/lib/stores/toasts';
 import ConfirmDialog from '@/components/ConfirmDialog';
@@ -59,6 +60,8 @@ interface Storage {
 	/** Other team orgs of the same owner on the same quota */
 	shared_with: number;
 	shared_used_gb: number;
+	/** Files of the owner's deleted team orgs that still count */
+	deleted_gb?: number;
 }
 
 interface Preferences {
@@ -124,7 +127,8 @@ export default function OrgDetailPage() {
 	const userId = useSyncExternalStore(subscribeNoop, getUserIdSnapshot, getUserServerSnapshot);
 	const userTier = useSyncExternalStore(subscribeNoop, getUserTierSnapshot, getUserServerSnapshot);
 	const userOrgs = useOrgs((s) => s.userOrgs);
-	const showOrgsNav = canShowOrgsNav(userTier, userOrgs);
+	const deletedOrgs = useOrgs((s) => s.deletedOrgs);
+	const showOrgsNav = canShowOrgsNav(userTier, userOrgs, deletedOrgs);
 
 	const loadAll = useCallback(async () => {
 		const [orgRes, membersRes, creditsRes, storageRes, alRes, prefsRes, hooksRes] =
@@ -252,8 +256,8 @@ export default function OrgDetailPage() {
 	const deleteOrg = async () => {
 		await authFetch(`/api/orgs/${orgId}`, { method: 'DELETE' });
 		await loadUserOrgs();
-		const refreshed = useOrgs.getState().userOrgs;
-		router.push(canShowOrgsNav(getStoredUser()?.tier, refreshed) ? '/orgs' : '/clips');
+		const { userOrgs: refreshed, deletedOrgs: refreshedDeleted } = useOrgs.getState();
+		router.push(canShowOrgsNav(getStoredUser()?.tier, refreshed, refreshedDeleted) ? '/orgs' : '/clips');
 	};
 
 	/** Runs a change and reports a failure instead of losing it. */
@@ -302,14 +306,21 @@ export default function OrgDetailPage() {
 								detail={`${credits.consumed_hours}h used so far`}
 							/>
 						)}
-						{storage && (
-							<Stat
-								label="Storage"
-								value={`${storage.used_gb} GB`}
-								detail={storage.shared_with > 0 ? `${storage.shared_used_gb} of ${storage.quota_gb} GB used by all the owner's teams` : `of ${storage.quota_gb} GB`}
-								percent={storage.percent_used}
-							/>
-						)}
+						{storage && (() => {
+							const baseDetail =
+								storage.shared_with > 0
+									? `${storage.shared_used_gb} of ${storage.quota_gb} GB used by all the owner's teams`
+									: `of ${storage.quota_gb} GB`;
+							const deletedHint = !org.personal ? formatDeletedStorageHint(storage.deleted_gb) : null;
+							return (
+								<Stat
+									label="Storage"
+									value={<span className="tabular-nums">{storage.used_gb} GB</span>}
+									detail={deletedHint ? `${baseDetail} · ${deletedHint}` : baseDetail}
+									percent={storage.percent_used}
+								/>
+							);
+						})()}
 						<Stat label="Members" value={members.length} />
 					</Stats>
 
@@ -480,7 +491,7 @@ export default function OrgDetailPage() {
 						{isOwner && !org.personal && (
 							<Card
 								title="Delete organization"
-								hint="Removes the organization and all its data. This cannot be undone."
+								hint="Jobs stop now and everyone loses access right away. Clips are deleted after 7 days."
 								tone="danger"
 								wide
 								action={
@@ -496,7 +507,7 @@ export default function OrgDetailPage() {
 						<ConfirmDialog
 							role="alertdialog"
 							title={`Delete ${org.name}?`}
-							body="The organization and all its data will be removed. This cannot be undone."
+							body="Jobs stop now and everyone loses access right away. Clips are deleted after 7 days. Until then, you can restore it from Organizations, and its files still use your team storage."
 							confirmLabel="Delete organization"
 							danger
 							onCancel={() => setConfirmDelete(false)}
