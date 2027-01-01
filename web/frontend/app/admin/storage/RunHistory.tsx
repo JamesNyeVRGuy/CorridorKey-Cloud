@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { Card, Hint } from '@/components/page';
 import { Button } from '@/components/ui/button';
 import { formatBytes } from '@/lib/uploadProgress';
 import {
@@ -25,9 +26,10 @@ export function RunHistory({ runs, totals }: { runs: CacheRun[]; totals: CacheSt
 	const byReason = EVICTION_REASONS.map(({ key, label }) => `${label} ${total[key]}`).join(' · ');
 
 	return (
-		<section className={`${styles.card} ${styles.wide}`} aria-labelledby="history-heading">
-			<div className={styles['card-header']}>
-				<h2 id="history-heading" className={`${styles.title} mono`}>HISTORY</h2>
+		<Card
+			title="History"
+			wide
+			action={
 				<div role="group" aria-label="History range" className={styles.toggle}>
 					{(Object.keys(WINDOWS) as (keyof typeof WINDOWS)[]).map((key) => (
 						<Button
@@ -40,9 +42,10 @@ export function RunHistory({ runs, totals }: { runs: CacheRun[]; totals: CacheSt
 						</Button>
 					))}
 				</div>
-			</div>
+			}
+		>
 			<p>{summary}</p>
-			<p className={styles.muted}>Removed: {byReason}</p>
+			<Hint>Removed: {byReason}</Hint>
 			{bars.length > 0 && (
 				<>
 					<div
@@ -74,7 +77,7 @@ export function RunHistory({ runs, totals }: { runs: CacheRun[]; totals: CacheSt
 				</>
 			)}
 			{rows.length === 0 ? (
-				<p className={styles.muted}>No runs in the last {range}.</p>
+				<Hint>No runs in the last {range}.</Hint>
 			) : (
 				<div className={styles['table-wrap']} tabIndex={0} role="region" aria-label="Run history table">
 					<table className={styles.table}>
@@ -105,6 +108,6 @@ export function RunHistory({ runs, totals }: { runs: CacheRun[]; totals: CacheSt
 					</table>
 				</div>
 			)}
-		</section>
+		</Card>
 	);
 }

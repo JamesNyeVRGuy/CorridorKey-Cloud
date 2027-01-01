@@ -1227,7 +1227,7 @@ export default function NodeGraph({
 		<div ref={containerRef} className={styles.container} data-graph-summary={summary}>
 			<div ref={canvasHostRef} className={styles.canvasHost} />
 
-			<div className={`${styles.legend} mono`} aria-hidden="true">
+			<div className={styles.legend} aria-hidden="true">
 				<span className={styles.legendItem}><span className={`${styles.legendSwatch} ${styles.online}`} /> Online</span>
 				<span className={styles.legendItem}><span className={`${styles.legendSwatch} ${styles.busy}`} /> Processing</span>
 				<span className={styles.legendItem}><span className={`${styles.legendSwatch} ${styles.downloading}`} /> Downloading</span>
@@ -1236,7 +1236,7 @@ export default function NodeGraph({
 			</div>
 
 			{!selectedNodeId && (
-				<div className={`${styles.hint} mono`} aria-hidden="true">
+				<div className={styles.hint} aria-hidden="true">
 					Drag to orbit · Scroll to zoom · Click a node for details
 				</div>
 			)}
@@ -1250,13 +1250,13 @@ export default function NodeGraph({
 					<div className={styles.tooltipHeader}>
 						<span className={`${styles.tooltipDot} ${tooltip.kind === 'center' ? styles.center : styles[tooltip.status ?? 'online']}`} />
 						<span className={styles.tooltipTitle}>{tooltip.name}</span>
-						<span className={`${styles.tooltipStatus} mono ${tooltip.kind === 'center' ? styles.center : styles[tooltip.status ?? 'online']}`}>
-							{tooltip.kind === 'center' ? 'HUB' : getNodeStatusLabel(tooltip.status ?? 'online')}
+						<span className={`${styles.tooltipStatus} ${tooltip.kind === 'center' ? styles.center : styles[tooltip.status ?? 'online']}`}>
+							{tooltip.kind === 'center' ? 'Hub' : getNodeStatusLabel(tooltip.status ?? 'online')}
 						</span>
 					</div>
 
 					{tooltip.kind === 'center' ? (
-						<div className={`${styles.tooltipRows} mono`}>
+						<div className={styles.tooltipRows}>
 							<div className={styles.tooltipRow}>
 								<span className={styles.tooltipLabel}>Connected</span>
 								<span className={styles.tooltipValue}>{remoteNodes.length} node{remoteNodes.length === 1 ? '' : 's'}</span>
@@ -1268,7 +1268,7 @@ export default function NodeGraph({
 						</div>
 					) : (
 						<>
-							<div className={`${styles.tooltipRows} mono`}>
+							<div className={styles.tooltipRows}>
 								<div className={styles.tooltipRow}>
 									<span className={styles.tooltipLabel}>Reputation</span>
 									<span className={styles.tooltipValue}>{tooltip.reputation ?? '—'}</span>
@@ -1289,7 +1289,7 @@ export default function NodeGraph({
 							</div>
 
 							{tooltip.phase && (
-								<div className={`${styles.tooltipPhase} ${styles[tooltip.phase]} mono`}>
+								<div className={`${styles.tooltipPhase} ${styles[tooltip.phase]}`}>
 									{PHASE_LABEL[tooltip.phase]}
 									{tooltip.progressRatio !== null ? ` · ${Math.round(tooltip.progressRatio * 100)}%` : ''}
 								</div>

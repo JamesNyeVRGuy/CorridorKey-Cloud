@@ -2,6 +2,7 @@
 
 import type { MouseEvent } from 'react';
 import Link from 'next/link';
+import Wordmark from '@/components/Wordmark';
 import { Button } from '@/components/ui/button';
 import styles from './landing.module.css';
 
@@ -14,7 +15,7 @@ export default function LandingNav({ onStartKeying, onSectionLink }: LandingNavP
 	return (
 		<nav className={styles.nav} aria-label="Landing">
 			<Link href="/" className={styles.logo}>
-				CorridorKey <i className={styles.logoCloud}>Cloud</i>
+				<Wordmark />
 			</Link>
 			<a
 				href="#how-it-works"
@@ -48,7 +49,7 @@ export default function LandingNav({ onStartKeying, onSectionLink }: LandingNavP
 				</Button>
 				<Button
 					asChild
-					className={`${styles.navStartKeying} h-10 rounded-[7px] px-[18px] text-[15px] font-semibold max-[860px]:h-11 max-[860px]:px-3.5`}
+					className="h-10 rounded-[7px] px-[18px] text-[15px] font-semibold max-[860px]:h-11 max-[860px]:px-3.5 max-[560px]:hidden"
 				>
 					<Link href="/signup" onClick={onStartKeying}>
 						Start keying

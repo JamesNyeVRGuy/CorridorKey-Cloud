@@ -1,16 +1,21 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useRouter } from 'next/navigation';
 import { adminFetch } from './adminFetch';
 import { LoadError, LoadingState } from '@/components/AsyncState';
-import styles from './page.module.css';
+import { Card, CardGrid, Row, Rows, Stat, Stats, TierBadge } from '@/components/page';
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
+/** GET /api/admin/stats */
+interface PlatformStats {
+	users: { total: number; by_tier: Record<string, number> };
+	orgs: { total: number; personal: number; team: number };
+	gpu: { total_contributed_hours: number; total_consumed_hours: number };
+	jobs: { running: number; queued: number };
+	nodes: { total: number; online: number; busy: number };
+}
 
 export default function AdminOverviewPage() {
-	const router = useRouter();
-	const [stats, setStats] = useState<any>(null);
+	const [stats, setStats] = useState<PlatformStats | null>(null);
 	const [pendingCount, setPendingCount] = useState(0);
 	const [userCount, setUserCount] = useState(0);
 	const [orgCount, setOrgCount] = useState(0);
@@ -64,89 +69,49 @@ export default function AdminOverviewPage() {
 		);
 	}
 
+	const running = stats?.jobs.running ?? 0;
+	const queued = stats?.jobs.queued ?? 0;
+
 	return (
 		<>
-			{/* Quick stats cards */}
-			<div className={styles['stat-grid']}>
-				<button className={styles['stat-card']} onClick={() => router.push('/admin/users')}>
-					<span className={styles['stat-value']}>{pendingCount}</span>
-					<span className={`${styles['stat-label']} mono`}>PENDING CONFIRMATION</span>
-					{pendingCount > 0 && <span className={styles['stat-alert']}></span>}
-				</button>
-				<button className={styles['stat-card']} onClick={() => router.push('/admin/users')}>
-					<span className={styles['stat-value']}>{userCount}</span>
-					<span className={`${styles['stat-label']} mono`}>TOTAL USERS</span>
-				</button>
-				<div className={styles['stat-card']}>
-					<span className={styles['stat-value']}>{orgCount}</span>
-					<span className={`${styles['stat-label']} mono`}>ORGANIZATIONS</span>
-				</div>
-				<div className={styles['stat-card']}>
-					<span className={styles['stat-value']}>
-						{stats?.nodes?.online ?? 0}
-						<span className={styles['stat-sub']}>/{stats?.nodes?.total ?? 0}</span>
-					</span>
-					<span className={`${styles['stat-label']} mono`}>NODES ONLINE</span>
-				</div>
-				<div className={styles['stat-card']}>
-					<span className={styles['stat-value']}>{stats?.nodes?.gpus ?? 0}</span>
-					<span className={`${styles['stat-label']} mono`}>TOTAL GPUs</span>
-				</div>
-				<button className={styles['stat-card']} onClick={() => router.push('/admin/system')}>
-					<span className={`${styles['stat-value']} mono`} style={{ fontSize: 14 }}>
-						{stats?.queue?.running ?? 0} run / {stats?.queue?.queued ?? 0} queue
-					</span>
-					<span className={`${styles['stat-label']} mono`}>JOB QUEUE</span>
-				</button>
-			</div>
+			<Stats>
+				<Stat label="Users" value={userCount} href="/admin/users" />
+				<Stat
+					label="Pending confirmation"
+					value={pendingCount}
+					tone={pendingCount > 0 ? 'attention' : undefined}
+					href="/admin/users"
+				/>
+				<Stat label="Organizations" value={orgCount} />
+				<Stat label="Nodes online" value={stats?.nodes.online ?? 0} of={`of ${stats?.nodes.total ?? 0}`} href="/nodes" />
+				<Stat label="Nodes busy" value={stats?.nodes.busy ?? 0} href="/nodes" />
+				<Stat label="Jobs running" value={running} of={`+ ${queued} queued`} href="/jobs" />
+			</Stats>
 
-			{/* Platform stats breakdown */}
 			{stats && (
-				<div className={styles['section-grid']}>
-					<div className={styles['section-card']}>
-						<h3 className={`${styles['section-title']} mono`}>USERS BY TIER</h3>
-						<div className={styles['tier-list']}>
-							{Object.entries(stats.users?.by_tier ?? {}).map(([tier, count]) => (
-								<div className={styles['tier-row']} key={tier}>
-									<span className={`${styles['tier-badge']} mono`} data-tier={tier}>
-										{tier}
-									</span>
-									<span className={`${styles['tier-count']} mono`}>{String(count)}</span>
-								</div>
+				<CardGrid columns={3}>
+					<Card title="Users by tier">
+						<Rows>
+							{Object.entries(stats.users.by_tier).map(([tier, count]) => (
+								<Row key={tier} label={<TierBadge tier={tier} />}>
+									{count}
+								</Row>
 							))}
-						</div>
-					</div>
-					<div className={styles['section-card']}>
-						<h3 className={`${styles['section-title']} mono`}>GPU CREDITS</h3>
-						<div className={styles['credit-stats']}>
-							<div className={styles['credit-row']}>
-								<span className={styles['credit-label']}>Contributed</span>
-								<span className={`${styles['credit-value']} mono`} style={{ color: 'var(--state-complete)' }}>
-									{((stats.credits?.total_contributed ?? 0) / 3600).toFixed(1)}h
-								</span>
-							</div>
-							<div className={styles['credit-row']}>
-								<span className={styles['credit-label']}>Consumed</span>
-								<span className={`${styles['credit-value']} mono`} style={{ color: 'var(--state-error)' }}>
-									{((stats.credits?.total_consumed ?? 0) / 3600).toFixed(1)}h
-								</span>
-							</div>
-						</div>
-					</div>
-					<div className={styles['section-card']}>
-						<h3 className={`${styles['section-title']} mono`}>ORGANIZATIONS</h3>
-						<div className={styles['tier-list']}>
-							<div className={styles['tier-row']}>
-								<span>Personal</span>
-								<span className={`${styles['tier-count']} mono`}>{stats.orgs?.personal ?? 0}</span>
-							</div>
-							<div className={styles['tier-row']}>
-								<span>Team</span>
-								<span className={`${styles['tier-count']} mono`}>{stats.orgs?.team ?? 0}</span>
-							</div>
-						</div>
-					</div>
-				</div>
+						</Rows>
+					</Card>
+					<Card title="GPU credits">
+						<Rows>
+							<Row label="Contributed">{stats.gpu.total_contributed_hours.toFixed(1)}h</Row>
+							<Row label="Consumed">{stats.gpu.total_consumed_hours.toFixed(1)}h</Row>
+						</Rows>
+					</Card>
+					<Card title="Organizations">
+						<Rows>
+							<Row label="Personal">{stats.orgs.personal}</Row>
+							<Row label="Team">{stats.orgs.team}</Row>
+						</Rows>
+					</Card>
+				</CardGrid>
 			)}
 		</>
 	);
