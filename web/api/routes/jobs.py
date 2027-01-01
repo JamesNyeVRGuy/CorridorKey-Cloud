@@ -57,12 +57,53 @@ def _check_maintenance() -> None:
         raise HTTPException(status_code=503, detail="Server is in maintenance mode. Please try again later.")
 
 
-def _stamp_job(job: GPUJob, request: Request | None, estimated_seconds: float = 0, frame_count: int = 0) -> GPUJob:
-    """Set submitted_by and org_id from the authenticated user (CRKY-66).
+def _maybe_set_waiting_for_vram(job: GPUJob) -> None:
+    """Tag a job when connected nodes exist but none has enough VRAM to run it."""
+    if job.min_vram_gb <= 0 or job.error_message:
+        return
+    if job.job_type in (JobType.VIDEO_EXTRACT, JobType.VIDEO_STITCH):
+        return
+    from backend.job_queue import _WAITING_ENGINE_PREFIX
+    from backend.vram import vram_meets_requirement
+
+    nodes = [
+        n
+        for n in get_node_state().list_nodes()
+        if n.can_accept_jobs
+        and n.version_ok
+        and n.accepts_job_type(job.job_type.value)
+        and (not job.org_id or n.visibility == "shared" or n.org_id == job.org_id)
+    ]
+    if not nodes:
+        return
+    from ..worker import get_local_gpu_enabled, local_gpu_capable
+
+    if get_local_gpu_enabled() and local_gpu_capable()[0]:
+        return
+    for node in nodes:
+        positive = [g.vram_total_gb for g in node.gpus if g.vram_total_gb > 0]
+        max_vram = max(positive) if positive else node.vram_total_gb
+        if max_vram <= 0 or vram_meets_requirement(max_vram, job.min_vram_gb):
+            return
+    job.error_message = f"{_WAITING_ENGINE_PREFIX}at least {job.min_vram_gb:g} GB VRAM"
+
+
+def _stamp_job(
+    job: GPUJob,
+    request: Request | None,
+    estimated_seconds: float = 0,
+    frame_count: int = 0,
+    clip=None,
+) -> GPUJob:
+    """Set VRAM requirement, submitted_by, and org_id from the authenticated user (CRKY-66).
 
     Also checks tier limits and GPU credit balance before allowing submission.
     """
+    from .clips import set_job_min_vram
+
+    set_job_min_vram(job, clip)
     if request is None:
+        _maybe_set_waiting_for_vram(job)
         return job
     # Check tier limits (frame count + concurrent jobs) — CRKY-114
     from ..tier_limits import check_tier_limits
@@ -78,6 +119,7 @@ def _stamp_job(job: GPUJob, request: Request | None, estimated_seconds: float = 
         from ..org_isolation import resolve_org_id
 
         job.org_id = resolve_org_id(request)
+    _maybe_set_waiting_for_vram(job)
     return job
 
 
@@ -259,7 +301,7 @@ def submit_inference(req: InferenceJobRequest, request: Request):
                 "frame_range": list(frame_range) if frame_range else None,
             },
         )
-        _stamp_job(job, request, estimated_seconds=est, frame_count=selected_frames)
+        _stamp_job(job, request, estimated_seconds=est, frame_count=selected_frames, clip=clip)
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
     if not submitted:
@@ -374,7 +416,7 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
                 "frame_range": list(frame_range) if frame_range else None,
             },
         )
-        _stamp_job(job, request, frame_count=_selected_count(frame_count, frame_range))
+        _stamp_job(job, request, frame_count=_selected_count(frame_count, frame_range), clip=clip)
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
 
@@ -474,7 +516,7 @@ def submit_gvm(req: GVMJobRequest, request: Request):
         frame_count = clip.input_asset.frame_count if clip.input_asset else 0
         est = estimate_gpu_seconds("gvm_alpha", frame_count)
         job = GPUJob(job_type=JobType.GVM_ALPHA, clip_name=clip_name)
-        _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
+        _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count, clip=clip)
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
 
@@ -505,7 +547,7 @@ def submit_videomama(req: VideoMaMaJobRequest, request: Request):
             clip_name=clip_name,
             params={"chunk_size": req.chunk_size},
         )
-        _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
+        _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count, clip=clip)
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
     if not submitted:
@@ -568,7 +610,13 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
         est += estimate_gpu_seconds("inference", _selected_count(frame_count, frame_range))
 
         for job in jobs:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=_selected_count(frame_count, frame_range))
+            _stamp_job(
+                job,
+                request,
+                estimated_seconds=est,
+                frame_count=_selected_count(frame_count, frame_range),
+                clip=clip,
+            )
             est = 0  # only charge once for the whole pipeline
             if queue.submit(job):
                 submitted.append(_job_to_schema(job))

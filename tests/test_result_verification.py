@@ -185,6 +185,19 @@ def test_claim_rules(queue):
     assert queue.claim_job("n2", accepted_types=["inference"], claimer_tags=["node:n2"]).id == check.id
 
 
+def test_a_check_needs_as_much_vram_as_the_job_it_checks(queue, tmp_path, monkeypatch):
+    output = tmp_path / "Output" / "Processed"
+    output.mkdir(parents=True)
+    for i in range(4):
+        (output / f"{i:05d}.exr").write_bytes(_exr(0.5))
+    monkeypatch.setattr(rv, "create_verification_job", lambda *a: None)
+    monkeypatch.setattr(rv, "VERIFY_PERCENT", 100)
+    job = GPUJob(JobType.INFERENCE, "c", org_id="o", min_vram_gb=10.0)
+    check = rv.start(job, "n1", ["node:n1"], str(tmp_path), queue)
+    assert queue.claim_job("small", vram_gb=4.0, claimer_tags=["node:small"]) is None
+    assert queue.claim_job("big", vram_gb=24.0, claimer_tags=["node:big"]).id == check.id
+
+
 def test_a_check_does_not_block_a_new_render(queue):
     check = GPUJob(JobType.VERIFY_INFERENCE, "c", shard_group="verify-1", params={"_verify_not_by": ["node:n1"]})
     assert queue.submit(check)

@@ -28,6 +28,7 @@ from enum import Enum
 from typing import Any, Callable
 
 from .errors import JobCancelledError
+from .vram import vram_meets_requirement
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,7 @@ class GPUJob:
     shard_group: str | None = None  # links shards of the same job
     shard_index: int = 0  # which shard this is (0-based)
     shard_total: int = 1  # total number of shards
+    min_vram_gb: float = 0.0  # minimum GPU VRAM required to run this job (0 = any)
 
     # Progress tracking
     current_frame: int = 0
@@ -128,6 +130,7 @@ class GPUJob:
             "shard_group": self.shard_group,
             "shard_index": self.shard_index,
             "shard_total": self.shard_total,
+            "min_vram_gb": self.min_vram_gb,
             "current_frame": self.current_frame,
             "total_frames": self.total_frames,
             "phase": self.phase,
@@ -157,6 +160,7 @@ class GPUJob:
         job.shard_group = d.get("shard_group")
         job.shard_index = d.get("shard_index", 0)
         job.shard_total = d.get("shard_total", 1)
+        job.min_vram_gb = float(d.get("min_vram_gb", 0) or 0)
         job.current_frame = d.get("current_frame", 0)
         job.total_frames = d.get("total_frames", 0)
         job.phase = d.get("phase", "")
@@ -281,6 +285,7 @@ class GPUJobQueue:
         exclude_orgs: set[str] | None = None,
         engines: list[str] | None = None,
         default_engine: str | None = None,
+        vram_gb: float | None = None,
         claimer_tags: list[str] | None = None,
     ) -> GPUJob | None:
         """Atomically pop the next job and mark it as running.
@@ -290,6 +295,7 @@ class GPUJobQueue:
             accepted_types: Job types this claimer can handle. None or empty = all types.
             org_id: Org filter — only claim jobs from this org. None = any org (CRKY-19).
             exclude_orgs: Skip jobs from these orgs (shared node opt-out).
+            vram_gb: Total VRAM (GB) of the claiming GPU. None or <= 0 disables VRAM filtering.
             claimer_tags: Who the claimer is (node, owner, org). Verification jobs
                 skip claimers sharing a tag with the node being checked.
 
@@ -323,6 +329,9 @@ class GPUJobQueue:
                     continue
                 # Skip jobs from orgs that opted out of shared nodes
                 if exclude_orgs and job.org_id and job.org_id in exclude_orgs:
+                    continue
+                # Skip jobs that need more VRAM than this GPU has
+                if vram_gb is not None and vram_gb > 0 and not vram_meets_requirement(vram_gb, job.min_vram_gb):
                     continue
 
                 del self._queue[i]
@@ -556,6 +565,7 @@ class GPUJobQueue:
                     shard_total=old.shard_total,
                     org_id=old.org_id,
                     submitted_by=old.submitted_by,
+                    min_vram_gb=old.min_vram_gb,
                 )
                 new_jobs.append(job)
         # Submit outside lock

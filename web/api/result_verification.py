@@ -142,6 +142,7 @@ def start(job: GPUJob, node_id: str, node_tags: list[str], clip_root: str, queue
     if not samples:
         return None
     check = GPUJob(job_type=JobType.VERIFY_INFERENCE, clip_name=job.clip_name, org_id=job.org_id, priority=-1)
+    check.min_vram_gb = job.min_vram_gb  # it runs the same work, so it needs the same GPU
     work_dir = os.path.join(clip_root, ".verify", check.id)
     check.params = {
         **copy.deepcopy(job.params or {}),

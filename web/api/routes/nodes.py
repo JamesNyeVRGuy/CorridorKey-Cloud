@@ -430,17 +430,17 @@ def register_node(req: NodeRegisterRequest, request: Request):
     record_security_warning(req.node_id, security_warnings)
 
     # --- VRAM check ---
-    # Minimum 10GB VRAM required (GVM needs ~8GB + headroom for frames/OS).
-    # Nodes below this will fail every job and waste everyone's time.
-    _MIN_NODE_VRAM_GB = float(_os.environ.get("CK_MIN_NODE_VRAM_GB", "10.0").strip())
-    node_vram = req.vram_total_gb
-    if req.gpus:
-        node_vram = max(g.vram_total_gb for g in req.gpus)
-    if _MIN_NODE_VRAM_GB > 0 and node_vram < _MIN_NODE_VRAM_GB:
+    from backend.vram import get_min_node_vram_gb, vram_meets_requirement
+
+    min_vram = get_min_node_vram_gb()
+    node_vram = max((g.vram_total_gb for g in req.gpus), default=0.0) if req.gpus else req.vram_total_gb
+    if min_vram > 0 and not vram_meets_requirement(node_vram, min_vram):
         raise HTTPException(
             status_code=403,
-            detail=f"Node rejected: GPU has {node_vram:.1f}GB VRAM, minimum {_MIN_NODE_VRAM_GB:.0f}GB required. "
-            f"GVM alpha generation needs ~8GB and inference needs ~4GB plus headroom.",
+            detail=(
+                f"Node rejected: GPU has {node_vram:.1f}GB VRAM, minimum {min_vram:g}GB required. "
+                "CorridorKey 2.0 requires at least 4GB VRAM for inference (6GB for 4K)."
+            ),
         )
 
     # --- Registration ---
@@ -661,7 +661,7 @@ def set_accepted_types(node_id: str, req: AcceptedTypesRequest, request: Request
 
 
 @router.get("/{node_id}/next-job")
-async def get_next_job(node_id: str, request: Request):
+async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Query(default=None)):
     """Get the next available job for a node to process.
 
     Uses reputation-weighted dispatch: low-reputation nodes are delayed
@@ -726,11 +726,14 @@ async def get_next_job(node_id: str, request: Request):
     owner_id = node.owner_user_id or _get_node_owner_id(request, node_id)
     if owner_id and _is_user_banned(owner_id):
         raise HTTPException(status_code=403, detail="Node token owner is suspended")
+    from backend.vram import node_vram_for_gpu
+
     job = queue.claim_job(
         node_id,
         accepted_types=node.accepted_types or None,
         org_id=claim_org,
         exclude_orgs=exclude_orgs or None,
+        vram_gb=node_vram_for_gpu(node, gpu_index),
         claimer_tags=verification.claimer_tags(node_id, owner_id, node.org_id),
     )
     if job is None:
