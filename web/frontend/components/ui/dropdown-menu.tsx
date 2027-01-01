@@ -128,7 +128,7 @@ function DropdownMenuLabel({
     <DropdownMenuPrimitive.Label
       data-slot="dropdown-menu-label"
       className={cn(
-        "px-2 py-1 font-mono text-[10px] tracking-[0.12em] text-muted-foreground",
+        "px-2 py-1 text-xs text-muted-foreground",
         className,
       )}
       {...props}

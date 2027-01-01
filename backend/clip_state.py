@@ -81,6 +81,16 @@ def set_video_frame_counter(counter) -> None:
     _video_frame_counter = counter
 
 
+# The API installs a check so clip metadata cannot point it at other files on the server.
+_original_path_checker = None
+
+
+def set_original_path_checker(checker) -> None:
+    """``checker(clip_root, path)`` says whether a clip may use ``path`` as its source video."""
+    global _original_path_checker
+    _original_path_checker = checker
+
+
 @dataclass
 class ClipAsset:
     """Represents an input source — either an image sequence directory or a video file."""
@@ -303,9 +313,13 @@ class ClipEntry:
             return None
         source = data.get("source", {})
         path = source.get("original_path")
-        if path and os.path.isfile(path):
-            return path
-        return None
+        if not path or not isinstance(path, str) or "\0" in path:
+            return None
+        # Checked first, so the message does not tell whether the file exists.
+        if _original_path_checker is not None and not _original_path_checker(self.root_path, path):
+            self.error_message = "The source video is outside your organization's folder. Upload it again."
+            return None
+        return path if os.path.isfile(path) else None
 
     def find_assets(self, *, use_display_name: bool = True) -> None:
         """Scan the clip directory for Input, AlphaHint, and mask assets.
@@ -336,7 +350,7 @@ class ClipEntry:
                 original = self._resolve_original_path()
                 if original:
                     self.input_asset = ClipAsset(original, "video")
-                else:
+                elif not self.error_message:  # a refused path keeps the clip listed
                     raise ClipScanError(f"Clip '{self.name}': 'Source' dir has no video.")
         else:
             candidates = glob_module.glob(os.path.join(self.root_path, "[Ii]nput.*"))
@@ -377,7 +391,10 @@ class ClipEntry:
         self.in_out_range = load_in_out_range(self.root_path)
 
         # Determine initial state
-        self._resolve_state()
+        if self.input_asset is None and self.error_message:
+            self.state = ClipState.ERROR
+        else:
+            self._resolve_state()
 
     def _resolve_state(self) -> None:
         """Set state based on what assets are present on disk.

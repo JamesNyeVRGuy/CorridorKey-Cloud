@@ -18,7 +18,7 @@ class MemoryStorage(StorageBackend):
         self.job_history: list[dict] = []
         self.last_write: float | None = None
 
-    def get_setting(self, key: str, default: Any = None) -> Any:
+    def get_setting(self, key: str, default: Any = None, *, strict: bool = False) -> Any:
         return copy.deepcopy(self.settings[key]) if key in self.settings else default
 
     def set_setting(self, key: str, value: Any) -> None:

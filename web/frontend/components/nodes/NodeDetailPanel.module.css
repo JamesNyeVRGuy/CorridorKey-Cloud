@@ -7,7 +7,7 @@
 	width: min(360px, calc(100% - 24px));
 	display: flex;
 	flex-direction: column;
-	border-radius: 14px;
+	border-radius: var(--radius-lg);
 	border: 1px solid rgba(255, 255, 255, 0.14);
 	/* Opaque instead of backdrop-filter: blurring a live WebGL canvas forces a
 	   re-blur every frame and makes the graph stutter while the panel moves. */
@@ -80,7 +80,7 @@
 .title {
 	margin: 0;
 	font-family: var(--font-sans);
-	font-size: 16px;
+	font-size: 17px;
 	font-weight: 700;
 	color: var(--text-primary);
 	letter-spacing: -0.01em;
@@ -90,7 +90,7 @@
 }
 
 .orgName {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 }
 
@@ -100,10 +100,8 @@
 	gap: 5px;
 	padding: 2px 8px;
 	border-radius: 999px;
-	font-size: 10px;
+	font-size: 12px;
 	font-weight: 600;
-	letter-spacing: 0.06em;
-	text-transform: uppercase;
 	border: 1px solid currentColor;
 }
 
@@ -127,11 +125,11 @@
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	border-radius: 8px;
+	border-radius: var(--radius-md);
 	border: 1px solid rgba(255, 255, 255, 0.1);
 	background: rgba(255, 255, 255, 0.04);
 	color: var(--text-secondary);
-	font-size: 18px;
+	font-size: 20px;
 	line-height: 1;
 	cursor: pointer;
 	flex-shrink: 0;
@@ -160,16 +158,14 @@
 
 .sectionTitle {
 	margin: 0;
-	font-size: 11px;
+	font-size: var(--text-section);
 	font-weight: 600;
-	letter-spacing: 0.1em;
-	text-transform: uppercase;
-	color: var(--text-tertiary);
+	color: var(--text-primary);
 }
 
 .activityCard {
 	padding: 10px 12px;
-	border-radius: 10px;
+	border-radius: var(--radius-lg);
 	border: 1px solid rgba(255, 255, 255, 0.08);
 	background: rgba(255, 255, 255, 0.03);
 	display: flex;
@@ -190,8 +186,7 @@
 	gap: 6px;
 	padding: 2px 9px;
 	border-radius: 999px;
-	font-size: 11px;
-	letter-spacing: 0.03em;
+	font-size: 12px;
 }
 
 .phaseBadge.idle { color: var(--text-secondary); background: rgba(255, 255, 255, 0.06); }
@@ -200,7 +195,7 @@
 .phaseBadge.uploading { color: var(--progress-uploading); background: rgba(43, 184, 245, 0.18); border: 1px solid rgba(43, 184, 245, 0.35); }
 
 .progressPct {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-primary);
 }
 
@@ -226,7 +221,7 @@
 	display: flex;
 	justify-content: space-between;
 	gap: 10px;
-	font-size: 12px;
+	font-size: 13px;
 }
 
 .metaLabel {
@@ -249,7 +244,7 @@
 
 .gpuItem {
 	padding: 8px 10px;
-	border-radius: 9px;
+	border-radius: var(--radius-lg);
 	border: 1px solid rgba(255, 255, 255, 0.06);
 	background: rgba(255, 255, 255, 0.025);
 	display: flex;
@@ -262,7 +257,7 @@
 	align-items: center;
 	justify-content: space-between;
 	gap: 8px;
-	font-size: 12px;
+	font-size: 13px;
 }
 
 .gpuName {
@@ -273,9 +268,7 @@
 }
 
 .slotState {
-	font-size: 10px;
-	letter-spacing: 0.05em;
-	text-transform: uppercase;
+	font-size: 12px;
 	padding: 1px 6px;
 	border-radius: 999px;
 	background: rgba(255, 255, 255, 0.06);
@@ -309,7 +302,7 @@
 }
 
 .vramText {
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 	white-space: nowrap;
 }
@@ -323,7 +316,7 @@
 .repScoreBox {
 	min-width: 56px;
 	padding: 8px 10px;
-	border-radius: 10px;
+	border-radius: var(--radius-lg);
 	background: var(--surface-3);
 	border: 1px solid rgba(255, 255, 255, 0.08);
 	text-align: center;
@@ -341,10 +334,8 @@
 .repSub {
 	display: block;
 	margin-top: 2px;
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--text-tertiary);
-	text-transform: uppercase;
-	letter-spacing: 0.06em;
 }
 
 .scoreBars {
@@ -361,7 +352,7 @@
 }
 
 .scoreBarLabel {
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 	min-width: 54px;
 }
@@ -385,7 +376,7 @@
 .scoreBarFill.transfer { background: #e040fb; }
 
 .scoreBarValue {
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--text-tertiary);
 	min-width: 34px;
 	text-align: right;
@@ -405,11 +396,10 @@
 	display: inline-block;
 	margin-left: 6px;
 	padding: 0 5px;
-	border-radius: 4px;
-	font-size: 10px;
+	border-radius: var(--radius-sm);
+	font-size: 12px;
 	background: rgba(255, 82, 82, 0.14);
 	color: var(--state-error);
-	text-transform: uppercase;
 }
 
 .compiledTag {
@@ -426,13 +416,12 @@
 	width: 100%;
 	min-height: 36px;
 	padding: 8px 14px;
-	border-radius: 9px;
+	border-radius: var(--radius-lg);
 	border: 1px solid rgba(255, 242, 3, 0.35);
 	background: rgba(255, 242, 3, 0.12);
 	color: var(--accent);
-	font-size: 12px;
+	font-size: 13px;
 	font-weight: 600;
-	letter-spacing: 0.04em;
 	cursor: pointer;
 	transition: background 0.15s, border-color 0.15s;
 }
@@ -460,7 +449,7 @@
 		bottom: 8px;
 		width: auto;
 		max-height: 74%;
-		border-radius: 16px;
+		border-radius: var(--radius-lg);
 		animation: slideInBottom 280ms cubic-bezier(0.22, 1, 0.36, 1);
 	}
 	.panel.closed {

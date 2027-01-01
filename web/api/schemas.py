@@ -20,6 +20,16 @@ class AlphaHintInfo(BaseModel):
     uploaded_at: float | None = None
 
 
+class ClipRetentionInfo(BaseModel):
+    deletes: Literal["outputs", "clip"]
+    delete_at: float
+
+
+class RetentionPolicyInfo(BaseModel):
+    deletes: Literal["outputs", "clip"]
+    days: int
+
+
 class ClipAssetSchema(BaseModel):
     path: str
     asset_type: str
@@ -49,6 +59,7 @@ class ClipSchema(BaseModel):
     width: int | None = None
     height: int | None = None
     fps: float | None = None
+    retention: ClipRetentionInfo | None = None
 
 
 class FolderSchema(BaseModel):
@@ -60,6 +71,7 @@ class FolderSchema(BaseModel):
 class ClipListResponse(BaseModel):
     clips: list[ClipSchema]
     clips_dir: str
+    retention_policy: RetentionPolicyInfo | None = None
 
 
 # --- Jobs ---

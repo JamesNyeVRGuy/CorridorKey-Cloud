@@ -57,7 +57,7 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 								<div className={styles['choice-tabs']}>
 									<button
 										type="button"
-										className={cx(styles['choice-tab'], 'mono', u.uploadProjectMode === 'existing' && styles.active)}
+										className={cx(styles['choice-tab'], u.uploadProjectMode === 'existing' && styles.active)}
 										aria-pressed={u.uploadProjectMode === 'existing'}
 										onClick={() => u.setUploadProjectMode('existing')}
 									>
@@ -65,7 +65,7 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 									</button>
 									<button
 										type="button"
-										className={cx(styles['choice-tab'], 'mono', u.uploadProjectMode === 'new' && styles.active)}
+										className={cx(styles['choice-tab'], u.uploadProjectMode === 'new' && styles.active)}
 										aria-pressed={u.uploadProjectMode === 'new'}
 										onClick={() => u.setUploadProjectMode('new')}
 									>
@@ -75,7 +75,7 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 							)}
 							{u.uploadProjectMode === 'existing' && projects.length > 0 ? (
 								<select
-									className={cx(styles['modal-select'], 'mono')}
+									className={styles['modal-select']}
 									aria-label="Project"
 									value={u.uploadSelectedProject}
 									onChange={(e) => u.setUploadSelectedProject(e.target.value)}
@@ -88,10 +88,10 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 								</select>
 							) : (
 								<label className={styles['modal-field']}>
-									<span className={cx(styles['field-label'], 'mono')}>PROJECT NAME</span>
+									<span className={styles['field-label']}>Project name</span>
 									<input
 										type="text"
-										className={cx(styles['modal-input'], 'mono')}
+										className={styles['modal-input']}
 										aria-label="Project"
 										value={u.uploadProjectName}
 										onChange={(e) => u.setUploadProjectName(e.target.value)}
@@ -102,11 +102,11 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 						</div>
 						{u.uploadProjectMode === 'existing' && u.uploadSelectedProject && (
 							<div className={styles['folder-choice']}>
-								<span className={cx(styles['field-label'], 'mono')}>FOLDER (optional)</span>
+								<span className={styles['field-label']}>Folder (optional)</span>
 								<div className={styles['choice-tabs']}>
 									<button
 										type="button"
-										className={cx(styles['choice-tab'], 'mono', u.uploadFolderMode === 'none' && styles.active)}
+										className={cx(styles['choice-tab'], u.uploadFolderMode === 'none' && styles.active)}
 										aria-pressed={u.uploadFolderMode === 'none'}
 										onClick={() => u.setUploadFolderMode('none')}
 									>
@@ -115,7 +115,7 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 									{!!selectedProject?.folders?.length && (
 										<button
 											type="button"
-											className={cx(styles['choice-tab'], 'mono', u.uploadFolderMode === 'existing' && styles.active)}
+											className={cx(styles['choice-tab'], u.uploadFolderMode === 'existing' && styles.active)}
 											aria-pressed={u.uploadFolderMode === 'existing'}
 											onClick={() => {
 												u.setUploadFolderMode('existing');
@@ -128,7 +128,7 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 									)}
 									<button
 										type="button"
-										className={cx(styles['choice-tab'], 'mono', u.uploadFolderMode === 'new' && styles.active)}
+										className={cx(styles['choice-tab'], u.uploadFolderMode === 'new' && styles.active)}
 										aria-pressed={u.uploadFolderMode === 'new'}
 										onClick={() => u.setUploadFolderMode('new')}
 									>
@@ -137,7 +137,7 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 								</div>
 								{u.uploadFolderMode === 'existing' ? (
 									<select
-										className={cx(styles['modal-select'], 'mono')}
+										className={styles['modal-select']}
 										aria-label="Folder"
 										value={u.uploadSelectedFolder}
 										onChange={(e) => u.setUploadSelectedFolder(e.target.value)}
@@ -151,7 +151,7 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 								) : u.uploadFolderMode === 'new' ? (
 									<input
 										type="text"
-										className={cx(styles['modal-input'], 'mono')}
+										className={styles['modal-input']}
 										aria-label="New folder name"
 										value={u.uploadNewFolderName}
 										onChange={(e) => u.setUploadNewFolderName(e.target.value)}
@@ -160,7 +160,7 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 								) : null}
 							</div>
 						)}
-						<div className={cx(styles['modal-files'], 'mono')}>
+						<div className={styles['modal-files']}>
 							{u.pendingFiles.map((f, i) => (
 								<span key={`${f.name}-${i}`} className={styles['file-name']}>
 									{f.name}
@@ -168,10 +168,10 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 							))}
 						</div>
 						<div className={styles['modal-actions']}>
-							<button type="button" className={cx(styles['btn-primary'], 'mono')} onClick={u.startUpload}>
+							<button type="button" className={styles['btn-primary']} onClick={u.startUpload}>
 								Upload
 							</button>
-							<button type="button" className={cx(styles['btn-secondary'], 'mono')} onClick={close}>
+							<button type="button" className={styles['btn-secondary']} onClick={close}>
 								Cancel
 							</button>
 						</div>
@@ -182,18 +182,18 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 							Uploading...
 						</h2>
 						{totalCount > 0 && (
-							<div className={cx(styles['modal-hint'], 'mono')} role="status" aria-live="polite">
+							<div className={styles['modal-hint']} role="status" aria-live="polite">
 								Uploading {doneCount} of {totalCount} files
 							</div>
 						)}
 						<div className={styles['modal-progress-list']}>
 							{u.uploadFileProgress.map((fp, i) => (
 								<div key={`${fp.name}-${i}`} className={styles['progress-item']}>
-									<span className={cx(styles['file-name'], 'mono')}>{fp.name}</span>
+									<span className={styles['file-name']}>{fp.name}</span>
 									<div className={styles['progress-bar-sm']}>
 										<div className={styles['progress-fill-sm']} style={{ width: `${fp.progress}%` }} />
 									</div>
-									<span className={cx(styles['progress-pct'], 'mono')}>
+									<span className={styles['progress-pct']}>
 										{fp.done ? '✓' : `${fp.progress}%`}
 									</span>
 								</div>
@@ -205,10 +205,10 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 						<h2 id={titleId} className={styles['modal-title']}>
 							Extracting frames...
 						</h2>
-						<p className={cx(styles['modal-hint'], 'mono')}>
+						<p className={styles['modal-hint']}>
 							Extraction jobs have been queued. You can close this and check progress on the Jobs page.
 						</p>
-						<button type="button" className={cx(styles['btn-secondary'], 'mono')} onClick={close}>
+						<button type="button" className={styles['btn-secondary']} onClick={close}>
 							Close
 						</button>
 					</>
@@ -217,13 +217,13 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 						<h2 id={titleId} className={styles['modal-title']}>
 							Upload complete
 						</h2>
-						<button type="button" className={cx(styles['btn-primary'], 'mono')} onClick={close}>
+						<button type="button" className={styles['btn-primary']} onClick={close}>
 							Done
 						</button>
 					</>
 				)}
 				{u.uploadError && (
-					<div className={cx(styles['modal-error'], 'mono')} role="alert">
+					<div className={styles['modal-error']} role="alert">
 						{u.uploadError}
 					</div>
 				)}

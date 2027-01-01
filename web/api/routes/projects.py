@@ -20,7 +20,8 @@ from backend.project import (
     write_project_json,
 )
 
-from ..org_isolation import resolve_clips_dir
+from ..clip_retention import load_retention_context
+from ..org_isolation import resolve_clips_dir, resolve_org_id
 from ..tier_guard import require_member
 from .clips import _clip_to_schema
 
@@ -52,7 +53,17 @@ class RenameProjectRequest(BaseModel):
     display_name: str
 
 
-def _scan_projects(root: str | None = None) -> list[ProjectSchema]:
+def _serialize_clip(clip, retention_ctx, project_dir: str, project_data: dict) -> dict:
+    if retention_ctx is None:
+        retention = None
+    elif os.path.basename(os.path.dirname(clip.root_path)) == "clips":
+        retention = retention_ctx.for_clip(clip.root_path, project_dir=project_dir, project_data=project_data)
+    else:
+        retention = retention_ctx.for_clip(clip.root_path)
+    return _clip_to_schema(clip, retention=retention).model_dump()
+
+
+def _scan_projects(root: str | None = None, *, retention_ctx=None) -> list[ProjectSchema]:
     """Scan the projects directory and return project info."""
     root = root or projects_root()
     if not os.path.isdir(root):
@@ -89,7 +100,7 @@ def _scan_projects(root: str | None = None) -> list[ProjectSchema]:
             FolderSchema(
                 name=fn,
                 display_name=fn.replace("_", " "),
-                clips=[_clip_to_schema(c).__dict__ for c in fc],
+                clips=[_serialize_clip(c, retention_ctx, item_path, data) for c in fc],
             )
             for fn, fc in sorted(folder_map.items())
         ]
@@ -101,7 +112,7 @@ def _scan_projects(root: str | None = None) -> list[ProjectSchema]:
                 path=item_path,
                 clip_count=len(clips),
                 created=created,
-                clips=[_clip_to_schema(c).__dict__ for c in loose],
+                clips=[_serialize_clip(c, retention_ctx, item_path, data) for c in loose],
                 folders=folders,
             )
         )
@@ -111,7 +122,9 @@ def _scan_projects(root: str | None = None) -> list[ProjectSchema]:
 
 @router.get("", response_model=list[ProjectSchema])
 def list_projects(request: Request):
-    return _scan_projects(resolve_clips_dir(request))
+    clips_dir = resolve_clips_dir(request)
+    retention_ctx = load_retention_context(resolve_org_id(request))
+    return _scan_projects(clips_dir, retention_ctx=retention_ctx)
 
 
 @router.post("", response_model=ProjectSchema)

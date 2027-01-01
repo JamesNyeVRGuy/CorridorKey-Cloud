@@ -15,10 +15,14 @@ import { formatUploadPassLabel } from '@/lib/uploadProgress';
 import { refreshDevice, useSystem } from '@/lib/stores/system';
 import { refreshNodes, useNodes } from '@/lib/stores/nodes';
 import { useOrgs, switchOrg, loadUserOrgs } from '@/lib/stores/orgs';
+import { refreshCredits, useCredits } from '@/lib/stores/credits';
+import { formatCreditsLeft } from '@/lib/credits';
+import { canShowOrgsNav } from '@/lib/orgAccess';
 import { toast } from '@/lib/stores/toasts';
-import { logout, getStoredUser, initAuth, getActiveOrgId, syncMediaCookie } from '@/lib/auth';
+import { logout, getStoredUser, initAuth, syncMediaCookie } from '@/lib/auth';
 import GuidedTour from '@/components/GuidedTour';
 import VramMeter from '@/components/VramMeter';
+import Wordmark from '@/components/Wordmark';
 import ToastContainer from '@/components/ToastContainer';
 import KeyboardHelp from '@/components/KeyboardHelp';
 import { useNavDrawer } from '@/components/nav/useNavDrawer';
@@ -35,6 +39,7 @@ const publicPaths = [
 	'/login',
 	'/signup',
 	'/pending',
+	'/auth/confirm',
 	'/status',
 	'/terms',
 	'/privacy',
@@ -131,7 +136,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const [mounted, setMounted] = useState(false);
 	const [authChecked, setAuthChecked] = useState(false);
 	const [authEnabled, setAuthEnabled] = useState(false);
-	const [creditBalance, setCreditBalance] = useState<{ hours: string; positive: boolean } | null>(null);
 	const [banner, setBanner] = useState<{ message: string; level: string } | null>(null);
 	const { active: live, connected } = useLiveStatus();
 	const {
@@ -149,6 +153,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const userOrgIds = new Set(userOrgs.map((org) => org.org_id));
 	const activeOrgId = useOrgs((s) => s.activeOrgId);
 	const activeOrg = userOrgs.find((org) => org.org_id === activeOrgId);
+	const availableSeconds = useCredits((s) => s.availableSeconds);
+	const creditsLabel = formatCreditsLeft(availableSeconds);
+	const lastOrgIdRef = useRef(activeOrgId);
 	const runningJobs = useJobs((s) => s.runningJobs);
 	const activeJobCount = useJobs((s) => s.runningJobs.length + s.queuedJobs.length);
 	const nodes = useNodes((s) => s.nodes);
@@ -166,7 +173,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const user = mounted ? getStoredUser() : null;
 
 	const isPublicPage =
-		(pathname === '/' && !tokenPresent) || publicPaths.some((p) => pathname.startsWith(p));
+		pathname === '/' || publicPaths.some((p) => pathname.startsWith(p));
 
 	useEffect(() => {
 		if (!mounted || isPublicPage || !tokenPresent) return;
@@ -181,7 +188,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		{ href: '/nodes', label: 'Nodes', icon: 'server' },
 		{ href: '/settings', label: 'Settings', icon: 'sliders' },
 	];
-	if (authEnabled) navItems.push({ href: '/orgs', label: 'Orgs', icon: 'org' });
+	if (authEnabled && canShowOrgsNav(user?.tier, userOrgs))
+		navItems.push({ href: '/orgs', label: 'Orgs', icon: 'org' });
 	if (authEnabled && user?.tier === 'platform_admin')
 		navItems.push({ href: '/admin', label: 'Admin', icon: 'shield' });
 
@@ -205,25 +213,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		}
 	}, []);
 
-	const refreshCredits = useCallback(async () => {
-		try {
-			const token = window.localStorage.getItem('ck:auth_token');
-			const headers: Record<string, string> = {};
-			if (token) headers['Authorization'] = `Bearer ${token}`;
-			// Use active org (from store or localStorage), not hardcoded first org
-			const orgId = getActiveOrgId();
-			if (orgId) {
-				const res = await fetch(`/api/orgs/${orgId}/credits`, { headers });
-				if (!res.ok) return;
-				const credits = await res.json();
-				const hrs = (credits.balance_seconds / 3600).toFixed(1);
-				setCreditBalance({ hours: hrs, positive: credits.balance_seconds >= 0 });
-			}
-		} catch {
-			/* ignore */
-		}
-	}, []);
-
 	// Everything that socket events keep current, refetched over REST. The
 	// `jobs` topic covers jobs, clips and credits; `nodes` covers nodes.
 	const refreshLiveStores = useCallback(
@@ -235,7 +224,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			}
 			if (nodes) refreshNodes();
 		},
-		[refreshCredits],
+		[],
 	);
 
 	const handleMessage = useCallback(
@@ -291,7 +280,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 				refreshNodes();
 			}
 		},
-		[refreshCredits],
+		[],
 	);
 
 	const initAppStores = useCallback(() => {
@@ -332,10 +321,18 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		useSystem.setState({ wsConnected: connected });
 	}, [connected]);
 
+	useEffect(() => {
+		if (lastOrgIdRef.current === activeOrgId) return;
+		lastOrgIdRef.current = activeOrgId;
+		if (!authChecked || isPublicPage || !authEnabled || !activeOrgId) return;
+		useCredits.setState({ availableSeconds: null, orgId: activeOrgId });
+		void refreshCredits();
+	}, [activeOrgId, authChecked, isPublicPage, authEnabled]);
+
 	// Re-check when navigating from public page (login/signup) to app page
 	useEffect(() => {
 		const isPublic =
-			(pathname === '/' && !hasToken()) || publicPaths.some((p) => pathname.startsWith(p));
+			pathname === '/' || publicPaths.some((p) => pathname.startsWith(p));
 		if (!isPublic && hasToken() && authChecked && !storesInitialized.current) {
 			initAppStores();
 		}
@@ -347,7 +344,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		const currentPath = window.location.pathname;
 		const token = !!window.localStorage.getItem('ck:auth_token');
 		const isPublic =
-			(currentPath === '/' && !token) || publicPaths.some((p) => currentPath.startsWith(p));
+			currentPath === '/' || publicPaths.some((p) => currentPath.startsWith(p));
 
 		// Quick path: if we have a token and we're on app pages, show the shell
 		// immediately without waiting for the auth status check. The API interceptor
@@ -366,6 +363,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 				const { enabled } = await initAuth();
 				if (cancelled) return;
 				setAuthEnabled(enabled);
+				useCredits.setState({ authEnabled: enabled });
 				if (enabled) {
 					if (!token && !isPublic) {
 						// No token on an app page — redirect to login
@@ -376,13 +374,14 @@ export default function AppShell({ children }: { children: ReactNode }) {
 						token &&
 						isPublic &&
 						currentPath !== '/pending' &&
+						!currentPath.startsWith('/auth/confirm') &&
 						!currentPath.startsWith('/status') &&
 						!currentPath.startsWith('/terms') &&
 						!currentPath.startsWith('/privacy') &&
-						currentPath !== '/'
+						currentPath !== '/' // the landing page redirects on its own
 					) {
-						// Already logged in but on login/signup — redirect to home
-						router.push('/');
+						// Already logged in but on login/signup — go to the app
+						router.replace('/clips');
 						return;
 					}
 				}
@@ -413,11 +412,15 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	}
 
 	function handleOrgSwitch(orgId: string) {
+		lastOrgIdRef.current = orgId;
 		switchOrg(orgId);
 		// Refresh all data-dependent stores for the new org context
 		refreshClips();
 		refreshJobs();
-		if (authEnabled) refreshCredits();
+		if (authEnabled) {
+			useCredits.setState({ availableSeconds: null, orgId });
+			void refreshCredits();
+		}
 	}
 
 	if (isPublicPage) {
@@ -435,8 +438,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			{authChecked && (
 				<div className={styles['layout-root']}>
 					<header className={styles['mobile-topbar']} inert={navOpen}>
-						<Link href="/clips" className={`${styles['topbar-logo']} mono`}>
-							CORRIDORKEY
+						<Link href="/clips" className={styles['topbar-logo']}>
+							<Wordmark />
 						</Link>
 						<button
 							ref={menuButtonRef}
@@ -446,6 +449,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 							aria-expanded={navOpen}
 							aria-controls="app-nav"
 							onClick={toggleNav}
+							data-tour="nav-menu"
 						>
 							<svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
 								<path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
@@ -473,20 +477,17 @@ export default function AppShell({ children }: { children: ReactNode }) {
 						>
 							<div className={styles['sidebar-top']}>
 								<Link href="/clips" className={styles.logo} onClick={closeNav}>
-									<img
-										className={styles['logo-img']}
-										src="/Corridor_Digital_Logo.svg"
-										alt="Corridor Digital"
-									/>
-									<span className={`${styles['logo-product']} mono`}>CORRIDORKEY</span>
-									<span className={`${styles['beta-badge']} mono`}>BETA</span>
+									<span className={styles['logo-mark']} aria-hidden="true">
+										CK
+									</span>
+									<Wordmark className={styles['logo-product']} />
 								</Link>
 
 								{authEnabled && userOrgs.length > 1 ? (
 									<div className={styles['org-switcher']}>
 										<Select value={activeOrgId} onValueChange={handleOrgSwitch}>
 											<SelectTrigger
-												className="mono w-full min-w-0 rounded-(--radius-sm) border-(--border-control) bg-(--surface-3) px-2.5 text-xs text-(--text-primary) transition-[border-color,background-color,box-shadow] hover:border-(--text-secondary) hover:bg-(--surface-4) data-[size=default]:h-(--control-h) *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:truncate [&>svg]:transition-transform data-[state=open]:[&>svg]:rotate-180"
+												className="w-full min-w-0 rounded-(--radius-sm) border-(--border-control) bg-(--surface-3) px-2.5 text-xs text-(--text-primary) transition-[border-color,background-color,box-shadow] hover:border-(--text-secondary) hover:bg-(--surface-4) data-[size=default]:h-(--control-h) *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:truncate [&>svg]:transition-transform data-[state=open]:[&>svg]:rotate-180"
 												aria-label="Switch workspace"
 												title={activeOrg?.name}
 											>
@@ -501,7 +502,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 														key={org.org_id}
 														value={org.org_id}
 														title={org.name}
-														className="mono min-h-(--control-h) cursor-pointer py-1.5 pr-8 pl-2.5 text-xs text-(--text-secondary) focus:bg-accent focus:text-(--text-primary) data-[state=checked]:text-(--text-primary) [&>span:last-child]:min-w-0 [&>span:last-child]:overflow-hidden [&_svg]:text-primary"
+														className="min-h-(--control-h) cursor-pointer py-1.5 pr-8 pl-2.5 text-xs text-(--text-secondary) focus:bg-accent focus:text-(--text-primary) data-[state=checked]:text-(--text-primary) [&>span:last-child]:min-w-0 [&>span:last-child]:overflow-hidden [&_svg]:text-primary"
 													>
 														<span className="block truncate">{org.name}</span>
 													</SelectItem>
@@ -512,7 +513,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 								) : (
 									authEnabled &&
 									userOrgs.length === 1 && (
-										<div className={`${styles['org-label']} mono`}>{userOrgs[0]?.name}</div>
+										<div className={styles['org-label']}>{userOrgs[0]?.name}</div>
 									)
 								)}
 
@@ -530,10 +531,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											</span>
 											<span className="nav-label">{item.label}</span>
 											{item.href === '/jobs' && activeJobCount > 0 && (
-												<span className={`${styles['nav-badge']} mono`}>{activeJobCount}</span>
+												<span className={styles['nav-badge']}>{activeJobCount}</span>
 											)}
 											{item.href === '/nodes' && nodes.length > 0 && (
-												<span className={`${styles['nav-badge']} mono`}>{nodes.length}</span>
+												<span className={styles['nav-badge']}>{nodes.length}</span>
 											)}
 										</Link>
 									))}
@@ -548,37 +549,36 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											{live && (
 												<span
 													className={cx(styles['device-dot'], connected && styles.online)}
-													title={connected ? 'LIVE' : 'OFFLINE'}
-													aria-label={connected ? 'LIVE' : 'OFFLINE'}
+													title={connected ? 'Live' : 'Offline'}
+													aria-label={connected ? 'Live' : 'Offline'}
 												/>
 											)}
-											<span className={`${styles['device-label']} mono`}>{device}</span>
+											<span className={styles['device-label']}>{device}</span>
 											{live && (
 												<span
-													className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+													className={cx(styles['conn-badge'], connected && styles.live)}
 												>
-													{connected ? 'LIVE' : 'OFFLINE'}
+													{connected ? 'Live' : 'Offline'}
 												</span>
 											)}
 										</div>
 									</>
 								) : (
 									<>
-										{creditBalance && (
+										{creditsLabel && (
 											<div
 												title="GPU credits"
-												aria-label={`GPU credits: ${creditBalance.positive ? '+' : ''}${creditBalance.hours} hours`}
+												aria-label={`GPU credits: ${creditsLabel}`}
 												role="status"
 												className={cx(
 													styles['credit-indicator'],
-													creditBalance.positive ? styles.positive : '',
-													!creditBalance.positive ? styles.negative : '',
+													(availableSeconds ?? 0) > 0 ? styles.positive : '',
+													(availableSeconds ?? 0) <= 0 ? styles.negative : '',
 												)}
 											>
-												<span className={`${styles['credit-icon']} mono`}>GPU</span>
-												<span className={`${styles['credit-amt']} mono`}>
-													{creditBalance.positive ? '+' : ''}
-													{creditBalance.hours}h
+												<span className={styles['credit-icon']}>GPU</span>
+												<span className={styles['credit-amt']}>
+													{creditsLabel}
 												</span>
 											</div>
 										)}
@@ -586,13 +586,13 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											<div className={styles['device-row']}>
 												<span
 													className={cx(styles['device-dot'], connected && styles.online)}
-													title={connected ? 'CONNECTED' : 'OFFLINE'}
-													aria-label={connected ? 'CONNECTED' : 'OFFLINE'}
+													title={connected ? 'Connected' : 'Offline'}
+													aria-label={connected ? 'Connected' : 'Offline'}
 												/>
 												<span
-													className={cx(styles['conn-badge'], 'mono', connected && styles.live)}
+													className={cx(styles['conn-badge'], connected && styles.live)}
 												>
-													{connected ? 'CONNECTED' : 'OFFLINE'}
+													{connected ? 'Connected' : 'Offline'}
 												</span>
 											</div>
 										)}
@@ -603,7 +603,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 										href="https://discord.gg/nzz5ecPwCM"
 										target="_blank"
 										rel="noopener"
-										className={`${styles['external-link']} mono`}
+										className={styles['external-link']}
 									>
 										<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
 											<path d="M13.5 3.2A12.3 12.3 0 0 0 10.3 2a8 8 0 0 0-.4.8 11.5 11.5 0 0 0-3.8 0A8 8 0 0 0 5.7 2 12.3 12.3 0 0 0 2.5 3.2 13.7 13.7 0 0 0 .1 12.5a12.4 12.4 0 0 0 3.8 2 9 9 0 0 0 .8-1.3 8 8 0 0 1-1.3-.6l.3-.2a8.8 8.8 0 0 0 7.6 0l.3.2a8 8 0 0 1-1.3.6 9 9 0 0 0 .8 1.3 12.4 12.4 0 0 0 3.8-2A13.7 13.7 0 0 0 13.5 3.2ZM5.3 10.7c-.8 0-1.5-.8-1.5-1.7s.7-1.7 1.5-1.7 1.5.8 1.5 1.7-.7 1.7-1.5 1.7Zm5.4 0c-.8 0-1.5-.8-1.5-1.7s.7-1.7 1.5-1.7 1.5.8 1.5 1.7-.7 1.7-1.5 1.7Z" />
@@ -614,7 +614,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 										href="https://buymeacoffee.com/dcrepublic"
 										target="_blank"
 										rel="noopener"
-										className={`${styles['external-link']} ${styles['support-link']} mono`}
+										className={`${styles['external-link']} ${styles['support-link']}`}
 									>
 										<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
 											<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h7A1.5 1.5 0 0 1 12 4.5v.5h.5A1.5 1.5 0 0 1 14 6.5v1A1.5 1.5 0 0 1 12.5 9H12v.5A1.5 1.5 0 0 1 10.5 11h-7A1.5 1.5 0 0 1 2 9.5v-5Zm10 1v3h.5a.5.5 0 0 0 .5-.5v-1a.5.5 0 0 0-.5-.5H12ZM3 12.5a.5.5 0 0 1 .5-.5h7a.5.5 0 0 1 0 1h-7a.5.5 0 0 1-.5-.5Z" />
@@ -626,7 +626,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 									<div className={styles['user-row']}>
 										<Link
 											href="/profile"
-											className={`${styles['user-email']} mono`}
+											className={styles['user-email']}
 													title="Profile"
 										>
 											<span className={styles.avatar} aria-hidden="true">
@@ -635,7 +635,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											<span className={styles['user-name']}>{user?.name || user?.email || ''}</span>
 										</Link>
 										<button
-											className={`${styles['logout-btn']} mono`}
+											className={styles['logout-btn']}
 											onClick={handleLogout}
 											aria-label="Log out"
 											title="Log out"
@@ -656,7 +656,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 													strokeLinejoin="round"
 												/>
 											</svg>
-											<span className={styles['logout-text']}>LOGOUT</span>
+											<span className={styles['logout-text']}>Log out</span>
 										</button>
 									</div>
 								)}
@@ -686,7 +686,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											: 0;
 								return (
 									<div key={rJob.id} className={styles['activity-bar']}>
-										<div className={`${styles['activity-info']} mono`}>
+										<div className={styles['activity-info']}>
 											<span
 												className={cx(
 													styles['activity-type'],

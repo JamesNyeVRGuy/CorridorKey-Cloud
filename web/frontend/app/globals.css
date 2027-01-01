@@ -12,6 +12,7 @@
 	/* Corridor Digital signature yellow */
 	--accent: #fff203;
 	--accent-dim: #e6da00;
+	--accent-hover: #e8dd1f;
 	--accent-muted: rgba(255, 242, 3, 0.10);
 	--accent-glow: rgba(255, 242, 3, 0.05);
 	--accent-strong: rgba(255, 242, 3, 0.18);
@@ -78,6 +79,10 @@
 	--control-h: 36px;
 	--text-min: 12px;
 
+	/* Headings inside the app */
+	--text-title: 30px;
+	--text-section: 17px;
+
 	/* Sidebar width */
 	--sidebar-w: 232px;
 }
@@ -121,6 +126,11 @@ html, body {
 
 ::-webkit-scrollbar-thumb:hover {
 	background: var(--text-disabled);
+}
+
+/* Form controls don't inherit the page font by themselves */
+:where(button, input, select, textarea) {
+	font-family: inherit;
 }
 
 /* Global link reset */

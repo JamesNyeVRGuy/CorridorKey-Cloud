@@ -9,7 +9,7 @@ Key schema:
     ck:nodes              — SET of all registered node IDs
     ck:nodes:dismissed    — SET of dismissed node IDs
     ck:job:{id}           — JSON of GPUJob (to_dict)
-    ck:queue              — SORTED SET of pending job IDs (score = -(priority * 1e12 + time_ns))
+    ck:queue              — SORTED SET of pending job IDs (lowest score first, see _queue_score)
     ck:jobs:running       — SET of running job IDs
     ck:jobs:history       — SORTED SET of history job IDs (score = completion_time)
     ck:job:{id}:cancel    — cancel flag for running jobs
@@ -56,7 +56,8 @@ local now = tonumber(ARGV[5])
 local exclude_orgs_json = ARGV[6]
 local vram_gb = tonumber(ARGV[7])
 local vram_tolerance = tonumber(ARGV[8]) or 0
-local claimer_org = ARGV[9] or ""
+local claimer_tags = cjson.decode(ARGV[9])
+local claimer_org = ARGV[10] or ""
 
 local function effective_job_type(jt)
     if jt == "gvm_alpha" or jt == "videomama_alpha" then
@@ -105,7 +106,17 @@ for _, job_id in ipairs(job_ids) do
             and contains(local_only, effective_type) then
             skip = true
         end
-        if not skip and #accepted_types > 0 and not contains(accepted_types, effective_type) then
+        local seen_type = effective_type
+        if seen_type == "verify_inference" then
+            seen_type = "inference"
+            if claimer_id == "local" or string.sub(claimer_id, 1, 6) == "local:" or #claimer_tags == 0 then
+                skip = true
+            end
+            for _, tag in ipairs(job.params["_verify_not_by"] or {}) do
+                if contains(claimer_tags, tag) then skip = true end
+            end
+        end
+        if not skip and #accepted_types > 0 and not contains(accepted_types, seen_type) then
             skip = true
         end
         if not skip and #exclude_orgs > 0 and not is_null(job.org_id) and contains(exclude_orgs, job.org_id) then
@@ -213,6 +224,13 @@ local job_type = ARGV[4]
 local clip_name = ARGV[5]
 local shard_group = ARGV[6]
 local is_preview = ARGV[7]
+local org_id = ARGV[8] or ""
+
+local function org_key(v)
+    if v == nil or v == cjson.null or v == "" then return "" end
+    return tostring(v)
+end
+local job_org = org_key(org_id)
 
 local function effective_job_type(jt)
     if jt == "gvm_alpha" or jt == "videomama_alpha" then
@@ -227,7 +245,7 @@ if is_preview == "1" then
         local qjson = redis.call('GET', 'ck:job:' .. qid)
         if qjson then
             local qjob = cjson.decode(qjson)
-            if qjob.job_type == "preview_reprocess" then
+            if qjob.job_type == "preview_reprocess" and org_key(qjob.org_id) == job_org then
                 redis.call('ZREM', queue_key, qid)
                 qjob.status = "cancelled"
                 redis.call('SET', 'ck:job:' .. qid, cjson.encode(qjob))
@@ -241,7 +259,8 @@ else
             local qjson = redis.call('GET', 'ck:job:' .. qid)
             if qjson then
                 local qjob = cjson.decode(qjson)
-                if qjob.clip_name == clip_name and effective_job_type(qjob.job_type) == job_type then
+                if qjob.clip_name == clip_name and effective_job_type(qjob.job_type) == job_type
+                   and org_key(qjob.org_id) == job_org then
                     return 0
                 end
             end
@@ -252,7 +271,7 @@ else
             if rjson then
                 local rjob = cjson.decode(rjson)
                 if rjob.clip_name == clip_name and effective_job_type(rjob.job_type) == job_type
-                   and rjob.status == "running" then
+                   and rjob.status == "running" and org_key(rjob.org_id) == job_org then
                     return 0
                 end
             end
@@ -459,6 +478,35 @@ class RedisNodeState:
 _LOCAL_ONLY_TYPES = [JobType.VIDEO_EXTRACT.value, JobType.VIDEO_STITCH.value]
 
 
+# Changing the job only while it is still queued can't overwrite a claim made at the same moment.
+_LUA_SET_PRIORITY = """
+local job_json = redis.call('GET', KEYS[2])
+if not job_json or not redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+    return 0
+end
+local job = cjson.decode(job_json)
+job.priority = tonumber(ARGV[2])
+redis.call('SET', KEYS[2], cjson.encode(job))
+redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
+return 1
+"""
+
+# Larger than any time in milliseconds, so priority always wins over age.
+_PRIORITY_STEP = 10_000_000_000_000
+# Scores are doubles; beyond this they can't hold the time as well.
+_MAX_PRIORITY = 800
+
+
+def _queue_score(priority: int, *, front: bool = False) -> float:
+    """Sort key of a queued job, lowest first: higher priority, then older.
+
+    *front* puts the job before all others of its priority.
+    """
+    priority = max(-_MAX_PRIORITY, min(_MAX_PRIORITY, priority))
+    now_ms = time.time_ns() / 1_000_000
+    return (now_ms / 1000 if front else now_ms) - priority * _PRIORITY_STEP
+
+
 class RedisJobState:
     """Job queue backed by Redis."""
 
@@ -474,7 +522,7 @@ class RedisJobState:
 
     def submit(self, job: GPUJob) -> bool:
         job.status = JobStatus.QUEUED
-        score = -(job.priority * 1_000_000_000_000 + time.time_ns())
+        score = _queue_score(job.priority)
         result = run_script(
             "submit_job",
             _LUA_SUBMIT_JOB,
@@ -487,6 +535,7 @@ class RedisJobState:
                 job.clip_name,
                 job.shard_group or "",
                 "1" if job.job_type == JobType.PREVIEW_REPROCESS else "0",
+                job.org_id or "",
             ],
         )
         submitted = int(result) == 1
@@ -512,6 +561,7 @@ class RedisJobState:
         engines: list[str] | None = None,
         default_engine: str | None = None,
         vram_gb: float | None = None,
+        claimer_tags: list[str] | None = None,
         claimer_org: str | None = None,
     ) -> GPUJob | None:
         job_id = run_script(
@@ -527,6 +577,7 @@ class RedisJobState:
                 json.dumps(list(exclude_orgs)) if exclude_orgs else "",
                 "" if vram_gb is None else str(vram_gb),
                 str(VRAM_TOLERANCE_GB),
+                json.dumps(claimer_tags or []),
                 claimer_org or "",
             ],
         )
@@ -609,31 +660,35 @@ class RedisJobState:
 
     def move_job(self, job_id: str, position: int) -> bool:
         r = get_redis()
-        # Read current queue order
         ordered = r.zrange("ck:queue", 0, -1, withscores=True)
-        found = None
-        for jid, score in ordered:
-            if jid == job_id:
-                found = (jid, score)
-                break
-        if found is None:
+        scores = [score for jid, score in ordered if jid != job_id]
+        if len(scores) == len(ordered):
             return False
-        # Remove and reinsert at target position by adjusting score
-        pos = max(0, min(position, len(ordered) - 1))
+        pos = max(0, min(position, len(scores)))
+        if not scores:
+            return True
         if pos == 0:
-            # Move to front: score lower than current first
-            new_score = ordered[0][1] - 1 if ordered else 0
-        elif pos >= len(ordered) - 1:
-            new_score = ordered[-1][1] + 1
+            new_score = scores[0] - 1
+        elif pos == len(scores):
+            new_score = scores[-1] + 1
         else:
-            # Average of neighbors
-            new_score = (ordered[pos][1] + ordered[pos - 1][1]) / 2
+            new_score = (scores[pos - 1] + scores[pos]) / 2
         pipe = r.pipeline()
         pipe.zrem("ck:queue", job_id)
         pipe.zadd("ck:queue", {job_id: new_score})
         pipe.execute()
         logger.info(f"Job [{job_id}] moved to position {position}")
         return True
+
+    def set_job_priority(self, job_id: str, priority: int) -> bool:
+        """Put a queued job last among jobs of *priority*. Returns False if it isn't queued."""
+        changed = run_script(
+            "set_priority",
+            _LUA_SET_PRIORITY,
+            keys=["ck:queue", _job_key(job_id)],
+            args=[job_id, str(priority), repr(_queue_score(priority))],
+        )
+        return int(changed) == 1
 
     def requeue_job(self, job: GPUJob) -> None:
         r = get_redis()
@@ -645,8 +700,7 @@ class RedisJobState:
         job.phase = ""
         job.phase_current = 0
         job.phase_total = 0
-        # Score puts it at front (lowest possible)
-        score = -(job.priority * 1_000_000_000_000 + time.time_ns() + 1_000_000_000_000)
+        score = _queue_score(job.priority, front=True)
         pipe = r.pipeline()
         pipe.srem("ck:jobs:running", job.id)
         pipe.zadd("ck:queue", {job.id: score})

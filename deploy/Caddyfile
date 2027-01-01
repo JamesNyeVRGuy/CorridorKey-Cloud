@@ -25,6 +25,7 @@
 #
 # Files host ({$CKWEB_FILE_BASE}):
 #   - /api/upload/*, /api/preview/* -> API upstream (same snippet)
+#   - /api/auth/media-cookie[/clear] -> API upstream (preview cookie for this host)
 #   - Everything else               -> 404
 #   Defaults to http://files.disabled.invalid so unset CKWEB_FILE_BASE stays
 #   on :80 and never triggers ACME.
@@ -111,7 +112,7 @@
 	}
 
 	# Unversioned public brand assets: 1 day freshness + 7 days stale-while-revalidate.
-	@brand_assets path /Corridor_Digital_Logo.svg /favicon.svg /og-image.png
+	@brand_assets path /Corridor_Digital_Logo.svg /favicon.svg /og-image.png /landing/*
 	handle @brand_assets {
 		handle @static_enabled {
 			root * /srv/static
@@ -147,6 +148,11 @@
 		import api_proxy
 	}
 	handle /api/preview/* {
+		import api_proxy
+	}
+	# The cookie that previews and downloads on this host need.
+	@media_cookie path /api/auth/media-cookie /api/auth/media-cookie/clear
+	handle @media_cookie {
 		import api_proxy
 	}
 	respond "Not Found" 404
