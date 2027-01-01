@@ -53,8 +53,9 @@ def init_sentry() -> None:
             ],
             traces_sample_rate=0.1,
             send_default_pii=False,
-            # Local variables of a failed request include session tokens.
+            # Local variables and bodies of a failed request include passwords and tokens.
             include_local_variables=False,
+            max_request_body_size="never",
             before_send=_drop_secret_headers,
             before_send_transaction=_drop_secret_headers,
         )
