@@ -320,13 +320,13 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
 
 
 def verify_clip_frame_count(job: GPUJob, clip) -> str | None:
-    """Return an error message if a clip's frame count changed after submission."""
+    """Return an error message if a clip is missing or its frame count changed after submission."""
     if job.job_type not in (JobType.INFERENCE, JobType.GVM_ALPHA, JobType.VIDEOMAMA_ALPHA):
         return None
     if job.billable_frames is None or job.billable_frames <= 0:
         return None
     if clip is None or clip.input_asset is None:
-        return None
+        return f"Clip '{job.clip_name}' is missing or has no input frames. Please resubmit."
     actual = int(clip.input_asset.frame_count or 0)
     raw_expected = (job.params or {}).get("_clip_frame_count")
     expected = int(raw_expected) if raw_expected is not None else int(job.billable_frames)
@@ -521,7 +521,35 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
     if not next_jobs:
         return
 
-    with owner_credit_lock(job.org_id):
+    from .distributed import LockTimeout, LockUnavailable
+
+    lock = None
+    for attempt in range(3):
+        candidate = owner_credit_lock(job.org_id)
+        try:
+            candidate.__enter__()
+            lock = candidate
+            break
+        except (LockTimeout, LockUnavailable) as exc:
+            logger.warning(
+                "Pipeline chain: credit lock busy/unavailable for '%s' (attempt %d/3): %s",
+                job.clip_name,
+                attempt + 1,
+                exc,
+            )
+            if attempt < 2:
+                time.sleep(0.1 * (attempt + 1))
+
+    if lock is None:
+        manager.send_job_warning(
+            job.id,
+            "Pipeline stopped: could not verify GPU credits right now.",
+            org_id=job.org_id,
+            clip_name=job.clip_name,
+        )
+        return
+
+    try:
         # Check credit balance before chaining (the initial pipeline submission
         # estimated the cost, but the balance or clip frame count may have changed)
         if job.org_id:
@@ -544,6 +572,8 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
                     f"Pipeline chain: {job.job_type.value} → {next_job.job_type.value} "
                     f"for '{job.clip_name}' (pinned to {next_job.preferred_node or 'any'})"
                 )
+    finally:
+        lock.__exit__(None, None, None)
 
 
 def _run_job(service: CorridorKeyService, job: GPUJob, queue: JobState, clips_dir: str) -> None:
@@ -848,7 +878,29 @@ def worker_loop(
             if job is None:
                 _wait_for_job_claim(stop_event)
                 continue
-            if not gpu_subprocess_pool.submit(job, clips_dir):
+            pool_clips_dir = clips_dir
+            if job.org_id:
+                from .org_isolation import resolve_node_clips_dir
+
+                try:
+                    scoped = resolve_node_clips_dir(job.org_id)
+                except ValueError:
+                    msg = f"Organization '{job.org_id}' is deleted or missing"
+                    if queue.fail_job(job, msg) is not False:
+                        manager.send_job_status(
+                            job.id, JobStatus.FAILED.value, error=msg, org_id=job.org_id, clip_name=job.clip_name
+                        )
+                    continue
+                if scoped:
+                    pool_clips_dir = scoped
+            mismatch = verify_clip_frame_count(job, _find_clip(service, pool_clips_dir, job.clip_name))
+            if mismatch:
+                if queue.fail_job(job, mismatch) is not False:
+                    manager.send_job_status(
+                        job.id, JobStatus.FAILED.value, error=mismatch, org_id=job.org_id, clip_name=job.clip_name
+                    )
+                continue
+            if not gpu_subprocess_pool.submit(job, pool_clips_dir):
                 # All GPUs busy (race), requeue
                 queue.requeue_job(job)
                 stop_event.wait(0.5)

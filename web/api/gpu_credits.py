@@ -152,11 +152,47 @@ def get_org_credits(org_id: str) -> OrgCredits:
     return get_credits_for([org_id])[0]
 
 
+def _change_with_cursor(
+    cur,
+    org_id: str,
+    kind: str,
+    credit_ratio: float,
+    contributed: float = 0.0,
+    consumed: float = 0.0,
+) -> None:
+    """Apply a balance change and daily usage row on an open transaction cursor."""
+    from .usage_log import RECORD_SQL
+
+    free = contributed if kind in FREE_KINDS else 0.0
+    granted = contributed if (kind == "admin" and contributed > 0) else 0.0
+    if contributed < 0:
+        cur.execute(
+            f"SELECT {_CREDIT_COLS} FROM ck.gpu_credits WHERE org_id = %s FOR UPDATE",
+            (org_id,),
+        )
+        row = cur.fetchone()
+        current = OrgCredits(*row) if row else OrgCredits(org_id=org_id)
+        contributed, granted = _revoke_amounts(current, -contributed, credit_ratio)
+    cur.execute(
+        """INSERT INTO ck.gpu_credits
+               (org_id, contributed_seconds, consumed_seconds, free_seconds, granted_seconds, updated_at)
+           VALUES (%s, %s, %s, %s, %s, NOW())
+           ON CONFLICT (org_id) DO UPDATE
+           SET contributed_seconds = ck.gpu_credits.contributed_seconds + EXCLUDED.contributed_seconds,
+               consumed_seconds = ck.gpu_credits.consumed_seconds + EXCLUDED.consumed_seconds,
+               free_seconds = ck.gpu_credits.free_seconds + EXCLUDED.free_seconds,
+               granted_seconds = ck.gpu_credits.granted_seconds + EXCLUDED.granted_seconds,
+               updated_at = NOW()""",
+        (org_id, contributed, consumed, free, granted),
+    )
+    cur.execute(RECORD_SQL, (kind, org_id, contributed + consumed))
+
+
 def _change(org_id: str, kind: str, contributed: float = 0.0, consumed: float = 0.0) -> None:
     """Change a balance and record it in the daily totals, in one transaction."""
     from .credit_guard import CREDIT_RATIO
     from .database import get_pg_conn, get_storage
-    from .usage_log import RECORD_SQL, record_blob
+    from .usage_log import record_blob
 
     free = contributed if kind in FREE_KINDS else 0.0
     granted = contributed if (kind == "admin" and contributed > 0) else 0.0
@@ -164,27 +200,7 @@ def _change(org_id: str, kind: str, contributed: float = 0.0, consumed: float = 
         if conn is not None:
             conn.autocommit = False
             with conn.cursor() as cur:
-                if contributed < 0:
-                    cur.execute(
-                        f"SELECT {_CREDIT_COLS} FROM ck.gpu_credits WHERE org_id = %s FOR UPDATE",
-                        (org_id,),
-                    )
-                    row = cur.fetchone()
-                    current = OrgCredits(*row) if row else OrgCredits(org_id=org_id)
-                    contributed, granted = _revoke_amounts(current, -contributed, CREDIT_RATIO)
-                cur.execute(
-                    """INSERT INTO ck.gpu_credits
-                           (org_id, contributed_seconds, consumed_seconds, free_seconds, granted_seconds, updated_at)
-                       VALUES (%s, %s, %s, %s, %s, NOW())
-                       ON CONFLICT (org_id) DO UPDATE
-                       SET contributed_seconds = ck.gpu_credits.contributed_seconds + EXCLUDED.contributed_seconds,
-                           consumed_seconds = ck.gpu_credits.consumed_seconds + EXCLUDED.consumed_seconds,
-                           free_seconds = ck.gpu_credits.free_seconds + EXCLUDED.free_seconds,
-                           granted_seconds = ck.gpu_credits.granted_seconds + EXCLUDED.granted_seconds,
-                           updated_at = NOW()""",
-                    (org_id, contributed, consumed, free, granted),
-                )
-                cur.execute(RECORD_SQL, (kind, org_id, contributed + consumed))
+                _change_with_cursor(cur, org_id, kind, CREDIT_RATIO, contributed=contributed, consumed=consumed)
             conn.commit()
             return
 
@@ -269,6 +285,7 @@ def _settle_in_storage(storage, org_id: str, owner_org_id: str, ratio: float) ->
         "contributed_seconds": c.contributed_seconds + gone.free,
         "consumed_seconds": c.consumed_seconds + gone.beyond_earned(ratio),
         "free_seconds": c.free_seconds + gone.free,
+        "granted_seconds": c.granted_seconds,
     }
     storage.set_setting("gpu_credits", credits)
     return True
@@ -321,22 +338,24 @@ def grant_monthly_credits(org_id: str, period: str, seconds: float) -> bool:
     if seconds <= 0 or not org_id or not period:
         return False
 
+    from .credit_guard import CREDIT_RATIO
     from .database import get_pg_conn
 
     with get_pg_conn() as conn:
         if conn is not None:
-            cur = conn.cursor()
-            cur.execute(
-                """INSERT INTO ck.credit_grants (org_id, grant_type, period, seconds)
-                   VALUES (%s, 'monthly', %s, %s)
-                   ON CONFLICT (org_id, grant_type, period) DO NOTHING
-                   RETURNING org_id""",
-                (org_id, period, seconds),
-            )
-            won = cur.fetchone() is not None
-            cur.close()
-            if won:
-                add_contributed(org_id, seconds, kind="monthly")
+            conn.autocommit = False
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO ck.credit_grants (org_id, grant_type, period, seconds)
+                       VALUES (%s, 'monthly', %s, %s)
+                       ON CONFLICT (org_id, grant_type, period) DO NOTHING
+                       RETURNING org_id""",
+                    (org_id, period, seconds),
+                )
+                won = cur.fetchone() is not None
+                if won:
+                    _change_with_cursor(cur, org_id, "monthly", CREDIT_RATIO, contributed=seconds)
+            conn.commit()
             return won
 
     # Dev/test fallback: the JSON path is single-process anyway, so a

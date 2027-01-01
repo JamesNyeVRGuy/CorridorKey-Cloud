@@ -213,22 +213,29 @@ def charge_job(
     if amount <= 0:
         return 0.0
     if job.org_id:
-        from .gpu_credits import add_consumed
+        try:
+            from .gpu_credits import add_consumed
 
-        add_consumed(job.org_id, amount)
-        logger.info("Credit: %.1fs consumed by org %s (job %s, %s)", amount, job.org_id, job.id, effective_status)
+            add_consumed(job.org_id, amount)
+            logger.info("Credit: %.1fs consumed by org %s (job %s, %s)", amount, job.org_id, job.id, effective_status)
+        except Exception:
+            logger.exception("Failed to charge %.1fs for job %s (org %s)", amount, job.id, job.org_id)
     if node and node.org_id:
         if not job.org_id or job.org_id == node.org_id or node.visibility == "shared":
-            from .gpu_credits import add_contributed
+            node_ref = node_id or getattr(node, "node_id", "?")
+            try:
+                from .gpu_credits import add_contributed
 
-            add_contributed(node.org_id, amount)
-            logger.info(
-                "Credit: +%.1fs by node %s -> org %s (job %s)",
-                amount,
-                node_id or getattr(node, "node_id", "?"),
-                node.org_id,
-                job.id,
-            )
+                add_contributed(node.org_id, amount)
+                logger.info("Credit: +%.1fs by node %s -> org %s (job %s)", amount, node_ref, node.org_id, job.id)
+            except Exception:
+                logger.exception(
+                    "Failed to credit %.1fs for job %s (node %s -> org %s)",
+                    amount,
+                    job.id,
+                    node_ref,
+                    node.org_id,
+                )
     return amount
 
 

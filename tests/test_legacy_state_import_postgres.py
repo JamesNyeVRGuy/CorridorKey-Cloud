@@ -64,7 +64,9 @@ def test_imported_grants_are_marked_free_and_dated(tmp_path, backend):
             "credit_grants": {"o1:monthly:2026-11": grant, "x": {**grant, "org_id": "o2"}},
         },
     )
-    assert _rows("SELECT org_id, free_seconds FROM ck.gpu_credits") == [("o1", 3600)]
+    # Pre-019 exports mark free credits at 1x; importing multiplies free_seconds
+    # (and its share of contributed_seconds) by CK_CREDIT_RATIO (default 2.0).
+    assert _rows("SELECT org_id, contributed_seconds, free_seconds FROM ck.gpu_credits") == [("o1", 12600, 7200)]
     assert _rows("SELECT day::text, org_id FROM ck.usage_daily ORDER BY org_id") == [
         ("2026-11-01", "o1"),
         ("2026-11-01", "o2"),

@@ -52,13 +52,21 @@ def upgrade() -> None:
 def downgrade() -> None:
     ratio = _configured_ratio()
     if ratio > 0 and ratio != 1.0:
+        # Divide both free_seconds and granted_seconds shares so dropping
+        # granted_seconds keeps available hours equal under the pre-019 formula.
         op.execute(
             f"""
             UPDATE ck.gpu_credits
             SET contributed_seconds = contributed_seconds
-                    - LEAST(free_seconds, GREATEST(0, contributed_seconds)) * (1 - 1.0 / {ratio}),
+                    - (
+                        LEAST(free_seconds, GREATEST(0, contributed_seconds))
+                        + LEAST(
+                            granted_seconds,
+                            GREATEST(0, contributed_seconds - LEAST(free_seconds, GREATEST(0, contributed_seconds)))
+                        )
+                    ) * (1 - 1.0 / {ratio}),
                 free_seconds = LEAST(free_seconds, GREATEST(0, contributed_seconds)) / {ratio}
-            WHERE free_seconds > 0 AND contributed_seconds > 0
+            WHERE (free_seconds > 0 OR granted_seconds > 0) AND contributed_seconds > 0
             """
         )
     op.execute("ALTER TABLE ck.gpu_credits DROP COLUMN IF EXISTS granted_seconds")
