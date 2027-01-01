@@ -1,6 +1,23 @@
+/** Format an organization deletion grace period as "after 7 days", "after 1 day", or "after a few days". */
+export function formatGracePeriod(graceDays: number | null | undefined): string {
+	if (graceDays == null || !Number.isFinite(graceDays) || graceDays < 0) {
+		return 'after a few days';
+	}
+	const days = Math.floor(graceDays);
+	if (days === 0) return 'soon';
+	if (days === 1) return 'after 1 day';
+	return `after ${days} days`;
+}
+
 /** Format a deleted organization's purge timestamp (unix seconds) as "Clips are deleted on Jan 7". */
-export function formatPurgeNotice(purgeAt: number, timeZone?: string): string {
-	if (!Number.isFinite(purgeAt) || purgeAt <= 0) return 'Clips are deleted after 7 days';
+export function formatPurgeNotice(
+	purgeAt: number,
+	timeZone?: string,
+	graceDays?: number | null,
+): string {
+	if (!Number.isFinite(purgeAt) || purgeAt <= 0) {
+		return `Clips are deleted ${formatGracePeriod(graceDays)}`;
+	}
 	const date = new Date(purgeAt * 1000).toLocaleDateString('en-US', {
 		month: 'short',
 		day: 'numeric',

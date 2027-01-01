@@ -70,6 +70,7 @@ type CostEstimates = Record<
   string,
   {
     estimated_gpu_minutes: number;
+    estimated_gpu_seconds?: number;
     estimated_wall_clock_seconds: number;
     frame_count: number;
   }
@@ -378,6 +379,7 @@ export default function ClipDetailPage() {
         est.estimated_gpu_minutes,
         est.frame_count,
         billableFrames,
+        est.estimated_gpu_seconds,
       );
       if (scaled == null) return null;
       total += scaled;

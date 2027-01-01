@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { LoadError, LoadingState } from '@/components/AsyncState';
 import { getStoredUser } from '@/lib/auth';
 import { formatDeletedStorageHint, formatPurgeNotice } from '@/lib/orgs';
-import { loadUserOrgs } from '@/lib/stores/orgs';
+import { loadUserOrgs, useOrgs } from '@/lib/stores/orgs';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge, Card, CardGrid, Hint, InlineForm, Message, Meter, OrgTypeBadge, Page, PageHeader, Row, Rows } from '@/components/page';
@@ -61,6 +61,7 @@ async function authFetch<T>(path: string, opts?: RequestInit): Promise<T> {
 export default function OrgsPage() {
 	const [orgs, setOrgs] = useState<OrgInfo[]>([]);
 	const [deletedOrgs, setDeletedOrgs] = useState<DeletedOrg[]>([]);
+	const [deleteGraceDays, setDeleteGraceDays] = useState<number | null>(null);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
 	const [newOrgName, setNewOrgName] = useState('');
@@ -81,12 +82,19 @@ export default function OrgsPage() {
 			const res = await authFetch<{
 				orgs: OrgInfo[];
 				deleted_orgs?: DeletedOrg[];
+				org_delete_grace_days?: number;
 				team_orgs_owned: number;
 				team_orgs_limit: number | null;
 			}>('/api/orgs');
 			const list = res.orgs;
+			const graceDays =
+				typeof res.org_delete_grace_days === 'number' && Number.isFinite(res.org_delete_grace_days)
+					? res.org_delete_grace_days
+					: null;
 			setOrgs(list);
 			setDeletedOrgs(Array.isArray(res.deleted_orgs) ? res.deleted_orgs : []);
+			setDeleteGraceDays(graceDays);
+			useOrgs.setState({ deleteGraceDays: graceDays });
 			setTeams({ owned: res.team_orgs_owned, limit: res.team_orgs_limit });
 			for (const org of list) {
 				authFetch<OrgCredits>(`/api/orgs/${org.org_id}/credits`)
@@ -230,7 +238,7 @@ export default function OrgsPage() {
 							{restoreError && <Message>{restoreError}</Message>}
 							<Rows>
 								{deletedOrgs.map((org) => (
-									<Row key={org.org_id} label={org.name} hint={formatPurgeNotice(org.purge_at)}>
+									<Row key={org.org_id} label={org.name} hint={formatPurgeNotice(org.purge_at, undefined, deleteGraceDays)}>
 										<Button
 											type="button"
 											variant="outline"

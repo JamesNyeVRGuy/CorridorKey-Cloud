@@ -30,20 +30,27 @@ export function countSelectedFrames(
 	return end - start + 1;
 }
 
-/** Scale a GPU-minute quote to the selected frame count using the quoted price per frame. */
+/** Scale a GPU-minute quote to the selected frame count using exact seconds when available. */
 export function scaleEstimateMinutes(
 	quotedMinutes: number,
 	quotedFrames: number,
 	selectedFrames: number,
+	quotedSeconds?: number | null,
 ): number | null {
 	if (
-		!Number.isFinite(quotedMinutes) ||
-		quotedMinutes < 0 ||
 		!Number.isFinite(quotedFrames) ||
 		quotedFrames <= 0 ||
 		!Number.isFinite(selectedFrames) ||
 		selectedFrames <= 0
 	) {
+		return null;
+	}
+	if (quotedSeconds != null && Number.isFinite(quotedSeconds) && quotedSeconds >= 0) {
+		const scaledSeconds =
+			selectedFrames === quotedFrames ? quotedSeconds : (quotedSeconds / quotedFrames) * selectedFrames;
+		return scaledSeconds / 60;
+	}
+	if (!Number.isFinite(quotedMinutes) || quotedMinutes < 0) {
 		return null;
 	}
 	if (selectedFrames === quotedFrames) return quotedMinutes;

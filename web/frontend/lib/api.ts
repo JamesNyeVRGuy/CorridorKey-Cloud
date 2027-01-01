@@ -381,7 +381,7 @@ export const api = {
 		submitExtract: (clip_names: string[]) =>
 			request<Job[]>('POST', '/api/jobs/extract', { clip_names }),
 		estimate: (jobType: string, frameCount: number, numShards = 1) =>
-			request<{ estimated_gpu_minutes: number; estimated_wall_clock_seconds: number; avg_seconds_per_frame: number; based_on_history: number }>(
+			request<{ estimated_gpu_minutes: number; estimated_gpu_seconds?: number; estimated_wall_clock_seconds: number; avg_seconds_per_frame: number; based_on_history: number }>(
 				'GET', `/api/jobs/estimate?job_type=${jobType}&frame_count=${frameCount}&num_shards=${numShards}`),
 		getLog: (jobId: string) => request<Record<string, unknown>>('GET', `/api/jobs/${jobId}/log`),
 		cancel: (jobId: string) => request<unknown>('DELETE', `/api/jobs/${jobId}`),

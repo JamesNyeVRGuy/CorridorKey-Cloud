@@ -79,7 +79,7 @@ test('formats urgent notices (3, 2, 1, 0 days and past) and controls badge visib
 		...OPTS,
 	});
 	assert.deepEqual(in3Days.notice, {
-		text: 'Keyed results are deleted in 3 days. Your source clip stays. Download them before then.',
+		text: 'Keyed results are deleted in 3 days. Download them before then. Your source clip stays.',
 		urgent: true,
 	});
 	assert.equal(in3Days.badge, 'Deletes in 3 days');
@@ -112,7 +112,7 @@ test('formats urgent notices (3, 2, 1, 0 days and past) and controls badge visib
 		...OPTS,
 	});
 	assert.deepEqual(todayWithOutputs.notice, {
-		text: 'This clip and its results are deleted today. Download them before then.',
+		text: 'This clip and its results are deleted today. Download the results before then.',
 		urgent: true,
 	});
 	assert.equal(todayWithOutputs.badge, 'Deletes today');
@@ -123,10 +123,21 @@ test('formats urgent notices (3, 2, 1, 0 days and past) and controls badge visib
 		...OPTS,
 	});
 	assert.deepEqual(pastWithOutputs.notice, {
-		text: 'Keyed results are deleted soon. Your source clip stays. Download them before then.',
+		text: 'Keyed results are deleted soon. Download them now. Your source clip stays.',
 		urgent: true,
 	});
 	assert.equal(pastWithOutputs.badge, 'Deletes soon');
+
+	const pastWholeClipWithOutputs = getRetentionText({
+		retention: { deletes: 'clip', delete_at: utc('2026-01-09T12:00:00Z') },
+		hasOutputs: true,
+		...OPTS,
+	});
+	assert.deepEqual(pastWholeClipWithOutputs.notice, {
+		text: 'This clip and its results are deleted soon. Download the results now.',
+		urgent: true,
+	});
+	assert.equal(pastWholeClipWithOutputs.badge, 'Deletes soon');
 
 	const exactNowClip = getRetentionText({
 		retention: { deletes: 'clip', delete_at: NOW },

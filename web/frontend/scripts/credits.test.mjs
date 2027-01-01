@@ -59,3 +59,12 @@ test('scales estimate minutes by frame ratio and handles invalid inputs', () => 
 	assert.equal(scaleEstimateMinutes(-1, 100, 50), null);
 	assert.equal(scaleEstimateMinutes(Number.NaN, 100, 50), null);
 });
+
+test('prefers exact estimated_gpu_seconds when scaling and falls back to minutes', () => {
+	// 123 seconds = 2.05 min (would round to 2.1 min as estimated_gpu_minutes)
+	assert.equal(scaleEstimateMinutes(2.1, 100, 100, 123), 123 / 60);
+	assert.equal(scaleEstimateMinutes(2.1, 100, 50, 123), 61.5 / 60);
+	assert.equal(scaleEstimateMinutes(2.1, 100, 50, undefined), 1.05);
+	assert.equal(scaleEstimateMinutes(2.1, 100, 50, null), 1.05);
+	assert.equal(scaleEstimateMinutes(2.1, 100, 50, -5), 1.05);
+});

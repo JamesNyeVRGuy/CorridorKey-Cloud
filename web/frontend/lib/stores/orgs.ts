@@ -21,6 +21,8 @@ interface OrgsState {
 	userOrgs: OrgSummary[];
 	/** Soft-deleted team orgs owned by the user that can still be restored. */
 	deletedOrgs: DeletedOrgSummary[];
+	/** Server-configured grace period before deleted org clips are purged. */
+	deleteGraceDays: number | null;
 	/** The currently active org_id. */
 	activeOrgId: string;
 }
@@ -32,6 +34,7 @@ interface OrgsState {
 export const useOrgs = create<OrgsState>(() => ({
 	userOrgs: [],
 	deletedOrgs: [],
+	deleteGraceDays: null,
 	activeOrgId: typeof window !== 'undefined' ? (getActiveOrgId() ?? '') : '',
 }));
 
@@ -63,7 +66,11 @@ export async function loadUserOrgs(fetchFn: typeof fetch = fetch): Promise<void>
 					purge_at: o.purge_at as number,
 				}))
 			: [];
-		useOrgs.setState({ userOrgs: orgs, deletedOrgs });
+		const deleteGraceDays =
+			typeof data.org_delete_grace_days === 'number' && Number.isFinite(data.org_delete_grace_days)
+				? data.org_delete_grace_days
+				: null;
+		useOrgs.setState({ userOrgs: orgs, deletedOrgs, deleteGraceDays });
 
 		// Validate active org — if not set or no longer a member, default to personal
 		const current = getActiveOrgId();

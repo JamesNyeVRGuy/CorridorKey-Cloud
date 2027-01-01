@@ -5,7 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { LoadError, LoadingState } from '@/components/AsyncState';
 import { getStoredUser } from '@/lib/auth';
 import { canShowOrgsNav } from '@/lib/orgAccess';
-import { formatDeletedStorageHint } from '@/lib/orgs';
+import { formatDeletedStorageHint, formatGracePeriod } from '@/lib/orgs';
 import { loadUserOrgs, useOrgs } from '@/lib/stores/orgs';
 import { toast } from '@/lib/stores/toasts';
 import ConfirmDialog from '@/components/ConfirmDialog';
@@ -128,7 +128,9 @@ export default function OrgDetailPage() {
 	const userTier = useSyncExternalStore(subscribeNoop, getUserTierSnapshot, getUserServerSnapshot);
 	const userOrgs = useOrgs((s) => s.userOrgs);
 	const deletedOrgs = useOrgs((s) => s.deletedOrgs);
+	const deleteGraceDays = useOrgs((s) => s.deleteGraceDays);
 	const showOrgsNav = canShowOrgsNav(userTier, userOrgs, deletedOrgs);
+	const graceText = formatGracePeriod(deleteGraceDays);
 
 	const loadAll = useCallback(async () => {
 		const [orgRes, membersRes, creditsRes, storageRes, alRes, prefsRes, hooksRes] =
@@ -491,7 +493,7 @@ export default function OrgDetailPage() {
 						{isOwner && !org.personal && (
 							<Card
 								title="Delete organization"
-								hint="Jobs stop now and everyone loses access right away. Clips are deleted after 7 days."
+								hint={`Jobs stop now and everyone loses access right away. Clips are deleted ${graceText}.`}
 								tone="danger"
 								wide
 								action={
@@ -507,7 +509,7 @@ export default function OrgDetailPage() {
 						<ConfirmDialog
 							role="alertdialog"
 							title={`Delete ${org.name}?`}
-							body="Jobs stop now and everyone loses access right away. Clips are deleted after 7 days. Until then, you can restore it from Organizations, and its files still use your team storage."
+							body={`Jobs stop now and everyone loses access right away. Clips are deleted ${graceText}. Until then, you can restore it from Organizations, and its files still use your team storage.`}
 							confirmLabel="Delete organization"
 							danger
 							onCancel={() => setConfirmDelete(false)}

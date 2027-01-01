@@ -95,11 +95,19 @@ export function getRetentionText({
 					: daysLeft === 1
 						? 'tomorrow'
 						: `in ${daysLeft} days`;
-			const downloadTail = hasOutputs ? ' Download them before then.' : '';
+			const downloadTail = hasOutputs
+				? retention.deletes === 'outputs'
+					? isPast
+						? ' Download them now.'
+						: ' Download them before then.'
+					: isPast
+						? ' Download the results now.'
+						: ' Download the results before then.'
+				: '';
 			const text =
 				retention.deletes === 'outputs'
 					? hasOutputs
-						? `Keyed results are deleted ${when}. Your source clip stays.${downloadTail}`
+						? `Keyed results are deleted ${when}.${downloadTail} Your source clip stays.`
 						: `Keyed results are deleted ${when}.`
 					: `This clip and its results are deleted ${when}.${downloadTail}`;
 			notice = { text, urgent: true };
