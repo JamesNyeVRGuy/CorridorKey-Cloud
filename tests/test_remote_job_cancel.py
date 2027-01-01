@@ -169,6 +169,7 @@ def node():
     agent._gpu_indices = [0, 1]
     agent._busy_gpus = {0}
     agent._busy_lock = threading.Lock()
+    agent._job_runs = {}
     agent.results = []
     agent._report_result = lambda job_id, status, *_a, **_k: agent.results.append((job_id, status))
     return agent

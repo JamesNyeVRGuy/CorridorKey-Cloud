@@ -14,7 +14,7 @@ import pytest
 from fastapi import BackgroundTasks, HTTPException
 
 from backend.job_queue import GPUJob, GPUJobQueue, JobStatus, JobType
-from tests.test_legacy_state_import_postgres import _rows, backend  # noqa: F401  (fixture)
+from tests.test_legacy_state_import_postgres import _rows, backend, downgrade_to  # noqa: F401  (fixture)
 from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import (
     clip_retention,
@@ -533,10 +533,7 @@ class TestPurge:
 
 
 def test_migration_018_and_legacy_import(tmp_path, backend):  # noqa: F811
-    with database.get_pg_conn() as conn, conn.cursor() as cur:
-        cur.execute("DROP INDEX IF EXISTS ck.idx_ck_orgs_deleted_at")
-        cur.execute("ALTER TABLE ck.orgs DROP COLUMN IF EXISTS deleted_at")
-        cur.execute("UPDATE ck.alembic_version SET version_num = '017'")
+    downgrade_to("017")
     assert run_migrations()
 
     from web.api.legacy_state_import import import_legacy_state
@@ -806,18 +803,18 @@ class TestReviewFindings:
         team_b = _create_team(name="B")["org_id"]
         tok_taken = env.tokens.generate(team_a, "rig-taken", "u1")
         tok_free = env.tokens.generate(team_a, "rig-free", "u1")
-        env.tokens.mark_used_by_node(tok_taken.token, "node-shared")
-        env.tokens.mark_used_by_node(tok_free.token, "node-free")
+        env.tokens.mark_used_by_node(tok_taken.token_hash, "node-shared")
+        env.tokens.mark_used_by_node(tok_free.token_hash, "node-free")
 
         tok_b = env.tokens.generate(team_b, "rig-b", "u1")
         org_routes.delete_org(team_a, _req())
 
         # Deleted org's token does not block registering node-shared for team_b
         req = SimpleNamespace(
-            state=SimpleNamespace(node_token=tok_b.token, node_org_id=team_b, node_token_owner_id="u1")
+            state=SimpleNamespace(node_token_hash=tok_b.token_hash, node_org_id=team_b, node_token_owner_id="u1")
         )
         nodes_routes._reject_node_takeover(req, "node-shared")
-        env.tokens.mark_used_by_node(tok_b.token, "node-shared")
+        env.tokens.mark_used_by_node(tok_b.token_hash, "node-shared")
 
         # Restore revokes tok_taken (node id taken by live team_b) and keeps tok_free active
         org_routes.restore_org(team_a, _req())
@@ -1030,8 +1027,8 @@ class TestReviewFindings:
         tid = _create_team(name="DupTok")["org_id"]
         a = env.tokens.generate(tid, "a", "u1")
         b = env.tokens.generate(tid, "b", "u1")
-        env.tokens.mark_used_by_node(a.token, "n1")
-        env.tokens.mark_used_by_node(b.token, "n1")
+        env.tokens.mark_used_by_node(a.token_hash, "n1")
+        env.tokens.mark_used_by_node(b.token_hash, "n1")
         org_routes.delete_org(tid, _req())
         org_routes.restore_org(tid, _req())
         assert env.tokens.validate(a.token) is not None

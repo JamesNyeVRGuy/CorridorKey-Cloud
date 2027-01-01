@@ -132,6 +132,8 @@
 .tokenName { flex: 1; color: var(--text-primary); }
 .tokenOrg { font-size: 13px; color: var(--secondary); }
 .tokenStatus { font-size: 13px; }
+.tokenWarning { font-size: 13px; color: var(--state-error); }
+.tokenIp { font-size: 13px; color: var(--text-tertiary); }
 .tokenStatus.connected { color: var(--state-complete); }
 .tokenStatus.unused { color: var(--text-tertiary); }
 .tokenStatus.revoked-badge { color: var(--state-error); }

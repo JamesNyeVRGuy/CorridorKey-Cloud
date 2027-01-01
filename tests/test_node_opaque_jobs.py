@@ -349,6 +349,7 @@ def farm(tmp_path, monkeypatch):
     agent.main_url = "http://testserver"
     agent.tray = None
     agent._gpu_indices = [0]
+    agent._job_runs = {}
     return SimpleNamespace(
         agent=agent,
         client=client,

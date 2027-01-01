@@ -52,7 +52,7 @@ class TransferSizeExceeded(RuntimeError):
 
 
 # Transient HTTP status codes worth retrying (server restart, load balancer hiccup)
-_RETRY_STATUSES = {401, 502, 503, 504}
+_RETRY_STATUSES = {401, 500, 502, 503, 504}
 _MAX_RETRIES = 3
 _RETRY_DELAY = 3  # seconds
 
@@ -116,11 +116,15 @@ class FileTransfer:
         Returns (directory_name, file_list). directory_name is the actual
         subdirectory on the server (e.g. "Frames" or "Input").
         """
-        with httpx.Client(timeout=30, headers=self._headers) as client:
-            r = client.get(self._url(clip_name, f"{pass_name}"))
-            r.raise_for_status()
-            data = r.json()
-            return data.get("directory"), data.get("files", [])
+
+        def request():
+            with httpx.Client(timeout=30, headers=self._headers) as client:
+                r = client.get(self._url(clip_name, f"{pass_name}"))
+                r.raise_for_status()
+                return r.json()
+
+        data = _with_retry(request, f"list {pass_name}")
+        return data.get("directory"), data.get("files", [])
 
     def download_pass(
         self,
