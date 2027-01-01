@@ -538,6 +538,7 @@ def test_cleanup_loop_takes_retention_sizes_from_sweep(env, monkeypatch, delete_
     _file(clip / "Output" / "Comp" / "frame.png", 7)
     _file(clip / ".preview_cache" / "comp" / "r1" / "512" / "000001.webp", 40)
     _file(clip / ".preview_cache" / "input" / "r1" / "512" / "000001.webp", 5)
+    (base / "org" / "proj" / "project.json").write_text('{"created": "2020-01-01T00:00:00"}')
     cache_freed = 40 if delete_mode == "outputs" else 45
 
     class _Clip:
@@ -547,7 +548,6 @@ def test_cleanup_loop_takes_retention_sizes_from_sweep(env, monkeypatch, delete_
     monkeypatch.setattr(clip_retention, "get_retention_policy", lambda: policy)
     monkeypatch.setattr("backend.clip_state.scan_clips_dir", lambda *a, **k: [_Clip()])
     monkeypatch.setattr(clip_retention, "_get_org_tier", lambda _org: "member")
-    monkeypatch.setattr(clip_retention, "_get_clip_age_days", lambda *a: 999)
     measured, scans = [], []
     monkeypatch.setattr(preview_cache, "measure_preview_cache", lambda _base: measured.append(1))
     real_scan = preview_cache._scan_cache
