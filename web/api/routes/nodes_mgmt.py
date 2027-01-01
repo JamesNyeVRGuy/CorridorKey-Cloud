@@ -433,9 +433,12 @@ def list_node_tokens(request: Request, org_id: str | None = None):
         raise HTTPException(status_code=401, detail="Authentication required")
     token_store = get_node_token_store()
     if user.is_admin and not org_id:
-        tokens = token_store.list_all()
+        live_orgs = {o.org_id for o in get_org_store().list_orgs()}
+        tokens = [t for t in token_store.list_all() if t.org_id in live_orgs]
     elif org_id:
         org_store = get_org_store()
+        if not org_store.get_org(org_id):
+            raise HTTPException(status_code=404, detail="Org not found")
         if not user.is_admin and not org_store.is_org_admin(org_id, user.user_id):
             raise HTTPException(status_code=403, detail="Only org admins can view tokens")
         tokens = token_store.list_for_org(org_id)

@@ -15,6 +15,7 @@ Delete modes:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import shutil
@@ -480,6 +481,155 @@ def is_cleanup_running() -> bool:
     return bool(r.exists(_LOCK_KEY))
 
 
+def _dir_size(path: str) -> int:
+    total = 0
+    for dp, _, fns in os.walk(path):
+        for f in fns:
+            try:
+                total += os.lstat(os.path.join(dp, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _org_has_active_jobs(org_id: str) -> bool:
+    """True if *org_id* still has any queued or running job."""
+    from .deps import get_queue
+
+    queue = get_queue()
+    return any(j.org_id == org_id for j in list(queue.queue_snapshot) + list(queue.running_jobs))
+
+
+def _remove_org_download_cache(base_clips_dir: str, org_dir: str) -> int:
+    """Delete the org's temp ZIP download directory under .cache/preview_videos/downloads/, if safe."""
+    real_base = os.path.realpath(base_clips_dir)
+    cache_dir = os.path.join(real_base, ".cache")
+    videos_dir = os.path.join(cache_dir, "preview_videos")
+    downloads_dir = os.path.join(videos_dir, "downloads")
+    for p in (cache_dir, videos_dir, downloads_dir):
+        if os.path.islink(p):
+            logger.warning("Refusing symlinked cache path during org purge: %s", p)
+            return 0
+    if not os.path.isdir(downloads_dir):
+        return 0
+    # Matches web/api/routes/preview.py: hashlib.sha256(os.path.realpath(clips_dir).encode()).hexdigest()[:16]
+    org_key = hashlib.sha256(os.path.realpath(org_dir).encode()).hexdigest()[:16]
+    org_dl_dir = os.path.join(downloads_dir, org_key)
+    if os.path.islink(org_dl_dir):
+        logger.warning("Refusing symlinked download cache dir during org purge: %s", org_dl_dir)
+        return 0
+    real_dl = os.path.realpath(downloads_dir)
+    real_target = os.path.realpath(org_dl_dir)
+    if os.path.dirname(real_target) != real_dl or os.path.basename(real_target) != org_key:
+        logger.warning("Refusing download cache path outside downloads root: %s", org_dl_dir)
+        return 0
+    if not os.path.isdir(real_target):
+        return 0
+    freed = _dir_size(real_target)
+    shutil.rmtree(real_target)
+    return freed
+
+
+def _delete_org_files(base_clips_dir: str, org_id: str) -> int:
+    """Delete the exact per-org directory and its org-keyed download cache."""
+    from .org_isolation import org_clips_dir
+
+    org_dir = org_clips_dir(base_clips_dir, org_id)
+    freed = 0
+    if os.path.islink(org_dir):
+        raise ValueError(f"Refusing symlinked org directory: {org_id!r}")
+    if os.path.isdir(org_dir):
+        freed += _dir_size(org_dir)
+        shutil.rmtree(org_dir)
+    freed += _remove_org_download_cache(base_clips_dir, org_dir)
+    return freed
+
+
+def purge_deleted_orgs(
+    base_clips_dir: str,
+    *,
+    now: float | None = None,
+    should_stop: Callable[[], bool] = never_stop,
+) -> list[str]:
+    """Purge team orgs deleted longer than CK_ORG_DELETE_GRACE_DAYS ago.
+
+    Runs independently of clip retention policy. Only touches rows present in
+    ``ck.orgs`` with ``deleted_at`` past the cutoff; unknown folders on disk are
+    never inspected or removed.
+    """
+    from .audit import audit_log
+    from .credit_guard import CREDIT_RATIO
+    from .org_isolation import org_clips_dir
+    from .orgs import get_org_delete_grace_days, get_org_store
+    from .storage_quota import invalidate_usage_cache
+
+    current_time = time.time() if now is None else now
+    grace_days = get_org_delete_grace_days()
+    cutoff = current_time - grace_days * 86400
+    store = get_org_store()
+    purged: list[str] = []
+
+    for candidate in store.list_deleted_orgs(deleted_before=cutoff):
+        if should_stop():
+            break
+        if candidate.personal:
+            logger.warning("Skipping purge of personal org %s", candidate.org_id)
+            continue
+        try:
+            org_clips_dir(base_clips_dir, candidate.org_id)
+        except ValueError as exc:
+            logger.warning("Refusing purge of org %s: %s", candidate.org_id, exc)
+            continue
+        if _org_has_active_jobs(candidate.org_id):
+            logger.info("Skipping purge of org %s: queued or running jobs remain", candidate.org_id)
+            continue
+
+        bytes_freed = 0
+
+        def _cleanup(org) -> None:
+            nonlocal bytes_freed
+            if base_clips_dir:
+                bytes_freed = _delete_org_files(base_clips_dir, org.org_id)
+
+        try:
+            org, settled = store.try_purge_org(
+                candidate.org_id,
+                cutoff,
+                before_delete=_cleanup,
+                credit_ratio=CREDIT_RATIO,
+            )
+        except Exception:
+            logger.exception("Failed to purge deleted org %s", candidate.org_id)
+            continue
+
+        if org is None:
+            continue
+        invalidate_usage_cache(org.org_id)
+        purged.append(org.org_id)
+        audit_log(
+            "org.purged",
+            actor="system",
+            target_type="org",
+            target_id=org.org_id,
+            details={
+                "name": org.name,
+                "owner_id": org.owner_id,
+                "deleted_at": org.deleted_at,
+                "bytes_freed": bytes_freed,
+                "credits_settled": settled,
+                "grace_days": grace_days,
+            },
+        )
+        logger.info(
+            "Purged deleted org %s (freed=%.1fMB, credits_settled=%s)",
+            org.org_id,
+            bytes_freed / 1e6,
+            settled,
+        )
+
+    return purged
+
+
 def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
     """Background thread: run cleanup on interval."""
     from .cache_runs import run_retention, run_sweep
@@ -504,6 +654,8 @@ def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
             run_retention(base_clips_dir, should_stop=lease.lost)
             if not lease.lost():
                 run_sweep(base_clips_dir, should_stop=lease.lost)
+            if not lease.lost():
+                purge_deleted_orgs(base_clips_dir, should_stop=lease.lost)
         except Exception:
             logger.exception("Clip cleanup error")
         finally:

@@ -167,7 +167,7 @@ def get_quota_orgs(org_id: str) -> list[str]:
         return [org_id]
     return [org_id] + [
         o.org_id
-        for o in store.list_owned_orgs(org.owner_id)
+        for o in store.list_owned_orgs(org.owner_id, include_deleted=True)
         if o.org_id != org_id and not o.personal and o.org_id not in overrides
     ]
 
@@ -177,7 +177,18 @@ def get_org_storage_info(org_id: str) -> dict:
     used = get_org_disk_usage(org_id)
     quota = get_org_quota(org_id)
     sharing = get_quota_orgs(org_id)
-    counted = used + sum(get_org_disk_usage(oid) for oid in sharing[1:])
+    others = sharing[1:]
+    other_usage = {oid: get_org_disk_usage(oid) for oid in others}
+    counted = used + sum(other_usage.values())
+    deleted_bytes = 0
+    if others:
+        store = get_org_store()
+        org = store.get_org(org_id)
+        if org is not None:
+            deleted_ids = {
+                o.org_id for o in store.list_owned_orgs(org.owner_id, include_deleted=True) if o.deleted_at is not None
+            }
+            deleted_bytes = sum(b for oid, b in other_usage.items() if oid in deleted_ids)
     return {
         "org_id": org_id,
         "used_bytes": used,
@@ -190,6 +201,7 @@ def get_org_storage_info(org_id: str) -> dict:
         # Other team orgs of the same owner that share the quota, and the total they use together
         "shared_with": len(sharing) - 1,
         "shared_used_gb": round(counted / _GB, 2),
+        "deleted_gb": round(deleted_bytes / _GB, 2),
     }
 
 

@@ -8,12 +8,20 @@ that the requesting user has the appropriate org role.
 from __future__ import annotations
 
 import logging
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from ..auth import AUTH_ENABLED, UserContext, get_current_user
-from ..orgs import OrgLimitReached, get_org_store
+from ..orgs import (
+    OrgLimitReached,
+    OrgNotDeleted,
+    OrgNotFound,
+    OrgRestoreExpired,
+    get_org_delete_grace_days,
+    get_org_store,
+)
 from ..tier_guard import require_authenticated, require_member
 from ..tier_limits import MAX_TEAM_ORGS
 from ..users import get_user_store
@@ -47,16 +55,66 @@ def _get_user(request: Request) -> UserContext:
 # --- Org CRUD ---
 
 
+def _cancel_org_jobs(org_id: str) -> int:
+    """Cancel all queued and running jobs belonging to *org_id*."""
+    from ..deps import get_queue
+
+    queue = get_queue()
+    cancelled = 0
+    for job in list(queue.queue_snapshot) + list(queue.running_jobs):
+        if job.org_id == org_id:
+            queue.cancel_job(job)
+            cancelled += 1
+    return cancelled
+
+
+def _unregister_org_nodes(org_id: str) -> int:
+    """Unregister all nodes belonging to *org_id* without dismissing them."""
+    from ..deps import get_node_state
+    from ..ws import manager
+
+    node_state = get_node_state()
+    removed = 0
+    for node in list(node_state.list_nodes()):
+        if node.org_id == org_id:
+            node_state.unregister(node.node_id)
+            manager.send_node_offline(node.node_id, org_id=org_id)
+            removed += 1
+    return removed
+
+
+def _limit_reached_detail(limit: int) -> str:
+    if limit == 0:
+        return "Team organizations are for contributors. Ask an admin if you need one."
+    # Tiers are changed by admins, not automatically on GPU contribution.
+    return (
+        f"Your account can own {limit} team organization{'' if limit == 1 else 's'}. "
+        "Delete one first, or ask an admin to raise your limit."
+    )
+
+
 @router.get("", dependencies=[Depends(require_authenticated)])
 def list_my_orgs(request: Request):
     """List orgs the current user belongs to."""
     if not AUTH_ENABLED:
-        return {"orgs": []}
+        return {"orgs": [], "deleted_orgs": []}
     user = _get_user(request)
     store = get_org_store()
     orgs = store.list_user_orgs(user.user_id)
+    grace_seconds = get_org_delete_grace_days() * 86400
+    deleted = [
+        {
+            "org_id": o.org_id,
+            "name": o.name,
+            "deleted_at": o.deleted_at,
+            "purge_at": o.deleted_at + grace_seconds,
+        }
+        for o in store.list_deleted_orgs(owner_id=user.user_id)
+        if o.deleted_at is not None
+    ]
     return {
         "orgs": [o.to_dict() for o in orgs],
+        "deleted_orgs": deleted,
         "team_orgs_owned": sum(o.owner_id == user.user_id and not o.personal for o in orgs),
         "team_orgs_limit": MAX_TEAM_ORGS.get(user.tier, 0),
     }
@@ -75,15 +133,7 @@ def create_org(req: CreateOrgRequest, request: Request):
     try:
         org = store.create_team_org(req.name.strip(), user.user_id, limit)
     except OrgLimitReached:
-        if limit == 0:
-            detail = "Team organizations are for contributors. Ask an admin if you need one."
-        else:
-            # Tiers are changed by admins, not automatically on GPU contribution.
-            detail = (
-                f"Your account can own {limit} team organization{'' if limit == 1 else 's'}. "
-                "Delete one first, or ask an admin to raise your limit."
-            )
-        raise HTTPException(status_code=403, detail=detail) from None
+        raise HTTPException(status_code=403, detail=_limit_reached_detail(limit)) from None
     return org.to_dict()
 
 
@@ -102,7 +152,7 @@ def get_org(org_id: str, request: Request):
 
 @router.delete("/{org_id}", dependencies=[Depends(require_authenticated)])
 def delete_org(org_id: str, request: Request):
-    """Delete an org. Must be the org owner or platform admin."""
+    """Soft-delete an org. Must be the org owner or platform admin."""
     user = _get_user(request)
     store = get_org_store()
     org = store.get_org(org_id)
@@ -113,13 +163,65 @@ def delete_org(org_id: str, request: Request):
     if not user.is_admin and org.owner_id != user.user_id:
         raise HTTPException(status_code=403, detail="Only the org owner can delete this org")
     if store.delete_org(org_id):
-        from ..credit_guard import CREDIT_RATIO
-        from ..gpu_credits import settle_deleted_org
+        cancelled_jobs = _cancel_org_jobs(org_id)
+        _unregister_org_nodes(org_id)
+        from ..audit import audit_from_request
 
-        personal = store.get_personal_org(org.owner_id)
-        if personal:
-            settle_deleted_org(org_id, personal.org_id, CREDIT_RATIO)
+        audit_from_request(
+            "org.deleted",
+            request,
+            target_type="org",
+            target_id=org_id,
+            details={
+                "name": org.name,
+                "cancelled_jobs": cancelled_jobs,
+                "grace_days": get_org_delete_grace_days(),
+            },
+        )
     return {"status": "deleted"}
+
+
+@router.post("/{org_id}/restore", dependencies=[Depends(require_authenticated)])
+def restore_org(org_id: str, request: Request):
+    """Restore a soft-deleted team org within the grace period. Owner or platform admin."""
+    user = _get_user(request)
+    store = get_org_store()
+    existing = store.get_org(org_id, include_deleted=True)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Org not found")
+    if not user.is_admin and existing.owner_id != user.user_id:
+        raise HTTPException(status_code=403, detail="Only the org owner can restore this org")
+    if existing.deleted_at is None:
+        raise HTTPException(status_code=409, detail="Organization is not deleted")
+
+    grace_days = get_org_delete_grace_days()
+    if time.time() - existing.deleted_at >= grace_days * 86400:
+        raise HTTPException(status_code=410, detail="This organization can no longer be restored")
+
+    owner = get_user_store().get_user(existing.owner_id)
+    owner_tier = owner.tier if owner else user.tier
+    limit = MAX_TEAM_ORGS.get(owner_tier, 0)
+    try:
+        org = store.restore_org(org_id, limit, grace_days=grace_days)
+    except OrgLimitReached:
+        raise HTTPException(status_code=403, detail=_limit_reached_detail(limit)) from None
+    except OrgNotFound:
+        raise HTTPException(status_code=404, detail="Org not found") from None
+    except OrgNotDeleted:
+        raise HTTPException(status_code=409, detail="Organization is not deleted") from None
+    except OrgRestoreExpired:
+        raise HTTPException(status_code=410, detail="This organization can no longer be restored") from None
+
+    from ..audit import audit_from_request
+
+    audit_from_request(
+        "org.restored",
+        request,
+        target_type="org",
+        target_id=org_id,
+        details={"name": org.name},
+    )
+    return org.to_dict()
 
 
 # --- Membership ---
@@ -334,6 +436,8 @@ def delete_org_webhook(org_id: str, hook_id: str, request: Request):
     """Delete a webhook. Org admin only. Verifies hook belongs to the specified org."""
     user = _get_user(request)
     store = get_org_store()
+    if not store.get_org(org_id):
+        raise HTTPException(status_code=404, detail="Org not found")
     if not user.is_admin and not store.is_org_admin(org_id, user.user_id):
         raise HTTPException(status_code=403, detail="Only org admins can delete webhooks")
     from ..webhooks import delete_webhook, list_webhooks
@@ -352,6 +456,8 @@ def test_org_webhook(org_id: str, hook_id: str, request: Request):
     """Send a test event to a webhook. Org admin only."""
     user = _get_user(request)
     store = get_org_store()
+    if not store.get_org(org_id):
+        raise HTTPException(status_code=404, detail="Org not found")
     if not user.is_admin and not store.is_org_admin(org_id, user.user_id):
         raise HTTPException(status_code=403, detail="Only org admins can test webhooks")
     from ..webhooks import list_webhooks

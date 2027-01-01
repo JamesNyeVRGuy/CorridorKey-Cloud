@@ -61,9 +61,10 @@ _TABLE_COPIES: dict[str, str] = {
         FROM jsonb_each(%s::jsonb)
         ON CONFLICT (user_id) DO NOTHING""",
     "orgs": """
-        INSERT INTO ck.orgs (org_id, name, owner_id, personal, created_at)
+        INSERT INTO ck.orgs (org_id, name, owner_id, personal, created_at, deleted_at)
         SELECT key, COALESCE(value->>'name', ''), COALESCE(value->>'owner_id', ''),
-               COALESCE((value->>'personal')::boolean, FALSE), COALESCE((value->>'created_at')::float8, 0)
+               COALESCE((value->>'personal')::boolean, FALSE), COALESCE((value->>'created_at')::float8, 0),
+               NULLIF((value->>'deleted_at')::float8, 0)
         FROM jsonb_each(%s::jsonb)
         ORDER BY COALESCE((value->>'created_at')::float8, 0)
         ON CONFLICT (org_id) DO NOTHING""",

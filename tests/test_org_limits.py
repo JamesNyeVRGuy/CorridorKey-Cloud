@@ -40,6 +40,7 @@ def _request(org_id: str = "", user_id: str = "u1", tier: str = "member"):
     return SimpleNamespace(
         headers={"X-Org-Id": org_id},
         query_params={},
+        client=None,
         state=SimpleNamespace(user=UserContext(user_id=user_id, tier=tier)),
     )
 
@@ -156,14 +157,24 @@ class TestSharedFreeHours:
         assert self._allowed(team, 2 * HOUR)
         assert not self._allowed(home, 60)
 
-    def test_deleting_an_org_does_not_reset_use(self, store):
+    def test_deleting_an_org_does_not_reset_use(self, store, tmp_path):
+        from web.api import clip_retention
+
         home = store.ensure_personal_org("u1", "a@example.test")
         team = _create("contributor")
         add_contributed(team["org_id"], HOUR)
         add_consumed(team["org_id"], 3 * HOUR)  # 2 h earned budget + the free hour
         org_routes.delete_org(team["org_id"], _request(tier="contributor"))
-        assert get_org_credits(home.org_id).consumed_seconds == HOUR
+        # While in the 7-day trash window, the use stays on the deleted org's row
+        # and still counts against the owner's shared free hours.
+        assert get_org_credits(home.org_id).consumed_seconds == 0
+        assert get_org_credits(team["org_id"]).consumed_seconds == 3 * HOUR
         again = store.get_org(_create("contributor")["org_id"])
+        assert not self._allowed(again, 60)
+        # Once purged, excess use moves to the owner's personal org.
+        deleted = store.get_org(team["org_id"], include_deleted=True)
+        clip_retention.purge_deleted_orgs(str(tmp_path), now=deleted.deleted_at + 8 * 86400)
+        assert get_org_credits(home.org_id).consumed_seconds == HOUR
         assert not self._allowed(again, 60)
 
     def test_single_org_keeps_its_old_limit(self, store):
