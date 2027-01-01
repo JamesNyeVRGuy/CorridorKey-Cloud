@@ -6,6 +6,7 @@ import styles from './page.module.css';
 import { hasTeamOrg } from '@/lib/orgAccess';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { authFetch } from '@/lib/api';
+import { toast } from '@/lib/stores/toasts';
 
 type GpuVendor = 'nvidia' | 'amd';
 
@@ -152,9 +153,11 @@ export default function NodeSetupPage() {
 				const tokensRes = await fetchJson('/api/farm/tokens');
 				setNodeTokens(tokensRes?.tokens ?? []);
 				setStep(3);
+			} else {
+				toast.error(typeof data.detail === 'string' ? data.detail : 'Could not create the token. Try again.');
 			}
 		} catch {
-			/* ignore */
+			toast.error('Could not create the token. Try again.');
 		} finally {
 			setTokenGenerating(false);
 		}
