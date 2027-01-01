@@ -689,18 +689,24 @@ A file whose content does not match its extension (for example a JPEG saved as
 
 ## Custom Domain and CORS
 
-`CK_SITE_URL` drives most of the "what is my site's URL" logic (password
+`SITE_URL` drives most of the "what is my site's URL" logic (password
 reset links, invite emails, OAuth redirects). Set it once in `.env`:
 
 ```
-CK_SITE_URL=https://vfx.mystudio.com
+SITE_URL=https://vfx.mystudio.com
 ```
 
-The CORS origin list is derived from `CK_SITE_URL` automatically, plus
+The compose files pass it to the API as `CK_SITE_URL`. Setting `CK_SITE_URL` in
+`.env` has no effect.
+
+The CORS origin list is derived from `SITE_URL` automatically, plus
 `http://localhost:3000` and `http://127.0.0.1:3000` for local dev. If you
 need a different allow-list, set `CK_CORS_ORIGINS` explicitly as a
 comma-separated list; it overrides the derived default. The
 `CKWEB_FILE_BASE` value is always appended if set.
+
+Avoid `CK_CORS_ORIGINS=*`. Any site can then call the API, but without cookies,
+so previews on a separate file host stop loading. The API logs a warning.
 
 ## Docker Swarm Deployment
 
