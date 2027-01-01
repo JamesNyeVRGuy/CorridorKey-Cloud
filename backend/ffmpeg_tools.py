@@ -238,16 +238,19 @@ def extract_frames(
 ) -> int:
     """Extract video frames to PNG image sequence.
 
+    Frames are written next to out_dir, which is only created or replaced once
+    every frame is there. A failed or cancelled run leaves it untouched.
+
     Args:
         video_path: Path to input video file.
-        out_dir: Directory to write frames into (created if needed).
+        out_dir: Directory the finished frames end up in.
         pattern: Frame filename pattern (FFmpeg style).
         on_progress: Callback(current_frame, total_frames).
         cancel_event: Set to cancel extraction.
         total_frames: Expected total (for progress). Probed if 0.
 
     Returns:
-        Number of frames extracted.
+        Number of frames extracted, 0 when cancelled.
 
     Raises:
         RuntimeError if ffmpeg is not found or extraction fails.
@@ -256,10 +259,7 @@ def extract_frames(
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found")
 
-    os.makedirs(out_dir, exist_ok=True)
-
     # Probe for total if not provided
-    video_info = None
     if total_frames <= 0:
         try:
             video_info = probe_video(video_path, input_format=input_format, protocol_whitelist=protocol_whitelist)
@@ -267,62 +267,58 @@ def extract_frames(
         except Exception:
             total_frames = 0
 
-    # Resume: detect existing frames and skip ahead with conservative rollback.
-    # Delete the last few frames (may be corrupt from mid-write or FFmpeg
-    # output buffering) and re-extract from that point.
-    _RESUME_ROLLBACK = 3  # frames to re-extract for safety
-    start_frame = 0
-    existing = sorted([f for f in os.listdir(out_dir) if f.lower().endswith(".png")])
-    if existing:
-        # Remove the last N frames — they may be corrupt or incomplete
-        remove_count = min(_RESUME_ROLLBACK, len(existing))
-        for fname in existing[-remove_count:]:
-            os.remove(os.path.join(out_dir, fname))
-        start_frame = max(0, len(existing) - remove_count)
-        if start_frame > 0:
-            logger.info(
-                f"Resuming extraction from frame {start_frame} ({len(existing)} existed, rolled back {remove_count})"
-            )
+    # Always start from the first frame: seeking to a frame number lands one
+    # frame off at some rates and is wrong for a variable frame rate.
+    partial_dir = out_dir.rstrip("/\\") + ".partial"
+    shutil.rmtree(partial_dir, ignore_errors=True)
+    os.makedirs(partial_dir)
+    try:
+        finished = _run_extraction(
+            [
+                ffmpeg,
+                "-protocol_whitelist",
+                protocol_whitelist,
+                *(["-f", input_format] if input_format else []),
+                "-i",
+                _local_file_url(video_path),
+                "-start_number",
+                "0",
+                *_passthrough_args(ffmpeg),
+                *(["-frames:v", str(max_frames)] if max_frames is not None else []),
+                os.path.join(partial_dir, pattern),
+                "-y",
+            ],
+            video_path,
+            partial_dir,
+            on_progress=on_progress if total_frames > 0 else None,
+            total_frames=total_frames,
+            cancel_event=cancel_event,
+            timeout=timeout,
+        )
+        if not finished:
+            return 0
+        extracted = len([f for f in os.listdir(partial_dir) if f.lower().endswith(".png")])
+        if os.path.isdir(out_dir):
+            shutil.rmtree(out_dir)
+        os.replace(partial_dir, out_dir)
+    finally:
+        shutil.rmtree(partial_dir, ignore_errors=True)
+    logger.info(f"Extracted {extracted} frames to {out_dir}")
+    return extracted
 
-    if start_frame > 0 and total_frames > 0:
-        # Seek to the resume point
-        if video_info is None:
-            video_info = probe_video(video_path, input_format=input_format, protocol_whitelist=protocol_whitelist)
-        fps = video_info.get("fps", 24.0)
-        seek_sec = start_frame / fps
-        cmd = [
-            ffmpeg,
-            "-ss",
-            f"{seek_sec:.4f}",
-            "-protocol_whitelist",
-            protocol_whitelist,
-            *(["-f", input_format] if input_format else []),
-            "-i",
-            _local_file_url(video_path),
-            "-start_number",
-            str(start_frame),
-            *_passthrough_args(ffmpeg),
-            *(["-frames:v", str(max(0, max_frames - start_frame))] if max_frames is not None else []),
-            os.path.join(out_dir, pattern),
-            "-y",
-        ]
-    else:
-        cmd = [
-            ffmpeg,
-            "-protocol_whitelist",
-            protocol_whitelist,
-            *(["-f", input_format] if input_format else []),
-            "-i",
-            _local_file_url(video_path),
-            "-start_number",
-            "0",
-            *_passthrough_args(ffmpeg),
-            *(["-frames:v", str(max_frames)] if max_frames is not None else []),
-            os.path.join(out_dir, pattern),
-            "-y",
-        ]
 
-    logger.info(f"Extracting frames: {video_path} -> {out_dir} (start_frame={start_frame})")
+def _run_extraction(
+    cmd: list[str],
+    video_path: str,
+    out_dir: str,
+    *,
+    on_progress: Callable[[int, int], None] | None,
+    total_frames: int,
+    cancel_event: threading.Event | None,
+    timeout: float,
+) -> bool:
+    """Run FFmpeg for extract_frames(). Returns False when cancelled."""
+    logger.info(f"Extracting frames: {video_path} -> {out_dir}")
 
     cmd, extra = _prepare(cmd, [video_path], [out_dir])
     proc = subprocess.Popen(
@@ -335,7 +331,6 @@ def extract_frames(
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
 
-    last_frame = start_frame
     deadline = time.monotonic() + timeout
     frame_re = re.compile(r"frame=\s*(\d+)")
 
@@ -362,7 +357,7 @@ def extract_frames(
                 except subprocess.TimeoutExpired:
                     pass
                 logger.info("Extraction cancelled — FFmpeg killed")
-                return last_frame
+                return False
             if time.monotonic() > deadline:
                 proc.kill()
                 proc.wait(timeout=5)
@@ -381,22 +376,17 @@ def extract_frames(
 
             match = frame_re.search(line)
             if match:
-                last_frame = start_frame + int(match.group(1))
-                if on_progress and total_frames > 0:
-                    on_progress(last_frame, total_frames)
+                if on_progress:
+                    on_progress(int(match.group(1)), total_frames)
 
         proc.wait(timeout=30)
     except subprocess.TimeoutExpired:
         proc.kill()
         raise RuntimeError("FFmpeg extraction timed out") from None
 
-    if proc.returncode != 0 and not (cancel_event and cancel_event.is_set()):
+    if proc.returncode != 0:
         raise RuntimeError(f"FFmpeg extraction failed with code {proc.returncode}")
-
-    # Count actual extracted frames
-    extracted = len([f for f in os.listdir(out_dir) if f.lower().endswith(".png")])
-    logger.info(f"Extracted {extracted} frames to {out_dir}")
-    return extracted
+    return True
 
 
 def stitch_video(
