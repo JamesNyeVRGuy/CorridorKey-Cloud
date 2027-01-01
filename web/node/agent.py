@@ -65,13 +65,17 @@ _EMBEDDED_VERSION = _load_embedded_version()
 def _get_local_version() -> str:
     """Detect version: embedded semver tag > embedded commit > git (dev) > unknown.
 
-    The release tag (e.g. node-v0.0.43) is the actionable version for users,
+    The release tag (v2.0.0, or node-v2.0.0 in Windows builds) is the actionable version for users,
     so it's preferred when present. Non-release frozen builds and source runs
     fall back to a commit hash.
     """
-    tag = _EMBEDDED_VERSION.get("CK_BUILD_TAG", "").strip()
+    tag = os.environ.get("CK_BUILD_TAG", "").strip() or _EMBEDDED_VERSION.get("CK_BUILD_TAG", "").strip()
     if tag:
-        return tag.removeprefix("node-v")
+        return tag.removeprefix("node-").removeprefix("v")
+
+    commit = os.environ.get("CK_BUILD_COMMIT", "").strip()
+    if commit:
+        return commit
 
     v = _EMBEDDED_VERSION.get("CK_BUILD_COMMIT")
     if v:
@@ -288,7 +292,7 @@ class NodeAgent:
                 "hardened": os.environ.get("CK_NODE_HARDENED", "").strip().lower() in ("true", "1"),
                 "uid": getattr(os, "getuid", lambda: -1)(),
                 "read_only_fs": not os.access("/", os.W_OK),
-                "agent_version": os.environ.get("CK_BUILD_COMMIT", "").strip() or _get_local_version(),
+                "agent_version": _get_local_version(),
                 "build_number": int(os.environ.get("CK_BUILD_NUMBER", "0").strip() or "0") or _get_local_build_number(),
             },
         }

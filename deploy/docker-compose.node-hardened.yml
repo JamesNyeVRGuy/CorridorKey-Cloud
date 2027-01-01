@@ -12,7 +12,7 @@
 
 services:
   corridorkey-node:
-    image: ghcr.io/jamesnyevrguy/corridorkey-node:stable
+    image: ghcr.io/jamesnyevrguy/corridorkey-node:nvidia
     restart: unless-stopped
 
     # Read-only root filesystem

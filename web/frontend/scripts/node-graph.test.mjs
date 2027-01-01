@@ -8,6 +8,7 @@ import {
 	computeOrbitLayouts,
 	computePanelViewOffset,
 	distributeLedsAcrossUnits,
+	formatAgentVersion,
 	formatRelativeHeartbeat,
 	getNodeGpuCount,
 	getNodePositionAtTime,
@@ -307,4 +308,12 @@ test('camera view offset centres the hub in the free area and preserves raycast 
 	camera.clearViewOffset();
 	const clearedHubX = toPx(hub.clone().project(camera));
 	assert.ok(Math.abs(clearedHubX - width / 2) < 1e-6);
+});
+
+test('formatAgentVersion shows versions whole and shortens commits', () => {
+	assert.equal(formatAgentVersion('2.0.0'), '2.0.0');
+	assert.equal(formatAgentVersion('2.1.0-beta.1'), '2.1.0-beta.1');
+	assert.equal(formatAgentVersion('0123456789abcdef'), '01234567');
+	assert.equal(formatAgentVersion(''), '—');
+	assert.equal(formatAgentVersion(undefined), '—');
 });

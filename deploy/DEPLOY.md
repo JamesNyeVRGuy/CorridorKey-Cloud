@@ -483,6 +483,26 @@ This creates the first `platform_admin` user via GoTrue's admin API, bypassing G
 3. Share the link with your team
 4. Approve users in the Admin → Users → Pending section
 
+## Releasing
+
+This is for the hosted site, corridorkey.cloud. The site and the nodes share one version number.
+Merge everything into `main`, then start **Actions → Release → Run workflow** with a new version, or:
+
+```bash
+gh workflow run deploy.yml -f tag=v2.1.0
+```
+
+It builds the latest commit of `main`, tags it, deploys the site, and publishes the nodes once the site is healthy. Do not push version tags yourself.
+
+| Version | Site | Docker nodes | Windows nodes |
+|---|---|---|---|
+| New, `v2.1.0` | Deployed | `corridorkey-node:v2.1.0-nvidia` and `-amd`; `:nvidia` and `:amd` move to it | Update by themselves |
+| Pre-release, `v2.1.0-beta.1` | Deployed | Only `corridorkey-node:v2.1.0-beta.1-nvidia` and `-amd` | Not built |
+| Existing, `v2.0.0` | Deployed again | Not changed | Not changed |
+
+- If a build or the deploy fails, nodes are not changed. Fix the cause and choose **Re-run failed jobs**, so that the nodes are still published.
+- If the release notes ask for maintenance mode, turn it on and wait for running jobs before you start the release.
+
 ## Node Release Signing
 
 The Windows node auto-updater (`web/node/updater.py`) only installs a release
@@ -491,8 +511,8 @@ that verifies against a public key built into the node
 mirrors the files, so someone who takes over the Hugging Face account or the
 `HF_TOKEN` secret still can't push code to nodes.
 
-For each `node-v*` tag, `.github/workflows/release-node.yml` writes
-`release.json` (tag, plus SHA-256 and size of every file) and signs it with
+For each new final version, the Release workflow (`.github/workflows/deploy.yml`) writes
+`release.json` (tag `node-v<version>`, plus SHA-256 and size of every file) and signs it with
 Ed25519. It uploads `release.json` and `release.json.sig` after the binaries.
 The node checks that:
 

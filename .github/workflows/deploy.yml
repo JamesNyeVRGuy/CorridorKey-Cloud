@@ -1,14 +1,20 @@
-name: Deploy
+name: Release
 
-# Existing tag: deploys that tag. New tag: builds the latest commit of main, tags it, then
-# deploys it. Nothing is tagged or deployed if a build fails. The deploy itself runs in
-# the private infra repo, which reports the result. Anyone with write access can run this.
+# One version for the site and the nodes. A new version, in this order:
+#   1. builds the site, Docker node and Windows node from the latest commit of main
+#   2. tags them and deploys the site
+#   3. once the site is healthy, publishes the nodes
+# Nothing is tagged or deployed if a build fails, and nodes are not touched if the deploy
+# fails. In both cases use "Re-run failed jobs". A pre-release (v2.1.0-beta.1) skips the Windows
+# node and step 3, so nodes never update to it by themselves. An existing version only deploys
+# the site again. The deploy itself runs in the private infra repo. Anyone with write access
+# can run this.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Version tag to deploy, such as v2.0.0-beta.2. A new tag is built from main.
+        description: Version, such as v2.0.0. A new one is built from main; an existing one is deployed again.
         type: string
         required: true
 
@@ -30,6 +36,8 @@ jobs:
       contents: read
       packages: read
     outputs:
+      version: ${{ steps.version.outputs.version }}
+      final: ${{ steps.version.outputs.final }}
       sha: ${{ steps.version.outputs.sha }}
       new: ${{ steps.version.outputs.new }}
       owner: ${{ steps.images.outputs.owner }}
@@ -45,21 +53,31 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
         run: |
-          # Must start with v and a digit: the live site updates itself from image tags such
-          # as "cloud", so those must never be created here.
-          if ! [[ "$TAG" =~ ^v[0-9][0-9A-Za-z.-]{0,99}$ ]]; then
-            echo "::error::The tag must look like v2.0.0-beta.2."
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,40})?$ ]]; then
+            echo "::error::The version must look like v2.0.0 or v2.1.0-beta.1."
             exit 1
           fi
+          final=true
+          [[ "$TAG" != *-* ]] || final=false
           if sha=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}"); then
             new=false
             echo "Deploying existing tag \`$TAG\` ($sha)." >> "$GITHUB_STEP_SUMMARY"
           else
+            # Installed Windows nodes only update to a higher number.
+            newest=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+            if [ "$final" = true ] && [ -n "$newest" ] && [ "$(printf '%s\n' "$newest" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
+              echo "::error::$TAG is lower than the newest version, $newest."
+              exit 1
+            fi
             new=true
             sha=$GITHUB_SHA # the workflow only runs from main
             echo "New tag \`$TAG\` from \`main\` ($sha)." >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "sha=$sha"
+            echo "version=${TAG#v}"
+            echo "final=$final"
+          } >> "$GITHUB_OUTPUT"
           echo "new=$new" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
@@ -89,8 +107,8 @@ jobs:
           echo "owner=$owner" >> "$GITHUB_OUTPUT"
           echo "build=$build" >> "$GITHUB_OUTPUT"
 
-  # The three are deployed as a set, so if one is missing all are built. Node images are
-  # left alone: they have one shared tag, which the live GPU nodes update from.
+  # Usually skipped, because docker.yml has built each commit of main. The three are deployed as a
+  # set, so if one is missing all are built.
   build:
     needs: resolve
     if: needs.resolve.outputs.build == 'true'
@@ -144,16 +162,86 @@ jobs:
             BUILD_COMMIT=${{ needs.resolve.outputs.sha }}
             BUILD_NUMBER=${{ steps.meta.outputs.ts }}
             NEXT_PUBLIC_CKWEB_FILE_BASE=files.corridorkey.cloud
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+
+  build-node:
+    needs: resolve
+    if: needs.resolve.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        gpu_vendor: [nvidia, amd]
+    steps:
+      # GPU images are large (CUDA or ROCm PyTorch alone is several GB) and the hosted runner
+      # starts with ~14 GB free. Drop preinstalled toolchains this job never uses.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/powershell \
+            /usr/share/swift /usr/local/julia* /opt/az /opt/microsoft
+          sudo docker image prune --all --force
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Set build number
+        id: meta
+        run: echo "ts=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Nodes run the :nvidia and :amd tags, which move only after the site is deployed.
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: web/Dockerfile.node
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ needs.resolve.outputs.owner }}/corridorkey-node:v${{ needs.resolve.outputs.version }}-${{ matrix.gpu_vendor }}
+          build-args: |
+            BUILD_COMMIT=${{ needs.resolve.outputs.sha }}
+            BUILD_NUMBER=${{ steps.meta.outputs.ts }}
+            BUILD_TAG=v${{ needs.resolve.outputs.version }}
+            GPU_VENDOR=${{ matrix.gpu_vendor }}
+          # One cache per vendor, so the two GPU images do not evict each other or web/api/edge.
+          cache-from: type=gha,scope=node-${{ matrix.gpu_vendor }}
+          cache-to: type=gha,mode=max,scope=node-${{ matrix.gpu_vendor }}
+
+  build-windows:
+    needs: resolve
+    if: needs.resolve.outputs.new == 'true' && needs.resolve.outputs.final == 'true'
+    uses: ./.github/workflows/release-node.yml
+    permissions:
+      contents: read
+    with:
+      version: ${{ needs.resolve.outputs.version }}
+      sha: ${{ needs.resolve.outputs.sha }}
 
   # After the build, so a failed build leaves no tag and the same name can be tried again.
   tag:
-    needs: [resolve, build]
-    # A skipped build means the images already existed.
+    needs: [resolve, build, build-node, build-windows]
+    # Skipped builds were not needed: the images exist, or this is a pre-release.
     if: >-
       !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.new == 'true' &&
-      (needs.build.result == 'success' || needs.build.result == 'skipped')
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      needs.build-node.result == 'success' &&
+      (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -188,17 +276,198 @@ jobs:
       (needs.build.result == 'success' || needs.build.result == 'skipped') &&
       (needs.tag.result == 'success' || (needs.tag.result == 'skipped' && needs.resolve.outputs.new == 'false'))
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ secrets.CK_INFRA_DEPLOY_TOKEN }}
+      GH_REPO: dcrepublic-dev/CK-Cloud-Infra
     steps:
-      - name: Start the deploy
+      - name: Deploy the site
         env:
-          GH_TOKEN: ${{ secrets.CK_INFRA_DEPLOY_TOKEN }}
           IMAGE_SHA: ${{ needs.resolve.outputs.sha }}
-          INFRA_REPO: dcrepublic-dev/CK-Cloud-Infra
         run: |
           if [ -z "$GH_TOKEN" ]; then
             echo "::error::The CK_INFRA_DEPLOY_TOKEN secret is not set."
             exit 1
           fi
-          gh workflow run deploy.yml --repo "$INFRA_REPO" --ref main -f image_sha="$IMAGE_SHA"
-          echo "Deploy started. Result: https://github.com/$INFRA_REPO/actions/workflows/deploy.yml" >> "$GITHUB_STEP_SUMMARY"
+          newest() {
+            gh api "repos/$GH_REPO/actions/workflows/deploy.yml/runs?event=workflow_dispatch&per_page=1" \
+              --jq '.workflow_runs[0].id // 0'
+          }
+          before=$(newest)
+          gh workflow run deploy.yml --ref main -f image_sha="$IMAGE_SHA"
+          # Starting a run does not return its id.
+          id=$before
+          for _ in $(seq 30); do
+            sleep 5
+            id=$(newest) || id=$before
+            [ "$id" = "$before" ] || break
+          done
+          if [ "$id" = "$before" ]; then
+            echo "::error::The deploy did not start."
+            exit 1
+          fi
+          echo "Deploy: https://github.com/$GH_REPO/actions/runs/$id" | tee -a "$GITHUB_STEP_SUMMARY"
+          while :; do
+            # A failed request is tried again; the job's time limit ends the loop.
+            result=$(gh api "repos/$GH_REPO/actions/runs/$id" --jq 'if .status == "completed" then .conclusion else "" end') || result=
+            [ -z "$result" ] || break
+            sleep 15
+          done
+          if [ "$result" != success ]; then
+            echo "::error::The deploy ended with: $result. Nodes were not updated."
+            exit 1
+          fi
+
+  # The site is healthy, so nodes may follow. Only for a new final version.
+  publish-images:
+    needs: [resolve, deploy]
+    if: >-
+      !cancelled() && needs.deploy.result == 'success' &&
+      needs.resolve.outputs.new == 'true' && needs.resolve.outputs.final == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Move the shared image tags
+        env:
+          OWNER: ${{ needs.resolve.outputs.owner }}
+          TAG: v${{ needs.resolve.outputs.version }}
+        run: |
+          for vendor in nvidia amd; do
+            image=$REGISTRY/$OWNER/corridorkey-node
+            docker buildx imagetools create --tag "$image:$vendor" "$image:$TAG-$vendor"
+          done
+          # "cloud" is the released site. The infra repo takes it when no commit is given.
+          for app in web edge api; do
+            image=$REGISTRY/$OWNER/corridorkey-$app
+            docker buildx imagetools create --tag "$image:cloud" "$image:$TAG"
+          done
+
+  publish-windows:
+    needs: [resolve, deploy]
+    if: >-
+      !cancelled() && needs.deploy.result == 'success' &&
+      needs.resolve.outputs.new == 'true' && needs.resolve.outputs.final == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      # Installed nodes look for folders with this prefix.
+      NODE_TAG: node-v${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          path: src
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: corridorkey-node-*
+
+      - name: Install HuggingFace SDK
+        run: pip install huggingface-hub
+
+      # Nodes only install a build whose release.json verifies against the
+      # public key in web/node/release_signing.py, and whose archive matches
+      # the SHA-256 listed there. Without the key there is no release.
+      - name: Write and sign the release manifest
+        env:
+          NODE_RELEASE_SIGNING_KEY: ${{ secrets.NODE_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_RELEASE_SIGNING_KEY}" ]; then
+            echo "::error::NODE_RELEASE_SIGNING_KEY is not set; refusing to publish an unsigned node release"
+            exit 1
+          fi
+          python - << 'PYEOF'
+          import hashlib, json, os
+          tag = os.environ["NODE_TAG"]
+          files = {}
+          for variant in ["nvidia", "amd"]:
+              d = f"corridorkey-node-{variant}-win-x64"
+              for src, name in [(f"{d}/{d}.zip", f"{d}.zip"),
+                                (f"{d}/dist/corridorkey-node-setup.exe", f"corridorkey-node-{variant}-setup.exe")]:
+                  if os.path.isfile(src):
+                      h = hashlib.sha256()
+                      with open(src, "rb") as f:
+                          for chunk in iter(lambda: f.read(1 << 20), b""):
+                              h.update(chunk)
+                      files[name] = {"sha256": h.hexdigest(), "size": os.path.getsize(src)}
+          if not files:
+              raise SystemExit("no release files found to sign")
+          with open("release.json", "w") as f:
+              json.dump({"format": 1, "tag": tag, "files": files}, f, indent=2, sort_keys=True)
+          print(json.dumps(files, indent=2))
+          PYEOF
+          umask 077
+          printf '%s\n' "${NODE_RELEASE_SIGNING_KEY}" > "${RUNNER_TEMP}/release-key.pem"
+          openssl pkeyutl -sign -inkey "${RUNNER_TEMP}/release-key.pem" -rawin -in release.json -out release.sig.bin
+          openssl pkey -in "${RUNNER_TEMP}/release-key.pem" -pubout -out release-pub.pem
+          rm -f "${RUNNER_TEMP}/release-key.pem"
+          openssl pkeyutl -verify -pubin -inkey release-pub.pem -rawin -in release.json -sigfile release.sig.bin
+          base64 -w0 release.sig.bin > release.json.sig
+          # The key in the secret must match the one built into the node.
+          python - << 'PYEOF'
+          import base64, re, subprocess
+          der = subprocess.run(["openssl", "pkey", "-pubin", "-in", "release-pub.pem", "-outform", "DER"],
+                               check=True, capture_output=True).stdout
+          pub = base64.b64encode(der[-32:]).decode()
+          src = open("src/web/node/release_signing.py").read()
+          keys = re.search(r"RELEASE_PUBLIC_KEYS[^=]*=\s*\(([^)]*)\)", src).group(1)
+          if pub not in keys:
+              raise SystemExit("NODE_RELEASE_SIGNING_KEY does not match RELEASE_PUBLIC_KEYS in web/node/release_signing.py")
+          PYEOF
+
+      - name: Upload to HuggingFace
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python - << 'PYEOF'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          repo_id = "JamesNyeVRGuy/corridorkey-node"
+          version = os.environ["NODE_TAG"]
+
+          for variant in ["nvidia", "amd"]:
+              d = f"corridorkey-node-{variant}-win-x64"
+
+              # Upload zip
+              zip_path = f"{d}/{d}.zip"
+              if os.path.isfile(zip_path):
+                  for prefix in [version, "latest"]:
+                      api.upload_file(
+                          path_or_fileobj=zip_path,
+                          path_in_repo=f"{prefix}/{d}.zip",
+                          repo_id=repo_id,
+                      )
+                      print(f"Uploaded {zip_path} -> {prefix}/{d}.zip")
+
+              # Upload installer
+              exe_path = f"{d}/dist/corridorkey-node-setup.exe"
+              if os.path.isfile(exe_path):
+                  for prefix in [version, "latest"]:
+                      api.upload_file(
+                          path_or_fileobj=exe_path,
+                          path_in_repo=f"{prefix}/corridorkey-node-{variant}-setup.exe",
+                          repo_id=repo_id,
+                      )
+                      print(f"Uploaded {exe_path} -> {prefix}/corridorkey-node-{variant}-setup.exe")
+
+          # Upload the signed manifest last: until it exists, nodes ignore the
+          # new folder instead of installing a half-published release.
+          for prefix in [version, "latest"]:
+              for name in ["release.json", "release.json.sig"]:
+                  api.upload_file(path_or_fileobj=name, path_in_repo=f"{prefix}/{name}", repo_id=repo_id)
+                  print(f"Uploaded {name} -> {prefix}/{name}")
+          PYEOF

@@ -11,6 +11,7 @@ import { useJobs } from '@/lib/stores/jobs';
 import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
+import { formatAgentVersion } from '@/lib/nodeGraph';
 import { buildDemoFleet, type DemoScenario } from '@/lib/nodeGraphDemo';
 import NodeDetailPanel from '@/components/nodes/NodeDetailPanel';
 import { onMyNodesChanged, SHOW_MY_NODES_EVENT, TokenActionDialog, type TokenAction } from '@/components/AddressAlertPopup';
@@ -583,7 +584,7 @@ export default function NodesPage() {
 					<div className={styles.infoRow}>
 						<span className={styles.infoLabel}>Version</span>
 						<span>
-							{node.agent_version?.substring(0, 8) || '—'}
+							{formatAgentVersion(node.agent_version)}
 						</span>
 					</div>
 					{node.reputation && (
