@@ -788,6 +788,11 @@
 }
 
 @media (max-width: 560px) {
+	/* The phone clip is already cropped around the subject; the still images are not. */
+	canvas.stageLayer {
+		object-position: 50% 50%;
+	}
+
 	.logo {
 		font-size: clamp(22px, 7.3vw, 34px);
 	}
