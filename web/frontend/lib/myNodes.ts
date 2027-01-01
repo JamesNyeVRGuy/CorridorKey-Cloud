@@ -39,6 +39,9 @@ export interface TimeFormat {
 	timeZone?: string;
 }
 
+/** The server names the node only while it still belongs to this token. */
+export const usesNode = (token: MyNode) => token.node_id !== null && token.node_name !== null;
+
 /** Some responses give the preview as the first 8 characters plus "..."; URLs take the bare 8. */
 export const barePreview = (preview: string) => preview.replace(/\.+$/, '');
 

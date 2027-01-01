@@ -13,6 +13,8 @@ import styles from './AddressAlertPopup.module.css';
 
 const LATER_KEY = 'ck:address_alerts_later';
 const CHANGED_EVENT = 'ck:my-nodes-changed';
+/** Next.js fires no hashchange for a link on the same page. */
+export const SHOW_MY_NODES_EVENT = 'ck:show-my-nodes';
 
 export interface TokenAction {
 	kind: 'reroll' | 'revoke';
@@ -209,7 +211,7 @@ function AlertList({ alerts, onLater, onClose, onAction }: {
 					))}
 				</ul>
 				<div className={`${dialog.actions} ${styles.footer}`}>
-					<Link href="/nodes#my-nodes" className={styles.link} onClick={onClose}>Go to My nodes</Link>
+					<Link href="/nodes#my-nodes" className={styles.link} onClick={() => { window.dispatchEvent(new Event(SHOW_MY_NODES_EVENT)); onClose(); }}>Go to My nodes</Link>
 					<button ref={laterRef} type="button" className={dialog.cancel} onClick={onLater}>Later</button>
 				</div>
 			</div>

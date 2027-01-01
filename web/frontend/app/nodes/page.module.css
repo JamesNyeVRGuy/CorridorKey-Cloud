@@ -79,6 +79,10 @@
 	font-size: 13px;
 }
 
+.graphFilter { position: absolute; top: 16px; left: 16px; z-index: 6; display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-2); }
+.graphNote { max-width: 260px; font-size: 14px; color: var(--text-secondary); }
+.graphNote a { color: var(--accent); text-decoration: underline; }
+
 .viewToggle {
 	display: inline-flex;
 	align-items: center;
@@ -146,28 +150,11 @@
 	.stat small { font-size: 12px; }
 }
 
-/* Node groups (CRKY-182): online / outdated / offline sections */
-.nodeGroup { display: flex; flex-direction: column; gap: var(--sp-2); }
-.groupHeader {
-	display: flex; align-items: center; gap: var(--sp-2);
-	padding: var(--sp-1) 0; border: none; background: transparent; width: 100%;
-	color: inherit; text-align: left;
-}
-.groupToggle { cursor: pointer; }
-.groupToggle:hover .groupTitle { color: var(--text-primary); }
-.groupDot { width: 8px; height: 8px; border-radius: 50%; }
-.groupDot.online { background: var(--state-complete); box-shadow: 0 0 6px var(--state-complete); }
-.groupDot.outdated { background: var(--state-error); }
-.groupDot.offline { background: var(--text-tertiary); }
-.groupTitle { font-size: var(--text-section); font-weight: 600; color: var(--text-primary); margin: 0; }
 .groupCount {
 	display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 18px;
 	padding: 0 6px; font-size: 13px; border-radius: var(--radius-lg);
 	background: var(--surface-3); color: var(--text-secondary);
 }
-.groupHint { font-size: 13px; color: var(--text-tertiary); font-style: italic; }
-.groupChevron { margin-left: auto; font-size: 13px; color: var(--text-tertiary); }
-.nodeGroup.collapsed .nodeGrid { display: none; }
 
 .headerActions { display: flex; gap: var(--sp-2); }
 .btnGhost {
@@ -198,59 +185,14 @@
 .localGpu { display: flex; align-items: center; gap: var(--sp-2); }
 .localCpu { font-size: 13px; color: var(--text-tertiary); }
 
-/* Node grid */
-.nodeGrid {
-	display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: var(--sp-3);
-}
-
-.nodeCard {
-	background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius-md);
-	overflow: hidden; transition: border-color 0.15s;
-}
-.nodeCard:hover { border-color: var(--border-active); }
-.nodeCard.expanded { border-color: var(--accent); grid-column: 1 / -1; }
-.nodeCard.selectedFromGraph { box-shadow: 0 0 0 1px var(--accent), 0 0 18px rgba(255, 242, 3, 0.16); }
-
-.cardMain {
-	display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3);
-	width: 100%; text-align: left; font: inherit; color: inherit; background: none; border: none;
-	cursor: pointer;
-}
-
-.cardTop { display: flex; align-items: center; gap: var(--sp-2); }
-.statusDot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-.statusDot.online { background: var(--state-complete); box-shadow: 0 0 6px var(--state-complete); }
-.statusDot.busy { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
-.statusDot.paused { background: var(--state-queued); }
-.statusDot.offline { background: var(--text-tertiary); }
-.statusDot.outdated { background: var(--state-error); }
-.nodeName { font-size: 15px; font-weight: 600; color: var(--text-primary); flex: 1; }
-.statusLabel { font-size: 13px; }
-.statusLabel.online { color: var(--state-complete); }
-.statusLabel.busy { color: var(--accent); }
-.statusLabel.paused { color: var(--state-queued); }
-.statusLabel.offline { color: var(--text-tertiary); }
-.statusLabel.outdated { color: var(--state-error); }
-
-.gpuRow { display: flex; align-items: center; gap: var(--sp-2); }
 .gpuName { font-size: 13px; color: var(--text-secondary); flex: 1; }
 .vramBarWrap { display: flex; align-items: center; gap: var(--sp-2); flex: 1; }
-.vramBar, .vramBarSm { height: 4px; background: var(--surface-4); border-radius: var(--radius-sm); flex: 1; overflow: hidden; }
-.vramBarSm { max-width: 60px; }
+.vramBar { height: 4px; background: var(--surface-4); border-radius: var(--radius-sm); flex: 1; overflow: hidden; }
 .vramUsed { height: 100%; background: var(--accent); border-radius: var(--radius-sm); transition: width 0.3s; }
 .vramLabel { font-size: 13px; color: var(--text-tertiary); white-space: nowrap; }
-.vramText { font-size: 13px; color: var(--text-tertiary); }
 
-.cardFooter { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
-.score {
-	font-size: 13px; font-weight: 600; color: var(--text-primary);
-	padding: 1px 6px; background: var(--surface-3); border-radius: var(--radius-sm);
-}
-.tagPaused { font-size: 13px; padding: 1px 5px; border-radius: var(--radius-sm); background: rgba(144, 164, 174, 0.15); color: var(--state-queued); }
 .tagSched { font-size: 13px; padding: 1px 5px; border-radius: var(--radius-sm); background: rgba(0, 154, 218, 0.1); color: var(--secondary); }
 .tagCompiled { font-size: 13px; padding: 1px 5px; border-radius: var(--radius-sm); background: rgba(93, 216, 121, 0.1); color: var(--state-complete); }
-
-.tagOutdated { font-size: 13px; padding: 1px 5px; border-radius: var(--radius-sm); background: rgba(255, 82, 82, 0.12); color: var(--state-error); }
 
 /* Score breakdown bars */
 .scoreBreakdown { display: flex; flex-direction: column; gap: var(--sp-2); grid-column: 1 / -1; }
@@ -353,13 +295,6 @@
 .historyRow .completed { color: var(--state-complete); }
 .historyRow .failed { color: var(--state-error); }
 .historyRow .cancelled { color: var(--text-tertiary); }
-
-.emptyState {
-	display: flex; flex-direction: column; align-items: center; justify-content: center;
-	gap: var(--sp-3); padding: var(--sp-8);
-}
-.emptyText { font-size: 16px; color: var(--text-secondary); }
-
 
 .page :global(button), .page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea), .page :global([role="tab"]) { min-height: var(--control-h); }
 .page :global(input:not([type="checkbox"]):not([type="radio"])), .page :global(select), .page :global(textarea) { border-color: var(--border-control); }
