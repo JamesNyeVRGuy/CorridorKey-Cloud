@@ -13,7 +13,7 @@ export default function TermsPage() {
 				← Back
 			</Link>
 			<h1>Terms of Service</h1>
-			<p className={`${styles.updated} mono`}>Last updated: March 25, 2026</p>
+			<p className={styles.updated}>Last updated: March 25, 2026</p>
 
 			<h2>1. Acceptance</h2>
 			<p>

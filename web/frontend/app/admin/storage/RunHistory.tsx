@@ -27,7 +27,7 @@ export function RunHistory({ runs, totals }: { runs: CacheRun[]; totals: CacheSt
 	return (
 		<section className={`${styles.card} ${styles.wide}`} aria-labelledby="history-heading">
 			<div className={styles['card-header']}>
-				<h2 id="history-heading" className={`${styles.title} mono`}>HISTORY</h2>
+				<h2 id="history-heading" className={styles.title}>History</h2>
 				<div role="group" aria-label="History range" className={styles.toggle}>
 					{(Object.keys(WINDOWS) as (keyof typeof WINDOWS)[]).map((key) => (
 						<Button

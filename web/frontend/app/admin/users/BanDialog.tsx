@@ -66,10 +66,10 @@ export default function BanDialog({ user, onCancel, onConfirm, returnFocusTo }: 
 				aria-describedby={emailId}
 				onClick={(e) => e.stopPropagation()}
 			>
-				<h3 id={titleId} className={`${styles['panel-title']} mono`}>
+				<h3 id={titleId} className={styles['panel-title']}>
 					BAN {displayName(user)}
 				</h3>
-				<p id={emailId} className={`${styles.muted} mono`}>
+				<p id={emailId} className={styles.muted}>
 					{user.email}
 				</p>
 				<label id={reasonLabelId} className={styles['dialog-label']} htmlFor={reasonInputId}>
@@ -78,7 +78,7 @@ export default function BanDialog({ user, onCancel, onConfirm, returnFocusTo }: 
 				<textarea
 					ref={inputRef}
 					id={reasonInputId}
-					className={`${styles.textarea} mono`}
+					className={styles.textarea}
 					placeholder="Reason (shown to admins)"
 					aria-invalid={invalid}
 					value={reason}
@@ -86,14 +86,14 @@ export default function BanDialog({ user, onCancel, onConfirm, returnFocusTo }: 
 					onChange={(e) => setReason(e.target.value)}
 				/>
 				{error && (
-					<div className={`${styles['dialog-error']} mono`} role="alert">
+					<div className={styles['dialog-error']} role="alert">
 						{error}
 					</div>
 				)}
 				<div className={styles['dialog-actions']}>
 					<button
 						type="button"
-						className={`${styles['btn-cancel']} mono`}
+						className={styles['btn-cancel']}
 						onClick={onCancel}
 						disabled={busy}
 					>
@@ -101,11 +101,11 @@ export default function BanDialog({ user, onCancel, onConfirm, returnFocusTo }: 
 					</button>
 					<button
 						type="button"
-						className={`${styles['btn-ban']} mono`}
+						className={styles['btn-ban']}
 						onClick={submit}
 						disabled={busy}
 					>
-						{busy ? 'Banning...' : 'BAN USER'}
+						{busy ? 'Banning...' : 'Ban user'}
 					</button>
 				</div>
 			</div>

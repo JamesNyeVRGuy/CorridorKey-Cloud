@@ -6,7 +6,9 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { storeTokens } from '@/lib/auth';
 import { consumeAfterAuthPath } from '@/lib/entry';
 import ResetPasswordForm from './ResetPasswordForm';
-import styles from './page.module.css';
+import AuthLayout from '@/components/auth/AuthLayout';
+import { Button } from '@/components/ui/button';
+import styles from '@/components/auth/auth.module.css';
 
 const ERROR_TEXT: Record<string, string> = {
 	invalid_or_expired_link: 'This link is invalid or has expired.',
@@ -67,46 +69,43 @@ function ConfirmView() {
 		verify();
 	}, [router, tokenHash, type]);
 
+	const recovery = type === 'recovery';
+	const title =
+		mode === 'error'
+			? recovery
+				? 'Reset link problem'
+				: 'Confirmation failed'
+			: mode === 'recovery'
+				? 'Set a new password'
+				: 'Checking your link...';
+
 	return (
 		<>
-			<div className={styles['auth-page']}>
-				<div className={styles['auth-card']}>
-					<img src="/Corridor_Digital_Logo.svg" alt="Corridor Digital" className={styles['auth-logo']} />
-					<div className={styles['logo-row']}>
-						<h1 className={`${styles['auth-title']} mono`}>CORRIDORKEY</h1>
-						<span className={`${styles['beta-badge']} mono`}>BETA</span>
-					</div>
-					{mode === 'error' ? (
-						<>
-							<h2 className={styles['pending-title']}>
-								{type === 'recovery' ? 'Reset Link Problem' : 'Confirmation Failed'}
-							</h2>
-							<p className={styles['pending-text']}>{error}</p>
-							{errorCode !== 'banned' && (
-								<Link href={type === 'recovery' ? '/login' : '/pending'} className={styles['resend-btn']}>
-									{type === 'recovery' ? 'Request a new reset link' : 'Resend confirmation email'}
+			<AuthLayout title={title}>
+				{mode === 'error' ? (
+					<>
+						<p className={styles['auth-text']}>{error}</p>
+						{errorCode !== 'banned' && (
+							<Button asChild size="xl" variant="outline" className="mt-8 self-start">
+								<Link href={recovery ? '/login' : '/pending'}>
+									{recovery ? 'Request a new reset link' : 'Resend confirmation email'}
 								</Link>
-							)}
-						</>
-					) : mode === 'recovery' ? (
-						<>
-							<h2 className={styles['pending-title']}>Set a New Password</h2>
-							<ResetPasswordForm
-								resetToken={recoveryToken}
-								onSuccess={() => router.replace('/login?reset=done')}
-							/>
-						</>
-					) : (
-						<>
-							<h2 className={styles['pending-title']}>Verifying your link...</h2>
-							<p className={styles['pending-text']}>One moment please.</p>
-						</>
-					)}
-					<div className={styles['auth-footer']}>
-						<Link href="/login">Back to sign in</Link>
-					</div>
+							</Button>
+						)}
+					</>
+				) : mode === 'recovery' ? (
+					<>
+						<ResetPasswordForm resetToken={recoveryToken} onSuccess={() => router.replace('/login?reset=done')} />
+					</>
+				) : (
+					<>
+						<p className={styles['auth-text']}>One moment please.</p>
+					</>
+				)}
+				<div className={styles['auth-footer']}>
+					<Link href="/login">Back to log in</Link>
 				</div>
-			</div>
+			</AuthLayout>
 		</>
 	);
 }

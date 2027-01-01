@@ -17,9 +17,6 @@ export default function AdminSystemPage() {
 	const [maintenanceEnd, setMaintenanceEnd] = useState('');
 	const [maintenanceReason, setMaintenanceReason] = useState('');
 	const [maintenanceActive, setMaintenanceActive] = useState(false);
-	const [retentionEnabled, setRetentionEnabled] = useState(true);
-	const [retentionDays, setRetentionDays] = useState<Record<string, number | null>>({});
-	const [deleteMode, setDeleteMode] = useState('outputs_only');
 	const [loading, setLoading] = useState(true);
 	const [loadError, setLoadError] = useState(false);
 	const [loadAttempt, setLoadAttempt] = useState(0);
@@ -30,10 +27,9 @@ export default function AdminSystemPage() {
 		setLoadError(false);
 		(async () => {
 			try {
-				const [banner, maint, retention] = await Promise.all([
+				const [banner, maint] = await Promise.all([
 					adminFetch('/api/admin/banner'),
 					adminFetch('/api/admin/maintenance'),
-					adminFetch('/api/admin/retention'),
 				]);
 				if (cancelled) return;
 				setBannerMessage(banner.message || '');
@@ -43,9 +39,6 @@ export default function AdminSystemPage() {
 				setMaintenanceEnd(maint.ends_at || '');
 				setMaintenanceReason(maint.reason || '');
 				setMaintenanceActive(maint.active || false);
-				setRetentionEnabled(retention.enabled ?? true);
-				setRetentionDays(retention.retention_days || {});
-				setDeleteMode(retention.delete_mode || 'outputs_only');
 			} catch {
 				if (!cancelled) setLoadError(true);
 			} finally {
@@ -83,13 +76,6 @@ export default function AdminSystemPage() {
 		setMaintenanceActive(res.active || false);
 	}
 
-	async function saveRetention() {
-		await adminFetch('/api/admin/retention', {
-			method: 'PUT',
-			body: JSON.stringify({ enabled: retentionEnabled, retention_days: retentionDays, delete_mode: deleteMode }),
-		});
-	}
-
 	if (loading) {
 		return (
 			<>
@@ -118,25 +104,25 @@ export default function AdminSystemPage() {
 			<div className={styles['system-grid']}>
 				{/* Banner */}
 				<div className={styles['system-card']}>
-					<h3 className={`${styles['card-title']} mono`}>SITE BANNER</h3>
+					<h3 className={styles['card-title']}>Site banner</h3>
 					<div className={styles.form}>
 						<label className={styles.field}>
-							<span className={`${styles['field-label']} mono`}>MESSAGE</span>
+							<span className={styles['field-label']}>Message</span>
 							<input
 								type="text"
 								value={bannerMessage}
 								onChange={(e) => setBannerMessage(e.target.value)}
 								placeholder="e.g. Scheduled maintenance tonight 10pm EST"
-								className={`${styles.input} mono`}
+								className={styles.input}
 							/>
 						</label>
 						<div className={styles['field-row']}>
 							<label className={styles.field}>
-								<span className={`${styles['field-label']} mono`}>LEVEL</span>
+								<span className={styles['field-label']}>Level</span>
 								<select
 									value={bannerLevel}
 									onChange={(e) => setBannerLevel(e.target.value as BannerLevel)}
-									className={`${styles.select} mono`}
+									className={styles.select}
 								>
 									<option value="info">Info (blue)</option>
 									<option value="warning">Warning (yellow)</option>
@@ -144,21 +130,21 @@ export default function AdminSystemPage() {
 								</select>
 							</label>
 							<label className={styles.field}>
-								<span className={`${styles['field-label']} mono`}>EXPIRES AT</span>
+								<span className={styles['field-label']}>Expires at</span>
 								<input
 									type="datetime-local"
 									value={bannerExpiry}
 									onChange={(e) => setBannerExpiry(e.target.value)}
-									className={`${styles.input} mono`}
+									className={styles.input}
 								/>
 							</label>
 						</div>
 						<div className={styles.actions}>
-							<button className={`${styles['btn-primary']} mono`} onClick={saveBanner}>
-								SET BANNER
+							<button className={styles['btn-primary']} onClick={saveBanner}>
+								Set banner
 							</button>
-							<button className={`${styles['btn-secondary']} mono`} onClick={clearBanner}>
-								CLEAR
+							<button className={styles['btn-secondary']} onClick={clearBanner}>
+								Clear
 							</button>
 						</div>
 					</div>
@@ -167,103 +153,46 @@ export default function AdminSystemPage() {
 				{/* Maintenance */}
 				<div className={`${styles['system-card']}${maintenanceActive ? ` ${styles['card-active']}` : ''}`}>
 					<div className={styles['card-header']}>
-						<h3 className={`${styles['card-title']} mono`}>MAINTENANCE MODE</h3>
-						{maintenanceActive && <span className={`${styles['active-badge']} mono`}>ACTIVE</span>}
+						<h3 className={styles['card-title']}>Maintenance mode</h3>
+						{maintenanceActive && <span className={styles['active-badge']}>Active</span>}
 					</div>
 					<div className={styles.form}>
 						<label className={styles.field}>
-							<span className={`${styles['field-label']} mono`}>REASON</span>
+							<span className={styles['field-label']}>Reason</span>
 							<input
 								type="text"
 								value={maintenanceReason}
 								onChange={(e) => setMaintenanceReason(e.target.value)}
 								placeholder="e.g. Server upgrade"
-								className={`${styles.input} mono`}
+								className={styles.input}
 							/>
 						</label>
 						<div className={styles['field-row']}>
 							<label className={styles.field}>
-								<span className={`${styles['field-label']} mono`}>STARTS AT</span>
+								<span className={styles['field-label']}>Starts at</span>
 								<input
 									type="datetime-local"
 									value={maintenanceStart}
 									onChange={(e) => setMaintenanceStart(e.target.value)}
-									className={`${styles.input} mono`}
+									className={styles.input}
 								/>
 							</label>
 							<label className={styles.field}>
-								<span className={`${styles['field-label']} mono`}>ENDS AT</span>
+								<span className={styles['field-label']}>Ends at</span>
 								<input
 									type="datetime-local"
 									value={maintenanceEnd}
 									onChange={(e) => setMaintenanceEnd(e.target.value)}
-									className={`${styles.input} mono`}
+									className={styles.input}
 								/>
 							</label>
 						</div>
 						<div className={styles.actions}>
-							<button className={`${styles['btn-primary']} mono`} onClick={() => putMaintenance(true)}>
-								ENABLE
+							<button className={styles['btn-primary']} onClick={() => putMaintenance(true)}>
+								Enable
 							</button>
-							<button className={`${styles['btn-danger']} mono`} onClick={() => putMaintenance(false)}>
-								DISABLE
-							</button>
-						</div>
-					</div>
-				</div>
-
-				{/* Clip retention */}
-				<div className={`${styles['system-card']} ${styles.wide}`}>
-					<h3 className={`${styles['card-title']} mono`}>CLIP RETENTION</h3>
-					<div className={styles.form}>
-						<div className={styles['field-row']}>
-							<label className={styles.field}>
-								<span className={`${styles['field-label']} mono`}>STATUS</span>
-								<select
-									value={String(retentionEnabled)}
-									onChange={(e) => setRetentionEnabled(e.target.value === 'true')}
-									className={`${styles.select} mono`}
-								>
-									<option value="true">Enabled</option>
-									<option value="false">Disabled</option>
-								</select>
-							</label>
-							<label className={styles.field}>
-								<span className={`${styles['field-label']} mono`}>DELETE MODE</span>
-								<select
-									value={deleteMode}
-									onChange={(e) => setDeleteMode(e.target.value)}
-									className={`${styles.select} mono`}
-								>
-									<option value="outputs_only">Outputs only (keep source)</option>
-									<option value="full">Full delete</option>
-								</select>
-							</label>
-						</div>
-						<div className={styles['retention-grid']}>
-							{Object.entries(retentionDays).map(([tier, days]) => (
-								<label className={styles['retention-row']} key={tier}>
-									<span className={`${styles['tier-label']} mono`} data-tier={tier}>
-										{tier}
-									</span>
-									<input
-										type="number"
-										value={days ?? ''}
-										min="-1"
-										onChange={(e) =>
-											setRetentionDays((prev) => ({ ...prev, [tier]: e.target.value === '' ? null : Number(e.target.value) }))
-										}
-										className={`${styles['input-sm']} mono`}
-									/>
-									<span className={`${styles['retention-hint']} mono`}>
-										{days !== null && days < 0 ? 'never' : `${days}d`}
-									</span>
-								</label>
-							))}
-						</div>
-						<div className={styles.actions}>
-							<button className={`${styles['btn-primary']} mono`} onClick={saveRetention}>
-								SAVE
+							<button className={styles['btn-danger']} onClick={() => putMaintenance(false)}>
+								Disable
 							</button>
 						</div>
 					</div>

@@ -7,6 +7,7 @@ import { toast } from '@/lib/stores/toasts';
 import type { CacheRun, CacheStats } from '@/lib/previewCache';
 import { CacheActions } from './CacheActions';
 import { CacheCard, LastRuns } from './CacheOverview';
+import { RetentionCard } from './RetentionCard';
 import { RunHistory } from './RunHistory';
 import styles from './page.module.css';
 
@@ -71,6 +72,7 @@ export default function AdminStoragePage() {
 				<CacheCard stats={data.stats} />
 				<LastRuns stats={data.stats} />
 				<CacheActions stats={data.stats} onChanged={refresh} />
+				<RetentionCard />
 				<RunHistory runs={data.runs} totals={data.stats.totals} />
 			</div>
 		);

@@ -85,7 +85,8 @@ def list_users(
         tier   - filter by tier (pending, member, contributor, org_admin,
                  platform_admin). Omit for all non-pending users.
         q      - case-insensitive substring match against email, name, company.
-        status - all (default), pending (email not confirmed), active, banned.
+        status - all (default), pending (email not confirmed), active, banned,
+                 flagged (looks suspicious; most reasons first).
         limit  - page size (default 50, max 200).
         offset - page offset (default 0).
 
@@ -96,15 +97,25 @@ def list_users(
     if page is not None:
         offset = (max(1, page) - 1) * limit
     offset = max(0, int(offset or 0))
-    if status not in (None, "all", "pending", "active", "banned"):
-        raise HTTPException(status_code=400, detail="status must be one of: all, pending, active, banned")
+    if status not in (None, "all", "pending", "active", "banned", "flagged"):
+        raise HTTPException(status_code=400, detail="status must be one of: all, pending, active, banned, flagged")
     status = None if status == "all" else status
 
     store = get_user_store()
     org_store = get_org_store()
 
-    total = store.count_users(tier_filter=tier, q=q, status=status)
-    users = store.list_users(tier_filter=tier, q=q, status=status, limit=limit, offset=offset)
+    if status == "flagged":
+        from .admin_users import flagged_accounts
+
+        reasons = {rec.user_id: len(flags) for rec, flags in flagged_accounts(store)[0]}
+        matches = [u for u in store.list_users(tier_filter=tier, q=q) if u.user_id in reasons]
+        # The sort is stable, so ties keep the store's newest-first order.
+        matches.sort(key=lambda u: reasons[u.user_id], reverse=True)
+        total = len(matches)
+        users = matches[offset : offset + limit]
+    else:
+        total = store.count_users(tier_filter=tier, q=q, status=status)
+        users = store.list_users(tier_filter=tier, q=q, status=status, limit=limit, offset=offset)
 
     enriched = []
     for u in users:

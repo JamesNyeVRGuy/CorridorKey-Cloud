@@ -1,6 +1,6 @@
 'use client';
 
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { adminFetch } from '../adminFetch';
 import { getStoredUser } from '@/lib/auth';
 import ConfirmDialog from '@/components/ConfirmDialog';
@@ -8,6 +8,7 @@ import ContextMenu, { type MenuItem } from '@/components/ContextMenu';
 import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
 import UserOverview from './UserOverview';
 import BanDialog from './BanDialog';
+import FlagReasons from './FlagReasons';
 import { displayName, timeAgo, type Overview, type UserRecord } from './types';
 import styles from './page.module.css';
 
@@ -32,6 +33,7 @@ const STATUS_TABS = [
 	{ value: 'all', label: 'All' },
 	{ value: 'active', label: 'Active' },
 	{ value: 'pending', label: 'Pending confirmation' },
+	{ value: 'flagged', label: 'Flagged' },
 	{ value: 'banned', label: 'Banned' },
 ];
 
@@ -95,6 +97,10 @@ export default function AdminUsersPage() {
 
 	const hasSelection = selectedUsers.size > 0;
 	const hasFilters = status !== 'all' || searchQuery.trim() !== '';
+	const flagsByUser = useMemo(
+		() => new Map(overview?.flagged.map((f) => [f.user.user_id, f.reasons])),
+		[overview],
+	);
 	const totalPages = Math.max(1, Math.ceil(total / pageSize));
 	const pageStart = total === 0 ? 0 : (page - 1) * pageSize + 1;
 	const pageEnd = Math.min(page * pageSize, total);
@@ -182,6 +188,8 @@ export default function AdminUsersPage() {
 				return Math.max(0, totalCount - pending - banned);
 			case 'pending':
 				return pending;
+			case 'flagged':
+				return overview.flagged.length;
 			case 'banned':
 				return banned;
 			default:
@@ -487,7 +495,7 @@ export default function AdminUsersPage() {
 			</div>
 
 			{actionError && (
-				<div className={`${styles['action-error']} mono`} role="alert">
+				<div className={styles['action-error']} role="alert">
 					<span>{actionError}</span>
 					<button
 						type="button"
@@ -503,10 +511,7 @@ export default function AdminUsersPage() {
 			{overview && (
 				<UserOverview
 					overview={overview}
-					canBan={canBan}
-					onBan={openBanDialog}
 					onFocusUser={focusUser}
-					lookup={lookupUser}
 				/>
 			)}
 
@@ -524,7 +529,7 @@ export default function AdminUsersPage() {
 					title={`Unban ${displayName(unbanTarget)}?`}
 					body={
 						<span>
-							Restore account access for <strong className="mono">{unbanTarget.email}</strong>.
+							Restore account access for <strong>{unbanTarget.email}</strong>.
 						</span>
 					}
 					confirmLabel="Unban user"
@@ -549,14 +554,14 @@ export default function AdminUsersPage() {
 				<div className={styles['invite-row']}>
 					<button
 						type="button"
-						className={`${styles['btn-ghost']} mono`}
+						className={styles['btn-ghost']}
 						onClick={generateInvite}
 						disabled={inviteGenerating}
 					>
-						{inviteGenerating ? 'Generating...' : '+ Generate Invite Link'}
+						{inviteGenerating ? 'Generating...' : '+ Generate invite link'}
 					</button>
 					{inviteUrl && (
-						<div className={`${styles['invite-result']} mono`}>
+						<div className={styles['invite-result']}>
 							<input
 								type="text"
 								readOnly
@@ -566,14 +571,14 @@ export default function AdminUsersPage() {
 							/>
 							<button
 								type="button"
-								className={`${styles['btn-copy']} mono`}
+								className={styles['btn-copy']}
 								onClick={() => navigator.clipboard.writeText(inviteUrl)}
 							>
-								COPY
+								Copy
 							</button>
 						</div>
 					)}
-					{inviteError && <span className={`${styles['invite-error']} mono`}>{inviteError}</span>}
+					{inviteError && <span className={styles['invite-error']}>{inviteError}</span>}
 				</div>
 			</div>
 
@@ -586,7 +591,7 @@ export default function AdminUsersPage() {
 							type="button"
 							role="tab"
 							aria-selected={status === t.value}
-							className={`${styles['status-tab']} mono${status === t.value ? ` ${styles.active}` : ''}`}
+							className={`${styles['status-tab']}${status === t.value ? ` ${styles.active}` : ''}`}
 							onClick={() => {
 								setStatus(t.value);
 								onFiltersChanged({ status: t.value });
@@ -603,13 +608,13 @@ export default function AdminUsersPage() {
 			<div className={styles['filter-bar']}>
 				<input
 					type="text"
-					className={`${styles['filter-search']} mono`}
+					className={styles['filter-search']}
 					aria-label="Search users"
 					placeholder="Search name, email, company..."
 					value={searchQuery}
 					onChange={(e) => onSearchInput(e.target.value)}
 				/>
-				<label className={`${styles['toggle-label']} mono`}>
+				<label className={styles['toggle-label']}>
 					<input
 						type="checkbox"
 						checked={selectedUsers.size === users.length && users.length > 0}
@@ -617,7 +622,7 @@ export default function AdminUsersPage() {
 					/>
 					Select page
 				</label>
-				<span className={`${styles['filter-count']} mono`}>
+				<span className={styles['filter-count']}>
 					{listLoading ? 'Loading…' : total === 0 ? '0 users' : `${pageStart}–${pageEnd} of ${total}`}
 				</span>
 			</div>
@@ -625,12 +630,12 @@ export default function AdminUsersPage() {
 			{hasSelection && (
 				<>
 					<div className={styles['bulk-bar']}>
-						<span className={`${styles['bulk-count']} mono`}>{selectedUsers.size} selected</span>
+						<span className={styles['bulk-count']}>{selectedUsers.size} selected</span>
 						<div className={styles['bulk-grant']}>
 							<input
 								type="number"
 								step="0.5"
-								className={`${styles['credit-input']} mono`}
+								className={styles['credit-input']}
 								aria-label="Hours to grant to selected users"
 								placeholder="hours"
 								value={bulkHours}
@@ -641,23 +646,23 @@ export default function AdminUsersPage() {
 							/>
 							<button
 								type="button"
-								className={`${styles['btn-grant']} mono`}
+								className={styles['btn-grant']}
 								onClick={bulkGrantCredits}
 								disabled={bulkInProgress}
 							>
-								{bulkInProgress ? '...' : 'GRANT TO ALL'}
+								{bulkInProgress ? '...' : 'Grant to all'}
 							</button>
 						</div>
 						{bulkResult && (
 							<span
-								className={`${styles['grant-msg']} mono ${bulkResult.ok ? styles['grant-ok'] : styles['grant-err']}`}
+								className={`${styles['grant-msg']} ${bulkResult.ok ? styles['grant-ok'] : styles['grant-err']}`}
 							>
 								{bulkResult.msg}
 							</span>
 						)}
 						<button
 							type="button"
-							className={`${styles['btn-ghost']} mono ${styles['bulk-clear']}`}
+							className={`${styles['btn-ghost']} ${styles['bulk-clear']}`}
 							onClick={clearSelection}
 						>
 							Clear
@@ -665,10 +670,10 @@ export default function AdminUsersPage() {
 					</div>
 					{bulkResult?.failures && bulkResult.failures.length > 0 && (
 						<details className={styles['bulk-failures']}>
-							<summary className="mono">
+							<summary>
 								Show {bulkResult.failures.length} failure{bulkResult.failures.length !== 1 ? 's' : ''}
 							</summary>
-							<ul className={`${styles['failure-list']} mono`}>
+							<ul className={styles['failure-list']}>
 								{bulkResult.failures.map((f, i) => (
 									<li key={i}>
 										<span className={styles['failure-org']}>{f.org_id}</span>: {f.error}
@@ -730,9 +735,17 @@ export default function AdminUsersPage() {
 						<div role="row">
 							<div role="cell" aria-colspan={7}>
 								<EmptyState
-									title={hasFilters ? 'No users match the current filters' : 'No users yet'}
+									title={
+										status === 'flagged' && !searchQuery.trim()
+											? 'No suspicious accounts'
+											: hasFilters
+												? 'No users match the current filters'
+												: 'No users yet'
+									}
 									hint={
-										hasFilters
+										status === 'flagged' && !searchQuery.trim()
+											? 'Accounts that look automated or duplicated show up here.'
+											: hasFilters
 											? 'Try a different status tab or clear your search.'
 											: 'Generate an invite link above to add users.'
 									}
@@ -740,7 +753,7 @@ export default function AdminUsersPage() {
 										hasFilters ? (
 											<button
 												type="button"
-												className={`${styles['btn-ghost']} mono`}
+												className={styles['btn-ghost']}
 												onClick={resetFilters}
 											>
 												Reset filters
@@ -759,6 +772,7 @@ export default function AdminUsersPage() {
 							const isSelected = selectedUsers.has(u.user_id);
 							const isMenuOpen = menu?.user.user_id === u.user_id;
 							const statusMeta = getStatusMeta(u);
+							const flags = flagsByUser.get(u.user_id);
 							const rowClass = [
 								styles['user-row'],
 								isExpanded ? styles.expanded : '',
@@ -792,12 +806,12 @@ export default function AdminUsersPage() {
 											<span className={styles['tier-dot']} data-tier={u.tier} aria-hidden="true" />
 											<div className={styles['user-identity']}>
 												<span className={styles['user-name']}>{name}</span>
-												<span className={`${styles['user-email']} mono`}>{u.email}</span>
+												<span className={styles['user-email']}>{u.email}</span>
 											</div>
 										</div>
 
 										<div className={styles['cell-tier']} role="cell">
-											<span className={`${styles['tier-badge']} mono`} data-tier={u.tier}>
+											<span className={styles['tier-badge']} data-tier={u.tier}>
 												{u.tier}
 											</span>
 										</div>
@@ -806,11 +820,16 @@ export default function AdminUsersPage() {
 											<span className={styles['status-badge']} data-status={statusMeta.key}>
 												{statusMeta.label}
 											</span>
+											{flags && (
+												<span className={styles['status-badge']} data-status="flagged">
+													Flagged
+												</span>
+											)}
 										</div>
 
 										<div className={styles['cell-joined']} role="cell">
 											<span
-												className={`${styles['user-date']} mono`}
+												className={styles['user-date']}
 												title={formatDate(u.signed_up_at)}
 											>
 												{timeAgo(u.signed_up_at)}
@@ -837,7 +856,7 @@ export default function AdminUsersPage() {
 										<div className={styles['cell-expand']} role="cell">
 											<button
 												type="button"
-												className={`${styles['btn-expand']} mono`}
+												className={styles['btn-expand']}
 												aria-expanded={isExpanded}
 												aria-controls={`user-detail-${u.user_id}`}
 												aria-label={`${isExpanded ? 'Collapse' : 'Expand'} details for ${name}`}
@@ -851,6 +870,14 @@ export default function AdminUsersPage() {
 										</div>
 									</div>
 
+									{flags && status === 'flagged' && (
+										<div className={styles['flag-row']} role="row">
+											<div role="cell" aria-colspan={7}>
+												<FlagReasons reasons={flags} lookup={lookupUser} onFocusUser={focusUser} />
+											</div>
+										</div>
+									)}
+
 									{isExpanded && (
 										<div
 											id={`user-detail-${u.user_id}`}
@@ -858,9 +885,15 @@ export default function AdminUsersPage() {
 											role="row"
 										>
 											<div role="cell" aria-colspan={7}>
+												{flags && status !== 'flagged' && (
+													<div className={styles['detail-flags']}>
+														<h4 className={styles['detail-title']}>Why this account is flagged</h4>
+														<FlagReasons reasons={flags} lookup={lookupUser} onFocusUser={focusUser} />
+													</div>
+												)}
 												<div className={styles['detail-grid']}>
 													<div className={styles['detail-section']}>
-														<h4 className={`${styles['detail-title']} mono`}>PROFILE</h4>
+														<h4 className={styles['detail-title']}>Profile</h4>
 														<div className={styles['detail-rows']}>
 															<div className={styles['detail-row']}>
 																<span className={styles['detail-label']}>Name</span>
@@ -868,7 +901,7 @@ export default function AdminUsersPage() {
 															</div>
 															<div className={styles['detail-row']}>
 																<span className={styles['detail-label']}>Email</span>
-																<span className={`${styles['detail-value']} mono`}>{u.email}</span>
+																<span className={styles['detail-value']}>{u.email}</span>
 															</div>
 															<div className={styles['detail-row']}>
 																<span className={styles['detail-label']}>Company</span>
@@ -884,7 +917,7 @@ export default function AdminUsersPage() {
 															</div>
 															<div className={styles['detail-row']}>
 																<span className={styles['detail-label']}>Signed up</span>
-																<span className={`${styles['detail-value']} mono`}>
+																<span className={styles['detail-value']}>
 																	{formatDate(u.signed_up_at)}
 																</span>
 															</div>
@@ -892,7 +925,7 @@ export default function AdminUsersPage() {
 																<>
 																	<div className={styles['detail-row']}>
 																		<span className={styles['detail-label']}>Banned</span>
-																		<span className={`${styles['detail-value']} mono`}>
+																		<span className={styles['detail-value']}>
 																			{formatDate(u.banned_at)}
 																			{u.banned_by ? ` by ${u.banned_by}` : ''}
 																		</span>
@@ -908,11 +941,11 @@ export default function AdminUsersPage() {
 														</div>
 													</div>
 													<div className={styles['detail-section']}>
-														<h4 className={`${styles['detail-title']} mono`}>ORGANIZATIONS</h4>
+														<h4 className={styles['detail-title']}>Organizations</h4>
 														{u.orgs && u.orgs.length > 0 ? (
 															<div className={styles['org-tags']}>
 																{u.orgs.map((org) => (
-																	<span key={org.org_id} className={`${styles['org-tag']} mono`}>
+																	<span key={org.org_id} className={styles['org-tag']}>
 																		{org.name}
 																	</span>
 																))}
@@ -922,10 +955,10 @@ export default function AdminUsersPage() {
 														)}
 
 														<h4
-															className={`${styles['detail-title']} mono`}
+															className={styles['detail-title']}
 															style={{ marginTop: 'var(--sp-3)' }}
 														>
-															ACTIVITY
+															Activity
 														</h4>
 														{activityLoading ? (
 															<LoadingState label="Loading activity" rows={2} />
@@ -939,19 +972,19 @@ export default function AdminUsersPage() {
 															<div className={styles['detail-rows']}>
 																<div className={styles['detail-row']}>
 																	<span className={styles['detail-label']}>Jobs submitted</span>
-																	<span className={`${styles['detail-value']} mono`}>
+																	<span className={styles['detail-value']}>
 																		{userActivity.job_count ?? 0}
 																	</span>
 																</div>
 																<div className={styles['detail-row']}>
 																	<span className={styles['detail-label']}>Frames processed</span>
-																	<span className={`${styles['detail-value']} mono`}>
+																	<span className={styles['detail-value']}>
 																		{userActivity.total_frames ?? 0}
 																	</span>
 																</div>
 																<div className={styles['detail-row']}>
 																	<span className={styles['detail-label']}>GPU time</span>
-																	<span className={`${styles['detail-value']} mono`}>
+																	<span className={styles['detail-value']}>
 																		{((userActivity.total_gpu_seconds ?? 0) / 3600).toFixed(1)}h
 																	</span>
 																</div>
@@ -963,7 +996,7 @@ export default function AdminUsersPage() {
 													<label className={styles['tier-change']}>
 														<span className={styles['detail-label']}>Set tier:</span>
 														<select
-															className={`${styles['filter-select']} mono`}
+															className={styles['filter-select']}
 															value={u.tier}
 															disabled={actionInProgress === u.user_id}
 															onChange={(e) => setTier(u, e.target.value)}
@@ -981,7 +1014,7 @@ export default function AdminUsersPage() {
 															<input
 																type="number"
 																step="0.5"
-																className={`${styles['credit-input']} mono`}
+																className={styles['credit-input']}
 																aria-label={`Hours to grant to ${name}`}
 																placeholder="hours"
 																value={grantHours}
@@ -992,15 +1025,15 @@ export default function AdminUsersPage() {
 															/>
 															<button
 																type="button"
-																className={`${styles['btn-grant']} mono`}
+																className={styles['btn-grant']}
 																onClick={() => grantCredits(u.orgs![0].org_id)}
 																disabled={grantInProgress}
 															>
-																{grantInProgress ? '...' : 'GRANT'}
+																{grantInProgress ? '...' : 'Grant'}
 															</button>
 															{grantResult && (
 																<span
-																	className={`${styles['grant-msg']} mono ${grantResult.ok ? styles['grant-ok'] : styles['grant-err']}`}
+																	className={`${styles['grant-msg']} ${grantResult.ok ? styles['grant-ok'] : styles['grant-err']}`}
 																>
 																	{grantResult.msg}
 																</span>
@@ -1019,10 +1052,10 @@ export default function AdminUsersPage() {
 
 			{/* Pagination controls */}
 			<div className={styles['pagination-bar']}>
-				<label className={`${styles['toggle-label']} mono`}>
+				<label className={styles['toggle-label']}>
 					Rows
 					<select
-						className={`${styles['filter-select']} mono`}
+						className={styles['filter-select']}
 						value={pageSize}
 						onChange={(e) => {
 							const n = Number(e.target.value);
@@ -1040,7 +1073,7 @@ export default function AdminUsersPage() {
 				<div className={styles['pagination-controls']}>
 					<button
 						type="button"
-						className={`${styles['btn-ghost']} mono`}
+						className={styles['btn-ghost']}
 						onClick={() => goToPage(1)}
 						disabled={page <= 1 || listLoading}
 					>
@@ -1048,18 +1081,18 @@ export default function AdminUsersPage() {
 					</button>
 					<button
 						type="button"
-						className={`${styles['btn-ghost']} mono`}
+						className={styles['btn-ghost']}
 						onClick={() => goToPage(page - 1)}
 						disabled={page <= 1 || listLoading}
 					>
 						‹ Prev
 					</button>
-					<span className={`${styles['pagination-status']} mono`}>
+					<span className={styles['pagination-status']}>
 						Page {page} / {totalPages}
 					</span>
 					<button
 						type="button"
-						className={`${styles['btn-ghost']} mono`}
+						className={styles['btn-ghost']}
 						onClick={() => goToPage(page + 1)}
 						disabled={page >= totalPages || listLoading}
 					>
@@ -1067,7 +1100,7 @@ export default function AdminUsersPage() {
 					</button>
 					<button
 						type="button"
-						className={`${styles['btn-ghost']} mono`}
+						className={styles['btn-ghost']}
 						onClick={() => goToPage(totalPages)}
 						disabled={page >= totalPages || listLoading}
 					>

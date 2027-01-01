@@ -53,7 +53,7 @@ import {
 } from "@/lib/stores/settings";
 import { toast } from "@/lib/stores/toasts";
 import { useLiveUpdates } from "@/lib/useLiveUpdates";
-import { cn } from "@/lib/utils";
+import { cn, stateLabel } from "@/lib/utils";
 import { advancedSteps, getNextStep } from "./nextStep";
 import type { StepId } from "./nextStep";
 import styles from "./page.module.css";
@@ -390,7 +390,7 @@ export default function ClipDetailPage() {
           {clipName}
         </h1>
         {clip && (
-          <span className={cn(styles["clip-meta"], "mono")}>
+          <span className={styles["clip-meta"]}>
             {clipMeta(clip)}
           </span>
         )}
@@ -399,7 +399,6 @@ export default function ClipDetailPage() {
             className={cn(
               styles["state-pill"],
               clip.state === "ERROR" && styles["state-pill-error"],
-              "mono",
             )}
             data-tour="clip-state"
             style={
@@ -408,7 +407,7 @@ export default function ClipDetailPage() {
               } as CSSProperties
             }
           >
-            {clip.state}
+            {stateLabel(clip.state)}
           </span>
         )}
       </header>
@@ -416,7 +415,7 @@ export default function ClipDetailPage() {
       {loading ? (
         <div className={styles["loading-state"]}>Loading…</div>
       ) : error ? (
-        <div role="alert" className={cn(styles["error-banner"], "mono")}>
+        <div role="alert" className={styles["error-banner"]}>
           {error}
         </div>
       ) : clip ? (
@@ -551,7 +550,7 @@ export default function ClipDetailPage() {
                 </span>
                 {estimateMinutes != null && (
                   <span
-                    className="shrink-0 font-mono text-muted-foreground"
+                    className="shrink-0 tabular-nums text-muted-foreground"
                     data-tour="clip-cost"
                     title="Estimated GPU time"
                   >
@@ -640,7 +639,7 @@ export default function ClipDetailPage() {
                   >
                     {advancedList.length > 0 && (
                       <>
-                        <DropdownMenuLabel>STEPS</DropdownMenuLabel>
+                        <DropdownMenuLabel>Steps</DropdownMenuLabel>
                         {advancedList.map((id) => (
                           <DropdownMenuItem
                             key={id}
@@ -667,7 +666,7 @@ export default function ClipDetailPage() {
                     )}
                     {hasDownloadableOutputs && (
                       <>
-                        <DropdownMenuLabel>DOWNLOAD</DropdownMenuLabel>
+                        <DropdownMenuLabel>Download</DropdownMenuLabel>
                         {outputPasses.map((pass) => (
                           <DropdownMenuItem key={pass} asChild>
                             <a href={api.preview.downloadUrl(clip.name, pass)}>

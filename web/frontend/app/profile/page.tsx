@@ -203,24 +203,24 @@ export default function ProfilePage() {
 			<title>Profile — CorridorKey</title>
 			<div className={styles['profile-page']}>
 				{loading ? (
-					<div className={`${styles.loading} mono`}>Loading...</div>
+					<div className={styles.loading}>Loading...</div>
 				) : user ? (
 					<>
 						<div className={styles['profile-header']}>
-							<h1 className={`${styles['page-title']} mono`}>PROFILE</h1>
+							<h1 className={styles['page-title']}>Profile</h1>
 						</div>
 
 						{/* Account Info */}
 						<div className={styles.section}>
-							<h2 className={`${styles['section-title']} mono`}>ACCOUNT</h2>
+							<h2 className={styles['section-title']}>Account</h2>
 							<div className={styles['info-grid']}>
 								<div className={styles['info-row']}>
-									<span className={`${styles['info-label']} mono`}>EMAIL</span>
+									<span className={styles['info-label']}>Email</span>
 									<span className={styles['info-value']}>{user.email}</span>
 								</div>
 								<div className={styles['info-row']}>
-									<span className={`${styles['info-label']} mono`}>TIER</span>
-									<span className={`${styles['tier-badge']} mono`} data-tier={user.tier}>
+									<span className={styles['info-label']}>Tier</span>
+									<span className={styles['tier-badge']} data-tier={user.tier}>
 										{user.tier}
 									</span>
 								</div>
@@ -229,10 +229,10 @@ export default function ProfilePage() {
 
 						{/* Display Name */}
 						<div className={styles.section}>
-							<h2 className={`${styles['section-title']} mono`}>DISPLAY NAME</h2>
+							<h2 className={styles['section-title']}>Display name</h2>
 							<div className={styles['name-form']}>
-								{nameError && <div className={`${styles['form-error']} mono`}>{nameError}</div>}
-								{nameSuccess && <div className={`${styles['form-success']} mono`}>{nameSuccess}</div>}
+								{nameError && <div className={styles['form-error']}>{nameError}</div>}
+								{nameSuccess && <div className={styles['form-success']}>{nameSuccess}</div>}
 								<div className={styles['name-row']}>
 									<input
 										type="text"
@@ -243,14 +243,14 @@ export default function ProfilePage() {
 										maxLength={100}
 									/>
 									<button
-										className={`${styles.btn} ${styles['btn-primary']} mono`}
+										className={`${styles.btn} ${styles['btn-primary']}`}
 										onClick={saveName}
 										disabled={savingName}
 									>
-										{savingName ? '...' : 'SAVE'}
+										{savingName ? '...' : 'Save'}
 									</button>
 								</div>
-								<p className={`${styles['name-hint']} mono`}>
+								<p className={styles['name-hint']}>
 									This name is shown in place of your email across the platform.
 								</p>
 							</div>
@@ -258,13 +258,13 @@ export default function ProfilePage() {
 
 						{/* Change Password */}
 						<div className={styles.section}>
-							<h2 className={`${styles['section-title']} mono`}>CHANGE PASSWORD</h2>
+							<h2 className={styles['section-title']}>Change password</h2>
 							<div className={styles['password-form']}>
-								{passwordError && <div className={`${styles['form-error']} mono`}>{passwordError}</div>}
-								{passwordSuccess && <div className={`${styles['form-success']} mono`}>{passwordSuccess}</div>}
-								{passwordWarning && <div className={`${styles['form-error']} mono`} role="alert">{passwordWarning}</div>}
+								{passwordError && <div className={styles['form-error']}>{passwordError}</div>}
+								{passwordSuccess && <div className={styles['form-success']}>{passwordSuccess}</div>}
+								{passwordWarning && <div className={styles['form-error']} role="alert">{passwordWarning}</div>}
 								<label className={styles['form-field']}>
-									<span className={`${styles['field-label']} mono`}>CURRENT PASSWORD</span>
+									<span className={styles['field-label']}>Current password</span>
 									<input
 										type="password"
 										autoComplete="current-password"
@@ -274,7 +274,7 @@ export default function ProfilePage() {
 									/>
 								</label>
 								<label className={styles['form-field']}>
-									<span className={`${styles['field-label']} mono`}>NEW PASSWORD</span>
+									<span className={styles['field-label']}>New password</span>
 									<input
 										type="password"
 										autoComplete="new-password"
@@ -284,7 +284,7 @@ export default function ProfilePage() {
 									/>
 								</label>
 								<label className={styles['form-field']}>
-									<span className={`${styles['field-label']} mono`}>CONFIRM PASSWORD</span>
+									<span className={styles['field-label']}>Confirm password</span>
 									<input
 										type="password"
 										autoComplete="new-password"
@@ -294,19 +294,19 @@ export default function ProfilePage() {
 									/>
 								</label>
 								<button
-									className={`${styles.btn} ${styles['btn-primary']} mono`}
+									className={`${styles.btn} ${styles['btn-primary']}`}
 									onClick={changePassword}
 									disabled={changingPassword}
 								>
-									{changingPassword ? 'Changing...' : 'Change Password'}
+									{changingPassword ? 'Changing...' : 'Change password'}
 								</button>
 							</div>
 						</div>
 
 						{/* Organizations */}
 						<div className={styles.section}>
-							<h2 className={`${styles['section-title']} mono`}>
-								ORGANIZATIONS <span className={styles.count}>{orgs.length}</span>
+							<h2 className={styles['section-title']}>
+								Organizations <span className={styles.count}>{orgs.length}</span>
 							</h2>
 							{orgs.length === 0 ? (
 								<p className={styles['empty-text']}>No organization memberships.</p>
@@ -322,18 +322,18 @@ export default function ProfilePage() {
 											<div className={styles['org-info']}>
 												<span className={styles['org-name']}>{org.name}</span>
 												{org.personal ? (
-													<span className={`${styles['org-type']} mono ${styles.personal}`}>PERSONAL</span>
+													<span className={`${styles['org-type']} ${styles.personal}`}>Personal</span>
 												) : (
-													<span className={`${styles['org-type']} mono ${styles.team}`}>TEAM</span>
+													<span className={`${styles['org-type']} ${styles.team}`}>Team</span>
 												)}
 											</div>
 											{!org.personal && org.owner_id !== user.id && (
 												<button
-													className={`${styles.btn} ${styles['btn-subtle']} mono`}
+													className={`${styles.btn} ${styles['btn-subtle']}`}
 													onClick={() => leaveOrg(org.org_id)}
 													disabled={leavingOrg === org.org_id}
 												>
-													LEAVE
+													Leave
 												</button>
 											)}
 										</Link>

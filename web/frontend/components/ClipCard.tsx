@@ -6,6 +6,7 @@ import Link from 'next/link';
 import { api } from '@/lib/api';
 import type { Clip } from '@/lib/api';
 import { pickThumbnailPass } from '@/lib/passes';
+import { stateLabel } from '@/lib/utils';
 import styles from './ClipCard.module.css';
 
 const stateColors: Record<string, string> = {
@@ -52,17 +53,17 @@ export default function ClipCard({ clip }: ClipCardProps) {
 					</div>
 				)}
 				<span
-					className={`${styles['state-badge']} ${clip.state === 'ERROR' ? styles['state-badge-error'] : ''} mono`}
+					className={`${styles['state-badge']} ${clip.state === 'ERROR' ? styles['state-badge-error'] : ''}`}
 					style={{ '--badge-color': color } as CSSProperties}
 				>
-					{clip.state}
+					{stateLabel(clip.state)}
 				</span>
 				<div className={styles['card-shine']} />
 			</div>
 
 			<div className={styles['card-body']}>
 				<span className={styles['card-name']}>{clip.name}</span>
-				<div className={`${styles['card-meta']} mono`}>
+				<div className={styles['card-meta']}>
 					<span>{clip.frame_count} frames</span>
 					{clip.completed_frames > 0 && (
 						<>
@@ -74,7 +75,7 @@ export default function ClipCard({ clip }: ClipCardProps) {
 					)}
 				</div>
 				{clip.error_message ? (
-					<span className={`${styles['card-error']} mono`}>{clip.error_message}</span>
+					<span className={styles['card-error']}>{clip.error_message}</span>
 				) : null}
 			</div>
 		</Link>

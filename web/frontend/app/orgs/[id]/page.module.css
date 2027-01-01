@@ -12,7 +12,7 @@
 }
 
 .back-link {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 	text-decoration: none;
 }
@@ -29,16 +29,15 @@
 
 .page-title {
 	font-family: var(--font-sans);
-	font-size: 22px;
+	font-size: var(--text-title);
 	font-weight: 700;
-	letter-spacing: -0.02em;
+	letter-spacing: -0.03em;
 }
 
 .badge {
-	font-size: 12px;
-	letter-spacing: 0.06em;
+	font-size: 13px;
 	padding: 2px 6px;
-	border-radius: 3px;
+	border-radius: var(--radius-sm);
 }
 
 .badge.personal {
@@ -68,13 +67,12 @@
 }
 
 .stat-label {
-	font-size: 12px;
-	letter-spacing: 0.1em;
+	font-size: 13px;
 	color: var(--text-tertiary);
 }
 
 .stat-value {
-	font-size: 22px;
+	font-size: 26px;
 	font-weight: 700;
 	color: var(--text-primary);
 }
@@ -88,14 +86,14 @@
 }
 
 .stat-detail {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 }
 
 .storage-bar {
 	height: 4px;
 	background: var(--surface-4);
-	border-radius: 2px;
+	border-radius: var(--radius-sm);
 	overflow: hidden;
 	margin-top: var(--sp-1);
 }
@@ -103,7 +101,7 @@
 .storage-fill {
 	height: 100%;
 	background: var(--accent);
-	border-radius: 2px;
+	border-radius: var(--radius-sm);
 }
 
 .section-card {
@@ -121,14 +119,13 @@
 }
 
 .section-title {
-	font-size: 12px;
-	letter-spacing: 0.1em;
-	color: var(--text-tertiary);
+	font-size: var(--text-section);
+	color: var(--text-primary);
 	font-weight: 600;
 }
 
 .section-hint {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 }
 
@@ -147,17 +144,16 @@
 
 .member-email {
 	flex: 1;
-	font-size: 13px;
+	font-size: 14px;
 	color: var(--text-secondary);
 	overflow: hidden;
 	text-overflow: ellipsis;
 }
 
 .role-badge {
-	font-size: 12px;
-	letter-spacing: 0.06em;
+	font-size: 13px;
 	padding: 2px 6px;
-	border-radius: 3px;
+	border-radius: var(--radius-sm);
 }
 
 .role-badge[data-role="owner"] {
@@ -176,11 +172,11 @@
 }
 
 .select-sm {
-	font-size: 12px;
+	font-size: 13px;
 	padding: 3px 6px;
 	background: var(--surface-3);
 	border: 1px solid var(--border);
-	border-radius: 4px;
+	border-radius: var(--radius-sm);
 	color: var(--text-secondary);
 	cursor: pointer;
 }
@@ -191,7 +187,7 @@
 	cursor: pointer;
 	color: var(--text-tertiary);
 	padding: 2px;
-	border-radius: 3px;
+	border-radius: var(--radius-sm);
 	display: flex;
 	align-items: center;
 }
@@ -205,13 +201,14 @@
 	gap: var(--sp-2);
 	align-items: center;
 }
+.form-row .input { min-width: 0; }
 
 .form-error {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--state-error);
 	padding: var(--sp-1) var(--sp-2);
 	background: rgba(255, 82, 82, 0.08);
-	border-radius: 4px;
+	border-radius: var(--radius-sm);
 }
 
 .input {
@@ -219,9 +216,9 @@
 	padding: 7px 10px;
 	background: var(--surface-3);
 	border: 1px solid var(--border);
-	border-radius: 6px;
+	border-radius: var(--radius-md);
 	color: var(--text-primary);
-	font-size: 12px;
+	font-size: 13px;
 }
 
 .input:focus {
@@ -234,9 +231,8 @@
 
 .btn-primary {
 	padding: 6px 14px;
-	font-size: 12px;
+	font-size: 13px;
 	font-weight: 600;
-	letter-spacing: 0.06em;
 	background: var(--accent);
 	color: #000;
 	border: none;
@@ -246,7 +242,7 @@
 }
 
 .btn-primary:hover {
-	background: #fff;
+	background: var(--accent-hover);
 }
 
 .btn-primary:disabled {
@@ -256,8 +252,7 @@
 
 .btn-danger {
 	padding: 8px 16px;
-	font-size: 12px;
-	letter-spacing: 0.06em;
+	font-size: 13px;
 	background: transparent;
 	border: 1px solid rgba(255, 82, 82, 0.3);
 	color: var(--state-error);
@@ -285,12 +280,12 @@
 	display: flex;
 	flex-direction: column;
 	gap: 2px;
-	font-size: 13px;
+	font-size: 14px;
 	color: var(--text-primary);
 }
 
 .toggle-hint {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 }
 
@@ -308,7 +303,7 @@
 }
 
 .webhook-url {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-secondary);
 	flex: 1;
 	overflow: hidden;
@@ -317,18 +312,17 @@
 }
 
 .webhook-format {
-	font-size: 12px;
+	font-size: 13px;
 	padding: 1px 5px;
-	border-radius: 3px;
+	border-radius: var(--radius-sm);
 	background: var(--surface-4);
 	color: var(--text-tertiary);
 }
 
 .btn-test {
-	font-size: 12px;
-	letter-spacing: 0.06em;
+	font-size: 13px;
 	padding: 2px 8px;
-	border-radius: 3px;
+	border-radius: var(--radius-sm);
 	background: rgba(0, 154, 218, 0.1);
 	border: 1px solid rgba(0, 154, 218, 0.3);
 	color: var(--secondary);
@@ -341,7 +335,7 @@
 }
 
 .webhook-events {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 }
 
@@ -368,7 +362,7 @@
 	display: flex;
 	align-items: center;
 	gap: 4px;
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-secondary);
 	cursor: pointer;
 }
@@ -387,7 +381,7 @@
 	display: flex;
 	align-items: center;
 	gap: var(--sp-2);
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-secondary);
 }
 

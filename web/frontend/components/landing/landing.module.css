@@ -83,19 +83,10 @@
 }
 
 .logo {
-	font-weight: 700;
 	font-size: clamp(30px, 3.1vw, 44px);
-	line-height: 1;
-	letter-spacing: -0.03em;
 	margin-right: auto;
 	white-space: nowrap;
 	flex-shrink: 0;
-}
-
-.logoCloud {
-	font-style: normal;
-	color: var(--text-secondary);
-	font-weight: 400;
 }
 
 .navLink {

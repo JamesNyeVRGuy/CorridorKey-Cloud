@@ -30,7 +30,7 @@ function FrameInput({
     <FieldRow label={label} htmlFor={id}>
       <NumberInput
         id={id}
-        className="h-7 w-20 px-2 font-mono text-xs tabular-nums"
+        className="h-7 w-20 px-2 text-xs tabular-nums"
         min={0}
         max={max}
         value={value}

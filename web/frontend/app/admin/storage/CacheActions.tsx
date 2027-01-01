@@ -116,7 +116,7 @@ export function CacheActions({ stats, onChanged }: Props) {
 
 	return (
 		<section className={styles.card} aria-labelledby="actions-heading">
-			<h2 id="actions-heading" className={`${styles.title} mono`}>ACTIONS</h2>
+			<h2 id="actions-heading" className={styles.title}>Actions</h2>
 			<div className={styles.buttons}>
 				<Button disabled={disabled} onClick={() => start('sweep_now')}>Run sweep now</Button>
 				<Button variant="outline" disabled={disabled} onClick={() => setConfirmMode('clear_previews')}>

@@ -70,33 +70,33 @@ export default function AdminOverviewPage() {
 			<div className={styles['stat-grid']}>
 				<button className={styles['stat-card']} onClick={() => router.push('/admin/users')}>
 					<span className={styles['stat-value']}>{pendingCount}</span>
-					<span className={`${styles['stat-label']} mono`}>PENDING CONFIRMATION</span>
+					<span className={styles['stat-label']}>Pending confirmation</span>
 					{pendingCount > 0 && <span className={styles['stat-alert']}></span>}
 				</button>
 				<button className={styles['stat-card']} onClick={() => router.push('/admin/users')}>
 					<span className={styles['stat-value']}>{userCount}</span>
-					<span className={`${styles['stat-label']} mono`}>TOTAL USERS</span>
+					<span className={styles['stat-label']}>Total users</span>
 				</button>
 				<div className={styles['stat-card']}>
 					<span className={styles['stat-value']}>{orgCount}</span>
-					<span className={`${styles['stat-label']} mono`}>ORGANIZATIONS</span>
+					<span className={styles['stat-label']}>Organizations</span>
 				</div>
 				<div className={styles['stat-card']}>
 					<span className={styles['stat-value']}>
 						{stats?.nodes?.online ?? 0}
 						<span className={styles['stat-sub']}>/{stats?.nodes?.total ?? 0}</span>
 					</span>
-					<span className={`${styles['stat-label']} mono`}>NODES ONLINE</span>
+					<span className={styles['stat-label']}>Nodes online</span>
 				</div>
 				<div className={styles['stat-card']}>
 					<span className={styles['stat-value']}>{stats?.nodes?.gpus ?? 0}</span>
-					<span className={`${styles['stat-label']} mono`}>TOTAL GPUs</span>
+					<span className={styles['stat-label']}>Total GPUs</span>
 				</div>
 				<button className={styles['stat-card']} onClick={() => router.push('/admin/system')}>
-					<span className={`${styles['stat-value']} mono`} style={{ fontSize: 14 }}>
+					<span className={styles['stat-value']} style={{ fontSize: 14 }}>
 						{stats?.queue?.running ?? 0} run / {stats?.queue?.queued ?? 0} queue
 					</span>
-					<span className={`${styles['stat-label']} mono`}>JOB QUEUE</span>
+					<span className={styles['stat-label']}>Job queue</span>
 				</button>
 			</div>
 
@@ -104,45 +104,45 @@ export default function AdminOverviewPage() {
 			{stats && (
 				<div className={styles['section-grid']}>
 					<div className={styles['section-card']}>
-						<h3 className={`${styles['section-title']} mono`}>USERS BY TIER</h3>
+						<h3 className={styles['section-title']}>Users by tier</h3>
 						<div className={styles['tier-list']}>
 							{Object.entries(stats.users?.by_tier ?? {}).map(([tier, count]) => (
 								<div className={styles['tier-row']} key={tier}>
-									<span className={`${styles['tier-badge']} mono`} data-tier={tier}>
+									<span className={styles['tier-badge']} data-tier={tier}>
 										{tier}
 									</span>
-									<span className={`${styles['tier-count']} mono`}>{String(count)}</span>
+									<span className={styles['tier-count']}>{String(count)}</span>
 								</div>
 							))}
 						</div>
 					</div>
 					<div className={styles['section-card']}>
-						<h3 className={`${styles['section-title']} mono`}>GPU CREDITS</h3>
+						<h3 className={styles['section-title']}>GPU credits</h3>
 						<div className={styles['credit-stats']}>
 							<div className={styles['credit-row']}>
 								<span className={styles['credit-label']}>Contributed</span>
-								<span className={`${styles['credit-value']} mono`} style={{ color: 'var(--state-complete)' }}>
+								<span className={styles['credit-value']} style={{ color: 'var(--state-complete)' }}>
 									{((stats.credits?.total_contributed ?? 0) / 3600).toFixed(1)}h
 								</span>
 							</div>
 							<div className={styles['credit-row']}>
 								<span className={styles['credit-label']}>Consumed</span>
-								<span className={`${styles['credit-value']} mono`} style={{ color: 'var(--state-error)' }}>
+								<span className={styles['credit-value']} style={{ color: 'var(--state-error)' }}>
 									{((stats.credits?.total_consumed ?? 0) / 3600).toFixed(1)}h
 								</span>
 							</div>
 						</div>
 					</div>
 					<div className={styles['section-card']}>
-						<h3 className={`${styles['section-title']} mono`}>ORGANIZATIONS</h3>
+						<h3 className={styles['section-title']}>Organizations</h3>
 						<div className={styles['tier-list']}>
 							<div className={styles['tier-row']}>
 								<span>Personal</span>
-								<span className={`${styles['tier-count']} mono`}>{stats.orgs?.personal ?? 0}</span>
+								<span className={styles['tier-count']}>{stats.orgs?.personal ?? 0}</span>
 							</div>
 							<div className={styles['tier-row']}>
 								<span>Team</span>
-								<span className={`${styles['tier-count']} mono`}>{stats.orgs?.team ?? 0}</span>
+								<span className={styles['tier-count']}>{stats.orgs?.team ?? 0}</span>
 							</div>
 						</div>
 					</div>

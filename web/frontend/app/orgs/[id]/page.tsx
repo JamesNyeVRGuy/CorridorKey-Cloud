@@ -247,15 +247,15 @@ export default function OrgDetailPage() {
 			) : org ? (
 				<>
 					<div className={styles['page-header']}>
-						<Link href="/orgs" className={`${styles['back-link']} mono`}>
+						<Link href="/orgs" className={styles['back-link']}>
 							← Organizations
 						</Link>
 						<div className={styles['title-row']}>
 							<h1 className={styles['page-title']}>{org.name}</h1>
 							{org.personal ? (
-								<span className={`${styles.badge} ${styles.personal} mono`}>PERSONAL</span>
+								<span className={`${styles.badge} ${styles.personal}`}>Personal</span>
 							) : (
-								<span className={`${styles.badge} ${styles.team} mono`}>TEAM</span>
+								<span className={`${styles.badge} ${styles.team}`}>Team</span>
 							)}
 						</div>
 					</div>
@@ -263,54 +263,54 @@ export default function OrgDetailPage() {
 					<div className={styles['stats-grid']}>
 						{credits && (
 							<div className={styles['stat-card']}>
-								<span className={`${styles['stat-label']} mono`}>CREDIT BALANCE</span>
+								<span className={styles['stat-label']}>Credit balance</span>
 								<span
-									className={`${styles['stat-value']} mono ${
+									className={`${styles['stat-value']} ${
 										credits.balance_seconds >= 0 ? styles.positive : styles.negative
 									}`}
 								>
 									{(credits.balance_seconds / 3600).toFixed(1)}h
 								</span>
-								<span className={`${styles['stat-detail']} mono`}>
+								<span className={styles['stat-detail']}>
 									{credits.contributed_hours}h in · {credits.consumed_hours}h out
 								</span>
 							</div>
 						)}
 						{storage && (
 							<div className={styles['stat-card']}>
-								<span className={`${styles['stat-label']} mono`}>STORAGE</span>
+								<span className={styles['stat-label']}>Storage</span>
 								<div className={styles['storage-bar']}>
 									<div
 										className={styles['storage-fill']}
 										style={{ width: `${Math.min(100, storage.percent_used)}%` }}
 									/>
 								</div>
-								<span className={`${styles['stat-detail']} mono`}>
+								<span className={styles['stat-detail']}>
 									{storage.used_gb} / {storage.quota_gb} GB ({storage.percent_used}%)
 								</span>
 							</div>
 						)}
 						<div className={styles['stat-card']}>
-							<span className={`${styles['stat-label']} mono`}>MEMBERS</span>
-							<span className={`${styles['stat-value']} mono`}>{members.length}</span>
+							<span className={styles['stat-label']}>Members</span>
+							<span className={styles['stat-value']}>{members.length}</span>
 						</div>
 					</div>
 
 					<section className={styles['section-card']}>
-						<h2 className={`${styles['section-title']} mono`}>MEMBERS</h2>
+						<h2 className={styles['section-title']}>Members</h2>
 						<div className={styles['member-list']}>
 							{members.map((m) => (
 								<div key={m.user_id} className={styles['member-row']}>
 									<span className={styles['member-email']}>
 										{m.email || m.user_id.substring(0, 16) + '...'}
 									</span>
-									<span className={`${styles['role-badge']} mono`} data-role={m.role}>
+									<span className={styles['role-badge']} data-role={m.role}>
 										{m.role}
 									</span>
 									{isOwner && m.role !== 'owner' && (
 										<>
 											<select
-												className={`${styles['select-sm']} mono`}
+												className={styles['select-sm']}
 												value={m.role}
 												onChange={(e) => void changeRole(m.user_id, e.target.value)}
 											>
@@ -338,17 +338,17 @@ export default function OrgDetailPage() {
 						</div>
 						{isOwner && (
 							<>
-								{addError && <div className={`${styles['form-error']} mono`}>{addError}</div>}
+								{addError && <div className={styles['form-error']}>{addError}</div>}
 								<div className={styles['form-row']}>
 									<input
 										type="email"
-										className={`${styles.input} mono`}
+										className={styles.input}
 										value={addEmail}
 										onChange={(e) => setAddEmail(e.target.value)}
 										placeholder="user@email.com"
 									/>
 									<select
-										className={`${styles['select-sm']} mono`}
+										className={styles['select-sm']}
 										value={addRole}
 										onChange={(e) => setAddRole(e.target.value)}
 									>
@@ -357,10 +357,10 @@ export default function OrgDetailPage() {
 									</select>
 									<button
 										type="button"
-										className={`${styles['btn-primary']} mono`}
+										className={styles['btn-primary']}
 										onClick={() => void addMember()}
 									>
-										ADD
+										Add
 									</button>
 								</div>
 							</>
@@ -368,7 +368,7 @@ export default function OrgDetailPage() {
 					</section>
 
 					<section className={styles['section-card']}>
-						<h2 className={`${styles['section-title']} mono`}>PREFERENCES</h2>
+						<h2 className={styles['section-title']}>Preferences</h2>
 						<label className={styles['toggle-row']}>
 							<input
 								type="checkbox"
@@ -385,7 +385,7 @@ export default function OrgDetailPage() {
 							/>
 							<div className={styles['toggle-info']}>
 								<span>Allow shared community nodes</span>
-								<span className={`${styles['toggle-hint']} mono`}>
+								<span className={styles['toggle-hint']}>
 									When disabled, only your org's private nodes process jobs.
 								</span>
 							</div>
@@ -394,25 +394,25 @@ export default function OrgDetailPage() {
 
 					{isOwner && (
 						<section className={styles['section-card']}>
-							<h2 className={`${styles['section-title']} mono`}>WEBHOOKS</h2>
+							<h2 className={styles['section-title']}>Webhooks</h2>
 							{webhooks.length > 0 ? (
 								<div className={styles['webhook-list']}>
 									{webhooks.map((hook) => (
 										<div key={hook.id} className={styles['webhook-row']}>
 											<span className={`${styles['webhook-url']} mono`}>{hook.url}</span>
-											<span className={`${styles['webhook-events']} mono`}>
+											<span className={styles['webhook-events']}>
 												{hook.events.join(', ')}
 											</span>
-											<span className={`${styles['webhook-format']} mono`}>
+											<span className={styles['webhook-format']}>
 												{hook.format ?? 'json'}
 											</span>
 											<button
 												type="button"
-												className={`${styles['btn-test']} mono`}
+												className={styles['btn-test']}
 												title="Send test event"
 												onClick={() => void testWebhook(hook.id)}
 											>
-												TEST
+												Test
 											</button>
 											<button
 												type="button"
@@ -432,12 +432,12 @@ export default function OrgDetailPage() {
 									))}
 								</div>
 							) : (
-								<p className={`${styles['section-hint']} mono`}>No webhooks configured.</p>
+								<p className={styles['section-hint']}>No webhooks configured.</p>
 							)}
 							<div className={styles['webhook-form']}>
 								<input
 									type="url"
-									className={`${styles.input} mono`}
+									className={styles.input}
 									value={newWebhookUrl}
 									onChange={(e) => setNewWebhookUrl(e.target.value)}
 									placeholder="https://hooks.example.com/..."
@@ -445,7 +445,7 @@ export default function OrgDetailPage() {
 								<div className={styles['webhook-options']}>
 									<div className={styles['event-toggles']}>
 										{(['job_completed', 'job_failed'] as const).map((ev) => (
-											<label key={ev} className={`${styles['event-toggle']} mono`}>
+											<label key={ev} className={styles['event-toggle']}>
 												<input
 													type="checkbox"
 													checked={newWebhookEvents.has(ev)}
@@ -456,7 +456,7 @@ export default function OrgDetailPage() {
 										))}
 									</div>
 									<select
-										className={`${styles['select-sm']} mono`}
+										className={styles['select-sm']}
 										value={newWebhookFormat}
 										onChange={(e) => setNewWebhookFormat(e.target.value)}
 									>
@@ -467,11 +467,11 @@ export default function OrgDetailPage() {
 								</div>
 								<button
 									type="button"
-									className={`${styles['btn-primary']} mono`}
+									className={styles['btn-primary']}
 									onClick={() => void addWebhook()}
 									disabled={!newWebhookUrl.trim()}
 								>
-									ADD WEBHOOK
+									Add webhook
 								</button>
 							</div>
 						</section>
@@ -479,16 +479,16 @@ export default function OrgDetailPage() {
 
 					{isOwner && (
 						<section className={styles['section-card']}>
-							<h2 className={`${styles['section-title']} mono`}>IP ALLOWLIST</h2>
+							<h2 className={styles['section-title']}>IP allowlist</h2>
 							{ipAllowlist.length === 0 ? (
-								<p className={`${styles['section-hint']} mono`}>
+								<p className={styles['section-hint']}>
 									No restrictions — all IPs allowed.
 								</p>
 							) : (
 								<div className={styles['cidr-list']}>
 									{ipAllowlist.map((cidr) => (
 										<div key={cidr} className={styles['cidr-row']}>
-											<span className="mono">{cidr}</span>
+											<span>{cidr}</span>
 											<button
 												type="button"
 												className={styles['btn-icon']}
@@ -510,17 +510,17 @@ export default function OrgDetailPage() {
 							<div className={styles['form-row']}>
 								<input
 									type="text"
-									className={`${styles.input} mono`}
+									className={styles.input}
 									value={newCidr}
 									onChange={(e) => setNewCidr(e.target.value)}
 									placeholder="192.168.1.0/24"
 								/>
 								<button
 									type="button"
-									className={`${styles['btn-primary']} mono`}
+									className={styles['btn-primary']}
 									onClick={() => void addCidr()}
 								>
-									ADD
+									Add
 								</button>
 							</div>
 						</section>
@@ -530,10 +530,10 @@ export default function OrgDetailPage() {
 						<section className={`${styles['section-card']} ${styles.danger}`}>
 							<button
 								type="button"
-								className={`${styles['btn-danger']} mono`}
+								className={styles['btn-danger']}
 								onClick={() => void deleteOrg()}
 							>
-								DELETE ORGANIZATION
+								Delete organization
 							</button>
 						</section>
 					)}

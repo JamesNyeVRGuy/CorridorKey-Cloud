@@ -11,7 +11,7 @@ const navItems = [
 	{ href: '/admin/users', label: 'Users', icon: 'users' },
 	{ href: '/admin/system', label: 'System', icon: 'settings' },
 	{ href: '/admin/storage', label: 'Storage', icon: 'database' },
-	{ href: '/admin/audit', label: 'Audit Log', icon: 'scroll' },
+	{ href: '/admin/audit', label: 'Audit log', icon: 'scroll' },
 ];
 
 export default function AdminShell({ children }: { children: ReactNode }) {
@@ -34,9 +34,9 @@ export default function AdminShell({ children }: { children: ReactNode }) {
 		return (
 			<div className={styles['denied-wrap']}>
 				<div className={styles['denied-card']}>
-					<span className={`${styles['denied-label']} mono`}>ACCESS DENIED</span>
+					<span className={styles['denied-label']}>Access denied</span>
 					<p className={styles['denied-text']}>Platform admin access required.</p>
-					<Link href="/clips" className={`${styles['denied-link']} mono`}>
+					<Link href="/clips" className={styles['denied-link']}>
 						Back to dashboard
 					</Link>
 				</div>
@@ -55,7 +55,7 @@ export default function AdminShell({ children }: { children: ReactNode }) {
 							key={item.href}
 							href={item.href}
 							aria-current={isActive(item.href) ? 'page' : undefined}
-							className={`${styles['nav-item']} mono${isActive(item.href) ? ` ${styles.active}` : ''}`}
+							className={`${styles['nav-item']}${isActive(item.href) ? ` ${styles.active}` : ''}`}
 						>
 							{item.label}
 						</Link>

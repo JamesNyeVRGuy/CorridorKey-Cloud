@@ -129,21 +129,21 @@ export default function OrgsPage() {
 			<div className={styles['create-bar']}>
 				<input
 					type="text"
-					className={`${styles.input} mono`}
+					className={styles.input}
 					value={newOrgName}
 					onChange={(e) => setNewOrgName(e.target.value)}
 					placeholder="New organization name..."
 				/>
 				<button
 					type="button"
-					className={`${styles['btn-primary']} mono`}
+					className={styles['btn-primary']}
 					onClick={() => void createOrg()}
 					disabled={creating || !newOrgName.trim()}
 				>
 					{creating ? 'Creating...' : '+ Create'}
 				</button>
 				{createError && (
-					<span className={`${styles['error-text']} mono`}>{createError}</span>
+					<span className={styles['error-text']}>{createError}</span>
 				)}
 			</div>
 
@@ -154,7 +154,7 @@ export default function OrgsPage() {
 			) : orgs.length === 0 ? (
 				<div className={styles['empty-state']}>
 					<p className={styles['empty-text']}>No organizations yet</p>
-					<p className={`${styles['empty-hint']} mono`}>Create one above to get started.</p>
+					<p className={styles['empty-hint']}>Create one above to get started.</p>
 				</div>
 			) : (
 				<div className={styles['org-grid']}>
@@ -173,28 +173,28 @@ export default function OrgsPage() {
 									<span className={styles['org-name']}>{org.name}</span>
 									<div className={styles['card-badges']}>
 										{org.personal ? (
-											<span className={`${styles.badge} ${styles.personal} mono`}>
-												PERSONAL
+											<span className={`${styles.badge} ${styles.personal}`}>
+												Personal
 											</span>
 										) : (
-											<span className={`${styles.badge} ${styles.team} mono`}>
-												TEAM
+											<span className={`${styles.badge} ${styles.team}`}>
+												Team
 											</span>
 										)}
 										{isOwner(org) && (
-											<span className={`${styles.badge} ${styles.owner} mono`}>
-												OWNER
+											<span className={`${styles.badge} ${styles.owner}`}>
+												Owner
 											</span>
 										)}
 									</div>
 								</div>
 								<div className={styles['card-stats']}>
-									<span className={`${styles['card-stat']} mono`}>
+									<span className={styles['card-stat']}>
 										{memberCount} member{memberCount !== 1 ? 's' : ''}
 									</span>
 									{credits && (
 										<span
-											className={`${styles['card-stat']} mono ${hrs >= 0 ? styles.positive : styles.negative}`}
+											className={`${styles['card-stat']} ${hrs >= 0 ? styles.positive : styles.negative}`}
 										>
 											{hrs >= 0 ? '+' : ''}{hrs.toFixed(1)}h credits
 										</span>
@@ -208,7 +208,7 @@ export default function OrgsPage() {
 												style={{ width: `${Math.min(100, storage.percent_used)}%` }}
 											/>
 										</div>
-										<span className={`${styles['storage-text']} mono`}>
+										<span className={styles['storage-text']}>
 											{storage.used_gb} / {storage.quota_gb} GB
 										</span>
 									</div>

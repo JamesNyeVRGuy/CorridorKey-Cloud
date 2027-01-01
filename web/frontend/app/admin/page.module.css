@@ -16,8 +16,8 @@ button.stat-card:hover { border-color: var(--accent); background: var(--surface-
 	font-family: var(--font-sans); font-size: 28px; font-weight: 700;
 	color: var(--text-primary); letter-spacing: -0.02em; line-height: 1;
 }
-.stat-sub { font-size: 16px; color: var(--text-tertiary); font-weight: 400; }
-.stat-label { font-size: 12px; letter-spacing: 0.1em; color: var(--text-tertiary); }
+.stat-sub { font-size: 17px; color: var(--text-tertiary); font-weight: 400; }
+.stat-label { font-size: 13px; color: var(--text-tertiary); }
 
 .stat-alert {
 	position: absolute; top: 12px; right: 12px; width: 8px; height: 8px;
@@ -38,18 +38,18 @@ button.stat-card:hover { border-color: var(--accent); background: var(--surface-
 }
 
 .section-title {
-	font-size: 12px; letter-spacing: 0.1em; color: var(--text-tertiary); font-weight: 600;
+	font-size: var(--text-section); color: var(--text-primary); font-weight: 600;
 }
 
 .tier-list { display: flex; flex-direction: column; gap: var(--sp-2); }
 .tier-row {
 	display: flex; justify-content: space-between; align-items: center;
-	font-size: 13px; color: var(--text-secondary);
+	font-size: 14px; color: var(--text-secondary);
 }
 .tier-count { color: var(--text-primary); font-weight: 600; }
 
 .tier-badge {
-	font-size: 12px; padding: 2px 8px; border-radius: 3px; letter-spacing: 0.06em;
+	font-size: 13px; padding: 2px 8px; border-radius: var(--radius-sm);
 }
 .tier-badge[data-tier="pending"] { background: rgba(255, 242, 3, 0.12); color: var(--accent); }
 .tier-badge[data-tier="member"] { background: rgba(61, 184, 255, 0.12); color: var(--state-ready); }
@@ -58,5 +58,5 @@ button.stat-card:hover { border-color: var(--accent); background: var(--surface-
 .tier-badge[data-tier="platform_admin"] { background: rgba(255, 82, 82, 0.12); color: var(--state-error); }
 
 .credit-stats { display: flex; flex-direction: column; gap: var(--sp-2); }
-.credit-row { display: flex; justify-content: space-between; font-size: 13px; color: var(--text-secondary); }
+.credit-row { display: flex; justify-content: space-between; font-size: 14px; color: var(--text-secondary); }
 .credit-value { font-weight: 600; }

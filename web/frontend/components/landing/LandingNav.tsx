@@ -2,6 +2,7 @@
 
 import type { MouseEvent } from 'react';
 import Link from 'next/link';
+import Wordmark from '@/components/Wordmark';
 import { Button } from '@/components/ui/button';
 import styles from './landing.module.css';
 
@@ -14,7 +15,7 @@ export default function LandingNav({ onStartKeying, onSectionLink }: LandingNavP
 	return (
 		<nav className={styles.nav} aria-label="Landing">
 			<Link href="/" className={styles.logo}>
-				CorridorKey <i className={styles.logoCloud}>Cloud</i>
+				<Wordmark />
 			</Link>
 			<a
 				href="#how-it-works"

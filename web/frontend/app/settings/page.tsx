@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import InferenceForm from '@/components/InferenceForm';
 import { getActiveOrgId, getStoredUser } from '@/lib/auth';
 import {
@@ -20,6 +21,7 @@ function cx(...names: (string | false | null | undefined)[]): string {
 }
 
 export default function SettingsPage() {
+	const router = useRouter();
 	// Persisted stores and the stored user are only readable on the client;
 	// render nothing until hydration is done to avoid a mismatch.
 	const mounted = useSyncExternalStore(subscribeNoop, () => true, () => false);
@@ -85,21 +87,21 @@ export default function SettingsPage() {
 			<div className={styles.tabs}>
 				<button
 					type="button"
-					className={cx(styles.tab, 'mono', activeTab === 'processing' && styles.active)}
+					className={cx(styles.tab, activeTab === 'processing' && styles.active)}
 					onClick={() => setActiveTab('processing')}
 				>
 					Processing
 				</button>
 				<button
 					type="button"
-					className={cx(styles.tab, 'mono', activeTab === 'account' && styles.active)}
+					className={cx(styles.tab, activeTab === 'account' && styles.active)}
 					onClick={() => setActiveTab('account')}
 				>
 					Account
 				</button>
 				{isAdmin && (
-					<Link href="/admin/system" className={cx(styles.tab, 'mono', styles['tab-link'])}>
-						Server Config &rarr;
+					<Link href="/admin/system" className={cx(styles.tab, styles['tab-link'])}>
+						Server config
 					</Link>
 				)}
 			</div>
@@ -109,7 +111,7 @@ export default function SettingsPage() {
 					<>
 						{/* Upload & processing behavior */}
 						<section className={styles.card}>
-							<h2 className={cx(styles['card-title'], 'mono')}>PROCESSING</h2>
+							<h2 className={styles['card-title']}>Processing</h2>
 							<label className={styles['toggle-field']}>
 								<input
 									type="checkbox"
@@ -138,7 +140,7 @@ export default function SettingsPage() {
 
 						{/* Default parameters */}
 						<section className={cx(styles.card, styles['card-tall'])}>
-							<h2 className={cx(styles['card-title'], 'mono')}>DEFAULT PARAMETERS</h2>
+							<h2 className={styles['card-title']}>Default parameters</h2>
 							<p className={styles['card-desc']}>Pre-fill values for the inference form.</p>
 							<InferenceForm
 								params={defaultParams}
@@ -151,21 +153,21 @@ export default function SettingsPage() {
 
 						{/* Help */}
 						<section className={styles.card}>
-							<h2 className={cx(styles['card-title'], 'mono')}>HELP</h2>
+							<h2 className={styles['card-title']}>Help</h2>
 							<div className={styles['help-row']}>
 								<div className={styles['help-info']}>
-									<span className={styles['help-label']}>Welcome Guide</span>
-									<span className={styles['help-hint']}>Show the pipeline walkthrough again.</span>
+									<span className={styles['help-label']}>Guided tour</span>
+									<span className={styles['help-hint']}>Take the short walkthrough again.</span>
 								</div>
 								<button
 									type="button"
-									className={cx(styles['btn-secondary'], 'mono')}
+									className={styles['btn-secondary']}
 									onClick={() => {
 										localStorage.removeItem('ck:tour');
-										window.location.reload();
+										router.push('/clips');
 									}}
 								>
-									Restart Tour
+									Restart tour
 								</button>
 							</div>
 						</section>
@@ -173,7 +175,7 @@ export default function SettingsPage() {
 				) : (
 					<>
 						<section className={styles.card}>
-							<h2 className={cx(styles['card-title'], 'mono')}>PROFILE</h2>
+							<h2 className={styles['card-title']}>Profile</h2>
 							<div className={styles['profile-rows']}>
 								<div className={styles['profile-row']}>
 									<span className={styles['profile-label']}>Name</span>
@@ -181,19 +183,19 @@ export default function SettingsPage() {
 								</div>
 								<div className={styles['profile-row']}>
 									<span className={styles['profile-label']}>Email</span>
-									<span className={cx(styles['profile-value'], 'mono')}>{userEmail || '—'}</span>
+									<span className={styles['profile-value']}>{userEmail || '—'}</span>
 								</div>
 								<div className={styles['profile-row']}>
 									<span className={styles['profile-label']}>Tier</span>
-									<span className={cx(styles['tier-badge'], 'mono')} data-tier={userTier}>{userTier}</span>
+									<span className={styles['tier-badge']} data-tier={userTier}>{userTier}</span>
 								</div>
 							</div>
-							<Link href="/profile" className={cx(styles['btn-secondary'], 'mono')}>Edit Profile</Link>
+							<Link href="/profile" className={styles['btn-secondary']}>Edit profile</Link>
 						</section>
 
 						<section className={styles.card}>
-							<h2 className={cx(styles['card-title'], 'mono')}>KEYBOARD SHORTCUTS</h2>
-							<div className={cx(styles['shortcut-list'], 'mono')}>
+							<h2 className={styles['card-title']}>Keyboard shortcuts</h2>
+							<div className={styles['shortcut-list']}>
 								<div className={styles['shortcut-row']}><span className={styles['shortcut-key']}>?</span><span>Show keyboard shortcuts</span></div>
 								<div className={styles['shortcut-row']}><span className={styles['shortcut-key']}>← →</span><span>Previous / next frame</span></div>
 								<div className={styles['shortcut-row']}><span className={styles['shortcut-key']}>Space</span><span>Play / pause video preview</span></div>

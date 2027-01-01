@@ -28,8 +28,8 @@ export function CacheCard({ stats }: { stats: CacheStats }) {
 	return (
 		<section className={`${styles.card}${warning.active ? ` ${styles.alert}` : ''}`} aria-labelledby="cache-heading">
 			<div className={styles['card-header']}>
-				<h2 id="cache-heading" className={`${styles.title} mono`}>PREVIEW CACHE</h2>
-				{warning.active && <span className={`${styles.badge} mono`}>OVERFLOW WARNING</span>}
+				<h2 id="cache-heading" className={styles.title}>Preview cache</h2>
+				{warning.active && <span className={styles.badge}>Overflow warning</span>}
 			</div>
 			{warning.active && (
 				<ul className={styles.warnings}>
@@ -97,7 +97,7 @@ function LastRun({ title, run, nextRunAt }: { title: string; run: CacheRun | nul
 export function LastRuns({ stats }: { stats: CacheStats }) {
 	return (
 		<section className={styles.card} aria-labelledby="runs-heading">
-			<h2 id="runs-heading" className={`${styles.title} mono`}>LAST RUNS</h2>
+			<h2 id="runs-heading" className={styles.title}>Last runs</h2>
 			<LastRun title="Preview sweep" run={stats.last_runs.preview_cache_sweep} nextRunAt={stats.next_run_at} />
 			<LastRun title="Clip retention" run={stats.last_runs.clip_retention} nextRunAt={stats.next_run_at} />
 		</section>
