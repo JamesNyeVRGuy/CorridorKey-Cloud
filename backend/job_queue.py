@@ -252,17 +252,17 @@ class GPUJobQueue:
                             return False
 
             job.status = JobStatus.QUEUED
-            # Insert sorted by priority (higher first). Same priority = FIFO.
-            inserted = False
-            for idx in range(len(self._queue)):
-                if self._queue[idx].priority < job.priority:
-                    self._queue.insert(idx, job)
-                    inserted = True
-                    break
-            if not inserted:
-                self._queue.append(job)
+            self._insert_by_priority(job)
             logger.info(f"Job queued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
             return True
+
+    def _insert_by_priority(self, job: GPUJob) -> None:
+        """Insert sorted by priority (higher first). Same priority = FIFO. Caller holds the lock."""
+        for idx, other in enumerate(self._queue):
+            if other.priority < job.priority:
+                self._queue.insert(idx, job)
+                return
+        self._queue.append(job)
 
     def next_job(self) -> GPUJob | None:
         """Get the next pending job without starting it. Returns None if empty."""
@@ -377,8 +377,19 @@ class GPUJobQueue:
                     return True
             return False
 
+    def set_job_priority(self, job_id: str, priority: int) -> bool:
+        """Put a queued job last among jobs of *priority*. Returns False if it isn't queued."""
+        with self._lock:
+            job = next((j for j in self._queue if j.id == job_id), None)
+            if job is None:
+                return False
+            self._queue.remove(job)
+            job.priority = priority
+            self._insert_by_priority(job)
+            return True
+
     def requeue_job(self, job: GPUJob) -> None:
-        """Return a running job to the front of the queue (e.g. orphan reaper)."""
+        """Return a running job to the front of its priority group (e.g. orphan reaper)."""
         with self._lock:
             job.status = JobStatus.QUEUED
             job.claimed_by = None
@@ -390,7 +401,8 @@ class GPUJobQueue:
             job.last_progress_at = 0
             if job in self._running_jobs:
                 self._running_jobs.remove(job)
-            self._queue.appendleft(job)
+            front = next((i for i, other in enumerate(self._queue) if other.priority <= job.priority), len(self._queue))
+            self._queue.insert(front, job)
             logger.info(f"Job requeued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
     def mark_cancelled(self, job: GPUJob) -> None:
