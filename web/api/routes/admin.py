@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 
 from .. import gotrue_admin
 from ..audit import audit_from_request
@@ -477,6 +477,17 @@ def get_user_activity(user_id: str):
 # --- Server version ---
 
 
+@router.get("/verifications")
+def list_result_verifications(status: str | None = None, limit: Annotated[int, Query(ge=1, le=500)] = 100):
+    """Results of re-rendering jobs from untrusted nodes, newest first.
+
+    A ``failed`` check means two nodes disagreed, not which one was wrong.
+    """
+    from ..result_verification import list_verifications
+
+    return {"verifications": list_verifications(status=status, limit=limit)}
+
+
 @router.get("/version")
 def get_server_version():
     """Server version and build info. Platform admin only."""
@@ -629,7 +640,7 @@ def get_audit_log(
 
 class RetentionPolicyUpdate(BaseModel):
     enabled: bool | None = None
-    retention_days: dict[str, int] | None = None
+    retention_days: dict[str, StrictInt] | None = None
     delete_mode: str | None = None
     check_interval: int | None = None
 
@@ -657,6 +668,8 @@ def update_retention(req: RetentionPolicyUpdate):
     if req.enabled is not None:
         policy.enabled = req.enabled
     if req.retention_days is not None:
+        if any(days < -1 for days in req.retention_days.values()):
+            raise HTTPException(status_code=400, detail="retention_days values must be >= -1")
         policy.retention_days = req.retention_days
     if req.delete_mode is not None:
         if req.delete_mode not in ("outputs_only", "full"):

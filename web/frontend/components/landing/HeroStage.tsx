@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, type PointerEvent } from 'react';
+import { createHeroRenderer } from './heroRenderer';
 import styles from './landing.module.css';
 
 const SLICE_VARS = ['--ck-slice-a', '--ck-slice-m', '--ck-slice-d'] as const;
@@ -20,59 +21,90 @@ const RESTING_SECTION = 0;
 const COLLAPSED = 10;
 /** How far the dividers lean left from top to bottom, in % of the width (see the clip-paths). */
 const SLANT = 8;
-/** Rows cropped at each edge of a pass, so video compression can't bleed in its neighbour. */
-const ROW_INSET = 2;
+/** A little longer than the CSS transition of the dividers. */
+const SLIDE_MS = 600;
 
 interface HeroStageProps {
 	reducedMotion: boolean;
 }
 
+function readEdges(stage: HTMLElement): number[] {
+	const computed = getComputedStyle(stage);
+	return SLICE_VARS.map((v) => parseFloat(computed.getPropertyValue(v)));
+}
+
 /**
  * A short looping clip split into passes. The section under the pointer (or tapped) expands.
  *
- * One video holds the four passes stacked in rows, and each frame is copied to one canvas per pass,
- * so the passes can't drift apart. Until it plays, and with reduced motion, still images show.
+ * One video holds the four passes stacked in rows and is drawn into one canvas, so the passes can't
+ * drift apart. Until it plays, and with reduced motion or no WebGL, still images show.
  */
 export default function HeroStage({ reducedMotion }: HeroStageProps) {
 	const stageRef = useRef<HTMLDivElement>(null);
 	const videoRef = useRef<HTMLVideoElement>(null);
+	const layersRef = useRef<HTMLDivElement>(null);
+	/** Redraws while the dividers slide. Set while the clip plays. */
+	const slideRef = useRef<(() => void) | null>(null);
 
 	useEffect(() => {
 		const stage = stageRef.current;
 		const video = videoRef.current;
-		if (!stage || !video || reducedMotion) return;
+		const layers = layersRef.current;
+		if (!stage || !video || !layers || reducedMotion) return;
 		const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
 		if (connection?.saveData) return;
 
-		const canvases = [...stage.querySelectorAll('canvas')];
+		// Made here, not in JSX: a canvas can't get a new context once its old one is disposed.
+		const canvas = document.createElement('canvas');
+		canvas.className = styles.stageCanvas;
+		const renderer = createHeroRenderer(canvas, SLANT);
+		if (!renderer) return;
+		layers.append(canvas);
+
 		const hasFrameCallback = 'requestVideoFrameCallback' in video;
-		let handle = 0;
+		let edges = readEdges(stage);
+		let frameHandle = 0;
+		let slideHandle = 0;
+		let slideUntil = 0;
+		let lastTime = -1;
 
-		function schedule() {
+		function scheduleFrame() {
 			if (!video) return;
-			handle = hasFrameCallback
-				? video.requestVideoFrameCallback(draw)
-				: requestAnimationFrame(draw);
+			frameHandle = hasFrameCallback
+				? video.requestVideoFrameCallback(drawFrame)
+				: requestAnimationFrame(drawFrame);
 		}
 
-		function draw() {
-			if (!video) return;
-			if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-				const width = video.videoWidth;
-				const row = video.videoHeight / PASSES.length;
-				const height = row - ROW_INSET * 2;
-				canvases.forEach((canvas, i) => {
-					if (canvas.width !== width || canvas.height !== height) {
-						canvas.width = width;
-						canvas.height = height;
-					}
-					canvas
-						.getContext('2d')
-						?.drawImage(video, 0, row * i + ROW_INSET, width, height, 0, 0, width, height);
-				});
+		function drawFrame() {
+			if (!video || !layers || !renderer) return;
+			// Without the frame callback this runs on every screen refresh, so skip repeated frames.
+			if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.currentTime !== lastTime) {
+				lastTime = video.currentTime;
+				renderer.upload(video);
+				// While the dividers slide, slide() draws on every screen refresh anyway.
+				if (!slideHandle) renderer.draw(edges);
+				layers.dataset.playing = '';
 			}
-			schedule();
+			scheduleFrame();
 		}
+
+		function slide() {
+			if (!stage || !renderer) return;
+			edges = readEdges(stage);
+			if (lastTime >= 0) renderer.draw(edges);
+			slideHandle = performance.now() < slideUntil ? requestAnimationFrame(slide) : 0;
+		}
+
+		slideRef.current = () => {
+			slideUntil = performance.now() + SLIDE_MS;
+			if (!slideHandle) slideHandle = requestAnimationFrame(slide);
+		};
+
+		const resizer = new ResizeObserver(() => {
+			renderer.resize();
+			if (lastTime >= 0) renderer.draw(edges);
+		});
+		resizer.observe(canvas);
 
 		// Load the clip and play it only while the hero is on screen.
 		const observer = new IntersectionObserver(([entry]) => {
@@ -89,13 +121,28 @@ export default function HeroStage({ reducedMotion }: HeroStageProps) {
 			video.play().catch(() => {});
 		});
 		observer.observe(stage);
-		schedule();
+		scheduleFrame();
+
+		function stop() {
+			slideRef.current = null;
+			observer.disconnect();
+			resizer.disconnect();
+			if (video) {
+				if (hasFrameCallback) video.cancelVideoFrameCallback(frameHandle);
+				else cancelAnimationFrame(frameHandle);
+				video.pause();
+			}
+			cancelAnimationFrame(slideHandle);
+			delete layers?.dataset.playing;
+			canvas.remove();
+		}
+		// The graphics driver can reset. Go back to the still images.
+		canvas.addEventListener('webglcontextlost', stop);
 
 		return () => {
-			observer.disconnect();
-			if (hasFrameCallback) video.cancelVideoFrameCallback(handle);
-			else cancelAnimationFrame(handle);
-			video.pause();
+			canvas.removeEventListener('webglcontextlost', stop);
+			stop();
+			renderer.dispose();
 		};
 	}, [reducedMotion]);
 
@@ -104,8 +151,7 @@ export default function HeroStage({ reducedMotion }: HeroStageProps) {
 		const x =
 			((e.clientX - rect.left) / rect.width) * 100 +
 			((e.clientY - rect.top) / rect.height) * SLANT;
-		const computed = getComputedStyle(stage);
-		return SLICE_VARS.filter((v) => x >= parseFloat(computed.getPropertyValue(v))).length;
+		return readEdges(stage).filter((edge) => x >= edge).length;
 	}
 
 	function open(stage: HTMLElement, section: number) {
@@ -115,6 +161,7 @@ export default function HeroStage({ reducedMotion }: HeroStageProps) {
 			const edge = i < section ? COLLAPSED * (i + 1) : 100 - COLLAPSED * (3 - i);
 			stage.style.setProperty(v, `${edge}%`);
 		});
+		slideRef.current?.();
 	}
 
 	function handleHover(e: PointerEvent<HTMLDivElement>) {
@@ -147,10 +194,10 @@ export default function HeroStage({ reducedMotion }: HeroStageProps) {
 				Looping clip of a furry character on a green screen, split into its plate, matte, foreground and
 				comp passes.
 			</span>
-			<div className={styles.stageLayers} aria-hidden="true">
+			<div ref={layersRef} className={styles.stageLayers} aria-hidden="true">
 				<video ref={videoRef} className={styles.stageVideo} muted loop playsInline preload="none" tabIndex={-1} />
 				{PASSES.map((pass) => (
-					<canvas key={pass.name} className={`${styles.stageLayer} ${pass.slice}`} />
+					<div key={pass.name} className={`${styles.stageLayer} ${pass.slice}`} />
 				))}
 				<b className={`${styles.divider} ${styles.divA}`} />
 				<b className={`${styles.divider} ${styles.divM}`} />

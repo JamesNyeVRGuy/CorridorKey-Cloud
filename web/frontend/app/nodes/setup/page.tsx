@@ -273,7 +273,7 @@ ${common}`;
 								onClick={() => setGpuVendor('nvidia')}
 							>
 								<span className={styles.gpuBrand}>NVIDIA</span>
-								<span className={styles.gpuDetail}>RTX 3060+ (12GB VRAM minimum)</span>
+								<span className={styles.gpuDetail}>RTX 20-series or newer, 4 GB VRAM (6 GB for 4K)</span>
 							</button>
 							<button
 								className={`${styles.gpuOption} ${gpuVendor === 'amd' ? styles.selected : ''}`}

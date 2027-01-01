@@ -420,7 +420,7 @@ def test_node_result_that_loses_its_claim_midway_has_no_side_effects(two_replica
     monkeypatch.setattr(worker, "_chain_next_pipeline_step", lambda *a: chained.append(a))
 
     request = nodes_routes.JobResultRequest(job_id=claimed.id, status=status, error_message="boom")
-    assert nodes_routes.report_job_result("node-1", request, None) == {"status": "ignored"}
+    assert nodes_routes.report_job_result("node-1", request, None, None) == {"status": "ignored"}
 
     assert (charged, chained, env.status_events, env.failures) == ([], [], [], [])
     assert env.idle_calls == ["node-1"]

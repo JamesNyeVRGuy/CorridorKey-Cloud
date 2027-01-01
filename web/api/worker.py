@@ -63,6 +63,21 @@ _logged_gpu_unavailable_reason: str | None = None
 # giving remote nodes a head start. 0 = no delay (claim immediately).
 _local_claim_delay: float = 0.0
 
+_SETTINGS_CACHE_TTL = 5.0
+_settings_lock = threading.Lock()
+_settings_loaded_at: float | None = None
+_settings_refreshing = False
+_setting_versions: dict[str, int] = {
+    "local_gpu_enabled": 0,
+    "vram_limit_gb": 0,
+    "local_claim_delay": 0,
+}
+_setting_writes_in_flight: dict[str, int] = {
+    "local_gpu_enabled": 0,
+    "vram_limit_gb": 0,
+    "local_claim_delay": 0,
+}
+
 
 def _probe_local_gpu_capability() -> tuple[bool, str | None]:
     """Check whether this host can execute local GPU jobs."""
@@ -131,14 +146,94 @@ def _wait_for_job_claim(stop_event: threading.Event) -> None:
     stop_event.wait(0.5)
 
 
+def _refresh_settings(force: bool = False) -> None:
+    """Refresh cached worker admin settings from storage when stale.
+
+    Does nothing before restore_settings() has run so tests that patch module
+    globals directly keep working.
+    """
+    global _settings_loaded_at, _settings_refreshing, _local_gpu_enabled, _vram_limit_gb, _local_claim_delay
+    with _settings_lock:
+        if not force:
+            if _settings_loaded_at is None:
+                return
+            if (time.monotonic() - _settings_loaded_at) < _SETTINGS_CACHE_TTL:
+                return
+            if _settings_refreshing:
+                return
+            _settings_refreshing = True
+        snap_versions = dict(_setting_versions)
+        snap_in_flight = dict(_setting_writes_in_flight)
+
+    capability_changed = False
+    try:
+        try:
+            from .database import get_storage
+
+            storage = get_storage()
+            fetched = {
+                "local_gpu_enabled": bool(storage.get_setting("local_gpu_enabled", True, strict=True)),
+                "vram_limit_gb": max(0.0, float(storage.get_setting("vram_limit_gb", 0.0, strict=True))),
+                "local_claim_delay": max(0.0, float(storage.get_setting("local_claim_delay", 0.0, strict=True))),
+            }
+        except Exception as exc:
+            logger.warning("Failed to refresh worker settings from storage: %s", exc)
+            with _settings_lock:
+                _settings_loaded_at = time.monotonic()
+            return
+
+        with _settings_lock:
+
+            def _can_apply(key: str) -> bool:
+                return (
+                    snap_in_flight[key] == 0
+                    and _setting_writes_in_flight[key] == 0
+                    and _setting_versions[key] == snap_versions[key]
+                )
+
+            if _can_apply("local_gpu_enabled"):
+                new_enabled = fetched["local_gpu_enabled"]
+                if new_enabled != _local_gpu_enabled:
+                    _local_gpu_enabled = new_enabled
+                    capability_changed = True
+            if _can_apply("vram_limit_gb"):
+                new_vram = fetched["vram_limit_gb"]
+                if new_vram != _vram_limit_gb:
+                    _vram_limit_gb = new_vram
+                    capability_changed = True
+            if _can_apply("local_claim_delay"):
+                _local_claim_delay = fetched["local_claim_delay"]
+            _settings_loaded_at = time.monotonic()
+    finally:
+        if not force:
+            with _settings_lock:
+                _settings_refreshing = False
+
+    if capability_changed:
+        invalidate_local_gpu_capability()
+
+
+def _persist_setting(key: str, value: object) -> None:
+    try:
+        from .database import get_storage
+
+        get_storage().set_setting(key, value)
+    finally:
+        with _settings_lock:
+            _setting_versions[key] += 1
+            _setting_writes_in_flight[key] -= 1
+
+
 def set_local_gpu_enabled(enabled: bool) -> None:
     global _local_gpu_enabled
-    _local_gpu_enabled = enabled
+    enabled = bool(enabled)
+    with _settings_lock:
+        _local_gpu_enabled = enabled
+        _setting_versions["local_gpu_enabled"] += 1
+        _setting_writes_in_flight["local_gpu_enabled"] += 1
     invalidate_local_gpu_capability()
     logger.info(f"Local GPU processing {'enabled' if enabled else 'disabled (remote-only)'}")
-    from .database import get_storage
-
-    get_storage().set_setting("local_gpu_enabled", enabled)
+    _persist_setting("local_gpu_enabled", enabled)
 
 
 def local_gpu_allowed() -> bool:
@@ -147,52 +242,61 @@ def local_gpu_allowed() -> bool:
 
 
 def get_local_gpu_enabled() -> bool:
-    return _local_gpu_enabled and local_gpu_allowed()
+    _refresh_settings()
+    with _settings_lock:
+        enabled = _local_gpu_enabled
+    return enabled and local_gpu_allowed()
 
 
 def set_local_claim_delay(seconds: float) -> None:
     global _local_claim_delay
-    _local_claim_delay = max(0.0, seconds)
-    logger.info(f"Local claim delay set to {_local_claim_delay:.1f}s")
-    from .database import get_storage
-
-    get_storage().set_setting("local_claim_delay", seconds)
+    clamped = max(0.0, seconds)
+    with _settings_lock:
+        _local_claim_delay = clamped
+        _setting_versions["local_claim_delay"] += 1
+        _setting_writes_in_flight["local_claim_delay"] += 1
+    logger.info(f"Local claim delay set to {clamped:.1f}s")
+    _persist_setting("local_claim_delay", clamped)
 
 
 def get_local_claim_delay() -> float:
-    return _local_claim_delay
+    _refresh_settings()
+    with _settings_lock:
+        return _local_claim_delay
 
 
 def set_vram_limit(gb: float) -> None:
     global _vram_limit_gb
-    _vram_limit_gb = max(0.0, gb)
+    clamped = max(0.0, gb)
+    with _settings_lock:
+        _vram_limit_gb = clamped
+        _setting_versions["vram_limit_gb"] += 1
+        _setting_writes_in_flight["vram_limit_gb"] += 1
     invalidate_local_gpu_capability()
-    logger.info(f"VRAM limit set to {_vram_limit_gb:.1f} GB")
-    from .database import get_storage
-
-    get_storage().set_setting("vram_limit_gb", gb)
+    logger.info(f"VRAM limit set to {clamped:.1f} GB")
+    _persist_setting("vram_limit_gb", clamped)
 
 
 def restore_settings() -> None:
     """Restore persisted settings on startup."""
-    global _local_gpu_enabled, _vram_limit_gb, _local_claim_delay
-    from .database import get_storage
-
-    storage = get_storage()
-    _local_gpu_enabled = storage.get_setting("local_gpu_enabled", True)
-    _vram_limit_gb = storage.get_setting("vram_limit_gb", 0.0)
+    _refresh_settings(force=True)
     invalidate_local_gpu_capability()
-    if not _local_gpu_enabled:
+    with _settings_lock:
+        enabled = _local_gpu_enabled
+        vram = _vram_limit_gb
+        delay = _local_claim_delay
+    if not enabled:
         logger.info("Restored setting: local GPU processing disabled (remote-only)")
-    if _vram_limit_gb > 0:
-        logger.info(f"Restored setting: VRAM limit {_vram_limit_gb:.1f} GB")
-    _local_claim_delay = storage.get_setting("local_claim_delay", 0.0)
-    if _local_claim_delay > 0:
-        logger.info(f"Restored setting: local claim delay {_local_claim_delay:.1f}s")
+    if vram > 0:
+        logger.info(f"Restored setting: VRAM limit {vram:.1f} GB")
+    if delay > 0:
+        logger.info(f"Restored setting: local claim delay {delay:.1f}s")
 
 
 def get_vram_limit() -> float:
-    return _vram_limit_gb
+    _refresh_settings()
+    with _settings_lock:
+        return _vram_limit_gb
 
 
 def _get_free_vram_gb() -> float | None:
@@ -220,16 +324,15 @@ def _can_start_gpu_job() -> bool:
     can run simultaneously with no throttle. MLX unified memory checking
     is not yet implemented.
     """
-    if _vram_limit_gb <= 0:
+    limit = get_vram_limit()
+    if limit <= 0:
         return True  # no limit set
     free = _get_free_vram_gb()
     if free is None:
         return True  # non-CUDA (e.g. MLX) — can't check, allow it
-    can = free >= _vram_limit_gb
+    can = free >= limit
     if not can:
-        logger.warning(
-            f"VRAM check: {free:.1f} GB free < {_vram_limit_gb:.1f} GB required — waiting for VRAM to free up"
-        )
+        logger.warning(f"VRAM check: {free:.1f} GB free < {limit:.1f} GB required — waiting for VRAM to free up")
     return can
 
 
@@ -262,6 +365,16 @@ def _find_clip(service: CorridorKeyService, clips_dir: str, clip_name: str):
     return None
 
 
+class _JobCancelEvent:
+    """A job's cancel flag in the form extract_frames() polls."""
+
+    def __init__(self, job: GPUJob):
+        self._job = job
+
+    def is_set(self) -> bool:
+        return self._job.is_cancelled
+
+
 def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
     """Extract frames from a video clip."""
     video_path = None
@@ -279,25 +392,25 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
         raise CorridorKeyError(f"No video file found for clip '{clip.name}'")
     frames_dir = os.path.join(clip.root_path, "Frames")
 
-    cancel_event = threading.Event()
-
     def on_progress(current: int, total: int) -> None:
         job.current_frame = current
         job.total_frames = total
         manager.send_job_progress(job.id, clip.name, current, total, org_id=job.org_id)
-        if job.is_cancelled:
-            cancel_event.set()
 
     # Rejects a mislabelled file or an oversized stream before anything is decoded.
     info = media_sandbox.probe_video(video_path)
+    total_frames = info.get("frame_count", 0)
     count = extract_frames(
         video_path,
         frames_dir,
         input_format=media_sandbox.validate_video(video_path),
-        total_frames=info.get("frame_count", 0),
+        total_frames=total_frames,
         on_progress=on_progress,
-        cancel_event=cancel_event,
+        cancel_event=_JobCancelEvent(job),
+        # An interrupted extraction starts over, so a long clip must fit in one run.
+        timeout=max(600, total_frames / 2),
     )
+    job.check_cancelled()
     logger.info(f"Extracted {count} frames for clip '{clip.name}'")
 
     try:
@@ -324,6 +437,8 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, q
     clip = _find_clip(service, clips_dir, job.clip_name)
     if clip is None:
         raise CorridorKeyError(f"Clip '{job.clip_name}' not found")
+    if clip.input_asset is None and clip.error_message:  # refused source; a worker would not know
+        raise CorridorKeyError(clip.error_message)
     sandboxed = gpu_sandbox.enabled()
 
     def check_cancelled() -> None:
@@ -456,9 +571,12 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
             )
             return
 
+    from .routes.clips import set_job_min_vram
+
     for next_job in next_jobs:
         next_job.org_id = job.org_id
         next_job.submitted_by = job.submitted_by
+        set_job_min_vram(next_job, clip)
         # Pin to the same node for single (non-sharded) jobs only
         if len(next_jobs) == 1 and job.claimed_by and not is_local_claimer(job.claimed_by):
             next_job.preferred_node = job.claimed_by
@@ -572,6 +690,8 @@ def worker_loop(
     this process on a single GPU, or in GPUWorkerPool subprocesses on several.
     """
     global _running_gpu_count
+
+    from .routes.admin import is_maintenance_active
 
     gpu_allowed = local_gpu_allowed()
     if not gpu_allowed:
@@ -709,6 +829,10 @@ def worker_loop(
             stop_event.wait(0.5)
             continue
 
+        if is_maintenance_active():  # running jobs finish, queued ones wait
+            stop_event.wait(2.0)
+            continue
+
         # Always try CPU jobs first — they never block on GPU availability
         cpu_job = queue.claim_job(local_claimer_id(), accepted_types=_cpu_types)
         if cpu_job:
@@ -726,7 +850,7 @@ def worker_loop(
             stop_event.wait(0.5)
             continue
 
-        if not (gpu_allowed and _local_gpu_enabled):
+        if not (gpu_allowed and get_local_gpu_enabled()):
             stop_event.wait(1.0)
             continue
 
@@ -737,8 +861,9 @@ def worker_loop(
             continue
 
         # Claim delay: give remote nodes a head start on GPU jobs
-        if _local_claim_delay > 0:
-            stop_event.wait(_local_claim_delay)
+        claim_delay = get_local_claim_delay()
+        if claim_delay > 0:
+            stop_event.wait(claim_delay)
             # Re-check if job was claimed by a node during the delay
             if queue.next_job() is not peeked:
                 continue

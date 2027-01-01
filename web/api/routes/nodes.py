@@ -7,7 +7,7 @@ import logging
 import os
 import tarfile
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -15,6 +15,7 @@ from backend.frame_ranges import inclusive_frame_slice
 from backend.job_queue import GPUJob, JobStatus
 from backend.natural_sort import natsorted
 
+from .. import result_verification as verification
 from ..deps import get_node_state, get_queue, get_service
 from ..node_file_names import node_file_aliases
 from ..nodes import GPUSlot, NodeInfo, NodeSchedule
@@ -429,17 +430,17 @@ def register_node(req: NodeRegisterRequest, request: Request):
     record_security_warning(req.node_id, security_warnings)
 
     # --- VRAM check ---
-    # Minimum 10GB VRAM required (GVM needs ~8GB + headroom for frames/OS).
-    # Nodes below this will fail every job and waste everyone's time.
-    _MIN_NODE_VRAM_GB = float(_os.environ.get("CK_MIN_NODE_VRAM_GB", "10.0").strip())
-    node_vram = req.vram_total_gb
-    if req.gpus:
-        node_vram = max(g.vram_total_gb for g in req.gpus)
-    if _MIN_NODE_VRAM_GB > 0 and node_vram < _MIN_NODE_VRAM_GB:
+    from backend.vram import get_min_node_vram_gb, vram_meets_requirement
+
+    min_vram = get_min_node_vram_gb()
+    node_vram = max((g.vram_total_gb for g in req.gpus), default=0.0) if req.gpus else req.vram_total_gb
+    if min_vram > 0 and not vram_meets_requirement(node_vram, min_vram):
         raise HTTPException(
             status_code=403,
-            detail=f"Node rejected: GPU has {node_vram:.1f}GB VRAM, minimum {_MIN_NODE_VRAM_GB:.0f}GB required. "
-            f"GVM alpha generation needs ~8GB and inference needs ~4GB plus headroom.",
+            detail=(
+                f"Node rejected: GPU has {node_vram:.1f}GB VRAM, minimum {min_vram:g}GB required. "
+                "CorridorKey 2.0 requires at least 4GB VRAM for inference (6GB for 4K)."
+            ),
         )
 
     # --- Registration ---
@@ -660,7 +661,7 @@ def set_accepted_types(node_id: str, req: AcceptedTypesRequest, request: Request
 
 
 @router.get("/{node_id}/next-job")
-async def get_next_job(node_id: str, request: Request):
+async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Query(default=None)):
     """Get the next available job for a node to process.
 
     Uses reputation-weighted dispatch: low-reputation nodes are delayed
@@ -725,18 +726,23 @@ async def get_next_job(node_id: str, request: Request):
     owner_id = node.owner_user_id or _get_node_owner_id(request, node_id)
     if owner_id and _is_user_banned(owner_id):
         raise HTTPException(status_code=403, detail="Node token owner is suspended")
+    from backend.vram import node_vram_for_gpu
+
     job = queue.claim_job(
         node_id,
         accepted_types=node.accepted_types or None,
         org_id=claim_org,
         exclude_orgs=exclude_orgs or None,
+        vram_gb=node_vram_for_gpu(node, gpu_index),
+        claimer_tags=verification.claimer_tags(node_id, owner_id, node.org_id),
     )
     if job is None:
         return {"job": None}
 
     # Assign the job to this node
     get_node_state().set_busy(node_id, job.id)
-    manager.send_job_status(job.id, JobStatus.RUNNING.value, org_id=job.org_id, clip_name=job.clip_name)
+    if not verification.is_verification(job):
+        manager.send_job_status(job.id, JobStatus.RUNNING.value, org_id=job.org_id, clip_name=job.clip_name)
 
     # Build job payload with file info
     clip = None
@@ -748,15 +754,16 @@ async def get_next_job(node_id: str, request: Request):
             break
 
     # Shared storage skips file transfer, but only for nodes allowed to see the path.
-    use_shared = node.shared_storage is not None
+    # A check always uploads, so it can't touch the outputs it is compared with.
+    use_shared = node.shared_storage is not None and not verification.is_verification(job)
     if use_shared and not _may_use_shared_storage(node, owner_id, job):
         use_shared = False
         logger.info("Node %s: job %s uses file transfer, shared storage is not allowed for it", node_id, job.id)
 
     payload = {
         "id": job.id,
-        "job_type": job.job_type.value,
-        "params": job.params,
+        "job_type": verification.public_job_type(job),
+        "params": verification.public_params(job),
         "use_shared_storage": use_shared,
         # A shared-storage node reads the clip folder directly, so it needs the path.
         "shared_clip_root": clip.root_path if clip and use_shared else None,
@@ -831,7 +838,7 @@ def report_job_progress(
     cancelled = job is not None and (
         job.status == JobStatus.CANCELLED or (job.status == JobStatus.RUNNING and queue.is_cancel_requested(job))
     )
-    if current > 0 or total > 0 or has_phase:
+    if (current > 0 or total > 0 or has_phase) and not (job and verification.is_verification(job)):
         ws_current = job.current_frame if job else current
         ws_total = job.total_frames if job else total
         ws_phase = job.phase if (job and has_phase) else phase
@@ -863,7 +870,8 @@ def report_job_warning(node_id: str, req: JobWarningRequest, request: Request):
         raise HTTPException(status_code=403, detail="Job is assigned to a different node")
     message = _restore_clip_name(req.message, job)
     logger.warning("Job %s warning from node %s: %s", req.job_id, node_id, message)
-    manager.send_job_warning(req.job_id, message, org_id=job.org_id, clip_name=job.clip_name)
+    if not verification.is_verification(job):
+        manager.send_job_warning(req.job_id, message, org_id=job.org_id, clip_name=job.clip_name)
     return {"status": "ok"}
 
 
@@ -875,7 +883,7 @@ def _ignore_lost_claim(node_id: str, job: GPUJob) -> dict[str, str]:
 
 
 @router.post("/{node_id}/job-result")
-def report_job_result(node_id: str, req: JobResultRequest, request: Request):
+def report_job_result(node_id: str, req: JobResultRequest, request: Request, background: BackgroundTasks):
     """Node reports job completion or failure."""
     _check_node_identity(request, node_id)
     queue = get_queue()
@@ -913,6 +921,9 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
     if req.status not in ("completed", "cancelled") and queue.is_cancel_requested(job):
         # Older nodes report a job they stopped on request as failed.
         req.status = "cancelled"
+
+    if verification.is_verification(job):
+        return _finish_verification(node_id, node, job, req, elapsed, background)
 
     if req.status == "completed" or req.status == "cancelled":
         finished = queue.complete_job(job) if req.status == "completed" else queue.mark_cancelled(job)
@@ -967,6 +978,45 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
         service = get_service()
         _chain_next_pipeline_step(job, queue, _node_clips_dir(node_id, org_id=job.org_id), service)
 
+        owner_id = _get_node_owner_id(request, node_id)
+        # Nodes that may use shared storage are the org's own or a platform admin's: trusted.
+        if node and verification.eligible(job) and not _may_use_shared_storage(node, owner_id, job):
+            background.add_task(_start_verification, job, node_id, owner_id, node.org_id)
+
+    return {"status": "ok"}
+
+
+def _start_verification(job: GPUJob, node_id: str, owner_id: str | None, node_org: str | None) -> None:
+    clips = get_service().scan_clips(resolve_node_clips_dir(job.org_id))
+    clip = next((c for c in clips if c.name == job.clip_name), None)
+    if clip:
+        tags = verification.claimer_tags(node_id, owner_id, node_org)
+        verification.start(job, node_id, tags, clip.root_path, get_queue())
+
+
+def _finish_verification(node_id, node, job, req: JobResultRequest, elapsed: float, background: BackgroundTasks):
+    """A check finished: pay the node, compare in the background, never bill or notify the job's org."""
+    queue = get_queue()
+    if req.status == "completed":
+        finished = queue.complete_job(job)
+    elif req.status == "cancelled":
+        finished = queue.mark_cancelled(job)
+    else:
+        finished = queue.fail_job(job, req.error_message or "Unknown error")
+    if finished is False:
+        return _ignore_lost_claim(node_id, job)
+    if req.status == "completed":
+        if elapsed > 0 and node and node.org_id:
+            from ..gpu_credits import add_contributed
+
+            add_contributed(node.org_id, elapsed)
+        from ..node_reputation import record_job_completed
+
+        record_job_completed(
+            node_id, job.total_frames, elapsed, download_mbps=req.download_mbps, upload_mbps=req.upload_mbps
+        )
+    get_node_state().set_idle(node_id)
+    background.add_task(verification.finish, job, node_id, req.status == "completed")
     return {"status": "ok"}
 
 
@@ -1077,9 +1127,14 @@ def _bundle_response(clip, pass_name: str, dirs: list[str], start: int, end: int
     )
 
 
-async def _receive_bundle(node_id: str, clip, subdir: str, request: Request) -> tuple[int, int]:
-    """Extract an uploaded tar into the clip's output dir. Returns (file_count, bytes_received)."""
-    target_dir = os.path.join(clip.root_path, subdir)
+def _upload_root(job, clip) -> str:
+    """Folder a job's results go under. A check never writes into the clip's own outputs."""
+    return verification.result_dir(job) if verification.is_verification(job) else clip.root_path
+
+
+async def _receive_bundle(node_id: str, root: str, subdir: str, request: Request) -> tuple[int, int]:
+    """Extract an uploaded tar into *root*'s output dir. Returns (file_count, bytes_received)."""
+    target_dir = os.path.join(root, subdir)
     os.makedirs(target_dir, exist_ok=True)
 
     # Stream the request body to a temp file to avoid holding the entire tar in memory.
@@ -1134,9 +1189,9 @@ async def _receive_bundle(node_id: str, clip, subdir: str, request: Request) -> 
     return count, total_bytes
 
 
-async def _receive_file(clip, subdir: str, filename: str, file: UploadFile) -> int:
+async def _receive_file(root: str, subdir: str, filename: str, file: UploadFile) -> int:
     """Save one uploaded result file. Returns bytes received."""
-    target_dir = os.path.join(clip.root_path, subdir)
+    target_dir = os.path.join(root, subdir)
     os.makedirs(target_dir, exist_ok=True)
 
     fpath = safe_join(target_dir, filename)
@@ -1158,6 +1213,9 @@ async def _receive_file(clip, subdir: str, filename: str, file: UploadFile) -> i
 def _send_upload_progress(job_id: str, clip_name: str, pass_name: str, total_bytes: int, count: int) -> None:
     """Broadcast upload progress for a pass (CRKY-96)."""
     job = get_queue().find_job_by_id(job_id)
+    if job and verification.is_verification(job):
+        verification.discard_unsampled(job)
+        return
     oid = job.org_id if job else None
     manager.send_upload_progress(job_id, clip_name, pass_name, total_bytes, count, org_id=oid)
 
@@ -1211,7 +1269,7 @@ async def upload_job_bundle(node_id: str, job_id: str, pass_name: str, request: 
     _check_node_identity(request, node_id)
     subdir = _output_subdir(pass_name)
     job, clip = _job_keyed_clip(node_id, job_id)
-    count, total_bytes = await _receive_bundle(node_id, clip, subdir, request)
+    count, total_bytes = await _receive_bundle(node_id, _upload_root(job, clip), subdir, request)
     if count > 0:
         _send_upload_progress(job_id, job.clip_name, pass_name, total_bytes, count)
     return {"status": "ok", "count": count}
@@ -1223,7 +1281,7 @@ async def upload_job_file(node_id: str, job_id: str, pass_name: str, filename: s
     _check_node_identity(request, node_id)
     subdir = _output_subdir(pass_name)
     job, clip = _job_keyed_clip(node_id, job_id)
-    total_bytes = await _receive_file(clip, subdir, filename, file)
+    total_bytes = await _receive_file(_upload_root(job, clip), subdir, filename, file)
     _send_upload_progress(job_id, job.clip_name, pass_name, total_bytes, 1)
     return {"status": "ok"}
 
@@ -1282,7 +1340,8 @@ async def upload_result_bundle(
     _check_node_identity(request, node_id)
     subdir = _output_subdir(pass_name)
     clip = _claimed_job_clip(node_id, clip_name, job_id)
-    count, total_bytes = await _receive_bundle(node_id, clip, subdir, request)
+    root = _upload_root(get_queue().find_job_by_id(job_id), clip)
+    count, total_bytes = await _receive_bundle(node_id, root, subdir, request)
     if job_id and count > 0:
         _send_upload_progress(job_id, clip_name, pass_name, total_bytes, count)
     return {"status": "ok", "count": count}
@@ -1302,7 +1361,8 @@ async def upload_result_file(
     _check_node_identity(request, node_id)
     subdir = _output_subdir(pass_name)
     clip = _claimed_job_clip(node_id, clip_name, job_id)
-    total_bytes = await _receive_file(clip, subdir, filename, file)
+    root = _upload_root(get_queue().find_job_by_id(job_id), clip)
+    total_bytes = await _receive_file(root, subdir, filename, file)
     if job_id:
         _send_upload_progress(job_id, clip_name, pass_name, total_bytes, 1)
     return {"status": "ok"}

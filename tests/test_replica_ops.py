@@ -10,6 +10,8 @@ import signal
 import socket
 import threading
 import time
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import fakeredis
 import httpx
@@ -255,6 +257,8 @@ class TestLocalGpuWorker:
         monkeypatch.setenv("CK_API_REPLICAS", replicas)
         monkeypatch.setattr(worker, "_local_gpu_enabled", True)
         monkeypatch.setattr(worker, "_local_claim_delay", 0.0)
+        monkeypatch.setattr(worker, "_settings_loaded_at", None)
+        monkeypatch.setattr(worker, "_settings_refreshing", False)
         monkeypatch.setattr(worker, "_detect_local_gpu_count", lambda: 1)
         monkeypatch.setattr(worker, "_can_start_gpu_job", lambda: True)
         monkeypatch.setattr(worker, "local_gpu_capable", lambda force=False: (True, None))
@@ -378,3 +382,364 @@ class TestSigterm:
         assert response.status_code == 200
         assert lifespan_done == [True]
         assert manager.connection_count == 0
+
+
+class _FakeSettingsStorage:
+    def __init__(self, values: dict[str, object] | None = None):
+        self.values: dict[str, object] = dict(values or {})
+        self.get_calls: list[str] = []
+        self.set_calls: list[tuple[str, object]] = []
+        self.get_hook = None
+        self.set_hook = None
+
+    def get_setting(self, key: str, default=None, *, strict=False):
+        self.get_calls.append(key)
+        if self.get_hook is not None:
+            return self.get_hook(key, default)
+        return self.values.get(key, default)
+
+    def set_setting(self, key: str, value) -> None:
+        self.set_calls.append((key, value))
+        if self.set_hook is not None:
+            self.set_hook(key, value)
+        self.values[key] = value
+
+
+class TestLiveWorkerSettings:
+    @pytest.fixture(autouse=True)
+    def _reset(self, monkeypatch):
+        monkeypatch.setenv("CK_API_REPLICAS", "1")
+        monkeypatch.setattr(worker, "_local_gpu_enabled", True)
+        monkeypatch.setattr(worker, "_vram_limit_gb", 0.0)
+        monkeypatch.setattr(worker, "_local_claim_delay", 0.0)
+        monkeypatch.setattr(worker, "_settings_loaded_at", None)
+        monkeypatch.setattr(worker, "_settings_refreshing", False)
+        monkeypatch.setattr(worker, "_capability_cache", None)
+        monkeypatch.setattr(worker, "_logged_gpu_unavailable_reason", None)
+        monkeypatch.setattr(
+            worker,
+            "_setting_versions",
+            {"local_gpu_enabled": 0, "vram_limit_gb": 0, "local_claim_delay": 0},
+        )
+        monkeypatch.setattr(
+            worker,
+            "_setting_writes_in_flight",
+            {"local_gpu_enabled": 0, "vram_limit_gb": 0, "local_claim_delay": 0},
+        )
+
+    def _clock(self, monkeypatch, start: float = 100.0) -> list[float]:
+        clock = [start]
+        monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
+        return clock
+
+    def test_before_restore_settings_direct_values_stay(self, monkeypatch):
+        storage = _FakeSettingsStorage({"local_gpu_enabled": True, "vram_limit_gb": 1.0, "local_claim_delay": 9.0})
+
+        def _fail(key, default):
+            raise AssertionError("storage must not be read before restore_settings()")
+
+        storage.get_hook = _fail
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+        monkeypatch.setattr(worker, "_local_gpu_enabled", False)
+        monkeypatch.setattr(worker, "_vram_limit_gb", 7.5)
+        monkeypatch.setattr(worker, "_local_claim_delay", 2.5)
+
+        assert worker.get_local_gpu_enabled() is False
+        assert worker.get_vram_limit() == 7.5
+        assert worker.get_local_claim_delay() == 2.5
+        assert storage.get_calls == []
+
+    def test_restore_settings_forces_load_and_logs(self, monkeypatch, caplog):
+        clock = self._clock(monkeypatch)
+        storage = _FakeSettingsStorage({"local_gpu_enabled": False, "vram_limit_gb": 6.0, "local_claim_delay": 2.5})
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+
+        with caplog.at_level(logging.INFO, logger="web.api.worker"):
+            worker.restore_settings()
+
+        assert "Restored setting: local GPU processing disabled (remote-only)" in caplog.text
+        assert "Restored setting: VRAM limit 6.0 GB" in caplog.text
+        assert "Restored setting: local claim delay 2.5s" in caplog.text
+        assert worker.get_local_gpu_enabled() is False
+        assert worker.get_vram_limit() == 6.0
+        assert worker.get_local_claim_delay() == 2.5
+
+        storage.values.update({"local_gpu_enabled": True, "vram_limit_gb": 3.0, "local_claim_delay": 0.5})
+        clock[0] += 0.1
+        worker.restore_settings()
+        assert worker.get_local_gpu_enabled() is True
+        assert worker.get_vram_limit() == 3.0
+        assert worker.get_local_claim_delay() == 0.5
+
+    def test_changes_visible_after_ttl(self, monkeypatch):
+        clock = self._clock(monkeypatch)
+        storage = _FakeSettingsStorage({"local_gpu_enabled": True, "vram_limit_gb": 4.0, "local_claim_delay": 1.0})
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+
+        worker.restore_settings()
+        assert len(storage.get_calls) == 3
+
+        storage.values.update({"local_gpu_enabled": False, "vram_limit_gb": 10.0, "local_claim_delay": 3.5})
+
+        clock[0] += worker._SETTINGS_CACHE_TTL - 0.1
+        assert worker.get_local_gpu_enabled() is True
+        assert worker.get_vram_limit() == 4.0
+        assert worker.get_local_claim_delay() == 1.0
+        assert len(storage.get_calls) == 3
+
+        clock[0] += 0.2
+        assert worker.get_local_gpu_enabled() is False
+        assert worker.get_vram_limit() == 10.0
+        assert worker.get_local_claim_delay() == 3.5
+        assert len(storage.get_calls) == 6
+
+    def test_worker_loop_and_vram_check_use_refreshed_values(self, monkeypatch):
+        clock = self._clock(monkeypatch)
+        storage = _FakeSettingsStorage({"local_gpu_enabled": True, "vram_limit_gb": 0.0, "local_claim_delay": 0.0})
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+        monkeypatch.setattr(worker, "local_gpu_capable", lambda force=False: (True, None))
+        monkeypatch.setattr(worker, "_detect_local_gpu_count", lambda: 1)
+        monkeypatch.setattr(worker, "_get_free_vram_gb", lambda: 8.0)
+
+        worker.restore_settings()
+        assert worker._can_start_gpu_job() is True
+
+        storage.values["vram_limit_gb"] = 10.0
+        clock[0] += worker._SETTINGS_CACHE_TTL
+        assert worker._can_start_gpu_job() is False
+
+        waits: list[float | None] = []
+
+        class _WaitRecorder:
+            def __init__(self, limit: int):
+                self.left = limit
+
+            def is_set(self) -> bool:
+                return self.left <= 0
+
+            def wait(self, timeout=None) -> bool:
+                waits.append(timeout)
+                self.left -= 1
+                return self.left <= 0
+
+        storage.values["local_claim_delay"] = 2.25
+        storage.values["local_gpu_enabled"] = True
+        clock[0] += worker._SETTINGS_CACHE_TTL
+        queue = InMemoryJobState()
+        queue.submit(GPUJob(job_type=JobType.INFERENCE, clip_name="a"))
+        worker.worker_loop(None, queue, "/tmp", _WaitRecorder(1), max_gpu_workers=1, max_cpu_workers=1)
+        assert 2.25 in waits
+
+        storage.values["local_gpu_enabled"] = False
+        clock[0] += worker._SETTINGS_CACHE_TTL
+        ran: list[JobType] = []
+        monkeypatch.setattr(worker, "_run_job", lambda service, job, q, clips: ran.append(job.job_type))
+        worker.worker_loop(None, queue, "/tmp", _Ticks(1), max_gpu_workers=1, max_cpu_workers=1)
+        assert ran == []
+
+    def test_setters_update_local_cache_immediately(self, monkeypatch):
+        self._clock(monkeypatch)
+        storage = _FakeSettingsStorage({"local_gpu_enabled": True, "vram_limit_gb": 4.0, "local_claim_delay": 1.0})
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+        worker.restore_settings()
+
+        worker.set_local_gpu_enabled(False)
+        worker.set_vram_limit(9.0)
+        worker.set_local_claim_delay(4.5)
+
+        assert worker.get_local_gpu_enabled() is False
+        assert worker.get_vram_limit() == 9.0
+        assert worker.get_local_claim_delay() == 4.5
+        assert storage.set_calls == [
+            ("local_gpu_enabled", False),
+            ("vram_limit_gb", 9.0),
+            ("local_claim_delay", 4.5),
+        ]
+
+    def test_setters_save_clamped_values(self, monkeypatch):
+        storage = _FakeSettingsStorage()
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+
+        worker.set_vram_limit(-3.5)
+        worker.set_local_claim_delay(-2.0)
+
+        assert worker.get_vram_limit() == 0.0
+        assert worker.get_local_claim_delay() == 0.0
+        assert storage.set_calls == [("vram_limit_gb", 0.0), ("local_claim_delay", 0.0)]
+
+    def test_storage_error_keeps_last_value_logs_once_and_waits_for_ttl(self, monkeypatch, caplog):
+        clock = self._clock(monkeypatch)
+        storage = _FakeSettingsStorage({"local_gpu_enabled": True, "vram_limit_gb": 6.0, "local_claim_delay": 2.0})
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+        worker.restore_settings()
+
+        calls_before = len(storage.get_calls)
+
+        def _boom(key, default):
+            raise RuntimeError("db offline")
+
+        storage.get_hook = _boom
+        clock[0] += worker._SETTINGS_CACHE_TTL
+
+        with caplog.at_level(logging.WARNING, logger="web.api.worker"):
+            for _ in range(3):
+                assert worker.get_vram_limit() == 6.0
+                assert worker.get_local_claim_delay() == 2.0
+                assert worker.get_local_gpu_enabled() is True
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert len(storage.get_calls) == calls_before + 1
+
+        storage.get_hook = None
+        storage.values.update({"local_gpu_enabled": False, "vram_limit_gb": 11.0, "local_claim_delay": 4.0})
+        clock[0] += worker._SETTINGS_CACHE_TTL
+        assert worker.get_vram_limit() == 11.0
+        assert worker.get_local_claim_delay() == 4.0
+        assert worker.get_local_gpu_enabled() is False
+
+    def test_refresh_invalidates_capability_only_when_gpu_settings_change(self, monkeypatch):
+        clock = self._clock(monkeypatch)
+        probe_calls = 0
+
+        def _fake_probe():
+            nonlocal probe_calls
+            probe_calls += 1
+            return True, None
+
+        storage = _FakeSettingsStorage({"local_gpu_enabled": True, "vram_limit_gb": 4.0, "local_claim_delay": 0.0})
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+        monkeypatch.setattr(worker, "_probe_local_gpu_capability", _fake_probe)
+
+        worker.restore_settings()
+        assert worker.local_gpu_capable() == (True, None)
+        assert probe_calls == 1
+
+        clock[0] += worker._SETTINGS_CACHE_TTL
+        assert worker.get_vram_limit() == 4.0
+        assert worker.local_gpu_capable() == (True, None)
+        assert probe_calls == 1
+
+        storage.values["local_claim_delay"] = 2.0
+        clock[0] += worker._SETTINGS_CACHE_TTL
+        assert worker.get_local_claim_delay() == 2.0
+        assert worker.local_gpu_capable() == (True, None)
+        assert probe_calls == 1
+
+        storage.values["vram_limit_gb"] = 8.0
+        clock[0] += worker._SETTINGS_CACHE_TTL
+        assert worker.get_vram_limit() == 8.0
+        assert worker.local_gpu_capable() == (True, None)
+        assert probe_calls == 2
+
+        storage.values["local_gpu_enabled"] = False
+        clock[0] += worker._SETTINGS_CACHE_TTL
+        assert worker.get_local_gpu_enabled() is False
+        assert worker.local_gpu_capable() == (True, None)
+        assert probe_calls == 3
+
+    def test_setter_during_refresh_is_not_overwritten(self, monkeypatch):
+        clock = self._clock(monkeypatch)
+        storage = _FakeSettingsStorage({"local_gpu_enabled": True, "vram_limit_gb": 4.0, "local_claim_delay": 1.0})
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+        worker.restore_settings()
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_get(key, default):
+            value = storage.values.get(key, default)
+            if key == "local_claim_delay":
+                entered.set()
+                assert release.wait(5)
+            return value
+
+        storage.get_hook = _slow_get
+        clock[0] += worker._SETTINGS_CACHE_TTL
+        result: list[float] = []
+        refresher = threading.Thread(target=lambda: result.append(worker.get_vram_limit()))
+        refresher.start()
+        assert entered.wait(5)
+
+        worker.set_vram_limit(12.0)
+        worker.set_local_gpu_enabled(False)
+        worker.set_local_claim_delay(5.0)
+        assert worker.get_vram_limit() == 12.0
+
+        release.set()
+        refresher.join(timeout=5)
+        assert not refresher.is_alive()
+
+        assert result == [12.0]
+        assert worker.get_vram_limit() == 12.0
+        assert worker.get_local_gpu_enabled() is False
+        assert worker.get_local_claim_delay() == 5.0
+
+    def test_refresh_during_slow_setter_write_does_not_overwrite(self, monkeypatch):
+        clock = self._clock(monkeypatch)
+        storage = _FakeSettingsStorage({"local_gpu_enabled": True, "vram_limit_gb": 4.0, "local_claim_delay": 0.0})
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+        worker.restore_settings()
+
+        entered_write = threading.Event()
+        release_write = threading.Event()
+
+        def _slow_set(key, value):
+            if key == "vram_limit_gb":
+                entered_write.set()
+                assert release_write.wait(5)
+
+        storage.set_hook = _slow_set
+        writer = threading.Thread(target=worker.set_vram_limit, args=(12.0,))
+        writer.start()
+        assert entered_write.wait(5)
+
+        clock[0] += worker._SETTINGS_CACHE_TTL
+        assert worker.get_vram_limit() == 12.0
+
+        release_write.set()
+        writer.join(timeout=5)
+        assert not writer.is_alive()
+        assert worker.get_vram_limit() == 12.0
+
+    def test_a_database_outage_keeps_the_settings(self, monkeypatch):
+        from web.api.database import PostgresBackend
+
+        clock = self._clock(monkeypatch)
+        storage = PostgresBackend.__new__(PostgresBackend)
+        values = {"local_gpu_enabled": False, "vram_limit_gb": 6.0, "local_claim_delay": 2.0}
+
+        class _Cursor:
+            def execute(self, _sql, params):
+                self.key = params[0]
+
+            def fetchone(self):
+                return (values[self.key],)
+
+            def close(self):
+                pass
+
+        @contextmanager
+        def _up():
+            yield SimpleNamespace(cursor=_Cursor)
+
+        def _down():
+            raise RuntimeError("db offline")
+
+        storage._conn = _up
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+        worker.restore_settings()
+        storage._conn = _down
+        clock[0] += worker._SETTINGS_CACHE_TTL
+
+        assert worker.get_local_gpu_enabled() is False
+        assert worker.get_vram_limit() == 6.0
+        assert worker.get_local_claim_delay() == 2.0
+        assert storage.get_setting("vram_limit_gb", 0.0) == 0.0  # other callers still get the default
+
+    def test_routes_answer_with_the_value_in_use(self, monkeypatch):
+        from web.api.routes import system
+
+        monkeypatch.setattr("web.api.database.get_storage", lambda: _FakeSettingsStorage())
+        assert system.set_vram_limit_setting(-2.0)["vram_limit_gb"] == 0.0
+        assert system.set_claim_delay_setting(-2.0)["seconds"] == 0.0

@@ -181,6 +181,8 @@ class NodeAgent:
             elapsed = _time.monotonic() - t0
             logger.info(f"Model pre-warmed in {elapsed:.1f}s (compiled={self._model_compiled})")
         except Exception as e:
+            self._prewarmed_service = None
+            self._release_gpu_memory()
             logger.warning(f"Pre-warm failed (will load on first job): {e}")
 
     @staticmethod
@@ -343,7 +345,8 @@ class NodeAgent:
         if not self._check_gpu_ready(gpu_index):
             return None
         try:
-            r = self._api("get", f"/api/nodes/{self.node_id}/next-job")
+            params = {"gpu_index": gpu_index} if gpu_index is not None else None
+            r = self._api("get", f"/api/nodes/{self.node_id}/next-job", params=params)
             if r.status_code == 404:
                 # Not registered — heartbeat will handle re-registration
                 return None
@@ -433,6 +436,18 @@ class NodeAgent:
             self._api("post", f"/api/nodes/{self.node_id}/job-result", json=payload)
         except Exception as e:
             logger.error(f"Failed to report result for {job_id}: {e}")
+
+    def _poll_for_gpus(self, gpu_indices: list[int]) -> tuple[int, dict | None]:
+        """Ask for a job for each GPU in turn, stopping at the first one offered.
+
+        The server only offers jobs that fit the GPU asked for, so a small card
+        without a suitable job must not keep a bigger one from asking.
+        """
+        for gpu_index in gpu_indices:
+            job_data = self._poll_job(gpu_index)
+            if job_data:
+                return gpu_index, job_data
+        return gpu_indices[0], None
 
     def _process_job_on_gpu(self, job_data: dict, gpu_index: int) -> None:
         """Process a job on a specific GPU, then release the GPU slot."""
@@ -1105,13 +1120,12 @@ class NodeAgent:
                 self._stop.wait(self.poll_interval)
                 continue
 
-            # Pick the first idle GPU that is actually free right now.
-            gpu_index = next((g for g in idle_gpus if self._check_gpu_ready(g)), None)
-            if gpu_index is None:
+            ready_gpus = [g for g in idle_gpus if self._check_gpu_ready(g)]
+            if not ready_gpus:
                 self._stop.wait(self.poll_interval)
                 continue
 
-            job_data = self._poll_job(gpu_index)
+            gpu_index, job_data = self._poll_for_gpus(ready_gpus)
             if job_data:
                 _idle_polls = 0  # reset backoff
                 with self._busy_lock:
