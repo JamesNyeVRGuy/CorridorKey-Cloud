@@ -294,7 +294,7 @@ export default function OrgDetailPage() {
 					<PageHeader
 						title={org.name}
 						badge={<OrgTypeBadge personal={org.personal} />}
-						back={showOrgsNav ? { href: '/orgs', label: 'Organizations' } : { href: '/profile', label: 'Profile' }}
+						back={showOrgsNav ? { href: '/orgs', label: 'Organizations' } : { href: '/settings?tab=account', label: 'Account' }}
 					/>
 
 					<Stats>

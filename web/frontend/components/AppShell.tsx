@@ -623,9 +623,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 								{authEnabled && (
 									<div className={styles['user-row']}>
 										<Link
-											href="/profile"
+											href="/settings?tab=account"
 											className={styles['user-email']}
-													title="Profile"
+													title="Account settings"
 										>
 											<span className={styles.avatar} aria-hidden="true">
 												{(user?.name || user?.email || '?').charAt(0).toUpperCase()}
