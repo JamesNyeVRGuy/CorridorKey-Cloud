@@ -466,6 +466,17 @@ def get_user_activity(user_id: str):
 # --- Server version ---
 
 
+@router.get("/verifications")
+def list_result_verifications(status: str | None = None, limit: Annotated[int, Query(ge=1, le=500)] = 100):
+    """Results of re-rendering jobs from untrusted nodes, newest first.
+
+    A ``failed`` check means two nodes disagreed, not which one was wrong.
+    """
+    from ..result_verification import list_verifications
+
+    return {"verifications": list_verifications(status=status, limit=limit)}
+
+
 @router.get("/version")
 def get_server_version():
     """Server version and build info. Platform admin only."""

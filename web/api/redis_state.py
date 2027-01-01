@@ -56,6 +56,7 @@ local now = tonumber(ARGV[5])
 local exclude_orgs_json = ARGV[6]
 local vram_gb = tonumber(ARGV[7])
 local vram_tolerance = tonumber(ARGV[8]) or 0
+local claimer_tags = cjson.decode(ARGV[9])
 
 local accepted_types = {}
 if accepted_types_json ~= "" then
@@ -90,7 +91,17 @@ for _, job_id in ipairs(job_ids) do
             and contains(local_only, job.job_type) then
             skip = true
         end
-        if not skip and #accepted_types > 0 and not contains(accepted_types, job.job_type) then
+        local seen_type = job.job_type
+        if seen_type == "verify_inference" then
+            seen_type = "inference"
+            if claimer_id == "local" or string.sub(claimer_id, 1, 6) == "local:" or #claimer_tags == 0 then
+                skip = true
+            end
+            for _, tag in ipairs(job.params["_verify_not_by"] or {}) do
+                if contains(claimer_tags, tag) then skip = true end
+            end
+        end
+        if not skip and #accepted_types > 0 and not contains(accepted_types, seen_type) then
             skip = true
         end
         if not skip and #exclude_orgs > 0 and not is_null(job.org_id) and contains(exclude_orgs, job.org_id) then
@@ -483,6 +494,7 @@ class RedisJobState:
         engines: list[str] | None = None,
         default_engine: str | None = None,
         vram_gb: float | None = None,
+        claimer_tags: list[str] | None = None,
     ) -> GPUJob | None:
         job_id = run_script(
             "claim_job",
@@ -497,6 +509,7 @@ class RedisJobState:
                 json.dumps(list(exclude_orgs)) if exclude_orgs else "",
                 "" if vram_gb is None else str(vram_gb),
                 str(VRAM_TOLERANCE_GB),
+                json.dumps(claimer_tags or []),
             ],
         )
         if job_id is None:
