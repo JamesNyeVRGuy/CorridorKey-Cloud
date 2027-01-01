@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import fakeredis
 import pytest
+from fastapi import BackgroundTasks
 from starlette.requests import Request
 
 from backend.job_queue import GPUJob, JobStatus, JobType
@@ -134,10 +135,10 @@ def _drive_agent_upload(job: GPUJob, node_clips_dir: str) -> None:
     agent._upload_results("x", node_clips_dir, job_type=job.job_type.value, job_id=job.id, enabled_outputs=enabled)
 
 
-# --- 1. Honest GVM, VideoMaMa, and Inference jobs via real agent upload path ---
+# --- 1. Honest Inference jobs via real agent upload path ---
 
 
-@pytest.mark.parametrize("jt", [JobType.INFERENCE, JobType.GVM_ALPHA, JobType.VIDEOMAMA_ALPHA])
+@pytest.mark.parametrize("jt", [JobType.INFERENCE])
 @pytest.mark.parametrize(
     "output_config",
     [
@@ -179,7 +180,7 @@ def test_fix1_honest_agent_all_gpu_types_charged_and_paid_in_full(env, tmp_path_
         _mk_outputs(node_dir / "x", passes, list(range(10)))
         _drive_agent_upload(env.q.find_job_by_id(job.id), str(node_dir))
 
-    res = N.report_job_result("n1", N.JobResultRequest(job_id=job.id, status="completed"), None)
+    res = N.report_job_result("n1", N.JobResultRequest(job_id=job.id, status="completed"), None, BackgroundTasks())
     assert res == {"status": "ok"}
     final = env.q.find_job_by_id(job.id)
     assert final.status == JobStatus.COMPLETED, final.error_message
@@ -205,7 +206,7 @@ def test_fix2a_shared_storage_ignores_stale_counts_overwrites_and_fallback(env):
     j1 = GPUJob(JobType.INFERENCE, "shot", org_id="org", billable_frames=5, params={"_clip_frame_count": 5})
     env.q.submit(j1)
     assert asyncio.run(N.get_next_job("n1", SimpleNamespace(state=SimpleNamespace())))["job"] is not None
-    N.report_job_result("n1", N.JobResultRequest(job_id=j1.id, status="completed"), None)
+    N.report_job_result("n1", N.JobResultRequest(job_id=j1.id, status="completed"), None, BackgroundTasks())
     assert env.q.find_job_by_id(j1.id).status == JobStatus.FAILED
     assert env.con == [] and env.ctr == []
 
@@ -218,7 +219,7 @@ def test_fix2a_shared_storage_ignores_stale_counts_overwrites_and_fallback(env):
         for f in (clip_dir / "Output" / p).iterdir():
             f.write_bytes(b"new-content")
             os.utime(f, (new_ts, new_ts))
-    N.report_job_result("n1", N.JobResultRequest(job_id=j2.id, status="completed"), None)
+    N.report_job_result("n1", N.JobResultRequest(job_id=j2.id, status="completed"), None, BackgroundTasks())
     assert env.q.find_job_by_id(j2.id).status == JobStatus.COMPLETED
     assert env.con == [("org", 7.5)] and env.ctr == [("org", 7.5)]
 
@@ -229,7 +230,7 @@ def test_fix2a_shared_storage_ignores_stale_counts_overwrites_and_fallback(env):
     for p in ("Comp", "Processed"):
         for f in (clip_dir / "Output" / p).iterdir():
             os.utime(f, (c3.started_at - 600, c3.started_at - 600))
-    N.report_job_result("n1", N.JobResultRequest(job_id=j3.id, status="completed"), None)
+    N.report_job_result("n1", N.JobResultRequest(job_id=j3.id, status="completed"), None, BackgroundTasks())
     assert env.q.find_job_by_id(j3.id).status == JobStatus.FAILED
 
 
@@ -243,7 +244,7 @@ def test_fix2b_http_rejects_junk_names_empty_files_and_keeps_odd_sequences(env):
     claimed = env.q.claim_job("n1")
     for p in ("comp", "processed"):
         N._record_uploaded_frames(claimed, p, [f"junk{i}.png" for i in range(5)])
-    N.report_job_result("n1", N.JobResultRequest(job_id=j1.id, status="completed"), None)
+    N.report_job_result("n1", N.JobResultRequest(job_id=j1.id, status="completed"), None, BackgroundTasks())
     assert env.q.find_job_by_id(j1.id).status == JobStatus.FAILED
     assert env.con == [] and env.ctr == []
 
@@ -261,9 +262,7 @@ def test_fix2b_http_rejects_junk_names_empty_files_and_keeps_odd_sequences(env):
     req = Request({"type": "http", "headers": [], "method": "POST", "path": "/"})
     req._receive = _receive
     req.stream = _receive
-    count, _bytes, saved = asyncio.run(
-        N._receive_bundle("n1", SimpleNamespace(root_path=str(clip_dir)), "Output/Processed", req)
-    )
+    count, _bytes, saved = asyncio.run(N._receive_bundle("n1", str(clip_dir), "Output/Processed", req))
     assert count == 0 and saved == []
 
     # Odd-named image sequence (no trailing digits) falls back to capping by count.
@@ -314,7 +313,7 @@ def test_fix3_transfer_mode_stored_at_claim_for_ownerless_admin_node(env, monkey
     _mk_outputs(clip_dir, ["comp", "processed"], list(range(5)))
 
     # Even with request=None and owner_user_id="", result honors the stored "shared" mode.
-    res = N.report_job_result("n1", N.JobResultRequest(job_id=j.id, status="completed"), None)
+    res = N.report_job_result("n1", N.JobResultRequest(job_id=j.id, status="completed"), None, BackgroundTasks())
     assert res == {"status": "ok"}
     assert env.q.find_job_by_id(j.id).status == JobStatus.COMPLETED
     assert env.con == [("org", 7.5)]
@@ -329,7 +328,7 @@ def test_expected_frames_are_fixed_at_claim(env, monkeypatch):
     assert asyncio.run(N.get_next_job("n1", SimpleNamespace(state=SimpleNamespace())))["job"] is not None
     _mk_outputs(clip_dir, ["comp", "processed"], list(range(12)))
     monkeypatch.setattr(N, "_expected_frame_indices", lambda *_: {0, 1})
-    N.report_job_result("n1", N.JobResultRequest(job_id=j.id, status="completed"), None)
+    N.report_job_result("n1", N.JobResultRequest(job_id=j.id, status="completed"), None, BackgroundTasks())
     assert env.con == [("org", 18.0)] and env.ctr == [("org", 18.0)]
 
 
@@ -369,7 +368,7 @@ def test_fix4_legacy_import_scales_once_and_skips_new_format(backend, postgres_d
     # New-format file (has granted_seconds/free_seconds) is NOT scaled.
     li._copy_into_table(
         "gpu_credits",
-        {"o2": {"contributed_seconds": 7200, "consumed_seconds": 0, "free_seconds": 0, "granted_seconds": 0}},
+        {"o2": {"contributed_seconds": 7200, "consumed_seconds": 0, "granted_seconds": 0}},
     )
     li._copy_into_table(
         "credit_grants",

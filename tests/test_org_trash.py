@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 
 from backend.job_queue import GPUJob, GPUJobQueue, JobStatus, JobType
 from tests.test_legacy_state_import_postgres import _rows, backend  # noqa: F401  (fixture)
@@ -1003,7 +1003,7 @@ class TestReviewFindings:
         env.queue.claim_job("n9")
         env.store.delete_org(tid)
         res = nodes_routes.report_job_result(
-            "n9", nodes_routes.JobResultRequest(job_id=j1.id, status="completed"), _req()
+            "n9", nodes_routes.JobResultRequest(job_id=j1.id, status="completed"), _req(), BackgroundTasks()
         )
         assert res == {"status": "ok"}
 

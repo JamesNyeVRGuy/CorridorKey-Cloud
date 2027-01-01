@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 import zipfile
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -533,20 +534,26 @@ def get_video_progress(clip_name: str, pass_name: str, request: Request, fps: in
 def _serve_video_file(request: Request, cache_path: str, clip_name: str, pass_name: str, key: str) -> Response:
     touch_cache_file(cache_path)
     try:
-        st = os.stat(cache_path)
+        fd = os.open(cache_path, os.O_RDONLY)
     except OSError as e:
         raise HTTPException(status_code=404, detail="Preview video not found") from e
+    st = os.fstat(fd)
     etag = _compute_video_etag(cache_path, st.st_size, key)
     headers = _preview_headers(etag)
     if _etag_matches(request.headers.get("if-none-match"), etag):
+        os.close(fd)
         return _not_modified(etag)
-    return FileResponse(
-        cache_path,
+    # Serve the open descriptor: a clear or sweep may unlink the path before the body is sent.
+    fd_path = f"/proc/self/fd/{fd}"
+    response = FileResponse(
+        fd_path if os.path.exists(fd_path) else cache_path,
         media_type="video/mp4",
         filename=f"{clip_name}_{pass_name}.mp4",
         headers=headers,
         stat_result=st,
     )
+    weakref.finalize(response, os.close, fd)
+    return response
 
 
 @router.get("/{clip_name}/{pass_name}/video")
@@ -576,23 +583,27 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
 
     # Serialize encodes per cache key to prevent duplicate ffmpeg processes
     encode_lock = _encode_lock(key)
-    if not encode_lock.acquire(timeout=0.1):
-        # Another request is encoding this exact video — wait for it
-        if not encode_lock.acquire():
-            raise HTTPException(
-                status_code=503,
-                detail="This preview is still being encoded; try again shortly",
-                headers={"Retry-After": "30"},
-            )
-        encode_lock.release()
+    waited = not encode_lock.acquire(timeout=0.1)
+    # Another request is encoding this exact video: wait for it
+    if waited and not encode_lock.acquire():
+        raise HTTPException(
+            status_code=503,
+            detail="This preview is still being encoded; try again shortly",
+            headers={"Retry-After": "30"},
+        )
+
+    encode = False
+    try:
+        # Open before releasing: a clear skips this key only while the lock is held.
         if os.path.isfile(cache_path):
             return _serve_video_file(request, cache_path, clip_name, pass_name, key)
-        raise HTTPException(status_code=500, detail="Concurrent encode failed")
-
-    if os.path.isfile(cache_path):
-        # Finished by another request between the cache check and the lock
-        encode_lock.release()
-        return _serve_video_file(request, cache_path, clip_name, pass_name, key)
+        # A file that vanished without an encode error is encoded again.
+        if waited and (_get_encode_progress(key) or {}).get("status") == "error":
+            raise HTTPException(status_code=500, detail="Concurrent encode failed")
+        encode = True
+    finally:
+        if not encode:
+            encode_lock.release()
 
     total_frames = len(files)
     _set_encode_progress(key, {"status": "encoding", "current": 0, "total": total_frames})
@@ -669,6 +680,7 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
             )
         os.replace(part_path, cache_path)
         _pop_encode_progress(key)
+        return _serve_video_file(request, cache_path, clip_name, pass_name, key)
 
     except HTTPException:
         raise
@@ -686,8 +698,6 @@ def get_preview_video(clip_name: str, pass_name: str, request: Request, fps: int
         _remove_file_quiet(part_path)
         if os.path.isfile(concat_path):
             os.unlink(concat_path)
-
-    return _serve_video_file(request, cache_path, clip_name, pass_name, key)
 
 
 # --- Download (ZIP) with per-user throttling ---

@@ -45,15 +45,18 @@ import {
   paramsProblem,
   withV2Defaults,
 } from "@/lib/inferenceDefaults";
+import { formatCreditsLeft } from "@/lib/credits";
 import { refreshClips, useClips } from "@/lib/stores/clips";
+import { useCredits } from "@/lib/stores/credits";
 import { refreshJobs, useJobs } from "@/lib/stores/jobs";
+import { useOrgs } from "@/lib/stores/orgs";
 import {
   useDefaultOutputConfig,
   useDefaultParams,
 } from "@/lib/stores/settings";
 import { toast } from "@/lib/stores/toasts";
 import { useLiveUpdates } from "@/lib/useLiveUpdates";
-import { cn } from "@/lib/utils";
+import { cn, stateLabel } from "@/lib/utils";
 import { advancedSteps, getNextStep } from "./nextStep";
 import type { StepId } from "./nextStep";
 import styles from "./page.module.css";
@@ -101,6 +104,10 @@ export default function ClipDetailPage() {
   const runningJobs = useJobs((s) => s.runningJobs);
   const queuedJobs = useJobs((s) => s.queuedJobs);
   const allClips = useClips((s) => s.clips);
+  const creditsAuthEnabled = useCredits((s) => s.authEnabled);
+  const availableSeconds = useCredits((s) => s.availableSeconds);
+  const creditsOrgId = useCredits((s) => s.orgId);
+  const activeOrgId = useOrgs((s) => s.activeOrgId);
 
   const [clip, setClip] = useState<Clip | null>(null);
   const [loading, setLoading] = useState(true);
@@ -290,7 +297,6 @@ export default function ClipDetailPage() {
       () =>
         api.jobs.submitPipeline(
           [clip!.name],
-          undefined,
           submitParams,
           outputConfig,
         ),
@@ -339,6 +345,15 @@ export default function ClipDetailPage() {
     }
     return total;
   })();
+  const currentCredits =
+    creditsAuthEnabled && activeOrgId && creditsOrgId === activeOrgId
+      ? availableSeconds
+      : null;
+  const creditsLabel = formatCreditsLeft(currentCredits);
+  const exceedsCredits =
+    estimateMinutes != null &&
+    currentCredits != null &&
+    estimateMinutes * 60 > Math.max(0, currentCredits);
   const advancedList: StepId[] = clip
     ? advancedSteps(
         {
@@ -390,7 +405,7 @@ export default function ClipDetailPage() {
           {clipName}
         </h1>
         {clip && (
-          <span className={cn(styles["clip-meta"], "mono")}>
+          <span className={styles["clip-meta"]}>
             {clipMeta(clip)}
           </span>
         )}
@@ -399,7 +414,6 @@ export default function ClipDetailPage() {
             className={cn(
               styles["state-pill"],
               clip.state === "ERROR" && styles["state-pill-error"],
-              "mono",
             )}
             data-tour="clip-state"
             style={
@@ -408,7 +422,7 @@ export default function ClipDetailPage() {
               } as CSSProperties
             }
           >
-            {clip.state}
+            {stateLabel(clip.state)}
           </span>
         )}
       </header>
@@ -416,7 +430,7 @@ export default function ClipDetailPage() {
       {loading ? (
         <div className={styles["loading-state"]}>Loading…</div>
       ) : error ? (
-        <div role="alert" className={cn(styles["error-banner"], "mono")}>
+        <div role="alert" className={styles["error-banner"]}>
           {error}
         </div>
       ) : clip ? (
@@ -529,7 +543,7 @@ export default function ClipDetailPage() {
                   />
                 </div>
               )}
-              <div className="flex min-h-4 items-start justify-between gap-2 text-[11px] leading-snug">
+              <div className="flex min-h-4 min-w-0 flex-wrap items-start justify-between gap-x-2 gap-y-0.5 text-xs leading-snug">
                 <span
                   className={cn(
                     // Wraps (up to a few lines) so long errors stay readable on touch.
@@ -551,11 +565,18 @@ export default function ClipDetailPage() {
                 </span>
                 {estimateMinutes != null && (
                   <span
-                    className="shrink-0 font-mono text-muted-foreground"
+                    className={cn(
+                      "min-w-0 tabular-nums [overflow-wrap:anywhere]",
+                      exceedsCredits ? "text-destructive" : "text-muted-foreground",
+                    )}
                     data-tour="clip-cost"
                     title="Estimated GPU time"
                   >
-                    ~{estimateMinutes.toFixed(1)} GPU min
+                    {creditsLabel
+                      ? exceedsCredits
+                        ? `~${estimateMinutes.toFixed(1)} GPU min, only ${creditsLabel}`
+                        : `~${estimateMinutes.toFixed(1)} GPU min · ${creditsLabel}`
+                      : `~${estimateMinutes.toFixed(1)} GPU min`}
                   </span>
                 )}
               </div>
@@ -640,7 +661,7 @@ export default function ClipDetailPage() {
                   >
                     {advancedList.length > 0 && (
                       <>
-                        <DropdownMenuLabel>STEPS</DropdownMenuLabel>
+                        <DropdownMenuLabel>Steps</DropdownMenuLabel>
                         {advancedList.map((id) => (
                           <DropdownMenuItem
                             key={id}
@@ -667,7 +688,7 @@ export default function ClipDetailPage() {
                     )}
                     {hasDownloadableOutputs && (
                       <>
-                        <DropdownMenuLabel>DOWNLOAD</DropdownMenuLabel>
+                        <DropdownMenuLabel>Download</DropdownMenuLabel>
                         {outputPasses.map((pass) => (
                           <DropdownMenuItem key={pass} asChild>
                             <a href={api.preview.downloadUrl(clip.name, pass)}>

@@ -98,8 +98,8 @@ class TestVRAMHelpers:
         assert node_vram_for_gpu(no_vram, None) is None
 
     def test_job_min_vram_gb_rules(self):
-        assert job_min_vram_gb("gvm_alpha") == 10.0
-        assert job_min_vram_gb("videomama_alpha") == 10.0
+        assert job_min_vram_gb("gvm_alpha") == 0.0
+        assert job_min_vram_gb("videomama_alpha") == 0.0
         assert job_min_vram_gb("inference", 1920, 1080) == 4.0
         assert job_min_vram_gb("inference", 2560, 1440) == 4.0
         # Orientation-independent: portrait 1440x2560 fits the 1440p pixel budget.
@@ -200,15 +200,6 @@ class TestGPUJobMinVRAM:
 
         monkeypatch.setattr("web.api.routes.clips._clip_dimensions", fake_dims)
 
-        gvm = GPUJob(JobType.GVM_ALPHA, "c1")
-        assert set_job_min_vram(gvm, (3840, 2160)) == 10.0
-        assert gvm.min_vram_gb == 10.0
-        assert probed == []  # no probe for matte jobs
-
-        vm = GPUJob(JobType.VIDEOMAMA_ALPHA, "c2")
-        assert set_job_min_vram(vm, (1920, 1080)) == 10.0
-        assert probed == []
-
         ext = GPUJob(JobType.VIDEO_EXTRACT, "c3")
         assert set_job_min_vram(ext, (3840, 2160)) == 0.0
         assert probed == []
@@ -235,10 +226,10 @@ class TestGPUJobMinVRAM:
         monkeypatch.setattr("web.api.worker.get_local_gpu_enabled", lambda: False)
         monkeypatch.setattr("web.api.routes.clips._clip_dimensions", lambda clip: clip)
 
-        gvm = GPUJob(JobType.GVM_ALPHA, "shot-gvm")
-        _stamp_job(gvm, None, clip=(1920, 1080))
-        assert gvm.min_vram_gb == 10.0
-        assert gvm.error_message == f"{_WAITING_ENGINE_PREFIX}at least 10 GB VRAM"
+        uhd = GPUJob(JobType.INFERENCE, "shot-4k")
+        _stamp_job(uhd, None, clip=(3840, 2160))
+        assert uhd.min_vram_gb == 6.0
+        assert uhd.error_message == f"{_WAITING_ENGINE_PREFIX}at least 6 GB VRAM"
 
         hd = GPUJob(JobType.INFERENCE, "shot-1080p")
         _stamp_job(hd, None, clip=(1920, 1080))
@@ -320,23 +311,23 @@ class TestClaimVRAMFiltering:
         assert claimed_4k is not None
         assert claimed_4k.id == job_4k.id
 
-    def test_gvm_job_waits_for_10gb_node(self, job_queue):
+    def test_high_vram_job_waits_for_10gb_node(self, job_queue):
         from backend.job_queue import _WAITING_ENGINE_PREFIX, GPUJob, JobType
 
-        gvm = GPUJob(
-            JobType.GVM_ALPHA,
-            "shot-gvm",
+        job = GPUJob(
+            JobType.INFERENCE,
+            "shot-high",
             min_vram_gb=10.0,
             error_message=f"{_WAITING_ENGINE_PREFIX}at least 10 GB VRAM",
         )
-        assert job_queue.submit(gvm)
+        assert job_queue.submit(job)
         assert job_queue.claim_job("node-4g", vram_gb=4.0) is None
         assert job_queue.claim_job("node-8g", vram_gb=8.0) is None
         assert job_queue.pending_count == 1
 
         claimed = job_queue.claim_job("node-10g", vram_gb=9.8)
         assert claimed is not None
-        assert claimed.id == gvm.id
+        assert claimed.id == job.id
         assert claimed.error_message is None
 
     def test_tolerance_and_unfiltered_claimer(self, job_queue):
@@ -350,10 +341,10 @@ class TestClaimVRAMFiltering:
         assert claimed is not None and claimed.id == job_4g.id
 
         # None / local claimer is unfiltered.
-        gvm = GPUJob(JobType.GVM_ALPHA, "shot-b", min_vram_gb=10.0)
-        assert job_queue.submit(gvm)
+        high_vram = GPUJob(JobType.INFERENCE, "shot-b", min_vram_gb=10.0)
+        assert job_queue.submit(high_vram)
         claimed_local = job_queue.claim_job("local", vram_gb=None)
-        assert claimed_local is not None and claimed_local.id == gvm.id
+        assert claimed_local is not None and claimed_local.id == high_vram.id
 
         # vram_gb=0 means no VRAM reported -> unfiltered.
         job_6g = GPUJob(JobType.INFERENCE, "shot-c", min_vram_gb=6.0)
@@ -443,10 +434,10 @@ class TestNextJobGPUIndex:
         )
         assert reg.status_code == 200
 
-        gvm = GPUJob(JobType.GVM_ALPHA, "shot-gvm", min_vram_gb=10.0)
-        assert backend.jobs.submit(gvm)
+        high_vram = GPUJob(JobType.INFERENCE, "shot-high", min_vram_gb=10.0)
+        assert backend.jobs.submit(high_vram)
 
-        # Small card cannot take the GVM job.
+        # Small card cannot take the high-VRAM job.
         assert client.get("/api/nodes/multi-1/next-job?gpu_index=0").json() == {"job": None}
         # Absent gpu_index (older node) falls back to smallest registered card (4 GB).
         assert client.get("/api/nodes/multi-1/next-job").json() == {"job": None}
@@ -455,7 +446,7 @@ class TestNextJobGPUIndex:
         # Big card claims it.
         claimed = client.get("/api/nodes/multi-1/next-job?gpu_index=1").json()["job"]
         assert claimed is not None
-        assert claimed["id"] == gvm.id
+        assert claimed["id"] == high_vram.id
 
     def test_mixed_node_small_card_gets_no_job_it_cannot_run(self, monkeypatch):
         from backend.job_queue import GPUJob, JobType

@@ -68,7 +68,7 @@ uv run uvicorn web.api.app:create_app --factory --port 3000
 
 CorridorKey Cloud runs on a distributed render farm powered by the community. Connect your idle GPU as a node — it processes jobs for other users, and you earn credits to process your own footage.
 
-> **Minimum 4 GB VRAM to contribute a node (RTX 20-series or newer).** Jobs are routed by VRAM requirement: inference up to 1440p runs on 4 GB+ cards, 4K and higher-resolution inference runs on 6 GB+ cards, and GVM and VideoMaMa matte jobs go to 10 GB+ cards. Operators can override the registration minimum via `CK_MIN_NODE_VRAM_GB` (set to `0` to disable).
+> **Minimum 4 GB VRAM to contribute a node (RTX 20-series or newer).** Jobs are routed by VRAM requirement: inference up to 1440p runs on 4 GB+ cards, and 4K and higher-resolution inference runs on 6 GB+ cards. Operators can override the registration minimum via `CK_MIN_NODE_VRAM_GB` (set to `0` to disable).
 
 ### Option 1: Docker (Linux)
 
@@ -184,7 +184,7 @@ A node may render jobs for other organizations, so it is given an opaque job ID 
 
 **Minimum VRAM for inference:** 4 GB for shots up to 1440p (total pixels up to 2560×1440, regardless of orientation), 6 GB for 4K and larger.
 
-**Minimum VRAM for contributing a farm node:** 4 GB (default `CK_MIN_NODE_VRAM_GB=4`, with a 0.3 GB tolerance for cards that report slightly below nominal VRAM). GVM and VideoMaMa matte jobs go to 10 GB+ cards. See [Contributing a GPU Node](#contributing-a-gpu-node).
+**Minimum VRAM for contributing a farm node:** 4 GB (default `CK_MIN_NODE_VRAM_GB=4`, with a 0.3 GB tolerance for cards that report slightly below nominal VRAM). See [Contributing a GPU Node](#contributing-a-gpu-node).
 
 ## Platform Features
 

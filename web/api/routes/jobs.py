@@ -22,10 +22,10 @@ from ..credit_guard import (
 )
 from ..deps import get_node_state, get_queue, get_service
 from ..replica_liveness import is_local_claimer
+from ..result_verification import abandon, is_verification
 from ..schemas import (
     EngineChoice,
     ExtractJobRequest,
-    GVMJobRequest,
     InferenceJobRequest,
     InferenceParamsSchema,
     JobBatchResponse,
@@ -33,7 +33,6 @@ from ..schemas import (
     JobSchema,
     OutputConfigSchema,
     PipelineJobRequest,
-    VideoMaMaJobRequest,
 )
 from ..tier_guard import require_admin, require_member
 
@@ -249,6 +248,8 @@ def list_jobs(request: Request):
 
     def _visible(job):
         """Filter jobs by org — admins see all, members see their org's jobs only."""
+        if is_verification(job):
+            return False  # listed under /api/admin/verifications instead
         if not user or user.is_admin:
             return True
         if not job.org_id:
@@ -588,79 +589,6 @@ def _get_available_gpus(job_type: str, org_id: str | None = None) -> list[str]:
     return gpu_names
 
 
-@router.post("/gvm", response_model=list[JobSchema], summary="Submit GVM alpha generation")
-def submit_gvm(req: GVMJobRequest, request: Request):
-    """Generate alpha hints using Generative Video Matting."""
-    _check_maintenance()
-    queue = get_queue()
-    service = get_service()
-    submitted = []
-
-    from ..org_isolation import resolve_clips_dir
-
-    clips = service.scan_clips(resolve_clips_dir(request))
-    clip_map = {c.name: c for c in clips}
-
-    prepared = []
-    for clip_name in req.clip_names:
-        clip = clip_map.get(clip_name)
-        frame_count = _require_clip_with_frames(clip, clip_name)
-        est = job_price("gvm_alpha", frame_count)
-        job = GPUJob(
-            job_type=JobType.GVM_ALPHA,
-            clip_name=clip_name,
-            billable_frames=frame_count,
-            params={"_clip_frame_count": frame_count},
-        )
-        prepared.append((job, est, frame_count, clip))
-
-    with _submit_lock(request):
-        for job, est, frame_count, clip in prepared:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count, clip=clip)
-            if queue.submit(job):
-                submitted.append(_job_to_schema(job))
-
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
-
-
-@router.post("/videomama", response_model=list[JobSchema], summary="Submit VideoMaMa alpha generation")
-def submit_videomama(req: VideoMaMaJobRequest, request: Request):
-    """Generate alpha hints using VideoMaMa mask-driven matting for one or more clips."""
-    _check_maintenance()
-    from ..org_isolation import resolve_clips_dir
-
-    queue = get_queue()
-    service = get_service()
-    clips = service.scan_clips(resolve_clips_dir(request))
-    clip_map = {c.name: c for c in clips}
-
-    prepared = []
-    for clip_name in req.clip_names:
-        clip = clip_map.get(clip_name)
-        frame_count = _require_clip_with_frames(clip, clip_name)
-        est = job_price("videomama_alpha", frame_count)
-
-        job = GPUJob(
-            job_type=JobType.VIDEOMAMA_ALPHA,
-            clip_name=clip_name,
-            billable_frames=frame_count,
-            params={"chunk_size": req.chunk_size, "_clip_frame_count": frame_count},
-        )
-        prepared.append((job, est, frame_count, clip))
-
-    submitted = []
-    with _submit_lock(request):
-        for job, est, frame_count, clip in prepared:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count, clip=clip)
-            if queue.submit(job):
-                submitted.append(_job_to_schema(job))
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
-
-
 @router.post("/pipeline", response_model=JobBatchResponse)
 def submit_pipeline(req: PipelineJobRequest, request: Request):
     """Submit the first step of a full pipeline.
@@ -685,7 +613,6 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
     # Pipeline params stored on each job so the worker can chain the next step
     pipeline_params = {
         "pipeline": True,
-        "alpha_method": req.alpha_method,
         "inference_params": _inference_params_dict(params, req.engine),
         "output_config": output_config.model_dump(),
     }
@@ -756,7 +683,10 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
 @router.post("/extract", response_model=JobBatchResponse, summary="Submit frame extraction")
 def submit_extract(req: ExtractJobRequest, request: Request):
     """Extract frames from video source files for one or more clips."""
+    from ..org_isolation import resolve_clips_dir
+
     _check_maintenance()
+    resolve_clips_dir(request)  # creates a new user's personal org, which the jobs are stamped with
     queue = get_queue()
     submitted = []
     left_out = []
@@ -831,9 +761,8 @@ def set_job_priority(job_id: str, priority: int, request: Request):
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
     _check_job_ownership(job, request)
-    if job.status.value != "queued":
+    if job.status.value != "queued" or not queue.set_job_priority(job_id, priority):
         raise HTTPException(status_code=409, detail="Can only set priority on queued jobs")
-    job.priority = priority
     return {"status": "ok", "job_id": job_id, "priority": priority}
 
 
@@ -860,5 +789,8 @@ def get_job_log(job_id: str, request: Request):
 def cancel_all():
     """Cancel all running and queued jobs. Requires platform_admin."""
     queue = get_queue()
+    checks = [j for j in queue.queue_snapshot if is_verification(j)]
     queue.cancel_all()
+    for check in checks:
+        abandon(check, "cancelled by an admin")
     return {"status": "all_cancelled"}

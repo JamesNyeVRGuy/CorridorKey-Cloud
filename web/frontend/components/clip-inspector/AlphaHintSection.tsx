@@ -83,7 +83,7 @@ export default function AlphaHintSection({
       : `Sequence · ${hint.frames} frames · ${hint.width}×${hint.height}`;
 
   return (
-    <InspectorSection value="hint" title="Alpha Hint" summary={summary}>
+    <InspectorSection value="hint" title="Alpha hint" summary={summary}>
       <div className="flex items-center gap-2.5 rounded-md border border-border bg-white/[0.02] p-1.5">
         <div className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-sm bg-black/60">
           {present ? (

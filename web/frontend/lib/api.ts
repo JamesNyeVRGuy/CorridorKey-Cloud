@@ -370,13 +370,11 @@ export const api = {
 			}),
 		submitPipeline: (
 			clip_names: string[],
-			alpha_method = 'gvm',
 			params?: Partial<InferenceParams>,
 			output_config?: Partial<OutputConfig>
 		) =>
 			request<JobBatch>('POST', '/api/jobs/pipeline', {
 				clip_names,
-				alpha_method,
 				params: params ?? {},
 				output_config: output_config ?? {}
 			}),

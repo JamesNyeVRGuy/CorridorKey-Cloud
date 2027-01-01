@@ -228,7 +228,7 @@ curl -H "Authorization: Bearer $TOKEN" $BASE/api/clips
 # Submit pipeline job
 curl -X POST -H "Authorization: Bearer $TOKEN" \\
   -H "Content-Type: application/json" \\
-  -d '{"clip_names":["shot_01"],"alpha_method":"gvm"}' \\
+  -d '{"clip_names":["shot_01"]}' \\
   $BASE/api/jobs/pipeline
 
 # Upload video
@@ -252,7 +252,7 @@ TAG_METADATA = [
     },
     {
         "name": "jobs",
-        "description": "GPU job submission and management — inference, GVM alpha, VideoMaMa, "
+        "description": "GPU job submission and management — inference, "
         "full pipeline, sharded inference, job cancellation and priority. "
         "Inference and pipeline requests accept a legacy optional `engine` field, but all jobs run CorridorKey 2.0. "
         "Requires `member` tier. Job submissions are rate-limited per tier.",
@@ -271,7 +271,7 @@ TAG_METADATA = [
     {
         "name": "upload",
         "description": "File upload — video files, image frame sequences (ZIP), alpha hints, "
-        "and VideoMaMa masks. Uploads create new projects/clips automatically. "
+        "and mask hints. Uploads create new projects/clips automatically. "
         "Requires `member` tier. Subject to storage quotas.",
     },
     {

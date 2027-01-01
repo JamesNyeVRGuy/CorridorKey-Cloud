@@ -2,16 +2,17 @@
 
 import { useEffect, useState, type ReactNode } from 'react';
 import Link from 'next/link';
+import { LinkTabs, Page, PageHeader } from '@/components/page';
 import { usePathname } from 'next/navigation';
 import { getStoredUser } from '@/lib/auth';
 import styles from './layout.module.css';
 
 const navItems = [
-	{ href: '/admin', label: 'Overview', icon: 'grid' },
-	{ href: '/admin/users', label: 'Users', icon: 'users' },
-	{ href: '/admin/system', label: 'System', icon: 'settings' },
-	{ href: '/admin/storage', label: 'Storage', icon: 'database' },
-	{ href: '/admin/audit', label: 'Audit Log', icon: 'scroll' },
+	{ href: '/admin', label: 'Overview' },
+	{ href: '/admin/users', label: 'Users' },
+	{ href: '/admin/system', label: 'System' },
+	{ href: '/admin/storage', label: 'Storage' },
+	{ href: '/admin/audit', label: 'Audit log' },
 ];
 
 export default function AdminShell({ children }: { children: ReactNode }) {
@@ -34,9 +35,9 @@ export default function AdminShell({ children }: { children: ReactNode }) {
 		return (
 			<div className={styles['denied-wrap']}>
 				<div className={styles['denied-card']}>
-					<span className={`${styles['denied-label']} mono`}>ACCESS DENIED</span>
+					<span className={styles['denied-label']}>Access denied</span>
 					<p className={styles['denied-text']}>Platform admin access required.</p>
-					<Link href="/clips" className={`${styles['denied-link']} mono`}>
+					<Link href="/clips" className={styles['denied-link']}>
 						Back to dashboard
 					</Link>
 				</div>
@@ -46,23 +47,10 @@ export default function AdminShell({ children }: { children: ReactNode }) {
 	if (!checked) return null;
 
 	return (
-		<div className={styles['admin-shell']}>
-			<header className={styles['admin-header']}>
-				<h1 className={styles['admin-title']}>Admin</h1>
-				<nav className={styles['admin-nav']} aria-label="Admin sections">
-					{navItems.map((item) => (
-						<Link
-							key={item.href}
-							href={item.href}
-							aria-current={isActive(item.href) ? 'page' : undefined}
-							className={`${styles['nav-item']} mono${isActive(item.href) ? ` ${styles.active}` : ''}`}
-						>
-							{item.label}
-						</Link>
-					))}
-				</nav>
-			</header>
-			<div className={styles['admin-content']}>{children}</div>
-		</div>
+		<Page>
+			<PageHeader title="Admin" />
+			<LinkTabs label="Admin sections" tabs={navItems} isActive={isActive} />
+			{children}
+		</Page>
 	);
 }
