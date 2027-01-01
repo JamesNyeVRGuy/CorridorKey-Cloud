@@ -349,6 +349,56 @@ def test_unload_stops_the_idle_worker(pool, events, tmp_path):
     assert pool._slots[0].worker is None
 
 
+# --- Worker logs ---
+
+
+def _worker_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "web.api.gpu_sandbox.worker"]
+
+
+@linux_only
+def test_worker_output_reaches_the_api_log_and_never_stalls_the_job(pool, events, tmp_path, caplog):
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="noisy")
+    with caplog.at_level("INFO"):
+        thread = _start(queue, job, tmp_path)
+        thread.join(timeout=60)
+        assert not thread.is_alive()
+        gpu_sandbox.unload()
+    assert job.status == JobStatus.COMPLETED, job.error_message
+    lines = _worker_lines(caplog)
+    assert "[gpu-worker 0] hello from the worker" in lines
+    assert len(lines) < 1000  # 100000 were written
+    assert any("suppressed" in line for line in lines)
+
+
+def _forwarded(caplog, data: bytes) -> list[str]:
+    read, write = os.pipe()
+    thread = threading.Thread(target=gpu_sandbox._forward_log, args=(os.fdopen(read, "rb", 0), "0"))
+    with caplog.at_level("INFO"):
+        thread.start()
+        with os.fdopen(write, "wb") as stream:
+            stream.write(data)
+        thread.join(timeout=10)
+    return [line.removeprefix("[gpu-worker 0] ") for line in _worker_lines(caplog)]
+
+
+def test_worker_log_lines_are_cleaned(caplog):
+    data = (
+        b"\x1b[31mred\x1b[0m \x1b]0;title\x07a\tb\x00\x08\xe2\x80\xa8c\r\n"
+        b" 10%|#\r 99%|##\r100%|###\n"
+        b"\n" + b"y" * 100_000 + b"\n" + b"bad \xff\nlast"
+    )
+    assert _forwarded(caplog, data) == ["red a bc", "100%|###", "y" * 2000, "bad \ufffd", "last"]
+
+
+def test_worker_log_lines_are_limited_per_second(caplog, monkeypatch):
+    monkeypatch.setattr(gpu_sandbox.time, "monotonic", lambda: 100.0)
+    lines = _forwarded(caplog, b"x\n" * 60)
+    assert lines == ["x"] * 50 + ["suppressed 10 log lines"]
+
+
 # --- Time, cancel and memory limits ---
 
 

@@ -120,6 +120,10 @@ class FakeService:
         mode = job.params.get("fake", "ok")
         if mode == "crash":
             os._exit(7)
+        if mode == "noisy":
+            os.write(2, b"hello from the worker\n")
+            for _ in range(100):
+                os.write(2, b"flood\n" * 1000)  # far more than a pipe holds
         if mode == "oom":
             raise RuntimeError("CUDA out of memory")
         if mode == "probe":

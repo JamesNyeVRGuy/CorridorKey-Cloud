@@ -231,7 +231,7 @@ def serve(service, jobs: Jobs, send) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")  # the API adds the time
     requests = sys.stdin.buffer
     reply = os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)  # engine prints go to the log, not the reply stream
