@@ -1,0 +1,204 @@
+name: Deploy
+
+# Existing tag: deploys that tag. New tag: builds the latest commit of main, tags it, then
+# deploys it. Nothing is tagged or deployed if a build fails. The deploy itself runs in
+# the private infra repo, which reports the result. Anyone with write access can run this.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag to deploy, such as v2.0.0-beta.2. A new tag is built from main.
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  resolve:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      sha: ${{ steps.version.outputs.sha }}
+      new: ${{ steps.version.outputs.new }}
+      owner: ${{ steps.images.outputs.owner }}
+      build: ${{ steps.images.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # includes tags
+          filter: blob:none
+
+      - name: Find the commit
+        id: version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          # Must start with v and a digit: the live site updates itself from image tags such
+          # as "cloud", so those must never be created here.
+          if ! [[ "$TAG" =~ ^v[0-9][0-9A-Za-z.-]{0,99}$ ]]; then
+            echo "::error::The tag must look like v2.0.0-beta.2."
+            exit 1
+          fi
+          if sha=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}"); then
+            new=false
+            echo "Deploying existing tag \`$TAG\` ($sha)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            new=true
+            sha=$GITHUB_SHA # the workflow only runs from main
+            echo "New tag \`$TAG\` from \`main\` ($sha)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check for existing images
+        id: images
+        env:
+          SHA: ${{ steps.version.outputs.sha }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          owner=${OWNER,,}
+          build=false
+          for app in web edge api; do
+            image=$REGISTRY/$owner/corridorkey-$app:${SHA:0:7}
+            if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
+              echo "Found $image"
+            else
+              echo "Missing $image"
+              build=true
+            fi
+          done
+          echo "owner=$owner" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  # The three are deployed as a set, so if one is missing all are built. Node images are
+  # left alone: they have one shared tag, which the live GPU nodes update from.
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - { app: web, file: web/Dockerfile.web, target: runtime }
+          - { app: edge, file: web/Dockerfile.web, target: edge }
+          - { app: api, file: web/Dockerfile.api, target: "" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Set image tag and build number
+        id: meta
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          echo "tag=${SHA:0:7}" >> "$GITHUB_OUTPUT"
+          echo "ts=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ needs.resolve.outputs.owner }}/corridorkey-${{ matrix.app }}:${{ steps.meta.outputs.tag }}
+          # The infra repo checks this to confirm the images come from the same commit.
+          labels: |
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          build-args: |
+            BUILD_COMMIT=${{ needs.resolve.outputs.sha }}
+            BUILD_NUMBER=${{ steps.meta.outputs.ts }}
+            NEXT_PUBLIC_CKWEB_FILE_BASE=files.corridorkey.cloud
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # After the build, so a failed build leaves no tag and the same name can be tried again.
+  tag:
+    needs: [resolve, build]
+    # A skipped build means the images already existed.
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.new == 'true' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag the images and the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          OWNER: ${{ needs.resolve.outputs.owner }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          for app in web edge api; do
+            image=$REGISTRY/$OWNER/corridorkey-$app
+            docker buildx imagetools create --tag "$image:$TAG" "$image:${SHA:0:7}"
+          done
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" --jq .ref
+
+  deploy:
+    needs: [resolve, build, tag]
+    # The tag job is skipped when the tag already existed.
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (needs.tag.result == 'success' || (needs.tag.result == 'skipped' && needs.resolve.outputs.new == 'false'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Start the deploy
+        env:
+          GH_TOKEN: ${{ secrets.CK_INFRA_DEPLOY_TOKEN }}
+          IMAGE_SHA: ${{ needs.resolve.outputs.sha }}
+          INFRA_REPO: dcrepublic-dev/CK-Cloud-Infra
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The CK_INFRA_DEPLOY_TOKEN secret is not set."
+            exit 1
+          fi
+          gh workflow run deploy.yml --repo "$INFRA_REPO" --ref main -f image_sha="$IMAGE_SHA"
+          echo "Deploy started. Result: https://github.com/$INFRA_REPO/actions/workflows/deploy.yml" >> "$GITHUB_STEP_SUMMARY"
