@@ -228,6 +228,34 @@ class ConnectionManager:
             asyncio.run_coroutine_threadsafe(self.close_user(user_id, code), self._loop)
         self._publish_close_user(user_id, code)
 
+    def refresh_org_members_local(self, user_ids: list[str]) -> None:
+        """Reload cached org_ids for local connections belonging to *user_ids*."""
+        targets = set(user_ids)
+        if not targets:
+            return
+        from .orgs import get_org_store
+
+        org_store = get_org_store()
+        by_user: dict[str, list[str]] = {}
+        for conn in list(self._connections):
+            if conn.user_id not in targets:
+                continue
+            if conn.user_id not in by_user:
+                by_user[conn.user_id] = [o.org_id for o in org_store.list_user_orgs(conn.user_id)]
+            conn.org_ids = list(by_user[conn.user_id])
+
+    def refresh_org_members_sync(self, user_ids: list[str]) -> None:
+        """Refresh org_ids for connected members locally and across replicas."""
+        if not user_ids:
+            return
+        self.refresh_org_members_local(user_ids)
+        try:
+            r = distributed.shared_client()
+            if r is not None:
+                r.publish("ck:ws:refresh_org", json.dumps({"user_ids": list(user_ids)}))
+        except Exception:
+            logger.debug("Redis pub/sub refresh_org publish failed", exc_info=True)
+
     def _publish_close_user(self, user_id: str, code: int = 4003) -> None:
         """Publish a close_user event so other replicas close the user's sockets."""
         try:

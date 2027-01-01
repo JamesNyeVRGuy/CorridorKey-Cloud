@@ -144,8 +144,13 @@ def _reject_node_takeover(request: Request, node_id: str) -> None:
     if node_token is None:
         return  # legacy shared secret / no-auth mode: operator-controlled
     from ..node_tokens import get_node_token_store
+    from ..orgs import get_org_store
 
-    if any(t.node_id == node_id and t.token != node_token and not t.revoked for t in get_node_token_store().list_all()):
+    deleted_orgs = {o.org_id for o in get_org_store().list_deleted_orgs()}
+    if any(
+        t.node_id == node_id and t.token != node_token and not t.revoked and t.org_id not in deleted_orgs
+        for t in get_node_token_store().list_all()
+    ):
         raise HTTPException(
             status_code=403,
             detail="This node id is registered with another token. Revoke that token first.",

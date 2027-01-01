@@ -739,7 +739,29 @@ class OrgStore:
                             (org_id,),
                         )
                         restored = _row_to_org(cur.fetchone())
+                        cur.execute(
+                            """UPDATE ck.node_tokens t
+                               SET revoked = TRUE
+                               WHERE t.org_id = %s
+                                 AND t.revoked = FALSE
+                                 AND t.node_id IS NOT NULL
+                                 AND EXISTS (
+                                     SELECT 1 FROM ck.node_tokens t2
+                                     JOIN ck.orgs o2 ON o2.org_id = t2.org_id AND o2.deleted_at IS NULL
+                                     WHERE t2.node_id = t.node_id
+                                       AND t2.token <> t.token
+                                       AND t2.revoked = FALSE
+                                 )""",
+                            (org_id,),
+                        )
+                        revoked_tokens = cur.rowcount
                     conn.commit()
+                    if revoked_tokens:
+                        logger.info(
+                            "Revoked %d token(s) on restore of org %s because their node id was reassigned",
+                            revoked_tokens,
+                            org_id,
+                        )
                     return restored
                 except BaseException:
                     conn.rollback()
@@ -765,6 +787,28 @@ class OrgStore:
                     raise OrgLimitReached
             data.pop("deleted_at", None)
             self._save_orgs_blob(orgs)
+            tokens = self._storage.get_setting("node_tokens", {})
+            taken_node_ids = {
+                v.get("node_id")
+                for v in tokens.values()
+                if not v.get("revoked")
+                and v.get("node_id")
+                and v.get("org_id") != org_id
+                and v.get("org_id", "") in orgs
+                and orgs[v.get("org_id", "")].get("deleted_at") is None
+            }
+            revoked_tokens = 0
+            for v in tokens.values():
+                if v.get("org_id") == org_id and not v.get("revoked") and v.get("node_id") in taken_node_ids:
+                    v["revoked"] = True
+                    revoked_tokens += 1
+            if revoked_tokens:
+                self._storage.set_setting("node_tokens", tokens)
+                logger.info(
+                    "Revoked %d token(s) on restore of org %s because their node id was reassigned",
+                    revoked_tokens,
+                    org_id,
+                )
             return _dict_to_org(data)
 
     def purge_org(self, org_id: str) -> bool:

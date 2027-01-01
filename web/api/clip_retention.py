@@ -296,6 +296,7 @@ def cleanup_once(
     """
     from backend.clip_state import scan_clips_dir
 
+    from .orgs import get_org_store
     from .storage_quota import invalidate_usage_cache
     from .ws import manager
 
@@ -306,6 +307,8 @@ def cleanup_once(
     if not os.path.isdir(base_clips_dir):
         return {}
 
+    deleted_ids = {o.org_id for o in get_org_store().list_deleted_orgs()}
+
     stats = {} if stats is None else stats
     stats.update(bytes_freed=0, attempted=0, deleted=0, errors=[])
     result: dict[str, list[str]] = {}
@@ -315,6 +318,8 @@ def cleanup_once(
     for org_id in os.listdir(base_clips_dir):
         if should_stop():
             break
+        if org_id in deleted_ids:
+            continue
         org_dir = os.path.join(base_clips_dir, org_id)
         if not os.path.isdir(org_dir) or org_id.startswith("."):
             continue
@@ -492,12 +497,64 @@ def _dir_size(path: str) -> int:
     return total
 
 
+class _MissingClipsRoot(Exception):
+    """Raised when an org folder is missing and the clips root looks unmounted/wrong."""
+
+
 def _org_has_active_jobs(org_id: str) -> bool:
-    """True if *org_id* still has any queued or running job."""
+    """True if *org_id* still has any job with status queued or running."""
+    from backend.job_queue import JobStatus
+
     from .deps import get_queue
 
     queue = get_queue()
-    return any(j.org_id == org_id for j in list(queue.queue_snapshot) + list(queue.running_jobs))
+    return any(
+        j.org_id == org_id and j.status in (JobStatus.QUEUED, JobStatus.RUNNING)
+        for j in list(queue.queue_snapshot) + list(queue.running_jobs)
+    )
+
+
+def _clips_root_looks_valid(base_clips_dir: str, store) -> bool:
+    """True if *base_clips_dir* exists and holds at least one live org's folder."""
+    from .org_isolation import org_clips_dir_strict
+
+    if not base_clips_dir or not os.path.isdir(base_clips_dir):
+        return False
+    for org in store.list_orgs():
+        try:
+            candidate = org_clips_dir_strict(base_clips_dir, org.org_id)
+        except ValueError:
+            continue
+        if os.path.isdir(candidate):
+            return True
+    return False
+
+
+def enforce_deleted_org_stops(*, should_stop: Callable[[], bool] = never_stop) -> None:
+    """Cancel jobs and unregister nodes for every soft-deleted org."""
+    from .deps import get_node_state, get_queue
+    from .orgs import get_org_store
+    from .ws import manager
+
+    store = get_org_store()
+    queue = get_queue()
+    node_state = get_node_state()
+    for org in store.list_deleted_orgs():
+        if should_stop():
+            break
+        try:
+            for job in list(queue.queue_snapshot) + list(queue.running_jobs):
+                if job.org_id == org.org_id:
+                    queue.cancel_job(job)
+        except Exception:
+            logger.exception("Failed to cancel jobs for deleted org %s", org.org_id)
+        try:
+            for node in list(node_state.list_nodes()):
+                if node.org_id == org.org_id:
+                    node_state.unregister(node.node_id)
+                    manager.send_node_offline(node.node_id, org_id=org.org_id)
+        except Exception:
+            logger.exception("Failed to unregister nodes for deleted org %s", org.org_id)
 
 
 def _remove_org_download_cache(base_clips_dir: str, org_dir: str) -> int:
@@ -532,9 +589,9 @@ def _remove_org_download_cache(base_clips_dir: str, org_dir: str) -> int:
 
 def _delete_org_files(base_clips_dir: str, org_id: str) -> int:
     """Delete the exact per-org directory and its org-keyed download cache."""
-    from .org_isolation import org_clips_dir
+    from .org_isolation import org_clips_dir_strict
 
-    org_dir = org_clips_dir(base_clips_dir, org_id)
+    org_dir = org_clips_dir_strict(base_clips_dir, org_id)
     freed = 0
     if os.path.islink(org_dir):
         raise ValueError(f"Refusing symlinked org directory: {org_id!r}")
@@ -559,7 +616,7 @@ def purge_deleted_orgs(
     """
     from .audit import audit_log
     from .credit_guard import CREDIT_RATIO
-    from .org_isolation import org_clips_dir
+    from .org_isolation import org_clips_dir_strict
     from .orgs import get_org_delete_grace_days, get_org_store
     from .storage_quota import invalidate_usage_cache
 
@@ -576,20 +633,31 @@ def purge_deleted_orgs(
             logger.warning("Skipping purge of personal org %s", candidate.org_id)
             continue
         try:
-            org_clips_dir(base_clips_dir, candidate.org_id)
+            org_dir = org_clips_dir_strict(base_clips_dir, candidate.org_id)
         except ValueError as exc:
             logger.warning("Refusing purge of org %s: %s", candidate.org_id, exc)
             continue
         if _org_has_active_jobs(candidate.org_id):
             logger.info("Skipping purge of org %s: queued or running jobs remain", candidate.org_id)
             continue
+        if not os.path.isdir(org_dir) and not _clips_root_looks_valid(base_clips_dir, store):
+            logger.warning(
+                "Skipping purge of org %s: folder is missing and clips root %s has no live org folders",
+                candidate.org_id,
+                base_clips_dir,
+            )
+            continue
 
         bytes_freed = 0
 
         def _cleanup(org) -> None:
             nonlocal bytes_freed
-            if base_clips_dir:
-                bytes_freed = _delete_org_files(base_clips_dir, org.org_id)
+            if not base_clips_dir:
+                raise _MissingClipsRoot("empty clips root")
+            target = org_clips_dir_strict(base_clips_dir, org.org_id)
+            if not os.path.isdir(target) and not _clips_root_looks_valid(base_clips_dir, store):
+                raise _MissingClipsRoot(base_clips_dir)
+            bytes_freed = _delete_org_files(base_clips_dir, org.org_id)
 
         try:
             org, settled = store.try_purge_org(
@@ -598,6 +666,13 @@ def purge_deleted_orgs(
                 before_delete=_cleanup,
                 credit_ratio=CREDIT_RATIO,
             )
+        except _MissingClipsRoot:
+            logger.warning(
+                "Skipping purge of org %s: folder is missing and clips root %s has no live org folders",
+                candidate.org_id,
+                base_clips_dir,
+            )
+            continue
         except Exception:
             logger.exception("Failed to purge deleted org %s", candidate.org_id)
             continue
@@ -654,6 +729,8 @@ def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
             run_retention(base_clips_dir, should_stop=lease.lost)
             if not lease.lost():
                 run_sweep(base_clips_dir, should_stop=lease.lost)
+            if not lease.lost():
+                enforce_deleted_org_stops(should_stop=lease.lost)
             if not lease.lost():
                 purge_deleted_orgs(base_clips_dir, should_stop=lease.lost)
         except Exception:

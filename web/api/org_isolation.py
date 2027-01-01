@@ -26,14 +26,9 @@ logger = logging.getLogger(__name__)
 _ORG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
-def org_clips_dir(base_clips_dir: str, org_id: str) -> str:
-    """Return the exact direct-child folder for *org_id* under *base_clips_dir*.
-
-    Refuses empty or unsafe ids, symlinked base or org directories, and any
-    resolved path that is not a direct child of the resolved base directory.
-    """
-    if not base_clips_dir or not isinstance(org_id, str) or not org_id:
-        raise ValueError("Invalid base directory or org id")
+def _validate_org_id(org_id: str) -> None:
+    if not isinstance(org_id, str) or not org_id:
+        raise ValueError("Invalid org id")
     if (
         org_id in (".", "..")
         or os.sep in org_id
@@ -41,8 +36,34 @@ def org_clips_dir(base_clips_dir: str, org_id: str) -> str:
         or not _ORG_ID_RE.fullmatch(org_id)
     ):
         raise ValueError(f"Unsafe org id: {org_id!r}")
-    if os.path.islink(base_clips_dir):
-        raise ValueError("Base clips directory must not be a symlink")
+
+
+def org_clips_dir(base_clips_dir: str, org_id: str) -> str:
+    """Return the direct-child folder for *org_id* under *base_clips_dir*.
+
+    For normal requests: validates the id format and ensures the joined path
+    stays a direct child textually, without rejecting symlinked roots or org
+    folders.
+    """
+    if not base_clips_dir:
+        raise ValueError("Invalid base directory")
+    _validate_org_id(org_id)
+    norm_base = os.path.normpath(base_clips_dir)
+    candidate = os.path.join(norm_base, org_id)
+    if os.path.dirname(candidate) != norm_base or os.path.basename(candidate) != org_id:
+        raise ValueError(f"Resolved path escapes base directory for org {org_id!r}")
+    return candidate
+
+
+def org_clips_dir_strict(base_clips_dir: str, org_id: str) -> str:
+    """Purge-only folder lookup: resolves *base_clips_dir*, refuses symlinked org folders.
+
+    A symlinked clips root is allowed once resolved, but the org folder itself
+    must be a real direct child of the resolved root.
+    """
+    if not base_clips_dir:
+        raise ValueError("Invalid base directory")
+    _validate_org_id(org_id)
     real_base = os.path.realpath(base_clips_dir)
     candidate = os.path.join(real_base, org_id)
     if os.path.islink(candidate):
@@ -136,10 +157,13 @@ def resolve_node_clips_dir(node_org_id: str | None) -> str:
     """Resolve the clips directory for a node based on its org_id.
 
     When auth is disabled or node has no org: returns the base clips dir.
-    When auth is enabled and node has an org: returns base/{org_id}/.
+    When auth is enabled and node has an org: returns base/{org_id}/, refusing
+    to create a folder for an org that does not exist or is deleted.
     """
     if not AUTH_ENABLED or not _base_clips_dir or not node_org_id:
         return _base_clips_dir
+    if get_org_store().get_org(node_org_id) is None:
+        raise ValueError(f"Organization {node_org_id!r} does not exist")
     org_dir = org_clips_dir(_base_clips_dir, node_org_id)
     os.makedirs(org_dir, exist_ok=True)
     return org_dir

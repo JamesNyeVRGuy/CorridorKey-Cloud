@@ -168,7 +168,7 @@ def get_quota_orgs(org_id: str) -> list[str]:
     return [org_id] + [
         o.org_id
         for o in store.list_owned_orgs(org.owner_id, include_deleted=True)
-        if o.org_id != org_id and not o.personal and o.org_id not in overrides
+        if o.org_id != org_id and not o.personal and (o.deleted_at is not None or o.org_id not in overrides)
     ]
 
 

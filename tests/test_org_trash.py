@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from unittest.mock import patch
 import pytest
 from fastapi import HTTPException
 
-from backend.job_queue import GPUJob, GPUJobQueue, JobType
+from backend.job_queue import GPUJob, GPUJobQueue, JobStatus, JobType
 from tests.test_legacy_state_import_postgres import _rows, backend  # noqa: F401  (fixture)
 from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import (
@@ -254,6 +255,7 @@ class TestQuotaAndSlotLimit:
         assert exc.value.status_code == 413
 
         # After purge, quota is free again and deleted_gb returns to 0
+        (env.base / second).mkdir()
         deleted = env.store.get_org(first, include_deleted=True)
         clip_retention.purge_deleted_orgs(str(env.base), now=deleted.deleted_at + 8 * DAY)
         info_after = storage_quota.get_org_storage_info(second)
@@ -334,6 +336,8 @@ class TestRestore:
             assert exc.value.status_code == 410
 
         # After purge -> 404
+        home = env.store.ensure_personal_org("u1", "owner@example.test")
+        (env.base / home.org_id).mkdir(exist_ok=True)
         clip_retention.purge_deleted_orgs(str(env.base), now=deleted.deleted_at + 8 * DAY)
         with pytest.raises(HTTPException) as exc:
             org_routes.restore_org(t1, _req())
@@ -450,6 +454,7 @@ class TestPurge:
         assert get_org_credits(home.org_id).consumed_seconds == 0
 
         # Next cycle completes the purge cleanly and settles credits once
+        (env.base / home.org_id).mkdir(exist_ok=True)
         assert clip_retention.purge_deleted_orgs(str(env.base), now=deleted_at + 8 * DAY) == [tid]
         assert env.store.get_org(tid, include_deleted=True) is None
         assert get_org_credits(home.org_id).consumed_seconds == 600
@@ -546,3 +551,324 @@ def test_migration_018_and_legacy_import(tmp_path, backend):  # noqa: F811
     )
     assert import_legacy_state(str(tmp_path), backend, force=True) == ["orgs"]
     assert _rows("SELECT org_id, deleted_at FROM ck.orgs WHERE org_id = 'olddel'") == [("olddel", 1234.5)]
+
+
+class TestReviewFindings:
+    def test_f1_retention_skips_deleted_org_files_and_cas(self, env):
+        tid = _create_team(name="Trashed")["org_id"]
+        clip_file = _write_clip_file(env.base, tid, size=100)
+        out_file = env.base / tid / "proj" / "clips" / "c1" / "Output" / "fg.exr"
+        out_file.parent.mkdir(parents=True)
+        out_file.write_bytes(b"output")
+        cas_file = env.base / tid / ".cas" / "blob.exr"
+        cas_file.parent.mkdir(parents=True)
+        cas_file.write_bytes(b"cas")
+        tomb = env.base / tid / ".cas" / ".blob.exr.orphan"
+        tomb.write_text("")
+        old = time.time() - 7200
+        os.utime(tomb, (old, old))
+
+        org_routes.delete_org(tid, _req())
+        policy = clip_retention.RetentionPolicy(enabled=True, delete_mode="full")
+        with (
+            patch.object(clip_retention, "get_retention_policy", return_value=policy),
+            patch.object(clip_retention, "_get_clip_age_days", return_value=999),
+        ):
+            assert clip_retention.cleanup_once(str(env.base)) == {}
+
+        assert os.path.isfile(clip_file)
+        assert os.path.isfile(out_file)
+        assert cas_file.is_file()
+
+    def test_f2_symlinks_allowed_for_requests_and_root_refused_for_purge_org(self, env, tmp_path):
+        real_root = tmp_path / "real_projects"
+        real_root.mkdir()
+        link_root = tmp_path / "link_projects"
+        os.symlink(str(real_root), str(link_root))
+        org_isolation.set_base_clips_dir(str(link_root))
+
+        team = _create_team(name="SymRoot")["org_id"]
+        # Normal request works through symlinked CK_CLIPS_DIR
+        resolved = org_isolation.resolve_clips_dir(_req(org_id=team))
+        assert resolved == os.path.join(str(link_root), team)
+
+        # Normal request also works for a symlinked org folder
+        real_org = tmp_path / "other_disk"
+        real_org.mkdir()
+        sym_team = _create_team(name="SymOrg")["org_id"]
+        os.symlink(str(real_org), str(real_root / sym_team))
+        assert org_isolation.resolve_clips_dir(_req(org_id=sym_team)) == os.path.join(str(link_root), sym_team)
+
+        # Purge resolves symlinked root and succeeds for a real org dir under it
+        _write_clip_file(link_root, team, size=32)
+        org_routes.delete_org(team, _req())
+        deleted_at = env.store.get_org(team, include_deleted=True).deleted_at
+        assert clip_retention.purge_deleted_orgs(str(link_root), now=deleted_at + 8 * DAY) == [team]
+        assert not (real_root / team).exists()
+
+        # Purge refuses a symlinked org folder
+        with pytest.raises(ValueError):
+            org_isolation.org_clips_dir_strict(str(link_root), sym_team)
+
+    def test_f3_redis_cancel_queued_claimed_meanwhile_and_active_status_check(self, monkeypatch):
+        import fakeredis
+
+        from web.api import redis_client, redis_state
+
+        fake = fakeredis.FakeRedis(decode_responses=True)
+        monkeypatch.setattr(redis_client, "get_redis", lambda: fake)
+        monkeypatch.setattr(redis_state, "get_redis", lambda: fake)
+
+        q = redis_state.RedisJobState()
+        job = GPUJob(JobType.INFERENCE, "clip", org_id="o1")
+        q.submit(job)
+        stale_copy = GPUJob.from_dict(job.to_dict())
+        assert stale_copy.status == JobStatus.QUEUED
+
+        claimed = q.claim_job("node-1")
+        assert claimed is not None and claimed.id == job.id
+
+        # Cancelling the stale queued copy must NOT overwrite the running job state
+        q.cancel_job(stale_copy)
+        assert job.id in fake.smembers("ck:jobs:running")
+        assert q.is_cancel_requested(claimed)
+        stored = q.find_job_by_id(job.id)
+        assert stored is not None and stored.status == JobStatus.RUNNING
+
+        # _org_has_active_jobs counts only queued or running status
+        cancelled_in_wrong_list = GPUJob(JobType.INFERENCE, "c", org_id="o2")
+        cancelled_in_wrong_list.status = JobStatus.CANCELLED
+        fake_queue = SimpleNamespace(queue_snapshot=[], running_jobs=[cancelled_in_wrong_list])
+        monkeypatch.setattr("web.api.deps.get_queue", lambda: fake_queue)
+        assert not clip_retention._org_has_active_jobs("o2")
+
+    def test_f4_delete_survives_cancel_error_repeats_and_cleanup_enforces(self, env, monkeypatch):
+        tid = _create_team(name="Flaky")["org_id"]
+        job = GPUJob(JobType.INFERENCE, "c", org_id=tid)
+        env.queue.submit(job)
+        env.nodes.register(NodeInfo(node_id="n-flaky", name="n-flaky", host="h", org_id=tid))
+
+        with patch.object(env.queue, "cancel_job", side_effect=RuntimeError("redis down")):
+            assert org_routes.delete_org(tid, _req()) == {"status": "deleted"}
+        assert any(a == "org.deleted" and t == tid for a, t, _ in env.audits)
+        assert len(env.queue.queue_snapshot) == 1
+
+        # Repeating DELETE on already-deleted org returns 200 and retries cancellation
+        assert org_routes.delete_org(tid, _req()) == {"status": "deleted"}
+        assert env.queue.queue_snapshot == []
+
+        # Cleanup run also cancels jobs and unregisters nodes for deleted orgs
+        late_job = GPUJob(JobType.INFERENCE, "late", org_id=tid)
+        env.queue.submit(late_job)
+        env.nodes.register(NodeInfo(node_id="n-late", name="n-late", host="h", org_id=tid))
+        clip_retention.enforce_deleted_org_stops()
+        assert env.queue.queue_snapshot == []
+        assert env.nodes.get_node("n-late") is None
+
+    def test_f5_worker_fails_bad_org_and_never_creates_deleted_dir(self, env, monkeypatch):
+        from web.api import worker
+
+        tid = _create_team(name="Gone")["org_id"]
+        org_routes.delete_org(tid, _req())
+
+        # resolve_node_clips_dir refuses deleted org and does not create a folder
+        with pytest.raises(ValueError):
+            org_isolation.resolve_node_clips_dir(tid)
+        assert not (env.base / tid).exists()
+
+        # _run_job_inner catches the ValueError and marks the job FAILED instead of stuck RUNNING
+        job = GPUJob(JobType.INFERENCE, "shot", org_id=tid)
+        env.queue.submit(job)
+        claimed = env.queue.claim_job("local")
+        worker._run_job_inner(SimpleNamespace(), claimed, env.queue, str(env.base))
+        assert claimed.status == JobStatus.FAILED
+        assert not (env.base / tid).exists()
+
+        # upload.py uses resolve_org_id rather than raw X-Org-Id
+        import inspect
+
+        from web.api.routes import upload
+
+        src = inspect.getsource(upload)
+        assert "resolve_org_id(request)" in src
+        assert 'request.headers.get("X-Org-Id"' not in src
+
+    def test_f6_retry_shard_group_refuses_deleted_and_checks_group_org(self, env, monkeypatch):
+        from web.api.routes import jobs as jobs_routes
+
+        home = env.store.ensure_personal_org("u1", "owner@example.test")
+        team = _create_team(name="Shards")["org_id"]
+        j1 = GPUJob(JobType.INFERENCE, "shot", org_id=team, shard_group="grp-1", submitted_by="u1")
+        env.queue.submit(j1)
+        env.queue.claim_job("local")
+        env.queue.fail_job(j1, "boom")
+
+        monkeypatch.setattr(jobs_routes, "get_queue", lambda: env.queue)
+        monkeypatch.setattr("web.api.auth.AUTH_ENABLED", True)
+        # Exhaust group org's budget while leaving another org untouched -> 402
+        add_consumed(team, 2 * HOUR)
+        with pytest.raises(HTTPException) as exc:
+            jobs_routes.retry_shard_group("grp-1", _req(org_id=home.org_id))
+        assert exc.value.status_code == 402
+
+        # Once the group's org is deleted -> 404
+        org_routes.delete_org(team, _req())
+        with pytest.raises(HTTPException) as exc:
+            jobs_routes.retry_shard_group("grp-1", _req(org_id=home.org_id))
+        assert exc.value.status_code == 404
+
+    def test_f7_no_pipeline_chain_for_deleted_org_and_budget_finds_owner(self, env):
+        from web.api import worker
+
+        home = env.store.ensure_personal_org("u1", "owner@example.test")
+        team = _create_team(name="Pipe")["org_id"]
+        add_consumed(home.org_id, HOUR)
+
+        org_routes.delete_org(team, _req())
+        # get_budget on deleted org still finds owner and counts home's use
+        budget = credit_guard.get_budget(team)
+        assert [o.org_id for o in budget.others] == [home.org_id]
+        assert budget.available() == 0
+
+        # _chain_next_pipeline_step skips deleted org immediately
+        job = GPUJob(JobType.VIDEO_EXTRACT, "shot", org_id=team, params={"pipeline": True})
+        worker._chain_next_pipeline_step(job, env.queue, str(env.base), SimpleNamespace())
+        assert env.queue.queue_snapshot == []
+
+    def test_f8_purge_missing_folder_requires_live_org_in_root(self, env):
+        home = env.store.ensure_personal_org("u1", "owner@example.test")
+        team = _create_team(name="Empty")["org_id"]
+        add_consumed(team, 300)
+        org_routes.delete_org(team, _req())
+        deleted_at = env.store.get_org(team, include_deleted=True).deleted_at
+
+        # Root has no live org folder -> skip purge
+        assert clip_retention.purge_deleted_orgs(str(env.base), now=deleted_at + 8 * DAY) == []
+        assert env.store.get_org(team, include_deleted=True) is not None
+        assert get_org_credits(home.org_id).consumed_seconds == 0
+
+        # Missing root path -> skip purge
+        assert clip_retention.purge_deleted_orgs(str(env.base / "not-mounted"), now=deleted_at + 8 * DAY) == []
+        assert env.store.get_org(team, include_deleted=True) is not None
+
+        # Once a live org folder exists in root, missing deleted org folder is purged safely
+        (env.base / home.org_id).mkdir()
+        assert clip_retention.purge_deleted_orgs(str(env.base), now=deleted_at + 8 * DAY) == [team]
+        assert env.store.get_org(team, include_deleted=True) is None
+        assert get_org_credits(home.org_id).consumed_seconds == 300
+
+    def test_f9_deleted_org_tokens_takeover_revoke_and_restore(self, env):
+        from web.api.routes import nodes as nodes_routes
+
+        team_a = _create_team(name="A")["org_id"]
+        team_b = _create_team(name="B")["org_id"]
+        tok_taken = env.tokens.generate(team_a, "rig-taken", "u1")
+        tok_free = env.tokens.generate(team_a, "rig-free", "u1")
+        env.tokens.mark_used_by_node(tok_taken.token, "node-shared")
+        env.tokens.mark_used_by_node(tok_free.token, "node-free")
+
+        tok_b = env.tokens.generate(team_b, "rig-b", "u1")
+        org_routes.delete_org(team_a, _req())
+
+        # Deleted org's token does not block registering node-shared for team_b
+        req = SimpleNamespace(
+            state=SimpleNamespace(node_token=tok_b.token, node_org_id=team_b, node_token_owner_id="u1")
+        )
+        nodes_routes._reject_node_takeover(req, "node-shared")
+        env.tokens.mark_used_by_node(tok_b.token, "node-shared")
+
+        # Restore revokes tok_taken (node id taken by live team_b) and keeps tok_free active
+        org_routes.restore_org(team_a, _req())
+        assert env.tokens.validate(tok_taken.token) is None
+        assert env.tokens.validate(tok_free.token) is not None
+
+        # Owner can revoke a deleted org's token; stranger gets 404
+        org_routes.delete_org(team_a, _req())
+        with pytest.raises(HTTPException) as exc:
+            nodes_mgmt.revoke_node_token(tok_free.token[:8], _req("u2", "contributor"))
+        assert exc.value.status_code == 404
+        assert nodes_mgmt.revoke_node_token(tok_free.token[:8], _req("u1", "contributor")) == {"status": "revoked"}
+
+    def test_f10_deleted_org_with_override_counts_in_shared_quota(self, env, monkeypatch):
+        from web.api.database import get_storage
+
+        gb = storage_quota._GB
+        monkeypatch.setattr(storage_quota, "DEFAULT_TEAM_QUOTA", 200 * gb)
+        used: dict[str, int] = {}
+        monkeypatch.setattr(storage_quota, "get_org_disk_usage", lambda oid: used.get(oid, 0))
+
+        first = _create_team(name="Override")["org_id"]
+        get_storage().set_setting("storage_quotas", {first: 500})
+        used[first] = 150 * gb
+        org_routes.delete_org(first, _req())
+
+        second = _create_team(name="New")["org_id"]
+        info = storage_quota.get_org_storage_info(second)
+        assert info["deleted_gb"] == 150.0
+        assert info["shared_used_gb"] == 150.0
+        assert info["remaining_gb"] == 50.0
+
+    def test_f11_webhook_skips_deleted_and_ws_refreshes_members(self, env, monkeypatch):
+        from web.api import webhooks, ws
+
+        tid = _create_team(name="Live")["org_id"]
+        monkeypatch.setattr(webhooks, "_validate_webhook_url", lambda _url: None)
+        webhooks.create_webhook(tid, "https://example.invalid/hook", ["job_completed"], "json", "u1")
+        delivered: list[str] = []
+        monkeypatch.setattr(webhooks, "_deliver", lambda hook, event, data: delivered.append(event) or True)
+
+        conn = SimpleNamespace(user_id="u1", org_ids=[tid])
+        ws.manager._connections.append(conn)
+        try:
+            org_routes.delete_org(tid, _req())
+            webhooks.fire_event("job_completed", tid, {"job_id": "j1"})
+            assert delivered == []
+            assert tid not in conn.org_ids
+
+            org_routes.restore_org(tid, _req())
+            assert tid in conn.org_ids
+        finally:
+            ws.manager._connections.remove(conn)
+
+    def test_f12_admin_credits_metrics_and_activity_mark_deleted(self, env, monkeypatch):
+        from web.api import metrics
+        from web.api.routes import admin
+
+        home = env.store.ensure_personal_org("u1", "owner@example.test")
+        tid = _create_team(name="Old Team")["org_id"]
+        add_consumed(home.org_id, HOUR)
+        add_consumed(tid, 2 * HOUR)
+        org_routes.delete_org(tid, _req())
+
+        monkeypatch.setattr(admin, "get_user_store", lambda: env.users)
+        monkeypatch.setattr(admin, "get_org_store", lambda: env.store)
+
+        credits_resp = admin.list_all_credits()["credits"]
+        deleted_row = next(c for c in credits_resp if c["org_id"] == tid)
+        assert deleted_row["org_name"] == "Old Team"
+        assert deleted_row["deleted"] is True
+
+        activity = admin.get_user_activity("u1")
+        assert activity["totals"]["consumed_hours"] == 3.0
+        act_row = next(c for c in activity["credits"] if c["org_id"] == tid)
+        assert act_row["org_name"] == "Old Team"
+        assert act_row["deleted"] is True
+
+        monkeypatch.setattr(metrics, "METRICS_ENABLED", True)
+        monkeypatch.setattr(metrics, "_METRICS_TOKEN", "")
+        prom = metrics.prometheus_metrics(_req("admin", "platform_admin")).body.decode()
+        assert f'org="Old Team",org_id="{tid}",deleted="true"' in prom
+
+    def test_f13_migration_018_warns_to_stop_old_replicas(self):
+        import pathlib
+
+        text = pathlib.Path("web/api/migrations/versions/018_org_soft_delete.py").read_text(encoding="utf-8")
+        assert "Stop all old API replicas before upgrading" in text
+
+    def test_f15_list_orgs_returns_grace_days(self, env, monkeypatch):
+        monkeypatch.setenv("CK_ORG_DELETE_GRACE_DAYS", "3")
+        assert org_routes.list_my_orgs(_req())["org_delete_grace_days"] == 3
+        monkeypatch.setenv("CK_ORG_DELETE_GRACE_DAYS", "0")
+        assert org_routes.list_my_orgs(_req())["org_delete_grace_days"] == 1
+        monkeypatch.setattr(org_routes, "AUTH_ENABLED", False)
+        assert org_routes.list_my_orgs(_req())["org_delete_grace_days"] == 1

@@ -292,6 +292,10 @@ def delete_webhook(hook_id: str) -> bool:
 def fire_event(event: str, org_id: str, data: dict[str, Any]) -> None:
     """Fire a webhook event for an org. Non-blocking — runs in a thread."""
     from .database import get_pg_conn
+    from .orgs import get_org_store
+
+    if org_id and get_org_store().get_org(org_id) is None:
+        return
 
     matching: list[Webhook] = []
     with get_pg_conn() as conn:

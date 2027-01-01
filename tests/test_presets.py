@@ -274,12 +274,24 @@ class TestSchemaValidation:
 
 
 def _make_request(org_id: str | None = "org-1") -> MagicMock:
+    from web.api.auth import UserContext
+
     request = MagicMock()
     request.headers = {"X-Org-Id": org_id} if org_id else {}
+    request.query_params = {}
+    request.state.user = UserContext(user_id="admin-1", email="admin@test.local", tier="platform_admin")
     return request
 
 
 class TestResolvePreset:
+    @pytest.fixture(autouse=True)
+    def _seed_org(self, mem_storage, monkeypatch):
+        from types import SimpleNamespace
+
+        org = SimpleNamespace(org_id="org-1", name="Test Org", owner_id="u1", personal=False, deleted_at=None)
+        fake_store = SimpleNamespace(get_org=lambda oid: org if oid == "org-1" else None)
+        monkeypatch.setattr("web.api.org_isolation.get_org_store", lambda: fake_store)
+
     def test_none_preset_id_returns_none(self, mem_storage):
         from web.api.routes.jobs import _resolve_preset
 
