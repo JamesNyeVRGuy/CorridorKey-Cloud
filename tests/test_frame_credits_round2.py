@@ -135,10 +135,10 @@ def _drive_agent_upload(job: GPUJob, node_clips_dir: str) -> None:
     agent._upload_results("x", node_clips_dir, job_type=job.job_type.value, job_id=job.id, enabled_outputs=enabled)
 
 
-# --- 1. Honest GVM, VideoMaMa, and Inference jobs via real agent upload path ---
+# --- 1. Honest Inference jobs via real agent upload path ---
 
 
-@pytest.mark.parametrize("jt", [JobType.INFERENCE, JobType.GVM_ALPHA, JobType.VIDEOMAMA_ALPHA])
+@pytest.mark.parametrize("jt", [JobType.INFERENCE])
 @pytest.mark.parametrize(
     "output_config",
     [

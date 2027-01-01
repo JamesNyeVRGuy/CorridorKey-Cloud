@@ -26,14 +26,12 @@ from ..result_verification import abandon, is_verification
 from ..schemas import (
     EngineChoice,
     ExtractJobRequest,
-    GVMJobRequest,
     InferenceJobRequest,
     InferenceParamsSchema,
     JobListResponse,
     JobSchema,
     OutputConfigSchema,
     PipelineJobRequest,
-    VideoMaMaJobRequest,
 )
 from ..tier_guard import require_admin, require_member
 
@@ -568,79 +566,6 @@ def _get_available_gpus(job_type: str, org_id: str | None = None) -> list[str]:
     return gpu_names
 
 
-@router.post("/gvm", response_model=list[JobSchema], summary="Submit GVM alpha generation")
-def submit_gvm(req: GVMJobRequest, request: Request):
-    """Generate alpha hints using Generative Video Matting."""
-    _check_maintenance()
-    queue = get_queue()
-    service = get_service()
-    submitted = []
-
-    from ..org_isolation import resolve_clips_dir
-
-    clips = service.scan_clips(resolve_clips_dir(request))
-    clip_map = {c.name: c for c in clips}
-
-    prepared = []
-    for clip_name in req.clip_names:
-        clip = clip_map.get(clip_name)
-        frame_count = _require_clip_with_frames(clip, clip_name)
-        est = job_price("gvm_alpha", frame_count)
-        job = GPUJob(
-            job_type=JobType.GVM_ALPHA,
-            clip_name=clip_name,
-            billable_frames=frame_count,
-            params={"_clip_frame_count": frame_count},
-        )
-        prepared.append((job, est, frame_count, clip))
-
-    with _submit_lock(request):
-        for job, est, frame_count, clip in prepared:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count, clip=clip)
-            if queue.submit(job):
-                submitted.append(_job_to_schema(job))
-
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
-
-
-@router.post("/videomama", response_model=list[JobSchema], summary="Submit VideoMaMa alpha generation")
-def submit_videomama(req: VideoMaMaJobRequest, request: Request):
-    """Generate alpha hints using VideoMaMa mask-driven matting for one or more clips."""
-    _check_maintenance()
-    from ..org_isolation import resolve_clips_dir
-
-    queue = get_queue()
-    service = get_service()
-    clips = service.scan_clips(resolve_clips_dir(request))
-    clip_map = {c.name: c for c in clips}
-
-    prepared = []
-    for clip_name in req.clip_names:
-        clip = clip_map.get(clip_name)
-        frame_count = _require_clip_with_frames(clip, clip_name)
-        est = job_price("videomama_alpha", frame_count)
-
-        job = GPUJob(
-            job_type=JobType.VIDEOMAMA_ALPHA,
-            clip_name=clip_name,
-            billable_frames=frame_count,
-            params={"chunk_size": req.chunk_size, "_clip_frame_count": frame_count},
-        )
-        prepared.append((job, est, frame_count, clip))
-
-    submitted = []
-    with _submit_lock(request):
-        for job, est, frame_count, clip in prepared:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count, clip=clip)
-            if queue.submit(job):
-                submitted.append(_job_to_schema(job))
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
-
-
 @router.post("/pipeline", response_model=list[JobSchema])
 def submit_pipeline(req: PipelineJobRequest, request: Request):
     """Submit the first step of a full pipeline.
@@ -665,7 +590,6 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
     # Pipeline params stored on each job so the worker can chain the next step
     pipeline_params = {
         "pipeline": True,
-        "alpha_method": req.alpha_method,
         "inference_params": _inference_params_dict(params, req.engine),
         "output_config": output_config.model_dump(),
     }

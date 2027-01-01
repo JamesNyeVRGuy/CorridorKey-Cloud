@@ -44,7 +44,6 @@ def cancel_local_job(job_id: str) -> bool:
 _CPU_JOB_TYPES = {JobType.VIDEO_EXTRACT, JobType.VIDEO_STITCH}
 
 # Minimum free VRAM (GB) required to start a local GPU job.
-# GVM needs ~8GB, inference needs ~4GB. Default 6GB covers both with margin.
 # Set to 0 to disable the check (always allow).
 _vram_limit_gb: float = float(os.environ.get("CK_VRAM_LIMIT_GB", "6.0").strip())
 _vram_lock = threading.Lock()
@@ -344,7 +343,7 @@ def _friendly_error(e: Exception) -> str:
     if "cuda" in msg and ("out of memory" in msg or "oom" in msg):
         return "GPU ran out of memory. Try a shorter clip or wait for a larger GPU."
     if "no alpha" in msg or "alphahint" in msg and "not found" in msg:
-        return "No alpha hints found. Run GVM Alpha first, or use Run Full Pipeline."
+        return "No alpha hints found. Check the clip's alpha hint settings and try again."
     if "not found" in msg and "clip" in msg:
         return "Clip not found. It may have been deleted or moved."
     if "codec" in msg or "decode" in msg or "corrupt" in msg:
@@ -434,7 +433,7 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
 
 def verify_clip_frame_count(job: GPUJob, clip) -> str | None:
     """Return an error message if a clip is missing or its frame count changed after submission."""
-    if job.job_type not in (JobType.INFERENCE, JobType.GVM_ALPHA, JobType.VIDEOMAMA_ALPHA):
+    if job.job_type != JobType.INFERENCE:
         return None
     if job.billable_frames is None or job.billable_frames <= 0:
         return None
@@ -452,7 +451,7 @@ def verify_clip_frame_count(job: GPUJob, clip) -> str | None:
 
 
 def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, queue: JobState | None = None) -> int:
-    """Execute a GPU job (inference, GVM, VideoMaMa). Returns the clip's frame count."""
+    """Execute a GPU inference job. Returns the clip's frame count."""
     clip = _find_clip(service, clips_dir, job.clip_name)
     if clip is None:
         raise CorridorKeyError(f"Clip '{job.clip_name}' not found")

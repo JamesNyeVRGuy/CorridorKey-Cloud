@@ -59,9 +59,18 @@ local vram_tolerance = tonumber(ARGV[8]) or 0
 local claimer_tags = cjson.decode(ARGV[9])
 local claimer_org = ARGV[10] or ""
 
+local function effective_job_type(jt)
+    if jt == "gvm_alpha" or jt == "videomama_alpha" then
+        return "inference"
+    end
+    return jt
+end
+
 local accepted_types = {}
 if accepted_types_json ~= "" then
-    accepted_types = cjson.decode(accepted_types_json)
+    for _, t in ipairs(cjson.decode(accepted_types_json)) do
+        table.insert(accepted_types, effective_job_type(t))
+    end
 end
 local local_only = cjson.decode(local_only_json)
 local exclude_orgs = {}
@@ -84,15 +93,20 @@ for _, job_id in ipairs(job_ids) do
     local job_json = redis.call('GET', 'ck:job:' .. job_id)
     if job_json then
         local job = cjson.decode(job_json)
+        local effective_type = effective_job_type(job.job_type)
+        -- The removed matte jobs asked for more VRAM than inference needs
+        if effective_type ~= job.job_type and (tonumber(job.min_vram_gb) or 0) > 6 then
+            job.min_vram_gb = 6
+        end
         local skip = false
         if not is_null(job.preferred_node) and job.preferred_node ~= claimer_id then
             skip = true
         end
         if not skip and claimer_id ~= "local" and string.sub(claimer_id, 1, 6) ~= "local:"
-            and contains(local_only, job.job_type) then
+            and contains(local_only, effective_type) then
             skip = true
         end
-        local seen_type = job.job_type
+        local seen_type = effective_type
         if seen_type == "verify_inference" then
             seen_type = "inference"
             if claimer_id == "local" or string.sub(claimer_id, 1, 6) == "local:" or #claimer_tags == 0 then
@@ -113,7 +127,7 @@ for _, job_id in ipairs(job_ids) do
         end
         -- OWN_NODES_ONLY: the org can't pay for this job, so only its owner's nodes may run it
         if not skip and type(job.params) == "table" and type(job.params["_own_nodes_only"]) == "table"
-            and not contains(local_only, job.job_type)
+            and not contains(local_only, effective_type)
             and not contains(job.params["_own_nodes_only"], claimer_org) then
             skip = true
         end
@@ -131,6 +145,7 @@ for _, job_id in ipairs(job_ids) do
                 and string.sub(job.error_message, 1, string.len(waiting_prefix)) == waiting_prefix then
                 job.error_message = cjson.null
             end
+            job.job_type = effective_type
             job.status = "running"
             job.claimed_by = claimer_id
             job.started_at = now
@@ -217,6 +232,13 @@ local function org_key(v)
 end
 local job_org = org_key(org_id)
 
+local function effective_job_type(jt)
+    if jt == "gvm_alpha" or jt == "videomama_alpha" then
+        return "inference"
+    end
+    return jt
+end
+
 if is_preview == "1" then
     local queued_ids = redis.call('ZRANGE', queue_key, 0, -1)
     for _, qid in ipairs(queued_ids) do
@@ -237,7 +259,7 @@ else
             local qjson = redis.call('GET', 'ck:job:' .. qid)
             if qjson then
                 local qjob = cjson.decode(qjson)
-                if qjob.clip_name == clip_name and qjob.job_type == job_type
+                if qjob.clip_name == clip_name and effective_job_type(qjob.job_type) == job_type
                    and org_key(qjob.org_id) == job_org then
                     return 0
                 end
@@ -248,7 +270,7 @@ else
             local rjson = redis.call('GET', 'ck:job:' .. rid)
             if rjson then
                 local rjob = cjson.decode(rjson)
-                if rjob.clip_name == clip_name and rjob.job_type == job_type
+                if rjob.clip_name == clip_name and effective_job_type(rjob.job_type) == job_type
                    and rjob.status == "running" and org_key(rjob.org_id) == job_org then
                     return 0
                 end

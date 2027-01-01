@@ -199,7 +199,7 @@ def test_claim_rules(queue):
     assert queue.claim_job("local:replica-1", claimer_tags=["node:x"]) is None
     assert queue.claim_job("n2") is None
     assert queue.claim_job("n2", claimer_tags=["node:n2", "owner:u1"]) is None
-    assert queue.claim_job("n2", accepted_types=["gvm_alpha"], claimer_tags=["node:n2"]) is None
+    assert queue.claim_job("n2", accepted_types=["video_extract"], claimer_tags=["node:n2"]) is None
     assert queue.claim_job("n2", accepted_types=["inference"], claimer_tags=["node:n2"]).id == check.id
 
 

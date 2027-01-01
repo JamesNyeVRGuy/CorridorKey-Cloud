@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from backend.frame_ranges import inclusive_frame_slice
-from backend.job_queue import GPUJob, JobStatus
+from backend.job_queue import GPUJob, JobStatus, normalize_job_types
 from backend.natural_sort import natsorted
 
 from .. import result_verification as verification
@@ -71,8 +71,7 @@ def _is_frame_filename(name: str) -> bool:
 
 
 def _enabled_output_passes(job: GPUJob) -> list[str]:
-    # In v2 every GPU job type (inference, gvm_alpha, videomama_alpha) writes
-    # the standard output_config passes, never AlphaHint.
+    # In v2 GPU inference writes the standard output_config passes, never AlphaHint.
     out_cfg = (job.params or {}).get("output_config") or {}
     passes = [
         name
@@ -642,7 +641,7 @@ def _restore_node_config(node: NodeInfo) -> None:
                 start=sched.get("start", "00:00"),
                 end=sched.get("end", "23:59"),
             )
-        node.accepted_types = cfg.get("accepted_types", [])
+        node.accepted_types = normalize_job_types(cfg.get("accepted_types", []))
 
 
 # --- Schemas ---
@@ -1188,7 +1187,7 @@ def report_job_progress(
             if phase is not None:
                 job.phase = phase
             elif current > 0 and job.phase in ("", "downloading", "first_pass"):
-                # Multi-GPU nodes and GVM/VideoMaMa omit phase once frames arrive.
+                # Multi-GPU nodes may omit phase once frames arrive.
                 job.phase = "keying"
             if phase_current is not None:
                 job.phase_current = phase_current

@@ -142,7 +142,7 @@ test('EXTRACTING -> inference pipeline', () => {
 	assert.deepEqual(s.estimateTypes, ['inference']);
 });
 
-test('RAW -> pipeline with GVM + inference', () => {
+test('RAW -> pipeline with inference', () => {
 	const s = getNextStep(clip('RAW'), null);
 	assert.equal(s.kind, 'pipeline');
 	assert.equal(s.description, 'Key the footage with CorridorKey 2.0.');

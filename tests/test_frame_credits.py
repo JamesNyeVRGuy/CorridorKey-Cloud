@@ -73,8 +73,6 @@ def _upload_frames(job: GPUJob, count: int, passes: list[str] | None = None) -> 
 class TestRatesAndEnvOverrides:
     def test_defaults(self):
         assert credit_guard.job_price("inference", 100) == 150.0
-        assert credit_guard.job_price("gvm_alpha", 100) == 150.0
-        assert credit_guard.job_price("videomama_alpha", 100) == 150.0
         assert credit_guard.job_price("video_extract", 100) == 0.0
         assert credit_guard.job_price("video_stitch", 100) == 0.0
         assert credit_guard.job_price("inference", -10) == 0.0
@@ -83,8 +81,6 @@ class TestRatesAndEnvOverrides:
         monkeypatch.setenv("CK_CREDIT_SECONDS_PER_FRAME_INFERENCE", "2.0")
         rates = credit_guard._load_rates()
         assert rates["inference"] == 2.0
-        assert rates["gvm_alpha"] == 2.0
-        assert rates["videomama_alpha"] == 2.0
         assert rates["video_extract"] == 0.0
         assert rates["video_stitch"] == 0.0
 
@@ -216,7 +212,7 @@ class TestNodePricingAndCharging:
         node = _node("n1", "node-org", visibility="shared")
         consumed, contributed, _, _ = self._patch_node_result(monkeypatch, queue, {"n1": node})
 
-        job = GPUJob(JobType.GVM_ALPHA, "shot1", org_id="user-org", billable_frames=40)
+        job = GPUJob(JobType.INFERENCE, "shot1", org_id="user-org", billable_frames=40)
         queue.submit(job)
         claimed = queue.claim_job("n1")
         _upload_frames(claimed, 40)
@@ -620,18 +616,6 @@ class TestSubmissionsAndQueuedWork:
         with pytest.raises(HTTPException) as exc:
             jobs_routes.submit_inference(jobs_routes.InferenceJobRequest(clip_names=["empty"]), _req(home.org_id))
         assert exc.value.status_code == 422
-        with pytest.raises(HTTPException) as exc:
-            jobs_routes.submit_gvm(jobs_routes.GVMJobRequest(clip_names=["missing"]), _req(home.org_id))
-        assert exc.value.status_code == 404
-        with pytest.raises(HTTPException) as exc:
-            jobs_routes.submit_gvm(jobs_routes.GVMJobRequest(clip_names=["empty"]), _req(home.org_id))
-        assert exc.value.status_code == 422
-        with pytest.raises(HTTPException) as exc:
-            jobs_routes.submit_videomama(jobs_routes.VideoMaMaJobRequest(clip_names=["missing"]), _req(home.org_id))
-        assert exc.value.status_code == 404
-        with pytest.raises(HTTPException) as exc:
-            jobs_routes.submit_videomama(jobs_routes.VideoMaMaJobRequest(clip_names=["empty"]), _req(home.org_id))
-        assert exc.value.status_code == 422
 
     def test_queued_and_running_jobs_count_across_two_orgs_and_lookup_once(self, org_env, monkeypatch):
         store, queue = org_env
@@ -806,7 +790,7 @@ class TestPersistenceRoundTrip:
     def test_history_save_and_restore(self, memory_storage):
         queue = GPUJobQueue()
         job = GPUJob(
-            JobType.GVM_ALPHA, "shot", status=JobStatus.COMPLETED, billable_frames=88, total_frames=5, org_id="org-1"
+            JobType.INFERENCE, "shot", status=JobStatus.COMPLETED, billable_frames=88, total_frames=5, org_id="org-1"
         )
         queue._history.append(job)
         app_mod._save_history_snapshot(queue)

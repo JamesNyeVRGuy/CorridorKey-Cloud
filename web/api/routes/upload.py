@@ -392,9 +392,9 @@ def upload_alpha_hint_legacy(clip_name: str, file: UploadFile, request: Request)
     }
 
 
-@router.post("/mask/{clip_name}", summary="Upload VideoMaMa mask frames")
+@router.post("/mask/{clip_name}", summary="Upload mask frames")
 async def upload_videomama_mask(clip_name: str, file: UploadFile, request: Request):
-    """Upload VideoMaMa mask hint frames (zip) for an existing clip.
+    """Upload mask hint frames (zip) for an existing clip.
 
     Extracts images into the clip's VideoMamaMaskHint/ directory.
     Transitions clip to MASKED state.

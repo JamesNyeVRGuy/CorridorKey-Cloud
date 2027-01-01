@@ -29,7 +29,7 @@ import uuid
 
 import psycopg2
 
-from backend.job_queue import JobStatus, JobType
+from backend.job_queue import LEGACY_JOB_TYPES, JobStatus, JobType
 
 from .database import StorageBackend, get_pg_conn
 
@@ -255,7 +255,7 @@ def _is_job_record(entry: object) -> bool:
     return (
         isinstance(entry, dict)
         and all(isinstance(entry.get(field), str) for field in ("id", "clip_name"))
-        and entry.get("job_type") in [t.value for t in JobType]
+        and entry.get("job_type") in ({t.value for t in JobType} | LEGACY_JOB_TYPES)
         and entry.get("status") in [s.value for s in JobStatus]
     )
 

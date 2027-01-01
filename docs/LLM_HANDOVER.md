@@ -24,8 +24,8 @@ legacy `engine` request fields are accepted during upgrades and ignored.
 CorridorKey 2.0 processes a complete clip in one inference job and produces
 alpha natively. Frame ranges and multi-GPU clip sharding do not apply. Pipeline
 jobs preserve video extraction and stitching, and use one whole-clip inference
-job between those steps. Legacy GVM and VideoMaMa job types map to v2 inference
-for compatibility with stored or in-flight jobs.
+job between those steps. Legacy GVM and VideoMaMa job types were removed; stored
+or in-flight values map to v2 inference on load and claim.
 
 `backend/service.py` owns service-level inference, while
 `backend/v2_engine.py` invokes the `corridorkey` runtime. Keep output handling,

@@ -1,7 +1,6 @@
 """GPU job queue with mutual exclusion.
 
-Ensures only ONE GPU job runs at a time across all job types
-(inference, GVM alpha gen, VideoMaMa alpha gen). This prevents VRAM
+Ensures only ONE GPU job runs at a time across all job types. This prevents VRAM
 contention — CorridorKey alone needs ~22.7GB of 24GB.
 
 Design:
@@ -28,21 +27,40 @@ from enum import Enum
 from typing import Any, Callable
 
 from .errors import JobCancelledError
-from .vram import vram_meets_requirement
+from .vram import MIN_VRAM_INFERENCE_HIGH_RES_GB, vram_meets_requirement
 
 logger = logging.getLogger(__name__)
 
 
+# Removed job types that still exist in Postgres history, Redis, or old nodes'
+# accepted_types. They all map to inference in CorridorKey 2.0.
+LEGACY_JOB_TYPES: frozenset[str] = frozenset({"gvm_alpha", "videomama_alpha"})
+
+
+def normalize_job_type(value: str) -> str:
+    """Map removed legacy job type names to ``"inference"``."""
+    return "inference" if value in LEGACY_JOB_TYPES else value
+
+
+def normalize_job_types(values: list[str]) -> list[str]:
+    """``normalize_job_type`` over a list, without duplicates."""
+    return list(dict.fromkeys(normalize_job_type(v) for v in values))
+
+
 class JobType(Enum):
     INFERENCE = "inference"
-    GVM_ALPHA = "gvm_alpha"
-    VIDEOMAMA_ALPHA = "videomama_alpha"
     PREVIEW_REPROCESS = "preview_reprocess"
     VIDEO_EXTRACT = "video_extract"
     VIDEO_STITCH = "video_stitch"
     # An inference job rendered again on another owner's node to check the first
     # result. Nodes see it as plain "inference"; the local worker never runs it.
     VERIFY_INFERENCE = "verify_inference"
+
+    @classmethod
+    def _missing_(cls, value: object) -> JobType | None:
+        if isinstance(value, str) and value in LEGACY_JOB_TYPES:
+            return cls.INFERENCE
+        return None
 
 
 # Job param listing the claimer tags that may not claim a verification job.
@@ -172,6 +190,8 @@ class GPUJob:
         job.shard_index = d.get("shard_index", 0)
         job.shard_total = d.get("shard_total", 1)
         job.min_vram_gb = float(d.get("min_vram_gb", 0) or 0)
+        if d["job_type"] in LEGACY_JOB_TYPES:  # the removed matte jobs asked for more than inference needs
+            job.min_vram_gb = min(job.min_vram_gb, MIN_VRAM_INFERENCE_HIGH_RES_GB)
         raw_billable = d.get("billable_frames")
         job.billable_frames = None if raw_billable is None else max(0, int(raw_billable))
         job.current_frame = d.get("current_frame", 0)
@@ -196,7 +216,7 @@ class GPUJobQueue:
     Usage (CLI mode):
         queue = GPUJobQueue()
         queue.submit(GPUJob(JobType.INFERENCE, "shot1", params={...}))
-        queue.submit(GPUJob(JobType.GVM_ALPHA, "shot2", params={...}))
+        queue.submit(GPUJob(JobType.VIDEO_EXTRACT, "shot2", params={...}))
 
         # Process all jobs sequentially
         while queue.has_pending:
@@ -339,7 +359,7 @@ class GPUJobQueue:
                 # Skip jobs this claimer can't handle
                 is_verify = job.job_type == JobType.VERIFY_INFERENCE
                 seen_type = JobType.INFERENCE.value if is_verify else job.job_type.value
-                if accepted_types and seen_type not in accepted_types:
+                if accepted_types and seen_type not in normalize_job_types(accepted_types):
                     continue
                 if is_verify and (
                     is_local_claimer(claimer_id)

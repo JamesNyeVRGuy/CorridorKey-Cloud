@@ -125,10 +125,9 @@ class ExtractJobRequest(BaseModel):
 
 
 class PipelineJobRequest(BaseModel):
-    """Full pipeline: extract (if needed) → GVM alpha → inference."""
+    """Full pipeline: extract (if needed) → inference."""
 
     clip_names: list[str] = Field(max_length=_MAX_CLIPS)
-    alpha_method: str = "gvm"  # "gvm" or "videomama"
     params: InferenceParamsSchema = InferenceParamsSchema()
     output_config: OutputConfigSchema = OutputConfigSchema()
     preset_id: str | None = None
@@ -142,15 +141,6 @@ class InferenceJobRequest(BaseModel):
     frame_range: tuple[int, int] | None = None  # deprecated v1 shape; rejected with a migration hint
     preset_id: str | None = None
     engine: EngineChoice | None = None
-
-
-class GVMJobRequest(BaseModel):
-    clip_names: list[str] = Field(max_length=_MAX_CLIPS)
-
-
-class VideoMaMaJobRequest(BaseModel):
-    clip_names: list[str] = Field(max_length=_MAX_CLIPS)
-    chunk_size: int = Field(50, ge=1, le=1000)
 
 
 class JobSchema(BaseModel):
