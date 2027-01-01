@@ -267,11 +267,8 @@ def test_pipeline_accepts_and_ignores_legacy_alpha_method(tmp_path, monkeypatch)
         json={"clip_names": ["shot_01"], "alpha_method": "gvm"},
     )
     assert resp.status_code == 200
-    data = resp.json()
-    assert len(data) == 1
-    assert data[0]["job_type"] == "inference"
-    queued = queue.next_job()
-    assert queued is not None
+    (queued,) = queue.queue_snapshot
+    assert queued.job_type.value == "inference"
     assert "alpha_method" not in queued.params
 
 
