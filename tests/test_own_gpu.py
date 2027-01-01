@@ -71,6 +71,12 @@ class TestCharge:
         helper = store.ensure_personal_org("u2", "b@example.test").org_id
         assert self._run(team, helper, visibility="shared") == (150, 150)
 
+    def test_a_limited_job_is_free_without_claim_info(self, store):  # noqa: F811
+        mine = store.ensure_personal_org("u1", "a@example.test").org_id
+        job = _job(mine, params={OWN_NODES_ONLY: [mine]})
+        assert credit_guard.charge_job(job, status="completed", node=None) == 0
+        assert get_org_credits(mine).consumed_seconds == 0
+
 
 class TestDecidedAtClaim:
     """The node record can disappear or change hands while a job runs."""
@@ -203,23 +209,50 @@ class TestSubmitWithoutCredits:
             assert ctx.queue.claim_job("other", claimer_org="o2") is None
             assert ctx.queue.claim_job("home", claimer_org=ctx.org) is not None
 
-    @pytest.mark.parametrize("already_limited", [True, False])
-    def test_pipeline_continues_on_the_own_gpu(self, ctx, monkeypatch, already_limited):
+    @pytest.fixture
+    def chain(self, ctx, monkeypatch):
+        """Finish the extraction of a pipeline and return the warnings the user got."""
         warnings = []
-        monkeypatch.setattr(worker.manager, "send_job_warning", lambda *a, **k: warnings.append(a))
+        monkeypatch.setattr(worker.manager, "send_job_warning", lambda *a, **k: warnings.append(a[1]))
         clip = SimpleNamespace(
             name="shot",
             root_path="/x",
             state=ClipState.RAW,
             input_asset=SimpleNamespace(frame_count=100, asset_type="sequence"),
         )
+
+        def run(already_limited):
+            params = {"pipeline": True, **({OWN_NODES_ONLY: [ctx.org]} if already_limited else {})}
+            extract = _job(ctx.org, JobType.VIDEO_EXTRACT, params=params)
+            worker._chain_next_pipeline_step(extract, ctx.queue, "/x", SimpleNamespace(scan_clips=lambda _d: [clip]))
+            return warnings
+
+        return run
+
+    @pytest.mark.parametrize("already_limited", [True, False])
+    def test_pipeline_continues_on_the_own_gpu(self, ctx, chain, already_limited):
         ctx.nodes.append(_node(ctx.org))
-        params = {"pipeline": True, **({OWN_NODES_ONLY: [ctx.org]} if already_limited else {})}
-        extract = _job(ctx.org, JobType.VIDEO_EXTRACT, params=params)
-        worker._chain_next_pipeline_step(extract, ctx.queue, "/x", SimpleNamespace(scan_clips=lambda _d: [clip]))
+        assert chain(already_limited) == []
         (job,) = ctx.queue.queue_snapshot
         assert job.params[OWN_NODES_ONLY] == [ctx.org] and "your own GPU" in job.error_message
-        assert warnings == []
+
+    def test_limited_pipeline_continues_while_the_own_gpu_is_offline(self, ctx, chain):
+        assert chain(already_limited=True) == []
+        (job,) = ctx.queue.queue_snapshot
+        assert job.params[OWN_NODES_ONLY] == [ctx.org]
+
+    @pytest.mark.parametrize("already_limited", [True, False])
+    def test_pipeline_when_the_node_lookup_fails(self, ctx, chain, monkeypatch, already_limited):
+        def broken(*_a):
+            raise RuntimeError("database gone")
+
+        monkeypatch.setattr(credit_guard, "restrict_to_own_nodes", broken)
+        warnings = chain(already_limited)
+        if already_limited:
+            (job,) = ctx.queue.queue_snapshot
+            assert job.params[OWN_NODES_ONLY] == [ctx.org] and warnings == []
+        else:
+            assert ctx.queue.queue_snapshot == [] and "Pipeline stopped" in warnings[0]
 
     def test_retrying_shards_on_the_own_gpu_needs_no_credits(self, ctx, monkeypatch):
         monkeypatch.setattr(jobs_routes, "get_queue", lambda: ctx.queue)
