@@ -49,7 +49,7 @@ export default function LandingNav({ onStartKeying, onSectionLink }: LandingNavP
 				</Button>
 				<Button
 					asChild
-					className={`${styles.navStartKeying} h-10 rounded-[7px] px-[18px] text-[15px] font-semibold max-[860px]:h-11 max-[860px]:px-3.5`}
+					className="h-10 rounded-[7px] px-[18px] text-[15px] font-semibold max-[860px]:h-11 max-[860px]:px-3.5 max-[560px]:hidden"
 				>
 					<Link href="/signup" onClick={onStartKeying}>
 						Start keying
