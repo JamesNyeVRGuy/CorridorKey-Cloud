@@ -318,8 +318,12 @@ export default function ClipsPage() {
 				label: 'Run Full Pipeline',
 				disabled: clip.state === 'COMPLETE',
 				action: async () => {
-					await api.jobs.submitPipeline([clip.name]);
-					await refreshJobs();
+					try {
+						await api.jobs.submitPipeline([clip.name]);
+						await refreshJobs();
+					} catch (err) {
+						toast.error(errMsg(err));
+					}
 				},
 			},
 			SEPARATOR,
