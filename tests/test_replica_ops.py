@@ -10,6 +10,8 @@ import signal
 import socket
 import threading
 import time
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import fakeredis
 import httpx
@@ -390,7 +392,7 @@ class _FakeSettingsStorage:
         self.get_hook = None
         self.set_hook = None
 
-    def get_setting(self, key: str, default=None):
+    def get_setting(self, key: str, default=None, *, strict=False):
         self.get_calls.append(key)
         if self.get_hook is not None:
             return self.get_hook(key, default)
@@ -699,3 +701,45 @@ class TestLiveWorkerSettings:
         writer.join(timeout=5)
         assert not writer.is_alive()
         assert worker.get_vram_limit() == 12.0
+
+    def test_a_database_outage_keeps_the_settings(self, monkeypatch):
+        from web.api.database import PostgresBackend
+
+        clock = self._clock(monkeypatch)
+        storage = PostgresBackend.__new__(PostgresBackend)
+        values = {"local_gpu_enabled": False, "vram_limit_gb": 6.0, "local_claim_delay": 2.0}
+
+        class _Cursor:
+            def execute(self, _sql, params):
+                self.key = params[0]
+
+            def fetchone(self):
+                return (values[self.key],)
+
+            def close(self):
+                pass
+
+        @contextmanager
+        def _up():
+            yield SimpleNamespace(cursor=_Cursor)
+
+        def _down():
+            raise RuntimeError("db offline")
+
+        storage._conn = _up
+        monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+        worker.restore_settings()
+        storage._conn = _down
+        clock[0] += worker._SETTINGS_CACHE_TTL
+
+        assert worker.get_local_gpu_enabled() is False
+        assert worker.get_vram_limit() == 6.0
+        assert worker.get_local_claim_delay() == 2.0
+        assert storage.get_setting("vram_limit_gb", 0.0) == 0.0  # other callers still get the default
+
+    def test_routes_answer_with_the_value_in_use(self, monkeypatch):
+        from web.api.routes import system
+
+        monkeypatch.setattr("web.api.database.get_storage", lambda: _FakeSettingsStorage())
+        assert system.set_vram_limit_setting(-2.0)["vram_limit_gb"] == 0.0
+        assert system.set_claim_delay_setting(-2.0)["seconds"] == 0.0

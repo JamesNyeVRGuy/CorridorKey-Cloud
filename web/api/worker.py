@@ -172,9 +172,9 @@ def _refresh_settings(force: bool = False) -> None:
 
             storage = get_storage()
             fetched = {
-                "local_gpu_enabled": bool(storage.get_setting("local_gpu_enabled", True)),
-                "vram_limit_gb": max(0.0, float(storage.get_setting("vram_limit_gb", 0.0))),
-                "local_claim_delay": max(0.0, float(storage.get_setting("local_claim_delay", 0.0))),
+                "local_gpu_enabled": bool(storage.get_setting("local_gpu_enabled", True, strict=True)),
+                "vram_limit_gb": max(0.0, float(storage.get_setting("vram_limit_gb", 0.0, strict=True))),
+                "local_claim_delay": max(0.0, float(storage.get_setting("local_claim_delay", 0.0, strict=True))),
             }
         except Exception as exc:
             logger.warning("Failed to refresh worker settings from storage: %s", exc)
