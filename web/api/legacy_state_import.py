@@ -132,10 +132,12 @@ _TABLE_COPIES: dict[str, str] = {
         INSERT INTO ck.gpu_credits (org_id, contributed_seconds, consumed_seconds, free_seconds, granted_seconds)
         SELECT key, COALESCE((value->>'contributed_seconds')::float8, 0),
                COALESCE((value->>'consumed_seconds')::float8, 0),
-               COALESCE((value->>'free_seconds')::float8, 0),
+               LEAST(GREATEST(0, COALESCE((value->>'contributed_seconds')::float8, 0)),
+                     GREATEST(0, COALESCE((value->>'free_seconds')::float8, 0))),
                COALESCE((value->>'granted_seconds')::float8, 0)
         FROM jsonb_each(%s::jsonb)
-        ON CONFLICT (org_id) DO NOTHING""",
+        ON CONFLICT (org_id) DO NOTHING
+        RETURNING org_id""",
     # Imported after gpu_credits, so the free part of each balance can be marked.
     "credit_grants": """
         WITH added AS (
@@ -152,7 +154,7 @@ _TABLE_COPIES: dict[str, str] = {
                 free_seconds = c.free_seconds
                     + LEAST(a.seconds, GREATEST(0, c.contributed_seconds - c.free_seconds)) * __RATIO__
             FROM (SELECT org_id, SUM(seconds) AS seconds FROM added GROUP BY org_id) a
-            WHERE a.org_id = c.org_id),
+            WHERE a.org_id = c.org_id AND c.org_id = ANY(%s)),
         dated AS (
             INSERT INTO ck.usage_daily (day, kind, org_id, seconds, events)
             SELECT to_date(period, 'YYYY-MM'), 'monthly', org_id, seconds, 1
@@ -215,31 +217,39 @@ def _credit_import_ratio() -> float:
     return value
 
 
-def _copy_into_table(key: str, value: object) -> bool:
+# Balances the last gpu_credits copy added without their free part. Only these
+# are marked from grants: other rows already say how much is free.
+_unmarked_orgs: list[str] = []
+
+
+def _copy_into_table(key: str, value: object, cur=None) -> bool:
     """Merge a blob into its table. Returns True if rows were inserted.
 
     The single statement is atomic: a constraint violation inserts nothing.
     """
     global _import_credit_is_legacy
+    if cur is None:
+        with get_pg_conn() as conn:
+            if conn is None:  # in-memory test storage has no tables
+                return False
+            return _copy_into_table(key, value, conn.cursor())
     if key == "gpu_credits":
+        _unmarked_orgs.clear()
         _import_credit_is_legacy = _detect_credit_format(value)
-    with get_pg_conn() as conn:
-        if conn is None:  # in-memory test storage has no tables
-            return False
-        payload = json.dumps(value)
-        cur = conn.cursor()
-        orphaned = 0
-        if key == "org_members":
-            cur.execute(_ORPHAN_COUNT, (payload,))
-            (orphaned,) = cur.fetchone()
-        if key == "credit_grants":
-            ratio = _credit_import_ratio()
-            sql = _TABLE_COPIES[key].replace("__RATIO__", str(ratio))
-            cur.execute(sql, (payload,))
-        else:
-            cur.execute(_TABLE_COPIES[key], (payload,))
-        inserted = cur.rowcount
-        cur.close()
+    payload = json.dumps(value)
+    orphaned = 0
+    if key == "org_members":
+        cur.execute(_ORPHAN_COUNT, (payload,))
+        (orphaned,) = cur.fetchone()
+    if key == "credit_grants":
+        ratio = _credit_import_ratio()
+        sql = _TABLE_COPIES[key].replace("__RATIO__", str(ratio))
+        cur.execute(sql, (payload, _unmarked_orgs))
+    else:
+        cur.execute(_TABLE_COPIES[key], (payload,))
+    inserted = cur.rowcount
+    if key == "gpu_credits":
+        _unmarked_orgs.extend(org_id for (org_id,) in cur.fetchall() if "free_seconds" not in value[org_id])
     if key == "clip_retention_policy":
         total = 1
     elif key == "ip_allowlists":
@@ -314,18 +324,36 @@ def _merge_tables(values: dict) -> tuple[set[str], set[str]]:
     """Copy blobs into their tables. Returns (keys that added rows, keys Postgres rejected)."""
     merged: set[str] = set()
     rejected: set[str] = set()
-    for key, value in values.items():
-        if key not in _TABLE_COPIES or not value:
-            continue
-        try:
-            if _copy_into_table(key, value):
-                merged.add(key)
-        except psycopg2.IntegrityError as e:
-            # "from None": the database message quotes row values.
-            raise MigrationConflict(key, e) from None
-        except psycopg2.DataError as e:
-            _log_rejected(key, e)
-            rejected.add(key)
+    pending = [key for key, value in values.items() if key in _TABLE_COPIES and value]
+    _unmarked_orgs.clear()
+    # Balances and grants commit together: a rerun cannot tell which balances
+    # still need their free part marked.
+    together = "gpu_credits" in pending and "credit_grants" in pending
+    with get_pg_conn() as conn:
+        if conn is None:  # in-memory test storage has no tables
+            return merged, rejected
+        cur = conn.cursor()
+        open_transaction = False
+        for key in pending:
+            if together and key == "gpu_credits":
+                conn.autocommit = False
+                open_transaction = True
+            if open_transaction:
+                cur.execute("SAVEPOINT table_copy")
+            try:
+                if _copy_into_table(key, values[key], cur):
+                    merged.add(key)
+            except psycopg2.IntegrityError as e:
+                # "from None": the database message quotes row values.
+                raise MigrationConflict(key, e) from None
+            except psycopg2.DataError as e:
+                if open_transaction:
+                    cur.execute("ROLLBACK TO SAVEPOINT table_copy")
+                _log_rejected(key, e)
+                rejected.add(key)
+        if open_transaction:
+            conn.commit()
+        cur.close()
     return merged, rejected
 
 
