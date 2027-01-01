@@ -128,22 +128,35 @@ def set_retention_policy(policy: RetentionPolicy) -> None:
     get_storage().set_setting(_SETTINGS_KEY, asdict(policy))
 
 
-def _get_clip_age_days(clip_root: str, project_dir: str | None) -> float:
-    """Get clip age in days. Uses project.json 'created' field, falls back to dir mtime."""
+def _get_clip_created_at(
+    clip_root: str,
+    project_dir: str | None,
+    *,
+    project_data: dict | None = None,
+) -> float | None:
+    """Get clip creation time as unix seconds from project.json 'created' or dir mtime."""
     if project_dir:
-        data = read_project_json(project_dir)
+        data = read_project_json(project_dir) if project_data is None else project_data
         if data and data.get("created"):
             try:
                 created = datetime.fromisoformat(data["created"])
-                return (datetime.now() - created).total_seconds() / 86400
+                # Naive local time only; aware strings raise TypeError against datetime.now().
+                if created.tzinfo is None:
+                    return created.timestamp()
             except (ValueError, TypeError):
                 pass
-    # Fallback to filesystem modification time
     try:
-        mtime = os.stat(clip_root).st_mtime
-        return (time.time() - mtime) / 86400
+        return os.stat(clip_root).st_mtime
     except OSError:
+        return None
+
+
+def _get_clip_age_days(clip_root: str, project_dir: str | None) -> float:
+    """Get clip age in days. Uses project.json 'created' field, falls back to dir mtime."""
+    created_at = _get_clip_created_at(clip_root, project_dir)
+    if created_at is None:
         return 0
+    return (time.time() - created_at) / 86400
 
 
 def _get_org_tier(org_id: str) -> str | None:
@@ -171,8 +184,100 @@ def _find_project_dir(clip_root: str) -> str | None:
     return None
 
 
-def _delete_clip_outputs(clip_root: str, *, base_clips_dir: str | None = None) -> int:
-    """Delete Output/ and output-pass preview caches. Returns bytes freed."""
+def retention_policy_for_tier(tier: str, policy: RetentionPolicy) -> dict | None:
+    """Return ``{"deletes": "outputs" | "clip", "days": N}`` for *tier*, or None."""
+    if not policy.enabled:
+        return None
+    max_days = policy.days_for_tier(tier)
+    if isinstance(max_days, bool) or not isinstance(max_days, int) or max_days < 0:
+        return None
+    deletes = "clip" if policy.delete_mode == "full" else "outputs"
+    return {"deletes": deletes, "days": max_days}
+
+
+def get_clip_retention(
+    clip_root: str,
+    tier: str,
+    policy: RetentionPolicy,
+    *,
+    project_dir: str | None = None,
+    project_data: dict | None = None,
+) -> dict | None:
+    """Return ``{"deletes": "outputs" | "clip", "delete_at": float}`` or None.
+
+    Shared by API responses and ``cleanup_once`` so notices match real deletions.
+    """
+    rule = retention_policy_for_tier(tier, policy)
+    if rule is None:
+        return None
+    if project_dir is None:
+        project_dir = _find_project_dir(clip_root)
+    created_at = _get_clip_created_at(clip_root, project_dir, project_data=project_data)
+    if created_at is None:
+        return None
+    return {
+        "deletes": rule["deletes"],
+        "delete_at": created_at + rule["days"] * 86400,
+    }
+
+
+class RetentionContext:
+    """Loads retention policy once and caches org tiers for a single request."""
+
+    def __init__(self, policy: RetentionPolicy | None, default_org_id: str | None = None):
+        self.policy = policy
+        self.default_org_id = default_org_id
+        self._tier_cache: dict[str, str] = {}
+
+    def tier_for_org(self, org_id: str | None) -> str:
+        if not org_id:
+            return "member"
+        if org_id not in self._tier_cache:
+            self._tier_cache[org_id] = _get_org_tier(org_id)
+        return self._tier_cache[org_id]
+
+    def policy_for_org(self, org_id: str | None = None) -> dict | None:
+        if self.policy is None:
+            return None
+        return retention_policy_for_tier(self.tier_for_org(org_id or self.default_org_id), self.policy)
+
+    def for_clip(
+        self,
+        clip_root: str,
+        *,
+        org_id: str | None = None,
+        project_dir: str | None = None,
+        project_data: dict | None = None,
+    ) -> dict | None:
+        if self.policy is None:
+            return None
+        target_org = org_id or self.default_org_id
+        return get_clip_retention(
+            clip_root,
+            self.tier_for_org(target_org),
+            self.policy,
+            project_dir=project_dir,
+            project_data=project_data,
+        )
+
+
+def load_retention_context(org_id: str | None = None) -> RetentionContext:
+    """Load retention policy once for a request; log and return null notices on failure."""
+    try:
+        policy = get_retention_policy()
+    except Exception:
+        logger.warning("Failed to load retention policy; returning null retention notices", exc_info=True)
+        return RetentionContext(None, default_org_id=org_id)
+    return RetentionContext(policy, default_org_id=org_id)
+
+
+def _delete_clip_outputs(
+    clip_root: str, *, base_clips_dir: str | None = None, cache_freed: list[int] | None = None
+) -> int:
+    """Delete Output/ and output-pass preview caches. Returns bytes freed.
+
+    The preview cache share of that total is also appended to *cache_freed*.
+    """
     from .preview_cache import remove_output_preview_caches
 
     output_dir = os.path.join(clip_root, "Output")
@@ -180,7 +285,10 @@ def _delete_clip_outputs(clip_root: str, *, base_clips_dir: str | None = None) -
         return 0
     freed = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fns in os.walk(output_dir) for f in fns)
     shutil.rmtree(output_dir)
-    freed += remove_output_preview_caches(clip_root, base_clips_dir=base_clips_dir)
+    cache_bytes = remove_output_preview_caches(clip_root, base_clips_dir=base_clips_dir)
+    freed += cache_bytes
+    if cache_freed is not None:
+        cache_freed.append(cache_bytes)
     return freed
 
 
@@ -295,11 +403,12 @@ def cleanup_once(
     """Scan all orgs and delete expired clips. Returns {org_id: [deleted_clip_names]}.
 
     *stats*, when given, is filled as the run progresses with ``bytes_freed``,
-    ``attempted``, ``deleted`` and ``errors``. *should_stop* is checked between
-    orgs and clips.
+    ``cache_bytes_freed`` (preview cache only), ``attempted``, ``deleted`` and
+    ``errors``. *should_stop* is checked between orgs and clips.
     """
     from backend.clip_state import scan_clips_dir
 
+    from .preview_cache import PREVIEW_CACHE_DIRNAME, _dir_size_no_follow
     from .storage_quota import invalidate_usage_cache
     from .ws import manager
 
@@ -311,7 +420,7 @@ def cleanup_once(
         return {}
 
     stats = {} if stats is None else stats
-    stats.update(bytes_freed=0, attempted=0, deleted=0, errors=[])
+    stats.update(bytes_freed=0, cache_bytes_freed=0, attempted=0, deleted=0, errors=[])
     result: dict[str, list[str]] = {}
     total_freed = 0
     cas_removed = 0
@@ -338,8 +447,8 @@ def cleanup_once(
         tier = _get_org_tier(org_id)
         if tier is None:
             continue
-        max_days = policy.days_for_tier(tier)
-        if max_days < 0:
+        rule = retention_policy_for_tier(tier, policy)
+        if rule is None:
             continue  # unlimited retention
 
         try:
@@ -352,28 +461,35 @@ def cleanup_once(
         deleted_names: list[str] = []
         for clip in clips:
             project_dir = _find_project_dir(clip.root_path)
-            age_days = _get_clip_age_days(clip.root_path, project_dir)
+            decision = get_clip_retention(clip.root_path, tier, policy, project_dir=project_dir)
+            now = time.time()
 
-            if age_days <= max_days:
+            if decision is None or now <= decision["delete_at"]:
                 continue
             if should_stop():
                 break
 
             try:
-                if policy.delete_mode == "full" or os.path.isdir(os.path.join(clip.root_path, "Output")):
+                if decision["deletes"] == "clip" or os.path.isdir(os.path.join(clip.root_path, "Output")):
                     stats["attempted"] += 1
-                if policy.delete_mode == "full":
+                if decision["deletes"] == "clip":
+                    cache_root = os.path.join(clip.root_path, PREVIEW_CACHE_DIRNAME)
+                    cache_bytes = 0 if os.path.islink(cache_root) else _dir_size_no_follow(cache_root)
                     freed = _delete_clip_full(clip.root_path)
+                    stats["cache_bytes_freed"] += cache_bytes
                 else:
-                    freed = _delete_clip_outputs(clip.root_path, base_clips_dir=base_clips_dir)
+                    cache_freed: list[int] = []
+                    freed = _delete_clip_outputs(clip.root_path, base_clips_dir=base_clips_dir, cache_freed=cache_freed)
+                    stats["cache_bytes_freed"] += sum(cache_freed)
 
                 if freed > 0:
                     total_freed += freed
                     stats["bytes_freed"] += freed
                     stats["deleted"] += 1
                     deleted_names.append(clip.name)
+                    age_days = (now - (decision["delete_at"] - rule["days"] * 86400)) / 86400
                     logger.info(
-                        f"Cleanup: deleted {'clip' if policy.delete_mode == 'full' else 'outputs'} "
+                        f"Cleanup: deleted {'clip' if decision['deletes'] == 'clip' else 'outputs'} "
                         f"'{clip.name}' in org {org_id} (age={age_days:.0f}d, freed={freed / 1e6:.1f}MB)"
                     )
                     manager.send_clip_deleted(clip.name, org_id=org_id)
@@ -829,7 +945,7 @@ def purge_deleted_orgs(
 
 def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
     """Background thread: run cleanup on interval."""
-    from .cache_runs import run_retention, run_sweep
+    from .cache_runs import run_scheduled
 
     logger.info("Clip cleanup daemon started")
     while not stop_event.is_set():
@@ -848,9 +964,7 @@ def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
             continue
         lease = _keep_lock_alive(token)
         try:
-            run_retention(base_clips_dir, should_stop=lease.lost)
-            if not lease.lost():
-                run_sweep(base_clips_dir, should_stop=lease.lost)
+            run_scheduled(base_clips_dir, should_stop=lease.lost)
             if not lease.lost():
                 enforce_deleted_org_stops(should_stop=lease.lost)
             if not lease.lost():

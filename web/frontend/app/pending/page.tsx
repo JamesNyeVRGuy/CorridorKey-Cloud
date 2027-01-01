@@ -4,7 +4,10 @@ import { Suspense, useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { getStoredUser, hasSession, logout, refreshToken } from '@/lib/auth';
-import styles from './page.module.css';
+import { consumeAfterAuthPath } from '@/lib/entry';
+import AuthLayout from '@/components/auth/AuthLayout';
+import { Button } from '@/components/ui/button';
+import styles from '@/components/auth/auth.module.css';
 
 type Status = 'pending' | 'confirmed' | 'banned';
 
@@ -72,7 +75,7 @@ function PendingView() {
 						u.tier = user.tier;
 						localStorage.setItem('ck:auth_user', JSON.stringify(u));
 					}
-					redirectTimer = setTimeout(() => router.push('/clips'), 1000);
+					redirectTimer = setTimeout(() => router.push(consumeAfterAuthPath()), 1000);
 				}
 			} catch {
 				// Network error — might be overloaded
@@ -123,91 +126,51 @@ function PendingView() {
 		}
 	}
 
+	const title =
+		status === 'banned' ? 'Account suspended' : status === 'confirmed' ? 'Email confirmed' : 'Confirm your email';
+
 	return (
 		<>
-			<div className={styles['auth-page']}>
-				<div className={styles['auth-card']}>
-					<img src="/Corridor_Digital_Logo.svg" alt="Corridor Digital" className={styles['auth-logo']} />
-					<div className={styles['logo-row']}>
-						<h1 className={`${styles['auth-title']} mono`}>CORRIDORKEY</h1>
-						<span className={`${styles['beta-badge']} mono`}>BETA</span>
-					</div>
-
-					{status === 'banned' ? (
-						<>
-							<div className={`${styles['status-icon']} ${styles.rejected}`}>
-								<svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-									<circle cx="24" cy="24" r="20" stroke="var(--state-error)" strokeWidth="2" />
-									<path
-										d="M18 18l12 12M30 18l-12 12"
-										stroke="var(--state-error)"
-										strokeWidth="2.5"
-										strokeLinecap="round"
-									/>
-								</svg>
-							</div>
-							<h2 className={styles['pending-title']}>Account Suspended</h2>
-							<p className={styles['pending-text']}>{SUSPENDED}</p>
-						</>
-					) : status === 'confirmed' ? (
-						<>
-							<div className={`${styles['status-icon']} ${styles.approved}`}>
-								<svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-									<circle cx="24" cy="24" r="20" stroke="var(--state-complete)" strokeWidth="2" />
-									<path
-										d="M16 24l6 6 10-12"
-										stroke="var(--state-complete)"
-										strokeWidth="2.5"
-										strokeLinecap="round"
-										strokeLinejoin="round"
-									/>
-								</svg>
-							</div>
-							<h2 className={styles['pending-title']}>Email Confirmed</h2>
-							<p className={styles['pending-text']}>Redirecting to dashboard...</p>
-						</>
-					) : (
-						<>
-							<div className={`${styles['status-icon']} ${styles.pending}`}>
-								<svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-									<circle
-										cx="24"
-										cy="24"
-										r="20"
-										stroke="var(--state-queued)"
-										strokeWidth="2"
-										className={styles['spin-circle']}
-									/>
-									<path d="M24 14v12l8 4" stroke="var(--state-queued)" strokeWidth="2" strokeLinecap="round" />
-								</svg>
-							</div>
-							<h2 className={styles['pending-title']}>Confirm Your Email</h2>
-							<p className={styles['pending-text']}>
-								{!needsEmail ? (
-									<>
-										We sent a confirmation link to <strong>{email}</strong>. Click it to activate your account.
-									</>
-								) : (
-									'We sent you a confirmation link. Click it to activate your account.'
-								)}
-							</p>
-							{serverOverloaded && (
-								<p className={styles['pending-text']}>
-									The server is busy right now. We&apos;ll keep checking automatically.
-								</p>
+			<AuthLayout title={title}>
+				{status === 'banned' ? (
+					<>
+						<p className={styles['auth-text']}>{SUSPENDED}</p>
+					</>
+				) : status === 'confirmed' ? (
+					<>
+						<p className={styles['auth-text']}>Taking you to the app...</p>
+					</>
+				) : (
+					<>
+						<p className={styles['auth-text']}>
+							{!needsEmail ? (
+								<>
+									We sent a confirmation link to <strong>{email}</strong>. Click it to activate your account.
+								</>
+							) : (
+								'We sent you a confirmation link. Click it to activate your account.'
 							)}
+						</p>
+						{serverOverloaded && (
+							<p className={styles['auth-text']}>
+								The server is busy right now. We&apos;ll keep checking automatically.
+							</p>
+						)}
+						<div className={styles['auth-form']}>
 							{needsEmail && (
 								<input
 									type="email"
-									className={styles['email-input']}
+									className={styles['auth-input']}
 									value={typedEmail}
 									onChange={(e) => setTypedEmail(e.target.value)}
 									placeholder="you@studio.com"
+									aria-label="Email"
 								/>
 							)}
 							{(email || needsEmail) && (
-								<button
-									className={styles['resend-btn']}
+								<Button
+									size="xl"
+									variant="outline"
 									onClick={handleResend}
 									disabled={!email || cooldown > 0 || resendState === 'sending'}
 								>
@@ -216,29 +179,22 @@ function PendingView() {
 										: cooldown > 0
 											? `Resend in ${cooldown}s`
 											: 'Resend confirmation email'}
-								</button>
+								</Button>
 							)}
-							{resendState === 'sent' && <div className={`${styles['resend-sent']} mono`}>Confirmation email sent</div>}
-							{resendError && <div className={`${styles['resend-error']} mono`}>{resendError}</div>}
-						</>
-					)}
+							{resendState === 'sent' && <div className={styles.success}>Confirmation email sent</div>}
+							{resendError && <div className={styles.error}>{resendError}</div>}
+						</div>
+					</>
+				)}
 
-					<div className={styles['support-cta']}>
-						<a
-							href="https://buymeacoffee.com/dcrepublic"
-							target="_blank"
-							rel="noopener"
-							className={styles['support-link']}
-						>
-							Support CorridorKey&apos;s server costs
-						</a>
-					</div>
-
-					<div className={styles['auth-footer']}>
-						<Link href="/login">Back to sign in</Link>
-					</div>
+				<div className={styles['auth-footer']}>
+					<Link href="/login">Back to log in</Link>
+					{' · '}
+					<a href="https://buymeacoffee.com/dcrepublic" target="_blank" rel="noopener">
+						Support our server costs
+					</a>
 				</div>
-			</div>
+			</AuthLayout>
 		</>
 	);
 }

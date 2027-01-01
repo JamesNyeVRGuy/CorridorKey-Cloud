@@ -144,6 +144,7 @@ services:
       dockerfile: web/Dockerfile.api
     # Must exceed CK_SHUTDOWN_DRAIN_SECONDS plus about 15s for thread joins.
     stop_grace_period: ${CK_STOP_GRACE_PERIOD:-45s}
+    init: true  # reaps processes left behind by killed workers
     restart: unless-stopped
     depends_on:
       supabase-db:
@@ -204,6 +205,7 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-noreply@corridorkey.cloud}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
+      - CK_CORS_ORIGINS=${CK_CORS_ORIGINS:-}
       # Off by default in dev so local sign-ups work without SMTP. Set true (with SMTP_*) to test confirmation.
       - CK_REQUIRE_EMAIL_CONFIRMATION=${CK_REQUIRE_EMAIL_CONFIRMATION:-false}
       - HF_HOME=/app/.cache/huggingface

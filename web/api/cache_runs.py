@@ -5,7 +5,7 @@ The newest ``MAX_RUNS`` records per job type are kept in Postgres
 other store: when Postgres is not configured or is down, runs still execute but
 are not recorded, and reading the history raises ``RunHistoryUnavailable``.
 
-Callers of ``run_retention`` / ``run_sweep`` must hold the cleanup lock.
+Callers of ``run_scheduled`` / ``run_retention`` / ``run_sweep`` must hold the cleanup lock.
 """
 
 from __future__ import annotations
@@ -167,12 +167,13 @@ def _new_run(job: str, trigger: str, *, mode: str | None = None, run_id: str | N
     }
 
 
-def _finish(run: dict) -> dict:
+def _finish(run: dict, *, record: bool = True) -> dict:
     run["finished_at"] = time.time()
     run["duration_seconds"] = round(run["finished_at"] - run["started_at"], 3)
     if run["error"]:
         run["error"] = run["error"][:_MAX_ERROR_CHARS]
-    record_run(run)
+    if record:
+        record_run(run)
     return run
 
 
@@ -181,14 +182,20 @@ def run_retention(
     *,
     trigger: str = "scheduled",
     should_stop: Callable[[], bool] = clip_retention.never_stop,
+    from_sweep: bool = False,
 ) -> dict | None:
-    """Run clip retention and record it. Returns None when retention is disabled."""
+    """Run clip retention and record it. Returns None when retention is disabled.
+
+    With *from_sweep* the preview cache is not walked and the run is returned
+    unrecorded, with ``cache_bytes_freed``, for ``run_scheduled`` to finish.
+    """
     run = _new_run(JOB_RETENTION, trigger)
     stats: dict = {}
     try:
         if not clip_retention.get_retention_policy().enabled:
             return None
-        run["size_before"] = preview_cache.measure_preview_cache(base_clips_dir).total_bytes
+        if not from_sweep:
+            run["size_before"] = preview_cache.measure_preview_cache(base_clips_dir).total_bytes
         clip_retention.cleanup_once(base_clips_dir, stats=stats, should_stop=should_stop)
     except Exception as e:
         logger.exception("Clip cleanup error")
@@ -200,17 +207,28 @@ def run_retention(
         run["error"] = f"{len(errors)} error(s); first: {errors[0]}"
     if should_stop():
         run["error"] = _LOCK_LOST_ERROR
+    cache_freed = stats.get("cache_bytes_freed", 0)
+    if from_sweep:
+        run["cache_bytes_freed"] = cache_freed
+    elif run["size_before"] is not None:
+        run["size_after"] = max(0, run["size_before"] - cache_freed)
+    return _finish(run, record=not from_sweep)
+
+
+def run_scheduled(base_clips_dir: str, *, should_stop: Callable[[], bool] = clip_retention.never_stop) -> None:
+    """Run retention then the sweep, walking the preview cache only once."""
+    retention = run_retention(base_clips_dir, should_stop=should_stop, from_sweep=True)
+    sweep = None
     try:
-        # A delete attempt may change the cache even when it fails part-way; otherwise skip the second walk.
-        if run["size_before"] is not None:
-            run["size_after"] = (
-                preview_cache.measure_preview_cache(base_clips_dir).total_bytes
-                if stats.get("attempted") or run["retention_deleted"] or run["error"]
-                else run["size_before"]
-            )
-    except Exception:
-        logger.warning("Failed to measure preview cache", exc_info=True)
-    return _finish(run)
+        if not should_stop():
+            sweep = run_sweep(base_clips_dir, should_stop=should_stop)
+    finally:
+        if retention:
+            cache_freed = retention.pop("cache_bytes_freed")
+            if sweep and sweep["size_before"] is not None:
+                retention["size_after"] = sweep["size_before"]
+                retention["size_before"] = sweep["size_before"] + cache_freed
+            record_run(retention)
 
 
 def run_sweep(

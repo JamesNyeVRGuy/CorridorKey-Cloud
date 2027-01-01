@@ -11,7 +11,7 @@
 	line-height: 1.7;
 }
 .legal .back-link {
-	font-size: 13px;
+	font-size: 14px;
 	color: var(--text-tertiary);
 	display: inline-block;
 	margin-bottom: 24px;
@@ -25,23 +25,23 @@
 	margin-bottom: 8px;
 }
 .legal .updated {
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 	margin-bottom: 32px;
 }
 .legal h2 {
-	font-size: 16px;
+	font-size: 17px;
 	color: var(--text-primary);
 	margin-top: 28px;
 	margin-bottom: 8px;
 }
 .legal p {
 	margin-bottom: 12px;
-	font-size: 14px;
+	font-size: 15px;
 }
 .legal ul {
 	margin: 8px 0 12px 20px;
-	font-size: 14px;
+	font-size: 15px;
 }
 .legal li {
 	margin-bottom: 4px;

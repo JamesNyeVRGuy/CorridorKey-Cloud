@@ -6,7 +6,7 @@ export const THUMBNAIL_PASS_PRIORITY: readonly OutputPass[] = ['comp', 'processe
 
 export const PASS_LABELS: Record<string, string> = {
 	input: 'Input',
-	alpha: 'Alpha Hint',
+	alpha: 'Alpha hint',
 	fg: 'FG',
 	matte: 'Matte',
 	comp: 'Comp',

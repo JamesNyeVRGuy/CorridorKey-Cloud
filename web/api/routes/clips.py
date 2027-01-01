@@ -23,10 +23,18 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, Upload
 from backend.project import compute_clip_preview_rev
 
 from .. import media_sandbox
+from ..clip_retention import load_retention_context
 from ..deps import get_service
 from ..distributed import SharedLock
-from ..org_isolation import resolve_clips_dir
-from ..schemas import AlphaHintInfo, ClipAssetSchema, ClipListResponse, ClipSchema
+from ..org_isolation import resolve_clips_dir, resolve_org_id
+from ..schemas import (
+    AlphaHintInfo,
+    ClipAssetSchema,
+    ClipListResponse,
+    ClipRetentionInfo,
+    ClipSchema,
+    RetentionPolicyInfo,
+)
 from ..tier_guard import require_member
 
 logger = logging.getLogger(__name__)
@@ -146,7 +154,7 @@ def set_clips_dir(path: str) -> None:
     _clips_dir = path
 
 
-def _clip_to_schema(clip) -> ClipSchema:
+def _clip_to_schema(clip, *, retention: dict | None = None) -> ClipSchema:
     def _asset(a) -> ClipAssetSchema | None:
         if a is None:
             return None
@@ -207,6 +215,7 @@ def _clip_to_schema(clip) -> ClipSchema:
         width=width,
         height=height,
         fps=fps,
+        retention=ClipRetentionInfo(**retention) if retention is not None else None,
     )
 
 
@@ -503,9 +512,12 @@ def list_clips(request: Request):
     except Exception as e:
         logger.error(f"Clip scan failed: {e}")
         raise HTTPException(status_code=500, detail="Internal server error") from e
+    retention_ctx = load_retention_context(resolve_org_id(request))
+    raw_policy = retention_ctx.policy_for_org()
     return ClipListResponse(
-        clips=[_clip_to_schema(c) for c in clips],
+        clips=[_clip_to_schema(c, retention=retention_ctx.for_clip(c.root_path)) for c in clips],
         clips_dir=clips_dir,
+        retention_policy=RetentionPolicyInfo(**raw_policy) if raw_policy is not None else None,
     )
 
 
@@ -520,7 +532,8 @@ def get_clip(name: str, request: Request):
         raise HTTPException(status_code=500, detail="Internal server error") from e
     for clip in clips:
         if clip.name == name:
-            return _clip_to_schema(clip)
+            retention_ctx = load_retention_context(resolve_org_id(request))
+            return _clip_to_schema(clip, retention=retention_ctx.for_clip(clip.root_path))
     raise HTTPException(status_code=404, detail=f"Clip '{name}' not found")
 
 
