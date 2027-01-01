@@ -439,7 +439,9 @@ def test_job_result_from_non_claiming_node_changes_nothing(report_env, status, c
     assert env.credits == [] and env.calls == [] and env.sent == []
 
 
-def test_job_result_replay_does_not_double_charge(report_env):
+def test_job_result_replay_does_not_double_charge(report_env, monkeypatch):
+    # One org on both sides keeps the setup small; test_own_gpu.py covers that own jobs are free.
+    monkeypatch.setattr("web.api.credit_guard.is_own_gpu", lambda *_: False)
     env = report_env
     # Record uploaded frames for the enabled output passes so completion is paid.
     names = [f"frame_{i:04d}.png" for i in range(env.job_a.billable_frames)]

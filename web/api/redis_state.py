@@ -56,6 +56,7 @@ local now = tonumber(ARGV[5])
 local exclude_orgs_json = ARGV[6]
 local vram_gb = tonumber(ARGV[7])
 local vram_tolerance = tonumber(ARGV[8]) or 0
+local claimer_org = ARGV[9] or ""
 
 local accepted_types = {}
 if accepted_types_json ~= "" then
@@ -97,6 +98,12 @@ for _, job_id in ipairs(job_ids) do
             skip = true
         end
         if not skip and org_id ~= "" and not is_null(job.org_id) and job.org_id ~= org_id then
+            skip = true
+        end
+        -- OWN_NODES_ONLY: the org can't pay for this job, so only its own nodes may run it
+        if not skip and type(job.params) == "table" and job.params["_own_nodes_only"]
+            and not contains(local_only, job.job_type)
+            and (claimer_org == "" or claimer_org ~= job.org_id) then
             skip = true
         end
         if not skip and vram_gb ~= nil and vram_gb > 0 then
@@ -483,6 +490,7 @@ class RedisJobState:
         engines: list[str] | None = None,
         default_engine: str | None = None,
         vram_gb: float | None = None,
+        claimer_org: str | None = None,
     ) -> GPUJob | None:
         job_id = run_script(
             "claim_job",
@@ -497,6 +505,7 @@ class RedisJobState:
                 json.dumps(list(exclude_orgs)) if exclude_orgs else "",
                 "" if vram_gb is None else str(vram_gb),
                 str(VRAM_TOLERANCE_GB),
+                claimer_org or "",
             ],
         )
         if job_id is None:

@@ -44,6 +44,9 @@ class JobType(Enum):
 
 _WAITING_ENGINE_PREFIX = "Waiting for a node with "
 
+# Job param: only nodes of the job's own org may run it (it is free there, and the org is out of credits).
+OWN_NODES_ONLY = "_own_nodes_only"
+
 LOCAL_CLAIMER = "local"
 LOCAL_CLAIMER_PREFIX = "local:"
 
@@ -284,6 +287,7 @@ class GPUJobQueue:
         engines: list[str] | None = None,
         default_engine: str | None = None,
         vram_gb: float | None = None,
+        claimer_org: str | None = None,
     ) -> GPUJob | None:
         """Atomically pop the next job and mark it as running.
 
@@ -293,6 +297,7 @@ class GPUJobQueue:
             org_id: Org filter — only claim jobs from this org. None = any org (CRKY-19).
             exclude_orgs: Skip jobs from these orgs (shared node opt-out).
             vram_gb: Total VRAM (GB) of the claiming GPU. None or <= 0 disables VRAM filtering.
+            claimer_org: Org the claiming node belongs to. Jobs marked OWN_NODES_ONLY need it to match theirs.
 
         Returns:
             The claimed job, or None if no claimable job is available.
@@ -316,6 +321,13 @@ class GPUJobQueue:
                     continue
                 # Skip jobs from orgs that opted out of shared nodes
                 if exclude_orgs and job.org_id and job.org_id in exclude_orgs:
+                    continue
+                # Skip jobs their org can't pay for, unless this is the org's own node
+                if (
+                    job.params.get(OWN_NODES_ONLY)
+                    and job.job_type not in _LOCAL_ONLY
+                    and (not claimer_org or claimer_org != job.org_id)
+                ):
                     continue
                 # Skip jobs that need more VRAM than this GPU has
                 if vram_gb is not None and vram_gb > 0 and not vram_meets_requirement(vram_gb, job.min_vram_gb):

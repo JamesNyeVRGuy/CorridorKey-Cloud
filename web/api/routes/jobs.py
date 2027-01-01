@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from backend.job_queue import GPUJob, JobType
+from backend.job_queue import OWN_NODES_ONLY, GPUJob, JobType
 
 from ..auth import get_current_user
 from ..credit_guard import (
@@ -18,6 +18,7 @@ from ..credit_guard import (
     job_price,
     job_price_for_job,
     owner_credit_lock,
+    restrict_to_own_nodes,
 )
 from ..deps import get_node_state, get_queue, get_service
 from ..replica_liveness import is_local_claimer
@@ -116,7 +117,12 @@ def _stamp_job(
 
     check_tier_limits(request, frame_count=frame_count)
     # Check credit balance with projected cost (CRKY-37)
-    check_credit_balance(request, estimated_seconds=estimated_seconds)
+    if not job.params.get(OWN_NODES_ONLY):
+        try:
+            check_credit_balance(request, estimated_seconds=estimated_seconds)
+        except HTTPException as exc:
+            if exc.status_code != 402 or not restrict_to_own_nodes(job, request):
+                raise
     user = get_current_user(request)
     if user:
         job.submitted_by = user.user_id
@@ -497,7 +503,9 @@ def retry_shard_group(group_id: str, request: Request):
             raise HTTPException(status_code=404, detail="Organization not found")
     with owner_credit_lock(group_org_id) if group_org_id else _submit_lock(request):
         failed_shards = [j for j in queue.history_snapshot if j.shard_group == group_id and j.status.value == "failed"]
-        retry_price = sum(job_price_for_job(j, status="queued") for j in failed_shards)
+        retry_price = sum(
+            job_price_for_job(j, status="queued") for j in failed_shards if not j.params.get(OWN_NODES_ONLY)
+        )
         if group_org_id:
             from ..auth import AUTH_ENABLED
 

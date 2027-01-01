@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from backend.clip_state import ClipAsset, ClipState
 from backend.errors import CorridorKeyError, JobCancelledError
 from backend.ffmpeg_tools import extract_frames
-from backend.job_queue import GPUJob, JobStatus, JobType
+from backend.job_queue import OWN_NODES_ONLY, GPUJob, JobStatus, JobType
 from backend.project import is_video_file
 from backend.service import CorridorKeyService
 from web.shared.gpu_job import run_engine_job
@@ -553,7 +553,7 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
     try:
         # Check credit balance before chaining (the initial pipeline submission
         # estimated the cost, but the balance or clip frame count may have changed)
-        if job.org_id:
+        if job.org_id and not job.params.get(OWN_NODES_ONLY):
             try:
                 est = sum(job_price_for_job(j, status="queued") for j in next_jobs)
                 check_credit_balance_by_org(job.org_id, est, exclude_job_ids={job.id})

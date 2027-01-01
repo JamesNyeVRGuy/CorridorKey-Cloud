@@ -259,6 +259,8 @@ class TestNodePricingAndCharging:
         assert contributed == [("node-org", 15.0)]
 
     def test_finding2_shared_storage_counts_disk_outputs(self, monkeypatch, tmp_path):
+        # One org on both sides keeps the setup small; test_own_gpu.py covers that own jobs are free.
+        monkeypatch.setattr("web.api.credit_guard.is_own_gpu", lambda *_: False)
         clip_dir = tmp_path / "shot"
         proc_dir = clip_dir / "Output" / "Processed"
         comp_dir = clip_dir / "Output" / "Comp"

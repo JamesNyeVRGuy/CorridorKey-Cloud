@@ -1037,6 +1037,8 @@ async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Q
         from ..org_prefs import get_orgs_disallowing_shared_nodes
 
         exclude_orgs.update(get_orgs_disallowing_shared_nodes())
+        # Opting out is about other people's nodes, not the org's own.
+        exclude_orgs.discard(node.org_id)
 
     claim_org = node.org_id if node.visibility != "shared" else None
     owner_id = node.owner_user_id or _get_node_owner_id(request, node_id)
@@ -1050,6 +1052,7 @@ async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Q
         org_id=claim_org,
         exclude_orgs=exclude_orgs or None,
         vram_gb=node_vram_for_gpu(node, gpu_index),
+        claimer_org=node.org_id or None,
     )
     if job is None:
         return {"job": None}

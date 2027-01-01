@@ -186,6 +186,45 @@ def job_price_for_job(
     return job_price(job_type_val, billable)
 
 
+def is_own_gpu(job, node) -> bool:
+    """True if *node* belongs to the job's org, or to another org of the same owner."""
+    if not node or not node.org_id or not job.org_id:
+        return False
+    if node.org_id == job.org_id:
+        return True
+    store = get_org_store()
+    job_org = store.get_org(job.org_id, include_deleted=True)
+    node_org = store.get_org(node.org_id, include_deleted=True)
+    return bool(job_org and node_org and job_org.owner_id and job_org.owner_id == node_org.owner_id)
+
+
+def restrict_to_own_nodes(job, request: Request) -> bool:
+    """Let an org without credits still run *job* for free on its own GPU.
+
+    Returns False if the org has no connected node that can run the job.
+    """
+    from backend.job_queue import _WAITING_ENGINE_PREFIX, OWN_NODES_ONLY, JobType
+    from backend.vram import vram_meets_requirement
+
+    from .deps import get_node_state
+
+    org_id = resolve_org_id(request)
+    if not org_id:
+        return False
+    # A pipeline starts with an extraction on the server; its GPU step is what the node has to run.
+    gpu_type = "inference" if job.job_type == JobType.VIDEO_EXTRACT else job.job_type.value
+    for node in get_node_state().list_nodes():
+        if node.org_id != org_id or not node.version_ok or not node.accepts_job_type(gpu_type):
+            continue
+        vram = max([g.vram_total_gb for g in node.gpus] + [node.vram_total_gb])
+        if vram <= 0 or vram_meets_requirement(vram, job.min_vram_gb):
+            job.params[OWN_NODES_ONLY] = True
+            if job.job_type != JobType.VIDEO_EXTRACT:
+                job.error_message = f"{_WAITING_ENGINE_PREFIX}your own GPU. You're out of credits, and it's free there."
+            return True
+    return False
+
+
 def charge_job(
     job,
     *,
@@ -195,7 +234,10 @@ def charge_job(
     clip_frame_count: int | None = None,
     max_frames: int | None = None,
 ) -> float:
-    """Charge a job's org at the fixed per-frame rate and credit the node's org the same amount."""
+    """Charge a job's org at the fixed per-frame rate and credit the node's org the same amount.
+
+    Running your own jobs on your own GPU is free and earns nothing: credits come from helping others.
+    """
     effective_status = status if status is not None else job.status.value
     if effective_status not in ("completed", "cancelled"):
         return 0.0
@@ -207,6 +249,12 @@ def charge_job(
     )
     if amount <= 0:
         return 0.0
+    try:
+        if is_own_gpu(job, node):
+            logger.info("Credit: job %s ran on its owner's own node, nothing charged or earned", job.id)
+            return 0.0
+    except Exception:
+        logger.exception("Could not compare the owners of job %s and its node; charging it", job.id)
     if job.org_id:
         try:
             from .gpu_credits import add_consumed
@@ -314,6 +362,8 @@ def _pending_seconds_by_org(
     """Total price of queued and running jobs per org, reading the queue once."""
     if not org_ids:
         return {}
+    from backend.job_queue import OWN_NODES_ONLY
+
     from .deps import get_queue
 
     try:
@@ -331,6 +381,8 @@ def _pending_seconds_by_org(
         seen_ids.add(job.id)
         if not job.org_id or job.org_id not in org_ids:
             continue
+        if (getattr(job, "params", None) or {}).get(OWN_NODES_ONLY):
+            continue  # free
         if exclude_job_ids and job.id in exclude_job_ids:
             continue
         job_type_val = job.job_type.value if hasattr(job.job_type, "value") else str(job.job_type)

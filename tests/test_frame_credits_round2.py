@@ -58,6 +58,8 @@ def _mk_outputs(clip_dir, passes: list[str], indices: list[int]):
 
 @pytest.fixture(params=["mem", "redis"])
 def env(request, monkeypatch, tmp_path):
+    # One org on both sides keeps the setup small; test_own_gpu.py covers that own jobs are free.
+    monkeypatch.setattr("web.api.credit_guard.is_own_gpu", lambda *_: False)
     con, ctr = [], []
     monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda o, s: con.append((o, s)))
     monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda o, s, **k: ctr.append((o, s)))
@@ -567,7 +569,7 @@ def test_fix10_failed_charge_logs_and_continues(monkeypatch, caplog):
         "web.api.gpu_credits.add_contributed", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down"))
     )
     job = GPUJob(JobType.INFERENCE, "shot", id="job123", org_id="org", billable_frames=10, status=JobStatus.COMPLETED)
-    node = NodeInfo(node_id="n1", name="n1", host="x", org_id="org", visibility="private")
+    node = NodeInfo(node_id="n1", name="n1", host="x", org_id="node-org", visibility="shared")
     with caplog.at_level(logging.ERROR, logger="web.api.credit_guard"):
         amount = cg.charge_job(job, status="completed", node=node, node_id="n1")
     assert amount == 15.0
