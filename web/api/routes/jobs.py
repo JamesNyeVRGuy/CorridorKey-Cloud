@@ -28,6 +28,7 @@ from ..schemas import (
     GVMJobRequest,
     InferenceJobRequest,
     InferenceParamsSchema,
+    JobBatchResponse,
     JobListResponse,
     JobSchema,
     OutputConfigSchema,
@@ -142,6 +143,26 @@ def _submit_jobs(jobs: list[GPUJob], request: Request) -> list[GPUJob]:
         _stamp_job(job, request)
         queue.submit(job)
     return jobs
+
+
+def _stamp_or_leave_out(job: GPUJob, request: Request, left_out: list[dict], **stamp_kwargs) -> bool:
+    """Stamp a job of a batch; a clip there are no credits for is left out instead of failing the batch."""
+    try:
+        _stamp_job(job, request, **stamp_kwargs)
+    except HTTPException as exc:
+        if exc.status_code != 402:
+            raise
+        left_out.append({"clip_name": job.clip_name, "reason": str(exc.detail)})
+        return False
+    return True
+
+
+def _batch_result(queued: list[JobSchema], left_out: list[dict], nothing_queued: str) -> dict:
+    if queued:
+        return {"queued": queued, "left_out": left_out}
+    if left_out:
+        raise HTTPException(status_code=402, detail=left_out[0]["reason"])
+    raise HTTPException(status_code=409, detail=nothing_queued)
 
 
 def _job_to_schema(job: GPUJob, is_admin: bool = False) -> JobSchema:
@@ -293,7 +314,7 @@ def _submit_lock(request: Request):
     return owner_credit_lock(resolve_org_id(request))
 
 
-@router.post("/inference", response_model=list[JobSchema], summary="Submit inference job")
+@router.post("/inference", response_model=JobBatchResponse, summary="Submit inference job")
 def submit_inference(req: InferenceJobRequest, request: Request):
     """Submit CorridorKey inference for one or more clips. Requires alpha hints to be ready."""
     _check_maintenance()
@@ -336,14 +357,16 @@ def submit_inference(req: InferenceJobRequest, request: Request):
         prepared.append((job, est, selected_frames, clip))
 
     submitted = []
+    left_out = []
     with _submit_lock(request):
         for job, est, selected_frames, clip in prepared:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=selected_frames, clip=clip)
+            if not _stamp_or_leave_out(
+                job, request, left_out, estimated_seconds=est, frame_count=selected_frames, clip=clip
+            ):
+                continue
             if queue.submit(job):
                 submitted.append(_job_to_schema(job))
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
+    return _batch_result(submitted, left_out, "All jobs rejected (duplicates)")
 
 
 def _inference_params_dict(params: InferenceParamsSchema, engine: str | None) -> dict:
@@ -638,7 +661,7 @@ def submit_videomama(req: VideoMaMaJobRequest, request: Request):
     return submitted
 
 
-@router.post("/pipeline", response_model=list[JobSchema])
+@router.post("/pipeline", response_model=JobBatchResponse)
 def submit_pipeline(req: PipelineJobRequest, request: Request):
     """Submit the first step of a full pipeline.
 
@@ -709,40 +732,41 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
         prepared.append((jobs, step_price, selected_frames, clip))
 
     submitted = []
+    left_out = []
     with _submit_lock(request):
         for jobs, step_price, selected_frames, clip in prepared:
             est = step_price
             for job in jobs:
-                _stamp_job(
+                if not _stamp_or_leave_out(
                     job,
                     request,
+                    left_out,
                     estimated_seconds=est,
                     frame_count=selected_frames,
                     clip=clip,
-                )
+                ):
+                    continue
                 est = 0  # only charge once for the whole pipeline
                 if queue.submit(job):
                     submitted.append(_job_to_schema(job))
 
-    if not submitted:
-        raise HTTPException(status_code=409, detail="No jobs submitted (clips may already be complete or duplicates)")
-    return submitted
+    return _batch_result(submitted, left_out, "No jobs submitted (clips may already be complete or duplicates)")
 
 
-@router.post("/extract", response_model=list[JobSchema], summary="Submit frame extraction")
+@router.post("/extract", response_model=JobBatchResponse, summary="Submit frame extraction")
 def submit_extract(req: ExtractJobRequest, request: Request):
     """Extract frames from video source files for one or more clips."""
     _check_maintenance()
     queue = get_queue()
     submitted = []
+    left_out = []
     for clip_name in req.clip_names:
         job = GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, billable_frames=0)
-        _stamp_job(job, request)
+        if not _stamp_or_leave_out(job, request, left_out):
+            continue
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
+    return _batch_result(submitted, left_out, "All jobs rejected (duplicates)")
 
 
 def _check_job_ownership(job: GPUJob, request: Request) -> None:

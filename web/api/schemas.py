@@ -174,6 +174,16 @@ class JobListResponse(BaseModel):
     history: list[JobSchema] = []
 
 
+class LeftOutClipSchema(BaseModel):
+    clip_name: str
+    reason: str
+
+
+class JobBatchResponse(BaseModel):
+    queued: list[JobSchema]
+    left_out: list[LeftOutClipSchema] = []
+
+
 # --- System ---
 
 
