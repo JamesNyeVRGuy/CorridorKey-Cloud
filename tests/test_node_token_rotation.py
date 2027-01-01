@@ -349,10 +349,14 @@ def test_failed_save_keeps_the_old_token(tmp_path, monkeypatch):
     assert os.listdir(directory) == []
 
 
-def test_unreadable_state_file_falls_back_to_the_env_token(tmp_path):
+def test_unreadable_state_file_falls_back_to_the_env_token(tmp_path, caplog):
     with open(TokenState("fake-env-token", str(tmp_path)).path, "w") as f:
         f.write("not json")
-    assert TokenState("fake-env-token", str(tmp_path)).get() == "fake-env-token"
+    state = TokenState("fake-env-token", str(tmp_path))
+    assert state.get() == "fake-env-token"
+    for _ in range(3):  # every refused request reads the file again
+        assert state.reload("fake-env-token") is False
+    assert caplog.text.count("Ignoring unreadable token file") == 1
 
 
 MOUNTS = """\
@@ -571,7 +575,15 @@ def test_heartbeat_loop_rotates(agent):
     agent._stop = threading.Event()
     agent._dismissed = False
     agent.heartbeat_interval = 0
-    agent._heartbeat = lambda: True
+    beats = []
+
+    def beat():
+        beats.append(1)
+        if len(beats) > 5:  # the loop never rotated: end it instead of hanging
+            agent._stop.set()
+        return True
+
+    agent._heartbeat = beat
     agent.replies = [ROTATED]
     rotate = agent._rotate_token_if_due
 

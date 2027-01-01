@@ -62,6 +62,7 @@ class TokenState:
         self._dir = state_dir
         self.path = os.path.join(state_dir, f"{STATE_FILE_NAME}-{_digest(env_token)[:12]}")
         self._lock = threading.Lock()
+        self._read_problem = ""  # last one logged
         self.rotate_after: float | None = None  # from the server; None means do not rotate
         self.rotated_at: float | None = None
         self._token, self.rotated_at = self._read() or (env_token, None)
@@ -77,7 +78,10 @@ class TokenState:
         except FileNotFoundError:
             return None
         except (OSError, ValueError, KeyError, TypeError) as e:
-            logger.warning(f"Ignoring unreadable token file {self.path}: {type(e).__name__}")
+            problem = type(e).__name__
+            if problem != self._read_problem:  # read again after every refused request
+                logger.warning(f"Ignoring unreadable token file {self.path}: {problem}")
+                self._read_problem = problem
             return None
         return token, data.get("rotated_at")
 
