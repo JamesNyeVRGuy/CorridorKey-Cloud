@@ -28,7 +28,7 @@ sh scripts/generate-keys.sh --update-env
 
 # 4. Start the stack (creates Projects/ and weights/ as you, then builds and starts)
 ./dev-up.sh
-#    or manually: mkdir -p Projects weights/corridorkey weights/gvm weights/videomama && \
+#    or manually: mkdir -p Projects weights/corridorkey && \
 #    docker compose -f docker-compose.dev.yml --env-file .env up -d --build
 
 # 5. Create the first admin user
@@ -284,7 +284,6 @@ tolerance for cards reporting slightly under nominal VRAM):
   at least one GPU on a registering node.
 - Inference jobs require 4 GB up to 2560×1440 total pixels (independent of
   orientation), and 6 GB above that or when resolution is unknown.
-- GVM and VideoMaMa matte jobs require 10 GB and are routed only to 10 GB+ cards.
 - Multi-GPU nodes send `gpu_index` on `/next-job`; older nodes or unknown
   indices fall back to the smallest registered GPU.
 

@@ -7,7 +7,7 @@
 #   docker compose -f docker-compose.reload.yml --env-file .env up -d --build
 #
 # Create the bind-mount dirs first (otherwise Docker creates them root-owned):
-#   mkdir -p Projects weights/corridorkey weights/gvm weights/videomama
+#   mkdir -p Projects weights/corridorkey
 #
 # POSTGRES_HOST_PORT / POSTGRES_PORT is the HOST port only; inside the Docker
 # network Postgres always listens on 5432.

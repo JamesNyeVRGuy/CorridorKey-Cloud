@@ -319,7 +319,7 @@ class TestLocalClaimDisplayAndChaining:
         assert submitted[0].preferred_node is None
 
         submitted.clear()
-        remote_job = GPUJob(JobType.GVM_ALPHA, "clip-1", params={"pipeline": True})
+        remote_job = GPUJob(JobType.VIDEO_EXTRACT, "clip-1", params={"pipeline": True})
         remote_job.claimed_by = "node-1"
         worker._chain_next_pipeline_step(remote_job, fake_queue, "/tmp", None)
         assert len(submitted) == 1

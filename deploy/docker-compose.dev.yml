@@ -9,9 +9,9 @@
 # Or use the shorthand:
 #   ./dev-up.sh
 #
-# ./dev-up.sh creates Projects/ and weights/{corridorkey,gvm,videomama} first.
+# ./dev-up.sh creates Projects/ and weights/corridorkey first.
 # When running plain `docker compose up`, create them yourself first
-# (mkdir -p Projects weights/corridorkey weights/gvm weights/videomama) so
+# (mkdir -p Projects weights/corridorkey) so
 # Docker doesn't create them root-owned.
 #
 # POSTGRES_HOST_PORT / POSTGRES_PORT is the HOST port only; inside the Docker

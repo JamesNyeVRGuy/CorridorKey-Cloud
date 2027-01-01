@@ -481,7 +481,7 @@ class NodeAgent:
         input frames. Without this guard those jobs ride the normal completion
         path and show up as "completed 0 frames" in the user's UI.
         """
-        if job_type == "inference" or job_type in ("gvm_alpha", "videomama_alpha"):
+        if job_type == "inference":
             # Inference writes at least one of FG/Matte/Comp/Processed. Consider
             # the run successful if any of these has content.
             candidates = [os.path.join(clip_dir, "Output", sub) for sub in ("Processed", "Matte", "FG", "Comp")]
@@ -633,10 +633,6 @@ class NodeAgent:
             # AlphaHint is clip-scoped: transfer all hint files so a single image
             # remains available for non-zero frame ranges and sequences are complete.
             passes = [("input", fr), ("alpha", None)]
-        elif job_type == "gvm_alpha":
-            passes = [("input", fr)]
-        elif job_type == "videomama_alpha":
-            passes = [("input", None), ("mask", None)]
 
         job_id = job_data["id"]
 
@@ -771,7 +767,6 @@ class NodeAgent:
             output_map = {k: v for k, v in all_passes.items() if k != "comp"}
             logger.info("Skipping comp pass upload (server generates previews on demand)")
 
-        # Only upload alpha hints for jobs that generate them (GVM/VideoMaMa)
         cancel_fn = (lambda: self._is_cancelled(job_id)) if job_id else None
 
         total_raw_bytes = 0
@@ -927,34 +922,6 @@ class NodeAgent:
                     output_config=output_config,
                     frame_range=tuple(frame_range) if frame_range else None,
                 )
-            elif job_type == JobType.GVM_ALPHA:
-                gvm_frame_range = params.get("frame_range")
-                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
-                if job_data.get("engine"):
-                    inf_params.engine = job_data["engine"]
-                service.run_gvm(
-                    clip,
-                    job=job,
-                    on_progress=on_progress,
-                    on_warning=on_warning,
-                    frame_range=tuple(gvm_frame_range) if gvm_frame_range else None,
-                    params=inf_params,
-                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
-                )
-            elif job_type == JobType.VIDEOMAMA_ALPHA:
-                chunk_size = params.get("chunk_size", 50)
-                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
-                if job_data.get("engine"):
-                    inf_params.engine = job_data["engine"]
-                service.run_videomama(
-                    clip,
-                    job=job,
-                    on_progress=on_progress,
-                    on_warning=on_warning,
-                    chunk_size=chunk_size,
-                    params=inf_params,
-                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
-                )
 
             # Don't report completed here — _process_job reports after upload
         except JobCancelledError:
@@ -964,9 +931,7 @@ class NodeAgent:
             # catches it and reports failed. Reporting "failed" inline
             # and falling through would let _process_job overwrite the
             # failed state with "completed" after running the upload
-            # step on zero output — the exact "COMPLETED 0 frames 0 fps"
-            # bug users saw when GVM crashed on PyInstaller metadata
-            # lookups like "No package metadata was found for imageio".
+            # step on zero output.
             logger.exception(f"Job {job_id} failed during GPU execution")
             raise
         finally:
