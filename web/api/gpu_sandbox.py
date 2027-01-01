@@ -10,6 +10,9 @@ Landlock rules cannot be widened or swapped once applied, so a worker belongs
 to the directory it was started for. It is reused, with its model loaded, for
 following jobs on the same directory and replaced when a job needs another one.
 
+The parent ends a job that ignores cancel, runs too long or uses too much
+memory by killing the worker.
+
 ``CK_LOCAL_GPU_SANDBOX=off`` runs GPU jobs as before, inside the API's trust.
 """
 
@@ -61,6 +64,10 @@ _ENV_PREFIXES = ("CUDA_", "NVIDIA_", "PYTORCH_", "HIP_", "HSA_", "ROCR_", "ROCM_
 _MAX_LINE = 1 << 20
 _START_TIMEOUT = 300.0
 _POLL_SECONDS = 0.2
+_CANCEL_GRACE = 30.0
+_JOB_BASE_SECONDS = 1800
+_JOB_MAX_SECONDS = 86400
+_MEMORY_CHECK_SECONDS = 1.0
 
 
 def _off(name: str) -> bool:
@@ -84,6 +91,73 @@ def enabled() -> bool:
         _warn_once("The local GPU sandbox needs Linux; GPU jobs run unconfined")
         return False
     return True
+
+
+def _number_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = -1.0
+    if math.isfinite(value) and value >= 0:
+        return value
+    _warn_once(f"{name} must be a number of 0 or more; using {default:g}")
+    return default
+
+
+def job_seconds(clip) -> float | None:
+    """Longest a job on ``clip`` may run, or None for no limit.
+
+    Uses the API's own frame count: a worker cannot be trusted to report one.
+    """
+    per_frame = _number_env("CK_LOCAL_GPU_SECONDS_PER_FRAME", 30)
+    if not per_frame:
+        return None
+    asset = clip.input_asset
+    frames = asset.frame_count if asset is not None else 0
+    # Capped because a video header can claim any number of frames.
+    return min(_JOB_BASE_SECONDS + per_frame * frames, _JOB_MAX_SECONDS)
+
+
+def _read_text(path: str) -> str:
+    with open(path, encoding="utf-8", errors="replace") as stream:
+        return stream.read()
+
+
+def memory_limit() -> int:
+    """Bytes of host memory a worker and its children may use together."""
+    megabytes = _number_env("CK_LOCAL_GPU_MEMORY_MB", 0)
+    if megabytes:
+        return int(megabytes * 1024 * 1024)
+    total = int(re.search(r"^MemTotal:\s+(\d+)", _read_text("/proc/meminfo"), re.M)[1]) * 1024
+    try:
+        total = min(total, int(_read_text("/sys/fs/cgroup/memory.max")))
+    except (OSError, ValueError):  # no cgroup limit: the file is missing or says "max"
+        pass
+    return total * 3 // 4
+
+
+def group_memory(pgid: int) -> int:
+    """Bytes held by the processes in group ``pgid``.
+
+    Counts anonymous and shared memory (pinned CUDA memory is the latter), not
+    mapped files, which the kernel can reclaim.
+    """
+    total = 0
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            # The process name is in parentheses and may contain spaces.
+            if int(_read_text(f"/proc/{name}/stat").rpartition(")")[2].split()[2]) != pgid:
+                continue
+            status = _read_text(f"/proc/{name}/status")
+        except OSError:
+            continue  # the process is gone
+        total += sum(int(kb) for kb in re.findall(r"^Rss(?:Anon|Shmem):\s+(\d+)", status, re.M)) * 1024
+    return total
 
 
 def _inherited(name: str) -> bool:
@@ -347,13 +421,28 @@ class GPUSandbox:
             slot.busy = True
             return slot
 
+    @staticmethod
+    def _close(worker: _Worker) -> None:
+        try:
+            worker.close()
+        except Exception:
+            # A process stuck in the GPU driver survives SIGKILL for a while.
+            pid = worker.proc.pid if worker.proc is not None else None
+            logger.exception("Could not stop GPU worker (pid %s)", pid)
+
+    def _discard(self, slot: _Slot) -> None:
+        worker, slot.worker = slot.worker, None
+        if worker is not None:
+            self._close(worker)
+
     def _release(self, slot: _Slot, keep: bool) -> None:
-        if slot.worker is not None and (not keep or slot.stale):
-            slot.worker.close()
-            slot.worker = None
-        with self._lock:
-            slot.busy = slot.stale = False
-            self._lock.notify()
+        try:
+            if not keep or slot.stale:
+                self._discard(slot)
+        finally:
+            with self._lock:
+                slot.busy = slot.stale = False
+                self._lock.notify()
 
     def run(self, job, clip, clips_dir: str, *, on_progress, on_phase_progress, on_warning, on_vram) -> str:
         """Run ``job`` on ``clip`` in a worker and return the clip's new state.
@@ -366,8 +455,7 @@ class GPUSandbox:
         keep = False
         try:
             if slot.worker is not None and (slot.worker.scope != scope or not slot.worker.alive):
-                slot.worker.close()
-                slot.worker = None
+                self._discard(slot)
             job.check_cancelled()
             if slot.worker is None:
                 slot.worker = _Worker(scope, slot.gpu_id)
@@ -384,7 +472,7 @@ class GPUSandbox:
                     },
                 }
             )
-            result = self._follow(worker, job, on_progress, on_phase_progress, on_warning, on_vram)
+            result = self._follow(worker, job, job_seconds(clip), on_progress, on_phase_progress, on_warning, on_vram)
             worker.reserved_bytes = _count(result.get("reserved_bytes"))
             # A failure can leave the engine in a bad state: start over.
             keep = result.get("status") != "failed"
@@ -405,13 +493,36 @@ class GPUSandbox:
         raise (CorridorKeyError if result.get("known") else RuntimeError)(error)
 
     @staticmethod
-    def _follow(worker: _Worker, job, on_progress, on_phase_progress, on_warning, on_vram) -> dict:
-        """Relay a worker's messages to the callbacks until the job is done."""
-        cancel_sent = False
+    def _follow(
+        worker: _Worker, job, seconds: float | None, on_progress, on_phase_progress, on_warning, on_vram
+    ) -> dict:
+        """Relay a worker's messages to the callbacks until the job is done.
+
+        Raising makes the caller kill the worker.
+        """
+        deadline = None if seconds is None else time.monotonic() + seconds
+        limit = memory_limit()
+        next_memory_check = 0.0
+        cancel_deadline = None
         while True:
-            if job.is_cancelled and not cancel_sent:
-                worker.send({"action": "cancel", "job_id": job.id})
-                cancel_sent = True
+            # Checked before the messages, so a flood of them cannot postpone these.
+            now = time.monotonic()
+            if job.is_cancelled:
+                if cancel_deadline is None:
+                    worker.send({"action": "cancel", "job_id": job.id})
+                    cancel_deadline = now + _CANCEL_GRACE
+                elif now >= cancel_deadline:
+                    logger.warning("GPU worker ignored cancel of job %s; stopping it", job.id)
+                    raise JobCancelledError(job.clip_name, job.current_frame)
+            if deadline is not None and now >= deadline:
+                logger.warning("Job %s passed its time limit of %.0f s", job.id, seconds)
+                raise CorridorKeyError("Processing took too long and was stopped.")
+            if now >= next_memory_check:
+                next_memory_check = now + _MEMORY_CHECK_SECONDS
+                used = group_memory(worker.proc.pid)
+                if used > limit:
+                    logger.warning("Job %s used %d MB, over the limit of %d MB", job.id, used >> 20, limit >> 20)
+                    raise CorridorKeyError("Processing used too much memory and was stopped.")
             for message in worker.receive(_POLL_SECONDS):
                 kind = message.get("type")
                 if kind == "done":
@@ -441,7 +552,7 @@ class GPUSandbox:
                     idle.append(slot.worker)
                     slot.worker = None
         for worker in idle:
-            worker.close()
+            self._close(worker)
 
     close = unload
 

@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -54,7 +55,14 @@ _SECRETS = (
 
 @pytest.fixture(autouse=True)
 def _environment(monkeypatch, tmp_path):
-    for name in ("CK_LOCAL_GPU_SANDBOX", "CK_MEDIA_SANDBOX", "CK_WEIGHTS_DIR", "CK_VMS_DIR"):
+    for name in (
+        "CK_LOCAL_GPU_SANDBOX",
+        "CK_LOCAL_GPU_MEMORY_MB",
+        "CK_LOCAL_GPU_SECONDS_PER_FRAME",
+        "CK_MEDIA_SANDBOX",
+        "CK_WEIGHTS_DIR",
+        "CK_VMS_DIR",
+    ):
         monkeypatch.delenv(name, raising=False)
     for name in _SECRETS:
         monkeypatch.setenv(name, f"secret-{name}")
@@ -152,6 +160,7 @@ def test_policy_reaches_only_the_scope_and_runtime(tmp_path):
 def test_confinement_is_applied_with_the_policy(monkeypatch):
     calls = {}
     monkeypatch.setattr(gpu_sandbox_worker.resource, "setrlimit", lambda *a: None)
+    monkeypatch.setattr(gpu_sandbox_worker, "prefer_oom_kill", lambda: None)
     monkeypatch.setattr(media_confine, "restrict_filesystem", lambda **kw: calls.update(fs=kw) or True)
     monkeypatch.setattr(media_confine, "block_syscalls", lambda **kw: calls.update(syscalls=kw))
     policy = {"read": ["/r"], "write": ["/w"], "execute": ["/x"], "links": ["/s"]}
@@ -337,6 +346,153 @@ def test_unload_stops_the_idle_worker(pool, events, tmp_path):
     gpu_sandbox.unload()
     assert process.poll() is not None
     assert pool._slots[0].worker is None
+
+
+# --- Time, cancel and memory limits ---
+
+
+def _start(queue: InMemoryJobState, job: GPUJob, clips_dir: Path) -> threading.Thread:
+    thread = threading.Thread(target=_run, args=(queue, job, clips_dir), daemon=True)
+    thread.start()
+    return thread
+
+
+def _wait_for(condition, seconds: float = 60) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def _held_pids(clip: Path) -> list[int]:
+    """The worker's and its child's pid, once the fake engine is stuck."""
+    path = clip / "pids.json"
+    _wait_for(lambda: path.exists() and path.read_text().endswith("]"))
+    return json.loads(path.read_text())
+
+
+def _assert_stopped_and_replaced(pool, queue, clips_dir: Path, pids: list[int]) -> None:
+    assert pool._slots[0].worker is None and not pool._slots[0].busy
+    _wait_for(lambda: not any(map(_alive, pids)), 5)
+    again = _submit(queue)
+    _run(queue, again, clips_dir)
+    assert again.status == JobStatus.COMPLETED, again.error_message
+    assert _worker_pid(clips_dir / "shot") not in pids
+
+
+@linux_only
+def test_cancel_kills_a_worker_that_ignores_it(pool, events, tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_sandbox, "_CANCEL_GRACE", 1.0)
+    clip = _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="hang")
+    thread = _start(queue, job, tmp_path)
+    pids = _held_pids(clip)
+    for pid in pids:  # the worker, and the child that inherits it
+        assert Path(f"/proc/{pid}/oom_score_adj").read_text().strip() == "1000"
+    assert worker.cancel_local_job(job.id)
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert job.status == JobStatus.CANCELLED
+    assert _statuses(events) == ["running", "cancelled"]
+    _assert_stopped_and_replaced(pool, queue, tmp_path, pids)
+
+
+@linux_only
+def test_a_job_over_its_time_limit_is_stopped(pool, events, tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_sandbox, "_JOB_BASE_SECONDS", 2)
+    clip = _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="hang")
+    thread = _start(queue, job, tmp_path)
+    pids = _held_pids(clip)
+    thread.join(timeout=50)
+    assert not thread.is_alive()
+    assert job.status == JobStatus.FAILED
+    assert events.send_job_status.call_args.kwargs["error"] == "Processing took too long and was stopped."
+    monkeypatch.setattr(gpu_sandbox, "_JOB_BASE_SECONDS", 1800)
+    _assert_stopped_and_replaced(pool, queue, tmp_path, pids)
+
+
+@linux_only
+@pytest.mark.parametrize(("own_mb", "child_mb"), [(400, 0), (0, 400), (250, 250)], ids=["own", "child", "both"])
+def test_a_worker_over_the_memory_limit_is_stopped(pool, events, tmp_path, monkeypatch, own_mb, child_mb):
+    clip = _clip(tmp_path)
+    queue = InMemoryJobState()
+    _run(queue, _submit(queue), tmp_path)
+    idle = gpu_sandbox.group_memory(pool._slots[0].worker.proc.pid)
+    monkeypatch.setenv("CK_LOCAL_GPU_MEMORY_MB", str((idle >> 20) + 350))
+    job = _submit(queue, fake="hang", own_mb=own_mb, child_mb=child_mb)
+    thread = _start(queue, job, tmp_path)
+    pids = _held_pids(clip)
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+    assert job.status == JobStatus.FAILED
+    assert events.send_job_status.call_args.kwargs["error"] == "Processing used too much memory and was stopped."
+    _assert_stopped_and_replaced(pool, queue, tmp_path, pids)
+
+
+@linux_only
+def test_the_slot_is_released_when_closing_the_worker_fails(pool, events, tmp_path, monkeypatch, caplog):
+    close = gpu_sandbox._Worker.close
+
+    def stuck(self):
+        close(self)
+        raise subprocess.TimeoutExpired("gpu worker", 30)
+
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="oom")
+    with monkeypatch.context() as patch:
+        patch.setattr(gpu_sandbox._Worker, "close", stuck)
+        thread = _start(queue, job, tmp_path)
+        thread.join(timeout=50)
+    assert job.status == JobStatus.FAILED
+    assert events.send_job_status.call_args.kwargs["error"].startswith("GPU ran out of memory")
+    assert pool._slots[0].worker is None and not pool._slots[0].busy
+    assert "Could not stop GPU worker" in caplog.text
+    again = _submit(queue)
+    _run(queue, again, tmp_path)
+    assert again.status == JobStatus.COMPLETED
+
+
+def test_time_limit_grows_with_the_frame_count(monkeypatch):
+    def seconds(frames):
+        return gpu_sandbox.job_seconds(SimpleNamespace(input_asset=SimpleNamespace(frame_count=frames)))
+
+    assert seconds(100) == 1800 + 30 * 100
+    assert seconds(10**12) == 86400
+    assert gpu_sandbox.job_seconds(SimpleNamespace(input_asset=None)) == 1800
+    monkeypatch.setenv("CK_LOCAL_GPU_SECONDS_PER_FRAME", "2.5")
+    assert seconds(100) == 2050
+    monkeypatch.setenv("CK_LOCAL_GPU_SECONDS_PER_FRAME", "nonsense")
+    assert seconds(100) == 4800
+    monkeypatch.setenv("CK_LOCAL_GPU_SECONDS_PER_FRAME", "0")
+    assert seconds(100) is None
+
+
+@pytest.mark.parametrize(("cgroup", "expected"), [("max\n", 12), ("8589934592\n", 6), (None, 12)])
+def test_memory_limit_defaults_to_three_quarters(monkeypatch, cgroup, expected):
+    def read(path):
+        if path == "/proc/meminfo":
+            return "MemTotal:       16777216 kB\n"
+        if cgroup is None:
+            raise FileNotFoundError(path)
+        return cgroup
+
+    monkeypatch.setattr(gpu_sandbox, "_read_text", read)
+    assert gpu_sandbox.memory_limit() == expected * 1024**3
+    monkeypatch.setenv("CK_LOCAL_GPU_MEMORY_MB", "0")
+    assert gpu_sandbox.memory_limit() == expected * 1024**3
+    monkeypatch.setenv("CK_LOCAL_GPU_MEMORY_MB", "2048")
+    assert gpu_sandbox.memory_limit() == 2 * 1024**3
 
 
 # --- Opting out ---
