@@ -104,6 +104,53 @@ def test_zip_made_by_macos_from_a_folder(uploads):
     assert result["frame_count"] == 2
 
 
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["a/b/0001.png", "a/b/0002.png"],
+        ["seq/0001.png", "seq/0002.png", "docs/readme.txt"],
+        ["0001.png", "0002.png", "docs/readme.txt", ".hidden/0003.png", "x/__MACOSX/0004.png"],
+    ],
+)
+def test_frame_zip_uses_the_only_folder_with_frames(uploads, names):
+    result = asyncio.run(upload_routes.upload_frames(_file("f.zip", _zip(names)), None))
+    assert result["frame_count"] == 2
+    (frames,) = uploads.glob("*/clips/*/Frames")
+    assert sorted(p.name for p in frames.iterdir()) == ["0001.png", "0002.png"]
+
+
+@pytest.mark.parametrize("names", [["readme.txt"], ["docs/readme.txt", ".hidden/0001.png"]])
+def test_frame_zip_without_frames_is_refused(uploads, names):
+    assert "No image files found" in _refusal(upload_routes.upload_frames(_file("f.zip", _zip(names)), None))
+    assert not list(uploads.iterdir())
+
+
+@pytest.mark.parametrize(
+    "names, listed",
+    [
+        (["0001.png", "seq/0002.png"], "the top folder, seq."),
+        (["a/seq/0001.png", "b/seq/0001.png"], "a/seq, b/seq."),
+        ([f"{i}/0001.png" for i in range(7)], "0, 1, 2, 3, 4 and 2 more."),
+    ],
+)
+def test_frame_zip_with_frames_in_several_folders_is_refused(uploads, names, listed):
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(upload_routes.upload_frames(_file("f.zip", _zip(names)), None))
+    assert caught.value.status_code == 400
+    assert listed in caught.value.detail and "one folder" in caught.value.detail
+    assert not list(uploads.iterdir())
+
+
+def test_mask_zip_with_frames_in_several_folders_is_refused(uploads, monkeypatch):
+    clip = SimpleNamespace(name="shot", root_path=str(uploads / "shot"))
+    monkeypatch.setattr(upload_routes, "get_service", lambda: SimpleNamespace(scan_clips=lambda d: [clip]))
+    archive = _file("m.zip", _zip(["0001.png", "seq/0002.png"]))
+    with pytest.raises(HTTPException, match="the top folder, seq") as caught:
+        asyncio.run(upload_routes.upload_videomama_mask("shot", archive, None))
+    assert caught.value.status_code == 400
+    assert not (uploads / "shot").exists()
+
+
 def test_mixed_folder_counts_the_same_everywhere(tmp_path):
     frames = tmp_path / "Frames"
     frames.mkdir()

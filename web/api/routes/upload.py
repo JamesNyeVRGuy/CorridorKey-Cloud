@@ -55,8 +55,24 @@ def _is_frame(filename: str) -> bool:
     return is_image_file(filename) and not is_sidecar_file(filename)
 
 
-def _folders(path: str) -> list[str]:
-    return [d for d in os.listdir(path) if os.path.isdir(os.path.join(path, d)) and not is_sidecar_file(d)]
+def _find_frames(extract_dir: str) -> tuple[str, list[str]]:
+    """Return the one folder of an extracted ZIP that holds frames, and the frame names."""
+    found: dict[str, list[str]] = {}
+    for path, dirs, files in os.walk(extract_dir):  # does not follow symlinked folders
+        dirs[:] = sorted(d for d in dirs if not is_sidecar_file(d))
+        frames = [f for f in files if _is_frame(f) and not os.path.islink(os.path.join(path, f))]
+        if frames:
+            found[path] = frames
+    if not found:
+        raise HTTPException(status_code=400, detail=f"No image files found in zip. {SUPPORTED_FRAMES_TEXT}")
+    if len(found) > 1:
+        names = ["the top folder" if p == extract_dir else os.path.relpath(p, extract_dir) for p in found]
+        raise HTTPException(
+            status_code=400,
+            detail=f"Frames are in more than one folder: {list_names(names, full_paths=True)}. "
+            "Put the frames of one clip in one folder.",
+        )
+    return found.popitem()
 
 
 def _refuse_unsupported_frames(names: list[str]) -> None:
@@ -185,9 +201,9 @@ async def upload_video(
 async def upload_frames(file: UploadFile, request: Request, name: str | None = None):
     """Upload a zip of image frames to create a new clip.
 
-    The zip should contain image files (PNG, EXR, JPG, etc.) at the
-    top level or in a single subdirectory. They'll be placed into
-    a new project's Frames/ directory.
+    The zip should contain image files (PNG, EXR, JPG, etc.) in one
+    folder, at any depth. They'll be placed into a new project's
+    Frames/ directory.
     """
     if not file.filename:
         raise HTTPException(status_code=400, detail="No filename provided")
@@ -216,18 +232,7 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
             except zipfile.BadZipFile:
                 raise HTTPException(status_code=400, detail="Invalid zip file") from None
 
-            # Find image files — may be at root or in a single subdirectory
-            image_files = [f for f in os.listdir(extract_dir) if _is_frame(f)]
-            if not image_files:
-                subdirs = _folders(extract_dir)
-                if len(subdirs) == 1:
-                    subdir_path = os.path.join(extract_dir, subdirs[0])
-                    image_files = [f for f in os.listdir(subdir_path) if _is_frame(f)]
-                    if image_files:
-                        extract_dir = subdir_path
-
-            if not image_files:
-                raise HTTPException(status_code=400, detail=f"No image files found in zip. {SUPPORTED_FRAMES_TEXT}")
+            frame_dir, image_files = _find_frames(extract_dir)
 
             # Create project structure manually (create_project expects video)
             from datetime import datetime
@@ -246,7 +251,7 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
             os.makedirs(frames_dir, exist_ok=True)
 
             for fname in sorted(image_files):
-                src = os.path.join(extract_dir, fname)
+                src = os.path.join(frame_dir, fname)
                 dst = os.path.join(frames_dir, fname)
                 shutil.copy2(src, dst)
 
@@ -444,21 +449,13 @@ async def upload_videomama_mask(clip_name: str, file: UploadFile, request: Reque
             except zipfile.BadZipFile:
                 raise HTTPException(status_code=400, detail="Invalid zip file") from None
 
-            image_files = [f for f in os.listdir(extract_dir) if _is_frame(f)]
-            if not image_files:
-                subdirs = _folders(extract_dir)
-                if len(subdirs) == 1:
-                    extract_dir = os.path.join(extract_dir, subdirs[0])
-                    image_files = [f for f in os.listdir(extract_dir) if _is_frame(f)]
-
-            if not image_files:
-                raise HTTPException(status_code=400, detail=f"No image files found in zip. {SUPPORTED_FRAMES_TEXT}")
+            frame_dir, image_files = _find_frames(extract_dir)
 
             mask_dir = os.path.join(clip.root_path, "VideoMamaMaskHint")
             os.makedirs(mask_dir, exist_ok=True)
 
             for fname in sorted(image_files):
-                src = os.path.join(extract_dir, fname)
+                src = os.path.join(frame_dir, fname)
                 dst = os.path.join(mask_dir, fname)
                 shutil.copy2(src, dst)
 
