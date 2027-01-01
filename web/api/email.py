@@ -191,11 +191,20 @@ def send_password_reset_email(to: str, link: str) -> bool:
 
 
 def send_node_address_email(
-    to: str, *, label: str, addresses: list[str], more: int, previous_ip: str, at: datetime, is_creator: bool
+    to: str,
+    *,
+    label: str,
+    token_preview: str,
+    addresses: list[str],
+    more: int,
+    previous_ip: str,
+    at: datetime,
+    is_creator: bool,
 ) -> bool:
     """Tell people that a node token was used from a new address. *at* is in UTC.
 
-    The node's own name stays out: whoever holds the token chooses it.
+    Text chosen by someone else stays out: the node's name, set by whoever holds
+    the token, and for other recipients than the creator also the label.
     """
     label = " ".join(label.split())[:80]
     if is_creator:
@@ -203,7 +212,7 @@ def send_node_address_email(
         action, button, path = "re-roll or revoke the token", "Open my nodes", "/nodes#my-nodes"
         outro = "The token keeps working until you re-roll or revoke it."
     else:
-        token = f'The node token "{label}" of your organization' if label else "A node token of your organization"
+        token = f"The node token {token_preview} of your organization"
         action, button, path = "revoke the token under Nodes, Add node", "Open node tokens", "/nodes/setup"
         outro = "You get this because the person who created the token has left. It keeps working until you revoke it."
     new = f"New address: {addresses[0]}." if len(addresses) == 1 else f"New addresses: {', '.join(addresses)}"

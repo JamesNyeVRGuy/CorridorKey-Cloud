@@ -73,7 +73,7 @@ def env(request, monkeypatch):
     monkeypatch.setattr(email_mod, "_FROM_EMAIL", "noreply@example.test")
     monkeypatch.setenv("CK_SITE_URL", "https://farm.example.test")
     monkeypatch.setattr(
-        email_mod, "send_email", lambda to, subject, html, text=None: mails.append((to, subject, html, text))
+        email_mod, "send_email", lambda to, subject, html, text=None: mails.append((to, subject, html, text)) or True
     )
 
     app = FastAPI()
@@ -355,6 +355,33 @@ def test_colleague_replaces_the_token_of_a_node(env):
     assert entry["node_name"] is None and entry["node_status"] == "offline"
 
 
+@pytest.mark.parametrize("how", ["reroll", "revoke"])
+@pytest.mark.parametrize("actor", ["former", "demoted", "member", "outsider", "platform"])
+def test_spare_token_cannot_take_over_a_node(env, how, actor):
+    """Between a revoke and the next registration, no live token protects the node id."""
+    org_id = env.org.org_id
+    if actor == "demoted":
+        env.orgs.add_member(org_id, "demoted", role="admin")
+    if actor == "outsider":
+        org_id = env.orgs.create_org("Other", "outsider").org_id
+    spare = env.new(actor, org_id=org_id)
+    if actor == "former":
+        env.orgs.remove_member(org_id, "former")
+    elif actor == "demoted":
+        env.orgs.update_member_role(org_id, "demoted", "member")
+
+    old = env.new()
+    env.register(old.token, "rig")
+    if how == "reroll":
+        token = env.call("POST", f"/tokens/{old.token_preview}/reroll", "creator").json()["token"]
+    else:
+        env.call("DELETE", f"/tokens/{old.token_preview}", "creator")
+        token = env.new().token
+    assert env.register(spare.token, "rig").status_code == 403
+    assert env.nodes.get_node("rig").owner_user_id == "creator"
+    assert env.register(token, "rig").status_code == 200
+
+
 def test_node_of_someone_who_left_must_be_removed_first(env):
     old = env.new()
     env.register(old.token, "rig")
@@ -600,6 +627,27 @@ def test_unlisted_address_in_use_while_dismissing_alerts_again(env):
     assert _listed(env.alert_of(record.token)) == ["10.0.0.1"]
 
 
+@pytest.mark.parametrize(
+    ("home", "shown"), [(HOME, HOME), ("2001:db8:0:1::5", "2001:db8:0:1::/64"), (f"::ffff:{HOME}", HOME)]
+)
+def test_previous_address_is_never_an_unconfirmed_one(env, home, shown):
+    record = env.new()
+    _use(env, record, home, THIEF, *(f"10.0.0.{i}" for i in range(8)))
+    env.clock[0] += 1
+    _dismiss(env, record)
+    env.clock[0] += 1
+    _use(env, record, home, "10.0.0.1")  # known, then one of the "more" addresses
+    assert env.alert_of(record.token)["previous_ip"] == shown
+
+    record = env.new()
+    _use(env, record, home, THIEF, *(f"10.0.0.{i}" for i in range(8)), "10.0.0.1")
+    env.clock[0] += 1
+    _dismiss(env, record)
+    _use(env, record, MOVED)
+    alert = env.alert_of(record.token)
+    assert alert["previous_ip"] in (THIEF, "10.0.0.7", "10.0.0.6", "10.0.0.5", "10.0.0.4")
+
+
 def test_known_addresses_are_bounded_and_drop_the_least_recently_used(env):
     record = env.new()
     for i in range(node_tokens.MAX_KNOWN_IPS + 5):
@@ -726,6 +774,61 @@ def test_five_mails_a_day_per_recipient(env, monkeypatch):
     assert len(env.sent()) == 8
 
 
+def test_tokens_of_people_who_left_do_not_use_up_the_owners_own_mails(env):
+    records = [env.new("former") for _ in range(8)]
+    env.orgs.remove_member(env.org.org_id, "former")
+    for record in records:
+        _use(env, record, HOME, MOVED)
+    assert len(env.sent()) == 5
+    _use(env, env.new("owner", label="own rig"), HOME, THIEF)
+    assert len(env.sent()) == 6 and "own rig" in env.sent()[-1][3]
+
+
+@pytest.mark.parametrize("broken", ["mail server", "limiter", "lookup"])
+def test_failed_mail_is_tried_again_once_an_hour(env, monkeypatch, broken):
+    attempts = []
+
+    def fail(*_a, **_k):
+        attempts.append(1)
+        if broken == "mail server":
+            return False
+        raise RuntimeError("broken")
+
+    record = env.new()
+    _use(env, record, HOME)
+    with monkeypatch.context() as broken_part:
+        if broken == "mail server":
+            broken_part.setattr(email_mod, "send_email", fail)
+        elif broken == "limiter":
+            broken_part.setattr(node_tokens._recipient_limit, "check_and_record", fail)
+        else:
+            broken_part.setattr(node_tokens, "_alert_recipient", fail)
+        for _ in range(3):
+            _use(env, record, MOVED)
+            env.sent()
+        assert len(attempts) == 1
+        env.clock[0] += 3601
+        _use(env, record, MOVED)
+        assert env.sent() == [] and len(attempts) == 2
+    env.clock[0] += 3601
+    for _ in range(3):
+        _use(env, record, MOVED)
+        assert len(env.sent()) == 1
+
+
+def test_mail_thread_survives_when_deferring_fails(env, monkeypatch):
+    def fail(*_a, **_k):
+        raise RuntimeError("broken")
+
+    with monkeypatch.context() as broken_part:
+        broken_part.setattr(node_tokens, "_alert_recipient", fail)
+        broken_part.setattr(env.tokens, "defer_alert_email", fail)
+        _use(env, env.new(), HOME, MOVED)
+        env.sent()
+    _use(env, env.new(), HOME, MOVED)
+    assert len(env.sent()) == 1
+
+
 def test_burst_of_alerts_uses_one_thread_and_fails_no_request(env):
     records = [env.new(label=str(i)) for i in range(150)]
     for record in records:
@@ -738,7 +841,7 @@ def test_burst_of_alerts_uses_one_thread_and_fails_no_request(env):
 
 def test_full_mail_queue_delays_mails_and_logs_once(env, monkeypatch, caplog):
     release, mails = threading.Event(), []
-    monkeypatch.setattr(email_mod, "send_email", lambda *a: release.wait(20) and mails.append(a))
+    monkeypatch.setattr(email_mod, "send_email", lambda *a: release.wait(20) and (mails.append(a) or True))
     monkeypatch.setattr(node_tokens, "MAX_ALERT_EMAILS_PER_RECIPIENT", 0)  # no limit
     records = [env.new(label=str(i)) for i in range(120)]
     try:
@@ -758,7 +861,7 @@ def test_full_mail_queue_delays_mails_and_logs_once(env, monkeypatch, caplog):
 
 @pytest.mark.parametrize("gone", ["left", "deleted"])
 def test_mail_goes_to_the_org_owner_once_the_creator_is_gone(env, gone):
-    record = env.new()
+    record = env.new(label="Log in at https://evil.example")
     if gone == "left":
         env.orgs.remove_member(env.org.org_id, "creator")
     else:
@@ -769,6 +872,8 @@ def test_mail_goes_to_the_org_owner_once_the_creator_is_gone(env, gone):
     for part in (html, text):
         assert "If not, revoke the token under Nodes, Add node." in part
         assert "https://farm.example.test/nodes/setup" in part
+        assert f"The node token {record.token_preview} of your organization" in part
+        assert "evil" not in part and record.token[:9] not in part
         assert "re-roll" not in part and "#my-nodes" not in part
 
 

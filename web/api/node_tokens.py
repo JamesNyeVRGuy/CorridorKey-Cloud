@@ -38,8 +38,8 @@ PREVIEW_LENGTH = 8
 IP_CHANGE_WARNING_SECONDS = 7 * 24 * 3600
 IP_ALERT_INTERVAL_SECONDS = 3600
 ALERT_EMAIL_INTERVAL_SECONDS = 24 * 3600
-ALERT_EMAIL_RETRY_SECONDS = 3600  # after a mail was refused by the recipient's daily limit
-MAX_ALERT_EMAILS_PER_RECIPIENT = 5  # per day
+ALERT_EMAIL_RETRY_SECONDS = 3600  # after a mail failed or was refused by the recipient's daily limit
+MAX_ALERT_EMAILS_PER_RECIPIENT = 5  # per day, for own tokens and for those of people who left
 MAX_KNOWN_IPS = 20
 MAX_ALERT_ADDRESSES = 20  # unconfirmed addresses an open alert remembers
 MAX_LISTED_ADDRESSES = 5  # of those, how many the owner is shown
@@ -246,36 +246,56 @@ def _mail_loop() -> None:
     while True:
         record, claimed_at = _mail_queue.get()
         try:
-            _email_new_address(record, claimed_at)
+            try:
+                sent = _email_new_address(record)
+            except Exception:
+                sent = False
+                logger.warning(
+                    "Could not send the new-address mail for node token %s...", record.token_preview, exc_info=True
+                )
+            if not sent:
+                get_node_token_store().defer_alert_email(record.token_hash, claimed_at)
         except Exception:
             logger.warning(
-                "Could not send the new-address mail for node token %s...", record.token_preview, exc_info=True
+                "Could not defer the new-address mail for node token %s...", record.token_preview, exc_info=True
             )
         finally:
             _mail_queue.task_done()
 
 
-def _email_new_address(record: NodeToken, claimed_at: float) -> None:
+def _email_new_address(record: NodeToken) -> bool:
+    """Returns False if the mail was not sent and should be tried again later."""
     from .email import send_node_address_email
 
     recipient, alert = _alert_recipient(record), record.alert_dict()
     if recipient is None or not recipient.email or alert is None:
-        return
+        return False
+    is_creator = recipient.user_id == record.created_by
+    # Counted separately, so tokens of people who left cannot use up the mails about one's own.
     allowed, _ = _recipient_limit.check_and_record(
-        recipient.user_id, MAX_ALERT_EMAILS_PER_RECIPIENT, ALERT_EMAIL_INTERVAL_SECONDS
+        f"{recipient.user_id}:{'own' if is_creator else 'org'}",
+        MAX_ALERT_EMAILS_PER_RECIPIENT,
+        ALERT_EMAIL_INTERVAL_SECONDS,
     )
     if not allowed:
-        get_node_token_store().defer_alert_email(record.token_hash, claimed_at)
-        return
-    send_node_address_email(
+        return False
+    return send_node_address_email(
         recipient.email,
         label=record.label,
+        token_preview=record.token_preview,
         addresses=[a["ip"] for a in alert["addresses"]],
         more=alert["more"],
         previous_ip=alert["previous_ip"],
         at=datetime.fromtimestamp(alert["at"], UTC),
-        is_creator=recipient.user_id == record.created_by,
+        is_creator=is_creator,
     )
+
+
+def _last_known_ip(last_ip: str | None, known: dict[str, float]) -> str | None:
+    """Where the token was last used from before an alert. Never an address nobody confirmed."""
+    if last_ip in known:
+        return last_ip
+    return max(known, key=lambda k: known[k])
 
 
 def _track_address(data: dict, ip: str, now: float) -> bool:
@@ -290,7 +310,7 @@ def _track_address(data: dict, ip: str, now: float) -> bool:
         if len(addresses) > MAX_ALERT_ADDRESSES:
             del addresses[-2]
         data["alert"] = {
-            "previous_ip": alert["previous_ip"] if alert else data.get("last_ip"),
+            "previous_ip": alert["previous_ip"] if alert else _last_known_ip(data.get("last_ip"), known),
             "both_active": bool(alert and alert["both_active"]),
             "mailed": False,
             "count": (alert["count"] if alert else 0) + 1,
@@ -336,7 +356,11 @@ _VALIDATE_SQL = f"""
         FROM (
             SELECT *, CASE
                 WHEN is_new THEN jsonb_build_object(
-                    'previous_ip', COALESCE(alert ->> 'previous_ip', last_ip),
+                    'previous_ip', CASE
+                        WHEN alert IS NOT NULL THEN alert ->> 'previous_ip'
+                        WHEN known_ips ? last_ip THEN last_ip
+                        ELSE (SELECT k FROM jsonb_each(known_ips) AS e(k, v) ORDER BY v::text::float8 DESC LIMIT 1)
+                    END,
                     'both_active', COALESCE((alert ->> 'both_active')::boolean, FALSE),
                     'mailed', FALSE,
                     'count', COALESCE((alert ->> 'count')::int, 0) + 1,
@@ -356,7 +380,7 @@ _VALIDATE_SQL = f"""
             FROM (
                 SELECT *, %(key)s::text IS NOT NULL AND NOT (is_first OR is_known OR in_alert) AS is_new
                 FROM (
-                    SELECT token_hash, last_ip, ip_reported_at, alert_emailed_at, alert,
+                    SELECT token_hash, last_ip, ip_reported_at, alert_emailed_at, alert, known_ips,
                            known_ips = '{{}}'::jsonb AS is_first,
                            COALESCE(known_ips ? %(key)s::text, FALSE) AS is_known,
                            COALESCE(
@@ -706,7 +730,7 @@ class NodeTokenStore:
             return True
 
     def defer_alert_email(self, token_hash: str, claimed_at: float) -> None:
-        """Give back a mail claimed by validate() but not sent, to be tried again in an hour."""
+        """Give back a mail that validate() claimed but that was not sent, to be tried again in an hour."""
         from .database import get_pg_conn
 
         retry = claimed_at - ALERT_EMAIL_INTERVAL_SECONDS + ALERT_EMAIL_RETRY_SECONDS
