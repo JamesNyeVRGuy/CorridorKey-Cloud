@@ -146,13 +146,13 @@ def _submit_jobs(jobs: list[GPUJob], request: Request) -> list[GPUJob]:
 
 
 def _stamp_or_leave_out(job: GPUJob, request: Request, left_out: list[dict], **stamp_kwargs) -> bool:
-    """Stamp a job of a batch; a clip there are no credits for is left out instead of failing the batch."""
+    """Stamp a job of a batch; a clip over a credit or tier limit is left out instead of failing the batch."""
     try:
         _stamp_job(job, request, **stamp_kwargs)
     except HTTPException as exc:
-        if exc.status_code != 402:
+        if exc.status_code not in (402, 403, 429):
             raise
-        left_out.append({"clip_name": job.clip_name, "reason": str(exc.detail)})
+        left_out.append({"clip_name": job.clip_name, "reason": str(exc.detail), "error": exc})
         return False
     return True
 
@@ -161,7 +161,7 @@ def _batch_result(queued: list[JobSchema], left_out: list[dict], nothing_queued:
     if queued:
         return {"queued": queued, "left_out": left_out}
     if left_out:
-        raise HTTPException(status_code=402, detail=left_out[0]["reason"])
+        raise left_out[0]["error"]
     raise HTTPException(status_code=409, detail=nothing_queued)
 
 

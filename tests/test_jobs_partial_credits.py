@@ -95,15 +95,30 @@ def test_nothing_queued_is_still_402_with_the_first_reason(submit, kind):
     assert submit.queue.queue_snapshot == []
 
 
-def test_other_errors_still_fail_the_request(submit, monkeypatch):
-    def _limit(_request, frame_count=0):
-        if frame_count == 200:
-            raise HTTPException(status_code=403, detail="Frame limit")
+def _limit_at(frames, status):
+    def _check(_request, frame_count=0):
+        if frame_count == frames:
+            raise HTTPException(status_code=status, detail="Limit")
 
-    monkeypatch.setattr("web.api.tier_limits.check_tier_limits", _limit)
+    return _check
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_clips_over_a_tier_limit_are_left_out(submit, monkeypatch, status):
+    monkeypatch.setattr("web.api.tier_limits.check_tier_limits", _limit_at(200, status))
+    result = submit("inference", 100, 200)
+    assert _names(result.queued) == ["c0"]
+    assert [(i.clip_name, i.reason) for i in result.left_out] == [("c1", "Limit")]
+    with pytest.raises(HTTPException) as error:
+        submit("inference", 200)
+    assert (error.value.status_code, error.value.detail) == (status, "Limit")
+
+
+def test_other_errors_still_fail_the_request(submit, monkeypatch):
+    monkeypatch.setattr("web.api.tier_limits.check_tier_limits", _limit_at(200, 503))
     with pytest.raises(HTTPException) as error:
         submit("inference", 100, 200)
-    assert error.value.status_code == 403
+    assert error.value.status_code == 503
 
 
 def test_extract_uses_the_same_shape(submit):

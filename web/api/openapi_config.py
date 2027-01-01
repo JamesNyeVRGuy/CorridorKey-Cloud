@@ -207,7 +207,7 @@ resp = requests.post(f"{BASE}/api/jobs/inference", headers=HEADERS, json={
 })
 result = resp.json()
 jobs = result["queued"]
-# Clips there were not enough GPU hours for: [{"clip_name": ..., "reason": ...}]
+# Clips over a GPU hour, frame or job limit: [{"clip_name": ..., "reason": ...}]
 left_out = result["left_out"]
 
 # Check job status
