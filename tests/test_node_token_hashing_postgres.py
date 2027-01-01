@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 import psycopg2
@@ -44,9 +45,14 @@ def upgraded(postgres_dsn, monkeypatch):  # noqa: F811
             "INSERT INTO ck.settings (key, value) VALUES ('node_tokens', jsonb_build_object(%s::text, '{}'::jsonb))",
             (OLD_TOKEN,),
         )
+        cur.execute("SELECT pg_relation_filenode('ck.node_tokens')")
+        filenode_before = cur.fetchone()[0]
     command.upgrade(config, "head")
     pg = database.PostgresBackend(postgres_dsn)
     monkeypatch.setattr(database, "_backend", pg)
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_relation_filenode('ck.node_tokens')")
+        assert cur.fetchone()[0] != filenode_before
     yield conn
     pg._pool.closeall()
     conn.close()
@@ -126,3 +132,32 @@ def test_restoring_an_org_revokes_tokens_whose_node_was_taken(upgraded):
     OrgStore().restore_org("gone", None)
     assert store.validate(DELETED_ORG_TOKEN) is None
     assert store.validate(OLD_TOKEN) is not None
+
+
+def test_concurrent_new_addresses_give_one_alert_an_hour(upgraded, monkeypatch):
+    events = []
+    monkeypatch.setattr("web.api.audit.audit_log", lambda action, **kw: events.append(action))
+    store = node_tokens.NodeTokenStore()
+    store.validate(OLD_TOKEN, client_ip="198.51.100.1")
+
+    def together(addresses):
+        ready = threading.Barrier(len(addresses))
+
+        def run(address):
+            ready.wait()
+            assert store.validate(OLD_TOKEN, client_ip=address)
+
+        threads = [threading.Thread(target=run, args=(a,)) for a in addresses]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    together(["203.0.113.9"] * 6)
+    together(["198.51.100.1", "203.0.113.9"] * 3)
+    assert events == ["node_token.ip_changed"]
+
+    with upgraded.cursor() as cur:
+        cur.execute("UPDATE ck.node_tokens SET ip_reported_at = ip_reported_at - 3601")
+    changed = store.validate(OLD_TOKEN, client_ip="192.0.2.7")
+    assert changed.last_ip == "192.0.2.7" and len(events) == 2

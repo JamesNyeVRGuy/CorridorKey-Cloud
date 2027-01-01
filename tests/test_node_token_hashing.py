@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -207,3 +210,68 @@ def test_token_list_shows_addresses_only_to_platform_admins(store, audit, monkey
 def test_old_address_change_is_no_longer_recent():
     record = node_tokens.NodeToken(token_hash="h", org_id="o", label="l", created_by="u", last_ip_changed_at=1.0)
     assert record.to_safe_dict()["ip_changed_recently"] is False
+
+
+def test_address_alerts_are_limited_to_one_an_hour(store, audit, monkeypatch):
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(node_tokens, "time", SimpleNamespace(time=lambda: now[0]))
+    token = store.generate("org-a", "box", "user-a").token
+    addresses = ["198.51.100.1", "203.0.113.9"]
+
+    for i in range(20):
+        record = store.validate(token, client_ip=addresses[i % 2])
+    assert len(audit) == 1
+    assert record.last_ip == addresses[1] and record.last_ip_changed_at == now[0]
+
+    now[0] += 3599
+    store.validate(token, client_ip=addresses[0])
+    assert len(audit) == 1
+    now[0] += 1
+    assert store.validate(token, client_ip=addresses[1]).last_ip == addresses[1]
+    assert len(audit) == 2
+
+
+def test_concurrent_requests_from_a_new_address_give_one_alert(store, audit, memory_storage, monkeypatch):
+    token = store.generate("org-a", "box", "user-a").token
+    store.validate(token, client_ip="198.51.100.1")
+
+    def slow_read(key, default=None):
+        value = copy.deepcopy(memory_storage.settings.get(key, default))
+        time.sleep(0.02)
+        return value
+
+    monkeypatch.setattr(memory_storage, "get_setting", slow_read)
+    threads = [threading.Thread(target=store.validate, args=(token, "203.0.113.9")) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert [action for action, _ in audit] == ["node_token.ip_changed"]
+
+
+def test_revoke_by_preview_prefers_a_live_token(store, monkeypatch):
+    dead = store.generate("org-a", "dead", "user-a")
+    live = store.generate("org-a", "live", "user-a")
+    store.revoke(dead.token_hash)
+    tokens = store._load()
+    tokens[live.token_hash]["token_preview"] = dead.token_preview
+    store._save(tokens)
+    viewer = UserContext(user_id="u-0", email="p@example.com", tier="platform_admin")
+    monkeypatch.setattr(mgmt_routes, "get_current_user", lambda _req: viewer)
+    app = FastAPI()
+    app.include_router(mgmt_routes.router)
+
+    assert TestClient(app).delete(f"/api/farm/tokens/{dead.token_preview}").status_code == 200
+    assert store.validate(live.token) is None
+
+
+@pytest.mark.parametrize(("shared", "warned"), [(SHARED, True), ("", False)])
+def test_startup_warns_that_the_shared_secret_is_ignored(monkeypatch, caplog, shared, warned):
+    from web.api.app import create_app
+
+    _auth_on(monkeypatch)
+    monkeypatch.setattr("web.api.auth.JWT_SECRET", "fake-jwt-secret-0123456789abcdefghij")
+    monkeypatch.setenv("CK_AUTH_TOKEN", shared)
+    caplog.set_level("WARNING")
+    create_app()
+    assert ("CK_AUTH_TOKEN is set on the server but ignored" in caplog.text) is warned

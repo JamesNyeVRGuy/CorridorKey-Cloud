@@ -31,6 +31,11 @@ _mp = multiprocessing.get_context("spawn")
 
 logger = logging.getLogger(__name__)
 
+_REFUSAL_LOG_SECONDS = 600
+# A job result is retried for this long before the node gives up on it.
+_RESULT_RETRY_SECONDS = 300
+_RESULT_RETRY_MAX_DELAY = 30
+
 
 def _load_embedded_version() -> dict[str, str]:
     """Load version info from _version.env (embedded by CI in frozen builds)."""
@@ -217,6 +222,30 @@ class NodeAgent:
         with httpx.Client(timeout=30, headers=headers) as client:
             return getattr(client, method)(f"{self.main_url}{path}", **kwargs)
 
+    def _note_auth(self, source: str, response: httpx.Response) -> None:
+        """Say why the server refuses this node, without repeating it on every request."""
+        if response.status_code not in (200, 401, 403):
+            return
+        with self.__dict__.setdefault("_auth_log_lock", threading.Lock()):
+            refused = self.__dict__.setdefault("_refused_sources", set())
+            logged_at = self.__dict__.get("_refusal_logged_at")
+            if response.status_code == 200:
+                refused.discard(source)
+                if not refused and logged_at is not None:
+                    self._refusal_logged_at = None
+                    logger.info("The server accepts this node again")
+                return
+            refused.add(source)
+            now = time.monotonic()
+            if logged_at is not None and now - logged_at < _REFUSAL_LOG_SECONDS:
+                return
+            self._refusal_logged_at = now
+            try:
+                detail = response.json()["detail"]
+            except Exception:
+                detail = response.text[:200]
+            logger.error(f"The server refuses this node ({response.status_code}): {detail}")
+
     def _register(self, *, restarted: bool = False) -> bool:
         """Register this node with the main server.
 
@@ -326,6 +355,7 @@ class NodeAgent:
                     "cpu_stats": cpu.to_dict(),
                 },
             )
+            self._note_auth("heartbeat", r)
             if r.status_code == 410:
                 # Node was explicitly removed via UI — shut down gracefully
                 logger.warning("Node was removed by an administrator — shutting down")
@@ -350,6 +380,7 @@ class NodeAgent:
             if r.status_code == 404:
                 # Not registered — heartbeat will handle re-registration
                 return None
+            self._note_auth("poll", r)
             r.raise_for_status()
             data = r.json()
             if data.get("reason") == "engine_unavailable":
@@ -427,15 +458,41 @@ class NodeAgent:
                 self.tray.job_failed(job_id, error or "Unknown error")
             else:
                 self.tray.set_status("idle")
-        try:
-            payload: dict = {"job_id": job_id, "status": status, "error_message": error}
-            if download_mbps > 0:
-                payload["download_mbps"] = round(download_mbps, 2)
-            if upload_mbps > 0:
-                payload["upload_mbps"] = round(upload_mbps, 2)
-            self._api("post", f"/api/nodes/{self.node_id}/job-result", json=payload)
-        except Exception as e:
-            logger.error(f"Failed to report result for {job_id}: {e}")
+        payload: dict = {"job_id": job_id, "status": status, "error_message": error}
+        if download_mbps > 0:
+            payload["download_mbps"] = round(download_mbps, 2)
+        if upload_mbps > 0:
+            payload["upload_mbps"] = round(upload_mbps, 2)
+        self._send_result(job_id, payload)
+
+    def _send_result(self, job_id: str, payload: dict) -> None:
+        """Deliver a job result, riding out a server restart or update. Never raises.
+
+        Runs on the job's own thread, so heartbeats carry on and the GPU stays
+        taken until the server has the result.
+        """
+        deadline = time.monotonic() + _RESULT_RETRY_SECONDS
+        delay = 2
+        while True:
+            try:
+                r = self._api("post", f"/api/nodes/{self.node_id}/job-result", json=payload)
+            except Exception as e:
+                problem = type(e).__name__
+            else:
+                if r.status_code == 200:
+                    logger.info(f"Reported job {job_id} as {payload['status']}")
+                    return
+                problem = f"HTTP {r.status_code}"
+                if r.status_code != 401 and r.status_code < 500:
+                    logger.error(f"The server rejected the result of job {job_id} ({problem}); not retrying")
+                    return
+            if time.monotonic() + delay > deadline or self._stop.is_set():
+                break
+            logger.warning(f"Could not report job {job_id} ({problem}), retrying in {delay}s")
+            if self._stop.wait(delay):
+                break
+            delay = min(delay * 2, _RESULT_RETRY_MAX_DELAY)
+        logger.error(f"Gave up reporting the result of job {job_id} ({problem})")
 
     def _poll_for_gpus(self, gpu_indices: list[int]) -> tuple[int, dict | None]:
         """Ask for a job for each GPU in turn, stopping at the first one offered.

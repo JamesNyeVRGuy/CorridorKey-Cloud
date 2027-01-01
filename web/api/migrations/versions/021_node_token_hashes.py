@@ -8,7 +8,8 @@ Replaces the raw ``token`` column with ``token_hash`` (SHA-256 hex, the new
 primary key) and ``token_preview`` (first 8 characters). Existing tokens keep
 working: nodes send the same token and the server hashes it.
 
-Also adds ``last_ip`` and ``last_ip_changed_at`` for new-address alerts.
+Also adds ``last_ip``, ``last_ip_changed_at`` and ``ip_reported_at`` for
+new-address alerts.
 
 The raw tokens cannot be recovered afterwards, so this cannot be downgraded
 while any token exists.
@@ -28,7 +29,8 @@ def upgrade() -> None:
             ADD COLUMN token_hash TEXT,
             ADD COLUMN token_preview TEXT NOT NULL DEFAULT '',
             ADD COLUMN last_ip TEXT,
-            ADD COLUMN last_ip_changed_at DOUBLE PRECISION NOT NULL DEFAULT 0
+            ADD COLUMN last_ip_changed_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+            ADD COLUMN ip_reported_at DOUBLE PRECISION NOT NULL DEFAULT 0
     """)
     op.execute("""
         UPDATE ck.node_tokens
@@ -62,7 +64,8 @@ def downgrade() -> None:
             DROP COLUMN token_hash,
             DROP COLUMN token_preview,
             DROP COLUMN last_ip,
-            DROP COLUMN last_ip_changed_at
+            DROP COLUMN last_ip_changed_at,
+            DROP COLUMN ip_reported_at
     """)
     op.execute("ALTER TABLE ck.node_tokens ADD CONSTRAINT node_tokens_pkey PRIMARY KEY (token)")
     op.execute("CREATE INDEX IF NOT EXISTS idx_ck_node_tokens_active ON ck.node_tokens (token) WHERE revoked = FALSE")

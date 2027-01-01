@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +28,10 @@ logger = logging.getLogger(__name__)
 
 PREVIEW_LENGTH = 8
 IP_CHANGE_WARNING_SECONDS = 7 * 24 * 3600
+IP_ALERT_INTERVAL_SECONDS = 3600
+
+# The JSON fallback has no row locks.
+_json_lock = threading.Lock()
 
 
 def hash_token(token: str) -> str:
@@ -50,6 +55,7 @@ class NodeToken:
     last_ip: str | None = None  # client address of the last successful use
     last_ip_changed_at: float = 0.0  # 0 until the token is used from a second address
     token: str = ""  # raw token; only set on the record returned by generate()
+    ip_reported_at: float = 0.0  # last new-address alert
 
     def _storage_dict(self) -> dict[str, Any]:
         """Dict for storage. Never includes the raw token."""
@@ -94,13 +100,14 @@ _COLUMNS = (
     "token_preview",
     "last_ip",
     "last_ip_changed_at",
+    "ip_reported_at",
 )
 _SELECT_COLS = ", ".join(_COLUMNS)
 
 
 def _row_to_token(row: tuple) -> NodeToken:
     data = dict(zip(_COLUMNS, row, strict=True))
-    for name in ("created_at", "last_used_at", "last_ip_changed_at"):
+    for name in ("created_at", "last_used_at", "last_ip_changed_at", "ip_reported_at"):
         data[name] = float(data[name] or 0)
     data["revoked"] = bool(data["revoked"])
     data["token_preview"] = data["token_preview"] or ""
@@ -195,8 +202,9 @@ class NodeTokenStore:
         caller sees the token as invalid.
 
         The same statement records ``client_ip``. The row is locked while the
-        previous address is read, so each change is reported exactly once
-        even with concurrent requests or several API replicas.
+        previous address and last alert are read, so a change of address is
+        reported at most once an hour per token, even with concurrent requests
+        or several API replicas.
         """
         from .database import get_pg_conn
 
@@ -204,6 +212,7 @@ class NodeTokenStore:
             return None
         token_hash = hash_token(token)
         now = time.time()
+        due = now - IP_ALERT_INTERVAL_SECONDS
 
         with get_pg_conn() as conn:
             if conn is not None:
@@ -216,9 +225,13 @@ class NodeTokenStore:
                             last_ip_changed_at = CASE
                                 WHEN old.last_ip <> %(ip)s THEN %(now)s
                                 ELSE t.last_ip_changed_at
+                            END,
+                            ip_reported_at = CASE
+                                WHEN old.last_ip <> %(ip)s AND old.ip_reported_at <= %(due)s THEN %(now)s
+                                ELSE t.ip_reported_at
                             END
                         FROM (
-                            SELECT token_hash, last_ip FROM ck.node_tokens
+                            SELECT token_hash, last_ip, ip_reported_at FROM ck.node_tokens
                             WHERE token_hash = %(hash)s FOR UPDATE
                         ) old
                         WHERE t.token_hash = old.token_hash AND t.revoked = FALSE
@@ -226,34 +239,38 @@ class NodeTokenStore:
                               SELECT 1 FROM ck.orgs o
                               WHERE o.org_id = t.org_id AND o.deleted_at IS NULL
                           )
-                        RETURNING {returning}, old.last_ip""",
-                    {"now": now, "ip": client_ip, "hash": token_hash},
+                        RETURNING {returning}, old.last_ip, old.ip_reported_at""",
+                    {"now": now, "due": due, "ip": client_ip, "hash": token_hash},
                 )
                 row = cur.fetchone()
                 cur.close()
                 if not row:
                     return None
-                record, old_ip = _row_to_token(row[:-1]), row[-1]
+                record, old_ip, reported_at = _row_to_token(row[:-2]), row[-2], row[-1]
             else:
-                tokens = self._load()
-                data = tokens.get(token_hash)
-                if not data or data.get("revoked"):
-                    return None
-                from .orgs import get_org_store
+                with _json_lock:
+                    tokens = self._load()
+                    data = tokens.get(token_hash)
+                    if not data or data.get("revoked"):
+                        return None
+                    from .orgs import get_org_store
 
-                if get_org_store().get_org(data.get("org_id", "")) is None:
-                    return None
-                old_ip = data.get("last_ip")
-                data["last_used_at"] = now
-                if client_ip:
-                    data["last_ip"] = client_ip
-                    if old_ip and old_ip != client_ip:
-                        data["last_ip_changed_at"] = now
-                self._save(tokens)
-                record = NodeToken(**self._clean(data))
+                    if get_org_store().get_org(data.get("org_id", "")) is None:
+                        return None
+                    old_ip = data.get("last_ip")
+                    reported_at = data.get("ip_reported_at", 0.0)
+                    data["last_used_at"] = now
+                    if client_ip:
+                        data["last_ip"] = client_ip
+                        if old_ip and old_ip != client_ip:
+                            data["last_ip_changed_at"] = now
+                            if reported_at <= due:
+                                data["ip_reported_at"] = now
+                    self._save(tokens)
+                    record = NodeToken(**self._clean(data))
 
         # Outside the block above so the audit write does not hold a second connection.
-        if client_ip and old_ip and old_ip != client_ip:
+        if client_ip and old_ip and old_ip != client_ip and reported_at <= due:
             _report_ip_change(record, old_ip)
         return record
 

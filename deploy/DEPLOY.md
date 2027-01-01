@@ -392,21 +392,25 @@ Fresh installs with no JSON file skip step 1 (apart from having Postgres).
 
 With `CK_AUTH_ENABLED=true`, every node request needs a per-node token. The server rejects the shared `CK_AUTH_TOKEN` secret and requests without a token with a 401, and logs a warning at startup if `CK_AUTH_TOKEN` is still set on the API. With auth disabled nothing changes.
 
-Before upgrading a deployment whose nodes use the shared secret:
+### Updating to this release
 
-1. For each node, open **Nodes → Add Node** in the web UI and generate a token (one token per node).
-2. Set it as `CK_AUTH_TOKEN` in that node's own environment (`node.env`, compose file or `.env`) and restart the node. The current server already accepts per-node tokens, so this can be done one node at a time.
-3. Remove `CK_AUTH_TOKEN` from the server's `.env`, then upgrade.
+Do these in order:
 
-If a node was registered with the shared secret, stop it for a minute before switching it to its new token: the server does not let a token take over a node ID that is still online under the shared secret.
+1. **If sign-in is on, give every node that uses the shared secret its own token.** Open **Nodes → Add Node**, generate one token per node, set it as `CK_AUTH_TOKEN` in that node's own environment (`node.env`, compose file or `.env`) and restart the node. The current server already accepts per-node tokens, so you can do one node at a time. Stop a node for a minute before switching it: the server does not let a token take over a node ID that is still online under the shared secret. Then remove `CK_AUTH_TOKEN` from the server's `.env`.
+2. **Back up the database.**
+3. **Docker Swarm: set the API service's update failure action to `pause`, not `rollback`.** The old image cannot start on the new database schema, so an automatic rollback leaves the API down. In the stack file set `deploy.update_config.failure_action: pause` on `corridorkey-api`, or run `docker service update --update-failure-action pause <stack>_corridorkey-api`.
+4. **Turn on maintenance mode and wait for running jobs to finish.** In the web UI open **Admin → System**, and under **Maintenance mode** leave both times empty and choose **Enable**. This stops new submissions and stops nodes from taking jobs. Jobs already queued can still start on the server's own GPU, so wait until no job is running.
+5. **Update** the server. Nodes show errors for a minute or two while old and new replicas run side by side, then recover by themselves. Update the nodes as well: older agents can lose a job that is running during a later update.
+6. **Turn maintenance mode off** (**Admin → System → Maintenance mode → Disable**).
 
 **Tokens are now stored as hashes.** Migration 021 replaces each stored token with its SHA-256 hash and an 8-character preview. Existing tokens keep working, but:
 
-- Stop all API replicas before upgrading. Replicas running the old code cannot read the new table, so they reject nodes once the migration has run.
-- The migration cannot be reversed while any token exists. To roll back, restore a database backup taken before the upgrade.
+- Once the migration has run, replicas still on the old version answer every node request with an error.
+- The migration cannot be reversed while any token exists. To roll back, restore the backup from step 2.
 - Database backups and WAL archives from before the upgrade still contain raw tokens, as do any `corridorkey_server_state.json.imported*` files. Delete them when you no longer need them, or revoke and reissue the tokens.
+- A database first set up before node tokens had their own table may still hold old raw tokens on disk in `ck.settings`. Run `VACUUM FULL ck.settings;` once after the update to remove them. It locks that table for a moment.
 
-**New-address alerts.** The server records the address each token was last used from. A change writes a `node_token.ip_changed` audit entry and shows a warning on the token in **Nodes → Add Node**. Nodes on dynamic addresses will trigger it occasionally. The address is only the node's real one when the API can see client addresses (the mTLS edge listener, or nodes connecting directly); behind any other proxy it is the proxy's address and copied tokens are not detected.
+**New-address alerts.** The server records the address each token was last used from. A change writes a `node_token.ip_changed` audit entry (at most one per hour per token) and shows a warning on the token in **Nodes → Add Node**. Nodes on dynamic addresses will trigger it occasionally. The address is only the node's real one when the API can see client addresses (the mTLS edge listener, or nodes connecting directly); behind any other proxy it is the proxy's address and copied tokens are not detected.
 
 ## Upgrading from the `server.js` layout
 

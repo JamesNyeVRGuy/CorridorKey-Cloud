@@ -52,7 +52,7 @@ class TransferSizeExceeded(RuntimeError):
 
 
 # Transient HTTP status codes worth retrying (server restart, load balancer hiccup)
-_RETRY_STATUSES = {401, 502, 503, 504}
+_RETRY_STATUSES = {401, 500, 502, 503, 504}
 _MAX_RETRIES = 3
 _RETRY_DELAY = 3  # seconds
 
