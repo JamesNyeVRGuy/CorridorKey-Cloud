@@ -174,6 +174,7 @@ async function sendUpload<T>(path: string, form: FormData, onProgress?: UploadPr
 
 // --- Types ---
 import type { ClipRetention, RetentionPolicy } from '@/lib/retention';
+import { tokenPath, type MyNode, type OpenAlert } from '@/lib/myNodes';
 
 export interface ClipAsset {
 	path: string;
@@ -517,6 +518,15 @@ export const api = {
 					clip_name?: string;
 				}[];
 			}>('GET', `/api/farm/${encodeURIComponent(nodeId)}/metrics`)
+	},
+	myNodes: {
+		list: () => request<{ nodes: MyNode[] }>('GET', '/api/farm/my-nodes'),
+		alerts: () => request<{ alerts: OpenAlert[] }>('GET', '/api/farm/my-nodes/alerts'),
+		reroll: (preview: string) => request<{ token: string }>('POST', `${tokenPath(preview)}/reroll`),
+		/** `ip` is the address shown to the user; 409 when a newer one has arrived since. */
+		dismissAlert: (preview: string, ip: string) =>
+			request<{ status: string }>('POST', `${tokenPath(preview)}/alert/dismiss`, { ip }),
+		revoke: (preview: string) => request<{ status: string }>('DELETE', tokenPath(preview)),
 	},
 	previewCache: {
 		stats: () => request<CacheStats>('GET', '/api/admin/preview-cache'),

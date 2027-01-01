@@ -1,0 +1,11 @@
+.scroll { max-height: calc(100dvh - 32px); overflow-y: auto; overflow-wrap: anywhere; }
+.scroll > * { flex-shrink: 0; }
+.list { list-style: none; display: flex; flex-direction: column; gap: var(--sp-2); }
+.item {
+	display: flex; flex-direction: column; gap: var(--sp-1); padding: var(--sp-2);
+	border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 14px;
+}
+.text { color: var(--text-secondary); }
+.choices { flex-wrap: wrap; justify-content: flex-start; margin-top: var(--sp-1); }
+.footer { align-items: center; justify-content: space-between; }
+.link { font-size: 13px; color: var(--accent); text-decoration: underline; }

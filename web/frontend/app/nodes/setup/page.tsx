@@ -221,14 +221,19 @@ ${common}`;
 	}, [setupInfo, generatedToken, generatedTokenLabel, gpuVendor, nodeImage]);
 
 	const orgMap = useMemo(() => Object.fromEntries(userOrgs.map((o) => [o.org_id, o.name])), [userOrgs]);
+	// Personal tokens are managed under My nodes; this list is for tokens of organizations the user administers.
+	const orgTokens = useMemo(() => {
+		const personal = new Set(userOrgs.filter((o) => o.personal).map((o) => o.org_id));
+		return nodeTokens.filter((t) => !personal.has(t.org_id));
+	}, [nodeTokens, userOrgs]);
 	const activeTokens = useMemo(
 		() =>
-			nodeTokens
+			orgTokens
 				.filter((t) => !t.revoked)
 				.sort((a, b) => (orgMap[a.org_id] || '').localeCompare(orgMap[b.org_id] || '')),
-		[nodeTokens, orgMap],
+		[orgTokens, orgMap],
 	);
-	const revokedTokens = nodeTokens.filter((t) => t.revoked);
+	const revokedTokens = orgTokens.filter((t) => t.revoked);
 
 	return (
 		<div className={styles.page}>
@@ -482,11 +487,21 @@ ${common}`;
 				)}
 			</div>
 
+			<div className={styles.tokenSection} data-tour="nodes-tokens">
+				<h2 className={styles.sectionTitle}>Your tokens</h2>
+				<p className={styles.stepHint}>
+					A token keeps working until you revoke or re-roll it, even if you delete the container or its volumes.
+				</p>
+				<Link href="/nodes#my-nodes" className={styles.myNodesLink}>
+					Manage your tokens in My nodes
+				</Link>
+			</div>
+
 			{(activeTokens.length > 0 || revokedTokens.length > 0) && (
 				<div className={styles.tokenSection}>
-					<h3 className={styles.sectionTitle}>Your tokens</h3>
+					<h3 className={styles.sectionTitle}>Organization tokens</h3>
 					{activeTokens.length > 0 && (
-						<div className={styles.tokenList} data-tour="nodes-tokens">
+						<div className={styles.tokenList}>
 							{activeTokens.map((t) => (
 								<div className={styles.tokenRow} key={t.token_preview}>
 									<span className={styles.tokenPreview}>{t.token_preview}</span>
@@ -497,7 +512,7 @@ ${common}`;
 									) : (
 										<span className={`${styles.tokenStatus} ${styles.unused}`}>Unused</span>
 									)}
-										<button type="button" className={styles.btnRevoke} onClick={() => setRevokingToken(t)}>
+									<button type="button" className={styles.btnRevoke} onClick={() => setRevokingToken(t)}>
 										Revoke
 									</button>
 								</div>

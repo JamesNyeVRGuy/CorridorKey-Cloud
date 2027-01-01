@@ -13,6 +13,7 @@ import ConfirmDialog from '@/components/ConfirmDialog';
 import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
 import { buildDemoFleet, type DemoScenario } from '@/lib/nodeGraphDemo';
 import NodeDetailPanel from '@/components/nodes/NodeDetailPanel';
+import MyNodes from './MyNodes';
 import styles from './page.module.css';
 
 const NodeGraph = dynamic(() => import('@/components/nodes/NodeGraph'), {
@@ -37,6 +38,7 @@ const DEMO_ALLOWED = process.env.NODE_ENV !== 'production' || process.env.NEXT_P
 const noopSubscribe = () => () => {};
 const getIsAdmin = () => getStoredUser()?.tier === 'platform_admin';
 const getIsAdminServer = () => false;
+const getSignedIn = () => !!getStoredUser();
 
 function cx(...parts: (string | false | null | undefined)[]): string {
 	return parts.filter(Boolean).join(' ');
@@ -103,6 +105,7 @@ export default function NodesPage() {
 	const storeQueuedJobs = useJobs((s) => s.queuedJobs.length);
 	// useSyncExternalStore keeps the first client render equal to the server's (false)
 	const isAdmin = useSyncExternalStore(noopSubscribe, getIsAdmin, getIsAdminServer);
+	const signedIn = useSyncExternalStore(noopSubscribe, getSignedIn, getIsAdminServer);
 
 	const [demoScenario, setDemoScenario] = useState<DemoScenario | null>(null);
 	const [demoTick, setDemoTick] = useState(0);
@@ -751,6 +754,7 @@ export default function NodesPage() {
 						</button>
 					</div>
 					<button className={styles.btnGhost} onClick={() => refreshNodes()}>Refresh</button>
+					{signedIn && <a href="#my-nodes" className={styles.btnGhost}>My nodes</a>}
 					<Link href="/nodes/setup" className={`${nodes.length === 0 ? styles.btnGhost : styles.btnPrimary}`} data-tour={nodes.length > 0 ? 'nodes-token' : undefined}>+ Add node</Link>
 				</div>
 			</header>
@@ -870,6 +874,7 @@ export default function NodesPage() {
 				<EmptyState title="Connect your first render node" hint="Install the node agent on a workstation to add GPU capacity to your organization." action={<div className={styles.emptyActions}><Link href="/nodes/setup" className={styles.btnPrimary} data-tour="nodes-token">Set up a node</Link><Link href="/nodes/setup#requirements" className={styles.requirementsLink}>Node requirements</Link></div>} />
 			)}
 			</div>
+			{signedIn && <MyNodes />}
 			{removingNode && <ConfirmDialog role="alertdialog" danger title={`Remove ${removingNode.name}?`} body="The node is disconnected and will not reconnect until its agent is restarted and registers again." confirmLabel="Remove node" typedConfirm={removingNode.name} onCancel={() => setRemovingNode(null)} onConfirm={removeNode} />}
 		</div>
 	);

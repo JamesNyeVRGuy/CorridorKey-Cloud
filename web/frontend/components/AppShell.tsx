@@ -21,6 +21,7 @@ import { canShowOrgsNav, hasTeamOrg } from '@/lib/orgAccess';
 import { toast } from '@/lib/stores/toasts';
 import { logout, getStoredUser, initAuth, syncMediaCookie } from '@/lib/auth';
 import GuidedTour from '@/components/GuidedTour';
+import AddressAlertPopup from '@/components/AddressAlertPopup';
 import VramMeter from '@/components/VramMeter';
 import Wordmark from '@/components/Wordmark';
 import ToastContainer from '@/components/ToastContainer';
@@ -738,6 +739,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 				</div>
 			)}
 			{authChecked && <GuidedTour />}
+			{authChecked && authEnabled && <AddressAlertPopup />}
 			<ToastContainer />
 			<KeyboardHelp />
 		</>
