@@ -17,7 +17,7 @@ import { refreshNodes, useNodes } from '@/lib/stores/nodes';
 import { useOrgs, switchOrg, loadUserOrgs } from '@/lib/stores/orgs';
 import { refreshCredits, useCredits } from '@/lib/stores/credits';
 import { formatCreditsLeft } from '@/lib/credits';
-import { canShowOrgsNav } from '@/lib/orgAccess';
+import { canShowOrgsNav, hasTeamOrg } from '@/lib/orgAccess';
 import { toast } from '@/lib/stores/toasts';
 import { logout, getStoredUser, initAuth, syncMediaCookie } from '@/lib/auth';
 import GuidedTour from '@/components/GuidedTour';
@@ -489,10 +489,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
 										<Select value={activeOrgId} onValueChange={handleOrgSwitch}>
 											<SelectTrigger
 												className="w-full min-w-0 rounded-(--radius-sm) border-(--border-control) bg-(--surface-3) px-2.5 text-xs text-(--text-primary) transition-[border-color,background-color,box-shadow] hover:border-(--text-secondary) hover:bg-(--surface-4) data-[size=default]:h-(--control-h) *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:truncate [&>svg]:transition-transform data-[state=open]:[&>svg]:rotate-180"
-												aria-label="Switch workspace"
+												aria-label="Switch organization"
 												title={activeOrg?.name}
 											>
-												<SelectValue placeholder="Switch workspace" />
+												<SelectValue placeholder="Switch organization" />
 											</SelectTrigger>
 											<SelectContent
 												sideOffset={4}
@@ -513,7 +513,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 									</div>
 								) : (
 									authEnabled &&
-									userOrgs.length === 1 && (
+									hasTeamOrg(userOrgs) && (
 										<div className={styles['org-label']}>{userOrgs[0]?.name}</div>
 									)
 								)}

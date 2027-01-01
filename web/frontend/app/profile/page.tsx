@@ -4,11 +4,12 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { getStoredUser, storeTokens, type AuthUser } from '@/lib/auth';
+import { hasTeamOrg } from '@/lib/orgAccess';
 import { loadUserOrgs } from '@/lib/stores/orgs';
 import { LoadingState } from '@/components/AsyncState';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Card, CardColumn, CardGrid, Field, Hint, InlineForm, Message, OrgTypeBadge, Page, PageHeader, Row, Rows, TierBadge } from '@/components/page';
+import { Card, CardColumn, CardGrid, Field, InlineForm, Message, OrgTypeBadge, Page, PageHeader, Row, Rows, TierBadge } from '@/components/page';
 
 interface OrgInfo {
 	org_id: string;
@@ -241,10 +242,8 @@ export default function ProfilePage() {
 									</InlineForm>
 								</Card>
 
-								<Card title="Organizations">
-									{orgs.length === 0 ? (
-										<Hint>You are not in any organization.</Hint>
-									) : (
+								{hasTeamOrg(orgs) && (
+									<Card title="Organizations">
 										<Rows>
 											{orgs.map((org) => (
 												<Row
@@ -269,8 +268,8 @@ export default function ProfilePage() {
 												</Row>
 											))}
 										</Rows>
-									)}
-								</Card>
+									</Card>
+								)}
 							</CardColumn>
 
 							<Card title="Change password">
