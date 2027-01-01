@@ -19,8 +19,9 @@ from backend.project import (
 )
 
 from .. import media_sandbox
+from ..clip_retention import load_retention_context
 from ..deps import get_queue, get_service
-from ..org_isolation import resolve_clips_dir
+from ..org_isolation import resolve_clips_dir, resolve_org_id
 from ..path_security import safe_extract_zip
 from ..routes import clips as _clips_mod
 from ..storage_quota import check_storage_quota, finish_upload
@@ -158,9 +159,10 @@ async def upload_video(
                         extract_jobs.append(job.id)
                         logger.info(f"Auto-queued extraction job {job.id} for '{clip.name}'")
 
+        retention_ctx = load_retention_context(resolve_org_id(request))
         return {
             "status": "ok",
-            "clips": [_clips_mod._clip_to_schema(c) for c in new_clips],
+            "clips": [_clips_mod._clip_to_schema(c, retention=retention_ctx.for_clip(c.root_path)) for c in new_clips],
             "extract_jobs": extract_jobs,
         }
     finally:
@@ -250,9 +252,10 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
         clips = service.scan_clips(resolve_clips_dir(request))
         new_clips = [c for c in clips if c.root_path.startswith(project_dir)]
 
+        retention_ctx = load_retention_context(resolve_org_id(request))
         return {
             "status": "ok",
-            "clips": [_clips_mod._clip_to_schema(c) for c in new_clips],
+            "clips": [_clips_mod._clip_to_schema(c, retention=retention_ctx.for_clip(c.root_path)) for c in new_clips],
             "frame_count": len(image_files),
         }
     finally:
@@ -365,9 +368,10 @@ async def upload_images(
         clips = service.scan_clips(resolve_clips_dir(request))
         new_clips = [c for c in clips if c.root_path.startswith(project_dir)]
 
+        retention_ctx = load_retention_context(resolve_org_id(request))
         return {
             "status": "ok",
-            "clips": [_clips_mod._clip_to_schema(c) for c in new_clips],
+            "clips": [_clips_mod._clip_to_schema(c, retention=retention_ctx.for_clip(c.root_path)) for c in new_clips],
             "frame_count": len(saved_files),
         }
     finally:
@@ -387,7 +391,12 @@ def upload_alpha_hint_legacy(clip_name: str, file: UploadFile, request: Request)
 
     info = upload_alpha_hint(clip_name, request, file)
     clip = _find_clip(request, clip_name)
-    return {"status": "ok", "clip": _clip_to_schema(clip), "alpha_frames": info.frames}
+    retention_ctx = load_retention_context(resolve_org_id(request))
+    return {
+        "status": "ok",
+        "clip": _clip_to_schema(clip, retention=retention_ctx.for_clip(clip.root_path)),
+        "alpha_frames": info.frames,
+    }
 
 
 @router.post("/mask/{clip_name}", summary="Upload VideoMaMa mask frames")
@@ -449,9 +458,14 @@ async def upload_videomama_mask(clip_name: str, file: UploadFile, request: Reque
         clips = service.scan_clips(resolve_clips_dir(request))
         updated = next((c for c in clips if c.name == clip_name), None)
 
+        retention_ctx = load_retention_context(resolve_org_id(request))
         return {
             "status": "ok",
-            "clip": _clips_mod._clip_to_schema(updated) if updated else None,
+            "clip": (
+                _clips_mod._clip_to_schema(updated, retention=retention_ctx.for_clip(updated.root_path))
+                if updated
+                else None
+            ),
             "mask_frames": len(image_files),
         }
     finally:
