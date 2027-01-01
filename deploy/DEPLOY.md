@@ -575,8 +575,10 @@ same-origin.
    CI default (`files.corridorkey.cloud`); any other hostname requires a local
    build.
 4. Restart `caddy-edge`. The provided `Caddyfile` adds a second vhost for
-   `{$CKWEB_FILE_BASE}` that proxies `/api/upload/*` and `/api/preview/*`
-   directly to the API upstream and returns `404` on every other path.
+   `{$CKWEB_FILE_BASE}` that proxies `/api/upload/*`, `/api/preview/*` and
+   `/api/auth/media-cookie` (plus `/api/auth/media-cookie/clear`) directly to
+   the API upstream and returns `404` on every other path. If you use your own
+   proxy for this host, pass the same paths, or previews and downloads fail.
 
 ### Behavior after enabling
 
@@ -585,9 +587,11 @@ same-origin.
   host.
 - CORS is handled automatically at startup: the file origin is appended
   to `allow_origins` so preflights succeed without extra config.
-- Authentication travels as a Bearer token in the `Authorization` header
-  (uploads) or as a query-string `token=` (preview URLs). No cookies
-  means no SameSite interactions with the split origin.
+- Uploads send a Bearer token in the `Authorization` header. Previews and
+  downloads use the `ck_media` cookie, which the browser gets from the file
+  host itself. The cookie is `SameSite=Lax`, so the file host must be on the
+  same registrable domain as the main site (`files.example.com` for
+  `example.com`).
 
 ### WAF / bot-rule caveat
 
