@@ -23,6 +23,7 @@ from web.api import email as email_mod
 from web.api import orgs as orgs_mod
 from web.api.auth import UserContext
 from web.api.migrate import run_migrations
+from web.api.node_config_store import load_node_config
 from web.api.reaper import _reap_once
 from web.api.routes import admin as admin_routes
 from web.api.routes import nodes as nodes_routes
@@ -348,6 +349,21 @@ def test_node_of_a_colleague_must_be_removed_before_its_name_is_reused(env):
 
     assert env.call("DELETE", "/rig", "orgadmin").status_code == 200
     assert env.register(new.token, "rig").status_code == 200
+
+
+def test_removed_node_does_not_pass_its_settings_on(env):
+    old, new = env.new(), env.new("orgadmin")
+    env.register(old.token, "rig")
+    shared = env.client.put(
+        "/api/farm/rig/visibility", json={"visibility": "shared"}, headers={"X-Test-User": "orgadmin"}
+    )
+    assert shared.status_code == 200
+    assert load_node_config("rig")["visibility"] == "shared"
+
+    env.call("DELETE", f"/tokens/{old.token_preview}", "orgadmin")
+    assert env.call("DELETE", "/rig", "orgadmin").status_code == 200
+    assert env.register(new.token, "rig").status_code == 200
+    assert env.nodes.get_node("rig").visibility == "private"
 
 
 # --- Leaving an organization --------------------------------------------------------------

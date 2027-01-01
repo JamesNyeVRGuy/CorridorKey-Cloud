@@ -402,6 +402,9 @@ def unregister_node(node_id: str, request: Request):
 
 def _remove_node(node: NodeInfo) -> None:
     """The reaper puts the node's running jobs back in the queue."""
+    from ..node_config_store import delete_node_config
+
+    delete_node_config(node.node_id)
     get_node_state().unregister(node.node_id, dismiss=True)
     manager.send_node_offline(node.node_id, org_id=node.org_id)
 

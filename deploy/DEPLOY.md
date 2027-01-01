@@ -419,7 +419,7 @@ A node token works until someone revokes or re-rolls it. It does not expire, and
 
 People can do both for the tokens they created, as long as they belong to the organization. Organization admins can also revoke all tokens of their organization, and platform admins all tokens. They cannot re-roll someone else's token, because the new one would still count as its creator's. A node belongs to the person whose token it uses. To use its name with your own token, first revoke the old token and remove the node on the **Nodes** page. Both actions write an audit entry (`node_token.revoked`, `node_token.rerolled`).
 
-When someone leaves an organization or is removed from it, the node tokens they created for it are revoked and their nodes are removed. A job running on such a node goes back to the queue. Deleting a user does the same for all their tokens and nodes.
+When someone leaves an organization or is removed from it, the node tokens they created for it are revoked and their nodes are removed. A job running on such a node goes back to the queue. Deleting a user does the same for all their tokens and nodes. Removing a node also deletes its saved settings (paused, sharing, schedule, job types).
 
 ### New-address alerts
 
