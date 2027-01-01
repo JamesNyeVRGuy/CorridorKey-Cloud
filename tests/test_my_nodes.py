@@ -85,8 +85,8 @@ def env(request, monkeypatch):
     app.include_router(nodes_routes.router)
     client = TestClient(app)
 
-    def call(method, path, user=None):
-        return client.request(method, f"/api/farm{path}", headers={"X-Test-User": user} if user else {})
+    def call(method, path, user=None, body=None):
+        return client.request(method, f"/api/farm{path}", headers={"X-Test-User": user} if user else {}, json=body)
 
     def register(token, name="rig", address=HOME):
         monkeypatch.setattr(nodes_routes, "_client_ip", lambda _request: address)
@@ -143,24 +143,33 @@ def _token_for(env, actor):
 
 
 @pytest.mark.parametrize("actor", USERS)
-def test_who_may_revoke_and_reroll(env, actor):
+def test_who_may_revoke(env, actor):
     allowed = actor not in NOT_ADMIN
     record = _token_for(env, actor)
-    path = f"/tokens/{record.token_preview}"
-
-    response = env.call("POST", f"{path}/reroll", actor)
+    response = env.call("DELETE", f"/tokens/{record.token_preview}", actor)
     assert response.status_code == (200 if allowed else 404)
     assert _valid(env, record) is not allowed
-    if allowed:
-        path = f"/tokens/{response.json()['token'][:8]}"
-    else:
-        assert response.json() == env.call("POST", "/tokens/nomatch1/reroll", actor).json()
+    assert ("node_token.revoked" in [a for a, _ in env.audits]) is allowed
 
-    response = env.call("DELETE", path, actor)
-    assert response.status_code == (200 if allowed else 404)
-    assert [a for a, _ in env.audits if a != "node_token.ip_changed"] == (
-        ["node_token.rerolled", "node_token.revoked"] if allowed else []
-    )
+
+@pytest.mark.parametrize("actor", USERS)
+def test_only_the_creator_may_reroll(env, actor):
+    mine = actor == "creator"
+    record = _token_for(env, actor)
+    response = env.call("POST", f"/tokens/{record.token_preview}/reroll", actor)
+    assert response.status_code == (200 if mine else 404)
+    assert _valid(env, record) is not mine
+    assert ("node_token.rerolled" in [a for a, _ in env.audits]) is mine
+    if not mine:
+        assert response.json() == env.call("POST", "/tokens/nomatch1/reroll", actor).json()
+        assert len(env.tokens.list_all()) == 1
+
+
+def test_reroll_in_a_personal_organization(env):
+    personal = env.orgs.ensure_personal_org("creator", "creator@example.test")
+    record = env.new(org_id=personal.org_id)
+    assert env.call("POST", f"/tokens/{record.token_preview}/reroll", "platform").status_code == 404
+    assert env.call("POST", f"/tokens/{record.token_preview}/reroll", "creator").status_code == 200
 
 
 @pytest.mark.parametrize("actor", USERS)
@@ -365,6 +374,55 @@ def test_new_address_opens_an_alert_once(env):
     env.clock[0] += 30 * 86400
     _use(env, record, HOME, MOVED, HOME)
     assert env.alert_of(record.token) is None and len(env.sent()) == 1
+
+
+def test_dismiss_leaves_an_alert_about_a_newer_address_open(env):
+    record = env.new()
+    path = f"/tokens/{record.token_preview}/alert/dismiss"
+    _use(env, record, HOME, MOVED, THIRD)
+
+    response = env.call("POST", path, "creator", {"ip": MOVED})
+    assert response.status_code == 409 and "another new address" in response.json()["detail"]
+    assert env.alert_of(record.token)["ip"] == THIRD
+    assert env.call("POST", path, "orgadmin", {"ip": MOVED}).status_code == 404
+
+    for _ in range(2):  # a second click finds nothing left to close
+        assert env.call("POST", path, "creator", {"ip": THIRD}).json() == {"status": "dismissed"}
+        assert env.alert_of(record.token) is None
+
+
+@pytest.mark.parametrize("body", [None, {}, {"ip": None}])
+def test_dismiss_without_an_address_closes_any_alert(env, body):
+    record = env.new()
+    _use(env, record, HOME, MOVED, THIRD)
+    path = f"/tokens/{record.token_preview}/alert/dismiss"
+    assert env.call("POST", path, "creator", body).status_code == 200
+    assert env.alert_of(record.token) is None
+
+
+def test_dismiss_decides_on_the_latest_alert(env):
+    """The alert moves to a newer address while the dismiss is already waiting for the row."""
+    if not isinstance(database._backend, database.PostgresBackend):
+        pytest.skip("Postgres only")
+    record = env.new()
+    _use(env, record, HOME, MOVED)
+    blocker, watcher = (psycopg2.connect(database._backend._url) for _ in range(2))
+    watcher.autocommit = True
+    try:
+        with ThreadPoolExecutor(1) as pool, blocker.cursor() as cur, watcher.cursor() as waiting:
+            cur.execute("UPDATE ck.node_tokens SET alert = alert || jsonb_build_object('ip', %s::text)", (THIRD,))
+            dismiss = pool.submit(env.tokens.dismiss_alert, record.token_hash, MOVED)
+            deadline, count = time.monotonic() + 10, 0
+            while not count and time.monotonic() < deadline:
+                waiting.execute("SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
+                count = waiting.fetchone()[0]
+            blocker.commit()
+            assert dismiss.result() is False
+        assert count == 1
+    finally:
+        blocker.close()
+        watcher.close()
+    assert env.alert_of(record.token)["ip"] == THIRD
 
 
 def test_both_active(env):

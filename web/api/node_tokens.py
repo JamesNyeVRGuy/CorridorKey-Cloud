@@ -550,23 +550,33 @@ class NodeTokenStore:
             self._save(tokens)
             return record
 
-    def dismiss_alert(self, token_hash: str) -> bool:
-        """Close the open alert, if any. Returns False if the token is gone or revoked."""
+    def dismiss_alert(self, token_hash: str, ip: str | None = None) -> bool | None:
+        """Close the open alert, if any. With *ip*, only if it is still about that address.
+
+        Returns False if the alert is about another address and stays open, and
+        None if the token is gone or revoked.
+        """
         from .database import get_pg_conn
 
         with get_pg_conn() as conn:
             if conn is not None:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "UPDATE ck.node_tokens SET alert = NULL WHERE token_hash = %s AND revoked = FALSE",
-                        (token_hash,),
+                        """UPDATE ck.node_tokens
+                           SET alert = CASE WHEN alert ->> 'ip' <> %s THEN alert END
+                           WHERE token_hash = %s AND revoked = FALSE
+                           RETURNING alert IS NULL""",
+                        (ip, token_hash),
                     )
-                    return cur.rowcount > 0
+                    row = cur.fetchone()
+                    return row[0] if row else None
 
         with _json_lock:
             tokens = self._load()
             data = tokens.get(token_hash)
             if not data or data.get("revoked"):
+                return None
+            if ip is not None and data.get("alert") and data["alert"]["ip"] != ip:
                 return False
             data["alert"] = None
             self._save(tokens)

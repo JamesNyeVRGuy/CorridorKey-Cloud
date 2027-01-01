@@ -417,13 +417,14 @@ A node token works until someone revokes or re-rolls it. It does not expire, and
 - **Revoke** stops the token at once.
 - **Re-roll** stops the token at once and shows a new one with the same label and organization. Set it as `CK_AUTH_TOKEN` on the node and restart it. With the same `CK_NODE_NAME` the node keeps its name, schedule and visibility. The new token also works for a renamed node.
 
-People can do this for the tokens they created, as long as they belong to the organization. Organization admins can do it for all tokens of their organization, platform admins for all tokens. Both write an audit entry (`node_token.revoked`, `node_token.rerolled`).
+People can do both for the tokens they created, as long as they belong to the organization. Organization admins can also revoke all tokens of their organization, and platform admins all tokens. They cannot re-roll someone else's token, because the new one would still count as its creator's: revoke it and create a new one instead. Both actions write an audit entry (`node_token.revoked`, `node_token.rerolled`).
 
 ### New-address alerts
 
 The server remembers the last 20 addresses each token was used from (IPv6 by /64 network). When a token is used from an address it has not seen before, its owner gets an alert on the site and an email. The token keeps working.
 
 - The first address of a token never alerts, and neither does an address that is already known. Migration 022 starts with the last address of each token.
+- **This was me** closes the alert. If the token was used from yet another new address in the meantime, the alert stays open. Only the token's creator can close it.
 - At most one email per token per day. It goes to the person who created the token, or to the organization's owner if that person has left. Without SMTP there is only the alert on the site. The link in the email uses `CK_SITE_URL` (or `SITE_URL`).
 - The alert also says when the old and the new address are both in use, which usually means two machines share the token.
 - Each new address writes a `node_token.ip_changed` audit entry, at most one per hour per token.

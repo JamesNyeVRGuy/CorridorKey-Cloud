@@ -537,10 +537,11 @@ def revoke_node_token(token_preview: str, request: Request):
 def reroll_node_token(token_preview: str, request: Request):
     """Replace a node token. The old one stops working at once; the new one is shown only here.
 
-    Allowed to whoever may revoke the token.
+    Only for the token's creator: the new token still counts as theirs, so nobody
+    else may receive it. Admins revoke it and create their own.
     """
     user = _signed_in_user(request)
-    target = _find_token(token_preview, lambda t: not t.revoked and _can_revoke_token(user, t))
+    target = _find_token(token_preview, lambda t: not t.revoked and _is_my_token(user, t))
     token = get_node_token_store().reroll(target.token_hash)
     if token is None:
         raise _token_not_found()
@@ -548,14 +549,27 @@ def reroll_node_token(token_preview: str, request: Request):
     return token.to_dict()
 
 
+class DismissAlertRequest(BaseModel):
+    ip: str | None = None  # the address the user was shown
+
+
 @router.post("/tokens/{token_preview}/alert/dismiss")
-def dismiss_node_token_alert(token_preview: str, request: Request):
-    """Close the new-address alert on one of my own tokens ("This was me")."""
+def dismiss_node_token_alert(token_preview: str, request: Request, req: DismissAlertRequest | None = None):
+    """Close the new-address alert on one of my own tokens ("This was me").
+
+    With an ip, a newer alert about another address stays open and gives 409.
+    """
     user = _signed_in_user(request)
     # Only the creator can vouch for an address; an org admin revokes or re-rolls instead.
     target = _find_token(token_preview, lambda t: not t.revoked and _is_my_token(user, t))
-    if not get_node_token_store().dismiss_alert(target.token_hash):
+    dismissed = get_node_token_store().dismiss_alert(target.token_hash, req.ip if req else None)
+    if dismissed is None:
         raise _token_not_found()
+    if not dismissed:
+        raise HTTPException(
+            status_code=409,
+            detail="This node was used from another new address in the meantime. Reload the page and check it.",
+        )
     return {"status": "dismissed"}
 
 
