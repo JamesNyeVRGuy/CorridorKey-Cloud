@@ -689,6 +689,8 @@ def worker_loop(
     """
     global _running_gpu_count
 
+    from .routes.admin import is_maintenance_active
+
     gpu_allowed = local_gpu_allowed()
     if not gpu_allowed:
         logger.warning(
@@ -823,6 +825,10 @@ def worker_loop(
     while not stop_event.is_set():
         if is_draining():  # a job claimed now would die with the process
             stop_event.wait(0.5)
+            continue
+
+        if is_maintenance_active():  # running jobs finish, queued ones wait
+            stop_event.wait(2.0)
             continue
 
         # Always try CPU jobs first — they never block on GPU availability
