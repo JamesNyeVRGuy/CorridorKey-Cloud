@@ -745,7 +745,11 @@ def worker_loop(
                 if oid:
                     from .org_isolation import resolve_node_clips_dir
 
-                    scoped = resolve_node_clips_dir(oid)
+                    try:
+                        scoped = resolve_node_clips_dir(oid)
+                    except ValueError:
+                        logger.info("Pipeline chain skipped for '%s': org %s is deleted or missing", clip_name, oid)
+                        return
                     if scoped:
                         sp_clips_dir = scoped
                 _chain_next_pipeline_step(job, queue, sp_clips_dir, service)

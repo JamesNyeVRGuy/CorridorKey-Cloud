@@ -255,7 +255,7 @@ class TestQuotaAndSlotLimit:
         assert exc.value.status_code == 413
 
         # After purge, quota is free again and deleted_gb returns to 0
-        (env.base / second).mkdir()
+        clip_retention.ensure_clips_root_id(str(env.base))
         deleted = env.store.get_org(first, include_deleted=True)
         clip_retention.purge_deleted_orgs(str(env.base), now=deleted.deleted_at + 8 * DAY)
         info_after = storage_quota.get_org_storage_info(second)
@@ -336,8 +336,7 @@ class TestRestore:
             assert exc.value.status_code == 410
 
         # After purge -> 404
-        home = env.store.ensure_personal_org("u1", "owner@example.test")
-        (env.base / home.org_id).mkdir(exist_ok=True)
+        clip_retention.ensure_clips_root_id(str(env.base))
         clip_retention.purge_deleted_orgs(str(env.base), now=deleted.deleted_at + 8 * DAY)
         with pytest.raises(HTTPException) as exc:
             org_routes.restore_org(t1, _req())
@@ -454,7 +453,7 @@ class TestPurge:
         assert get_org_credits(home.org_id).consumed_seconds == 0
 
         # Next cycle completes the purge cleanly and settles credits once
-        (env.base / home.org_id).mkdir(exist_ok=True)
+        clip_retention.ensure_clips_root_id(str(env.base))
         assert clip_retention.purge_deleted_orgs(str(env.base), now=deleted_at + 8 * DAY) == [tid]
         assert env.store.get_org(tid, include_deleted=True) is None
         assert get_org_credits(home.org_id).consumed_seconds == 600
@@ -735,27 +734,70 @@ class TestReviewFindings:
         worker._chain_next_pipeline_step(job, env.queue, str(env.base), SimpleNamespace())
         assert env.queue.queue_snapshot == []
 
-    def test_f8_purge_missing_folder_requires_live_org_in_root(self, env):
+    def test_f8_purge_missing_folder_requires_matching_marker(self, env, caplog):
+        import logging
+
+        from backend.clip_state import scan_clips_dir
+
         home = env.store.ensure_personal_org("u1", "owner@example.test")
-        team = _create_team(name="Empty")["org_id"]
-        add_consumed(team, 300)
-        org_routes.delete_org(team, _req())
-        deleted_at = env.store.get_org(team, include_deleted=True).deleted_at
+        t1 = _create_team(name="Empty1")["org_id"]
+        t2 = _create_team(name="Empty2")["org_id"]
+        add_consumed(t1, 300)
+        org_routes.delete_org(t1, _req())
+        org_routes.delete_org(t2, _req())
+        deleted_at = env.store.get_org(t1, include_deleted=True).deleted_at
 
-        # Root has no live org folder -> skip purge
-        assert clip_retention.purge_deleted_orgs(str(env.base), now=deleted_at + 8 * DAY) == []
-        assert env.store.get_org(team, include_deleted=True) is not None
-        assert get_org_credits(home.org_id).consumed_seconds == 0
+        # No DB id yet -> skips and logs once
+        with caplog.at_level(logging.WARNING, logger="web.api.clip_retention"):
+            assert clip_retention.purge_deleted_orgs(str(env.base), now=deleted_at + 8 * DAY) == []
+        assert len([r for r in caplog.records if "Skipping purge of deleted org(s)" in r.message]) == 1
 
-        # Missing root path -> skip purge
-        assert clip_retention.purge_deleted_orgs(str(env.base / "not-mounted"), now=deleted_at + 8 * DAY) == []
-        assert env.store.get_org(team, include_deleted=True) is not None
+        # Initialize marker and DB id together; second call does not overwrite existing DB id
+        first_id = clip_retention.ensure_clips_root_id(str(env.base))
+        assert first_id
+        marker = env.base / clip_retention.CLIPS_ROOT_MARKER_FILE
+        assert marker.read_text(encoding="utf-8").strip() == first_id
+        assert clip_retention.ensure_clips_root_id(str(env.base)) == first_id
 
-        # Once a live org folder exists in root, missing deleted org folder is purged safely
-        (env.base / home.org_id).mkdir()
-        assert clip_retention.purge_deleted_orgs(str(env.base), now=deleted_at + 8 * DAY) == [team]
-        assert env.store.get_org(team, include_deleted=True) is None
+        # Marker is ignored by clip scanning (hidden file)
+        assert scan_clips_dir(str(env.base), allow_standalone_videos=False) == []
+
+        # Simulate unmounted empty root where a page view creates a live org folder
+        unmounted = env.base.parent / f"unmounted-{t1}"
+        unmounted.mkdir(exist_ok=True)
+        org_isolation.set_base_clips_dir(str(unmounted))
+        org_isolation.resolve_clips_dir(_req())
+        assert (unmounted / home.org_id).is_dir()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="web.api.clip_retention"):
+            assert clip_retention.purge_deleted_orgs(str(unmounted), now=deleted_at + 8 * DAY) == []
+        warnings = [r.message for r in caplog.records if "Skipping purge of deleted org(s)" in r.message]
+        assert len(warnings) == 1
+        assert clip_retention.CLIPS_ROOT_MARKER_FILE in warnings[0]
+        assert clip_retention.CLIPS_ROOT_ID_SETTING in warnings[0]
+        # Missing marker is never auto-repaired when DB already has an id
+        clip_retention.ensure_clips_root_id(str(unmounted))
+        assert not (unmounted / clip_retention.CLIPS_ROOT_MARKER_FILE).exists()
+
+        # Wrong marker value -> skipped with one warning
+        (unmounted / clip_retention.CLIPS_ROOT_MARKER_FILE).write_text("wrong-id\n", encoding="utf-8")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="web.api.clip_retention"):
+            assert clip_retention.purge_deleted_orgs(str(unmounted), now=deleted_at + 8 * DAY) == []
+        assert len([r for r in caplog.records if "does not match" in r.message]) == 1
+
+        # Real root with matching marker -> purges cleanly and settles credits
+        org_isolation.set_base_clips_dir(str(env.base))
+        assert set(clip_retention.purge_deleted_orgs(str(env.base), now=deleted_at + 8 * DAY)) == {t1, t2}
         assert get_org_credits(home.org_id).consumed_seconds == 300
+
+    def test_f8_marker_concurrent_startup_db_wins(self, env):
+        with ThreadPoolExecutor(4) as pool:
+            ids = list(pool.map(lambda _: clip_retention.ensure_clips_root_id(str(env.base)), range(4)))
+        assert len(set(ids)) == 1
+        saved = database.get_storage().get_setting(clip_retention.CLIPS_ROOT_ID_SETTING)
+        marker = (env.base / clip_retention.CLIPS_ROOT_MARKER_FILE).read_text(encoding="utf-8").strip()
+        assert saved == ids[0] == marker
 
     def test_f9_deleted_org_tokens_takeover_revoke_and_restore(self, env):
         from web.api.routes import nodes as nodes_routes
@@ -872,3 +914,125 @@ class TestReviewFindings:
         assert org_routes.list_my_orgs(_req())["org_delete_grace_days"] == 1
         monkeypatch.setattr(org_routes, "AUTH_ENABLED", False)
         assert org_routes.list_my_orgs(_req())["org_delete_grace_days"] == 1
+
+    def test_r2_enforce_stops_rechecks_deleted_at_before_cancel_and_unregister(self, env):
+        tid = _create_team(name="RestoredMidLoop")["org_id"]
+        org_routes.delete_org(tid, _req())
+        real_list = env.store.list_deleted_orgs
+
+        def _restore_and_submit(*a, **kw):
+            res = real_list(*a, **kw)
+            org_routes.restore_org(tid, _req())
+            job = GPUJob(JobType.INFERENCE, "c1", org_id=tid)
+            env.queue.submit(job)
+            env.nodes.register(NodeInfo(node_id="n-restored", name="n-restored", host="h", org_id=tid))
+            return res
+
+        with patch.object(env.store, "list_deleted_orgs", _restore_and_submit):
+            clip_retention.enforce_deleted_org_stops()
+
+        assert env.store.get_org(tid) is not None
+        assert len(env.queue.queue_snapshot) == 1
+        assert env.nodes.get_node("n-restored") is not None
+
+    def test_r2_cleanup_once_rechecks_deleted_per_org(self, env):
+        import datetime
+        import json
+
+        tid = _create_team(name="DeletedMidRun")["org_id"]
+        proj = env.base / tid / "proj"
+        clip = proj / "clips" / "c1"
+        for sub in ("Output", "Source", "Frames"):
+            (clip / sub).mkdir(parents=True, exist_ok=True)
+            (clip / sub / "a.png").write_bytes(b"x" * 10)
+        (proj / "project.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "created": (datetime.datetime.now() - datetime.timedelta(days=45)).isoformat(),
+                    "clips": ["c1"],
+                }
+            )
+        )
+        cas_file = env.base / tid / ".cas" / "blob.exr"
+        cas_file.parent.mkdir(parents=True)
+        cas_file.write_bytes(b"cas")
+        tomb = env.base / tid / ".cas" / ".blob.exr.orphan"
+        tomb.write_text("")
+        old = time.time() - 7200
+        os.utime(tomb, (old, old))
+
+        # Org is deleted AFTER cleanup_once begins scanning base_clips_dir
+        real_listdir = os.listdir
+
+        def _delete_before_scan(path):
+            items = real_listdir(path)
+            if str(path) == str(env.base):
+                env.store.delete_org(tid)
+            return items
+
+        policy = clip_retention.RetentionPolicy(enabled=True, delete_mode="full")
+        with (
+            patch.object(clip_retention, "get_retention_policy", return_value=policy),
+            patch("web.api.clip_retention.os.listdir", side_effect=_delete_before_scan),
+        ):
+            clip_retention.cleanup_once(str(env.base))
+
+        assert (clip / "Output").is_dir()
+        assert cas_file.is_file()
+
+    def test_r2_node_and_worker_handle_deleted_org_lookup(self, env, monkeypatch):
+        import asyncio
+        import inspect
+
+        from web.api import worker
+        from web.api.routes import nodes as nodes_routes
+
+        monkeypatch.setattr(nodes_routes, "get_queue", lambda: env.queue)
+        monkeypatch.setattr(nodes_routes, "get_node_state", lambda: env.nodes)
+        monkeypatch.setattr(nodes_routes, "get_service", lambda: SimpleNamespace(scan_clips=lambda _d: []))
+        monkeypatch.setattr(nodes_routes, "_check_node_identity", lambda *a: None)
+        monkeypatch.setattr(nodes_routes.manager, "send_job_status", lambda *a, **k: None)
+        monkeypatch.setattr("web.api.node_reputation.record_job_completed", lambda *a, **k: None)
+        monkeypatch.setattr("web.api.node_reputation.record_job_failed", lambda *a, **k: None)
+
+        tid = _create_team(name="Vanished")["org_id"]
+        # 4b: report_job_result returns ok instead of 500
+        j1 = GPUJob(JobType.INFERENCE, "c1", org_id=tid)
+        env.queue.submit(j1)
+        env.queue.claim_job("n9")
+        env.store.delete_org(tid)
+        res = nodes_routes.report_job_result(
+            "n9", nodes_routes.JobResultRequest(job_id=j1.id, status="completed"), _req()
+        )
+        assert res == {"status": "ok"}
+
+        # 4d: _clip_for_job raises the caller's 404 instead of ValueError/500
+        with pytest.raises(HTTPException) as exc:
+            nodes_routes._clip_for_job(j1, HTTPException(status_code=404, detail="missing"))
+        assert exc.value.status_code == 404
+
+        # 4c: get_next_job cancels the claimed job and returns no job
+        env.nodes.register(NodeInfo(node_id="n10", name="n10", host="h", visibility="shared"))
+        j2 = GPUJob(JobType.INFERENCE, "c2", org_id=tid)
+        env.queue.submit(j2)
+        nxt = asyncio.run(nodes_routes.get_next_job("n10", _req()))
+        assert nxt == {"job": None}
+        assert env.queue.running_jobs == []
+
+        # 4a: _on_sp_completed catches ValueError from resolve_node_clips_dir
+        src = inspect.getsource(worker.worker_loop)
+        sp_block = src[src.index("def _on_sp_completed") : src.index("def _on_sp_failed")]
+        assert "resolve_node_clips_dir(oid)" in sp_block
+        assert "except ValueError:" in sp_block
+
+    def test_r2_restore_keeps_duplicate_tokens_within_same_org(self, env):
+        tid = _create_team(name="DupTok")["org_id"]
+        a = env.tokens.generate(tid, "a", "u1")
+        b = env.tokens.generate(tid, "b", "u1")
+        env.tokens.mark_used_by_node(a.token, "n1")
+        env.tokens.mark_used_by_node(b.token, "n1")
+        org_routes.delete_org(tid, _req())
+        org_routes.restore_org(tid, _req())
+        assert env.tokens.validate(a.token) is not None
+        assert env.tokens.validate(b.token) is not None

@@ -750,6 +750,7 @@ class OrgStore:
                                      JOIN ck.orgs o2 ON o2.org_id = t2.org_id AND o2.deleted_at IS NULL
                                      WHERE t2.node_id = t.node_id
                                        AND t2.token <> t.token
+                                       AND t2.org_id <> t.org_id
                                        AND t2.revoked = FALSE
                                  )""",
                             (org_id,),
