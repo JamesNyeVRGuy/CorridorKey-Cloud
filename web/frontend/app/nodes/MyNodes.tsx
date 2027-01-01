@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { dismissAlert, onMyNodesChanged, TokenActionDialog, type TokenAction } from '@/components/AddressAlertPopup';
 import { LoadError, LoadingState } from '@/components/AsyncState';
 import { api } from '@/lib/api';
-import { alertText, barePreview, formatTime, nodeStatusText, type MyNode } from '@/lib/myNodes';
+import { alertText, barePreview, confirmAlertLabel, formatTime, nodeStatusText, type MyNode } from '@/lib/myNodes';
 import { hasTeamOrg } from '@/lib/orgAccess';
 import { useOrgs } from '@/lib/stores/orgs';
 import buttons from './page.module.css';
@@ -82,8 +82,8 @@ export default function MyNodes() {
 					<div className={styles.alert}>
 						<p>{alertText(alert)}</p>
 						<div className={styles.actions}>
-							<button type="button" className={buttons.btnSm} onClick={() => dismissAlert(node.token_preview, alert.ip)} aria-label={`This was me: ${node.label}`}>
-								This was me
+							<button type="button" className={buttons.btnSm} onClick={() => dismissAlert(node.token_preview, alert.at)} aria-label={`${confirmAlertLabel(alert)}: ${node.label}`}>
+								{confirmAlertLabel(alert)}
 							</button>
 							<button type="button" className={buttons.btnSm} onClick={() => ask('reroll')} aria-label={`Re-roll token: ${node.label}`}>
 								Re-roll token

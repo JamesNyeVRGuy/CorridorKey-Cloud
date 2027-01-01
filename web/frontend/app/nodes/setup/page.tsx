@@ -88,6 +88,11 @@ async function fetchJson(path: string) {
 	return authFetch(path, { headers: { 'Content-Type': 'application/json' } }).then((r) => r.json());
 }
 
+// The section appears after its data loads, too late for the browser to follow the #tokens link itself.
+function scrollToIfLinked(el: HTMLElement | null) {
+	if (el && window.location.hash === `#${el.id}`) el.scrollIntoView();
+}
+
 function copyToClipboard(text: string) {
 	navigator.clipboard.writeText(text);
 }
@@ -498,7 +503,7 @@ ${common}`;
 			</div>
 
 			{(activeTokens.length > 0 || revokedTokens.length > 0) && (
-				<div className={styles.tokenSection}>
+				<div id="tokens" ref={scrollToIfLinked} className={styles.tokenSection}>
 					<h3 className={styles.sectionTitle}>Organization tokens</h3>
 					{activeTokens.length > 0 && (
 						<div className={styles.tokenList}>

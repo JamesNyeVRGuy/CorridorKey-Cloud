@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { ApiError, api } from '@/lib/api';
-import { alertText, canOpenAlertPopup, type OpenAlert } from '@/lib/myNodes';
+import { REROLL_WARNING, alertText, canOpenAlertPopup, confirmAlertLabel, type OpenAlert } from '@/lib/myNodes';
 import { toast } from '@/lib/stores/toasts';
 import { useDialogFocus } from '@/lib/useDialogFocus';
 import dialog from './ConfirmDialog.module.css';
@@ -52,9 +52,9 @@ export function onMyNodesChanged(listener: (change: Change) => void): () => void
 	return () => window.removeEventListener(CHANGED_EVENT, handle);
 }
 
-export async function dismissAlert(preview: string, ip: string): Promise<void> {
+export async function dismissAlert(preview: string, at: number): Promise<void> {
 	try {
-		await api.myNodes.dismissAlert(preview, ip);
+		await api.myNodes.dismissAlert(preview, at);
 	} catch (e) {
 		const status = e instanceof ApiError ? e.status : 0;
 		if (status === 409) {
@@ -146,7 +146,7 @@ export function TokenActionDialog({ action, onClose }: { action: TokenAction; on
 	return kind === 'reroll' ? (
 		<ConfirmDialog
 			title={`Re-roll token for ${label}?`}
-			body="The current token stops working right away. Update CK_AUTH_TOKEN on the node with the new one."
+			body={REROLL_WARNING}
 			confirmLabel="Re-roll token"
 			onCancel={onClose}
 			onConfirm={confirm}
@@ -176,9 +176,9 @@ function AlertList({ alerts, onLater, onClose, onAction }: {
 	const [busy, setBusy] = useState<string | null>(null);
 	useDialogFocus(ref, { open: true, onEscape: onLater, initialFocus: laterRef });
 
-	async function wasMe({ token_preview, ip }: OpenAlert) {
+	async function wasMe({ token_preview, at }: OpenAlert) {
 		setBusy(token_preview);
-		await dismissAlert(token_preview, ip);
+		await dismissAlert(token_preview, at);
 		setBusy(null);
 	}
 
@@ -187,7 +187,7 @@ function AlertList({ alerts, onLater, onClose, onAction }: {
 			<div ref={ref} tabIndex={-1} className={`${dialog.dialog} ${styles.scroll}`} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={bodyId}>
 				<h3 id={titleId} className={dialog.title}>Your node was used from a new address</h3>
 				<p id={bodyId} className={dialog.body}>
-					An address change at home is normal. If you don&apos;t recognize it, re-roll the token.
+					An address change at home is normal. If you don&apos;t recognize an address, re-roll the token.
 				</p>
 				<ul className={styles.list}>
 					{alerts.map((a) => (
@@ -195,8 +195,8 @@ function AlertList({ alerts, onLater, onClose, onAction }: {
 							<strong>{a.node_name && a.node_name !== a.label ? `${a.label} (${a.node_name})` : a.label}</strong>
 							<span className={styles.text}>{alertText(a)}</span>
 							<div className={`${dialog.actions} ${styles.choices}`}>
-								<button type="button" className={dialog.cancel} disabled={busy === a.token_preview} onClick={() => wasMe(a)} aria-label={`This was me: ${a.label}`}>
-									This was me
+								<button type="button" className={dialog.cancel} disabled={busy === a.token_preview} onClick={() => wasMe(a)} aria-label={`${confirmAlertLabel(a)}: ${a.label}`}>
+									{confirmAlertLabel(a)}
 								</button>
 								<button type="button" className={dialog.confirm} onClick={() => onAction({ kind: 'reroll', token_preview: a.token_preview, label: a.label })} aria-label={`Re-roll token: ${a.label}`}>
 									Re-roll token

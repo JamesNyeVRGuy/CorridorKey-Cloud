@@ -537,9 +537,9 @@ export const api = {
 		list: () => request<{ nodes: MyNode[] }>('GET', '/api/farm/my-nodes'),
 		alerts: () => request<{ alerts: OpenAlert[] }>('GET', '/api/farm/my-nodes/alerts'),
 		reroll: (preview: string) => request<{ token: string }>('POST', `${tokenPath(preview)}/reroll`),
-		/** `ip` is the address shown to the user; 409 when a newer one has arrived since. */
-		dismissAlert: (preview: string, ip: string) =>
-			request<{ status: string }>('POST', `${tokenPath(preview)}/alert/dismiss`, { ip }),
+		/** `at` is the shown alert's, unchanged; 409 when something newer has arrived since. */
+		dismissAlert: (preview: string, at: number) =>
+			request<{ status: string }>('POST', `${tokenPath(preview)}/alert/dismiss`, { at }),
 		revoke: (preview: string) => request<{ status: string }>('DELETE', tokenPath(preview)),
 	},
 	previewCache: {

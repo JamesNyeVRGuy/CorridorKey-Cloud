@@ -5,6 +5,10 @@ export interface NodeAlert {
 	previous_ip: string;
 	at: number;
 	both_active: boolean;
+	/** New addresses not yet confirmed, newest first, at most 5. */
+	addresses: { ip: string; at: number }[];
+	/** How many more there are than `addresses` lists. */
+	more: number;
 }
 
 export interface MyNode {
@@ -57,11 +61,29 @@ export function formatTime(seconds: number, { locale, timeZone }: TimeFormat = {
 	});
 }
 
+const hasSeveral = (alert: NodeAlert) => alert.addresses.length + alert.more > 1;
+
+/** One line per address when there are several; show it with `white-space: pre-line`. */
 export function alertText(alert: NodeAlert, format?: TimeFormat): string {
-	const seen = `Used from a new address: ${alert.ip}, ${formatTime(alert.at, format)}`;
-	if (!alert.both_active) return seen;
-	return `${seen}. It is in use from two addresses at once (${alert.previous_ip} and ${alert.ip}), so it was probably copied.`;
+	const address = ({ ip, at }: { ip: string; at: number }) => `${ip}, ${formatTime(at, format)}`;
+	const copied = `It is in use from two addresses at once (${alert.previous_ip} and ${alert.ip}), so it was probably copied.`;
+	if (!hasSeveral(alert)) {
+		const seen = `Used from a new address: ${address(alert.addresses[0] ?? alert)}`;
+		return alert.both_active ? `${seen}. ${copied}` : seen;
+	}
+	const lines = ['Used from new addresses:', ...alert.addresses.map(address)];
+	if (alert.more > 0) lines.push(`and ${alert.more} more`);
+	if (alert.both_active) lines.push(copied);
+	lines.push('Confirm only if all of these are yours.');
+	return lines.join('\n');
 }
+
+export const confirmAlertLabel = (alert: NodeAlert) => (hasSeveral(alert) ? 'These were all me' : 'This was me');
+
+export const REROLL_WARNING = [
+	'The current token stops working right away. Update CK_AUTH_TOKEN on the node with the new one.',
+	'If the node is working on a job, wait until it is done: the job would start again elsewhere.',
+].join(' ');
 
 const SIGN_IN_PATHS = ['/login', '/signup', '/pending', '/auth/'];
 
