@@ -1066,7 +1066,11 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
         service = get_service()
         if service is None:
             return None
-        clips = service.scan_clips(_node_clips_dir(node_id, org_id=job.org_id))
+        try:
+            clips_dir = _node_clips_dir(node_id, org_id=job.org_id)
+        except ValueError:
+            return None  # the org was deleted while the job ran
+        clips = service.scan_clips(clips_dir)
         return next((c for c in clips if c.name == job.clip_name), None)
 
     clip = None

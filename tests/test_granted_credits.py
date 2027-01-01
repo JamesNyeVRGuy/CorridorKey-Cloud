@@ -97,7 +97,8 @@ class TestOneToOneGrants:
         # Consumes 4.5 h -> 4 h covered by team's own allowance, 0.5 h spills onto owner's free.
         add_consumed(team.org_id, 4.5 * HOUR)
 
-        (tmp_path / home.org_id).mkdir()  # the purge only trusts a clips root with a live org in it
+        # A missing org folder is only purged from a marked clips root.
+        clip_retention.ensure_clips_root_id(str(tmp_path))
         store.delete_org(team.org_id)
         deleted = store.get_org(team.org_id, include_deleted=True)
         clip_retention.purge_deleted_orgs(str(tmp_path), now=deleted.deleted_at + 8 * 86400)
