@@ -51,7 +51,7 @@ sync_static() {
         return 1
     fi
 
-    probe="$dest/.ck-write-probe.$$"
+    probe="$dest/.ck-write-probe.${HOSTNAME:-edge}.$$"
     if ! ( : > "$probe" ) 2>/dev/null; then
         log "Static directory $dest is not writable; starting Caddy anyway"
         return 1
@@ -78,7 +78,7 @@ sync_static() {
                     rc=1
                 fi
             else
-                tmp="$target_dir/.ck-tmp.$$"
+                tmp="$target_dir/.ck-tmp.${HOSTNAME:-edge}.$$"  # containers on one volume often share process ids
                 if cp -f -- "$f" "$tmp" && touch -- "$tmp" && mv -f -- "$tmp" "$target"; then
                     :
                 else
