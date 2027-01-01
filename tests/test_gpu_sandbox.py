@@ -228,7 +228,7 @@ def test_callbacks_fire_and_the_worker_is_reused_within_a_scope(pool, events, tm
 
     assert job.status == JobStatus.COMPLETED
     assert _statuses(events) == ["running", "completed"]
-    assert (job.current_frame, job.total_frames, job.phase) == (20, 20, "first_pass")
+    assert (job.current_frame, job.total_frames, job.phase) == (20, 20, "keying")
     assert events.send_job_progress.call_args.args[1:4] == ("one", 20, 20)
     assert events.send_vram_update.call_args.args[0]["name"] == "fake"
     assert events.send_clip_state_changed.call_args.args == ("one", "COMPLETE")
