@@ -3,8 +3,12 @@
 The API process holds database, JWT and storage credentials, so it never hands
 user media to the engine itself. Each GPU has one long-lived worker process
 (see ``gpu_sandbox_worker``) with an allowlisted environment, no network, and
-Landlock rules that reach one organization's clips, the model weights and a
+Landlock rules that reach one directory of clips, the model weights and a
 private scratch directory.
+
+With sign-in on, that directory is the job's own clip, so a worker taken over by
+one upload cannot touch the others (``CK_LOCAL_GPU_SCOPE=org`` widens it to the
+organization's folder). With sign-in off it is the whole clips folder.
 
 Landlock rules cannot be widened or swapped once applied, so a worker belongs
 to the directory it was started for. It is reused, with its model loaded, for
@@ -273,9 +277,9 @@ def _within(path: str, parent: str) -> bool:
 def job_scope(clip_root: str, clips_dir: str) -> str:
     """The directory a job's worker may read and write.
 
-    The job's organization folder. A job with no organization on a
-    multi-tenant server would get every organization's clips that way, so it
-    gets only its own clip.
+    On a multi-tenant server this is the job's own clip. ``CK_LOCAL_GPU_SCOPE=org``
+    gives the organization's folder instead, except to a job with no
+    organization, which would get every organization's clips that way.
     """
     from .auth import AUTH_ENABLED
     from .org_isolation import get_base_clips_dir
@@ -286,7 +290,8 @@ def job_scope(clip_root: str, clips_dir: str) -> str:
     if AUTH_ENABLED:
         if not _within(root, scope):
             raise CorridorKeyError("Clip folder is outside the organization's storage")
-        return root if not base or scope == os.path.realpath(base) else scope
+        per_org = os.environ.get("CK_LOCAL_GPU_SCOPE", "").strip().lower() == "org"
+        return scope if per_org and base and scope != os.path.realpath(base) else root
     return scope if _within(root, scope) else root
 
 
@@ -399,7 +404,10 @@ class _Worker:
         self._buffer = b""
         self.proc = None
         self._log_thread = None
+        self._scope_fd = None
         try:
+            # Held open so a folder recreated at this path cannot get the same inode number.
+            self._scope_fd = os.open(scope, os.O_PATH | os.O_DIRECTORY)
             policy = build_policy(scope, self.scratch)
             self.proc = subprocess.Popen(
                 [sys.executable, "-I", _WORKER_SCRIPT],
@@ -472,7 +480,22 @@ class _Worker:
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def serves(self, scope: str) -> bool:
+        """Whether this worker's Landlock rules reach ``scope`` as it is now.
+
+        The rules belong to the directory itself, not to its path.
+        """
+        if scope != self.scope:
+            return False
+        try:
+            return os.path.samestat(os.fstat(self._scope_fd), os.stat(scope))
+        except OSError:
+            return False
+
     def close(self) -> None:
+        if self._scope_fd is not None:
+            os.close(self._scope_fd)
+            self._scope_fd = None
         if self.proc is not None:
             try:
                 os.killpg(self.proc.pid, signal.SIGKILL)  # takes its ffmpeg with it
@@ -492,6 +515,7 @@ class _Slot:
         self.worker: _Worker | None = None
         self.busy = False
         self.stale = False  # unload requested while a job was running
+        self.replacing: str | None = None  # why the last worker was stopped
 
 
 class GPUSandbox:
@@ -525,7 +549,7 @@ class GPUSandbox:
                 if idle:
                     break
                 self._lock.wait()
-            slot = min(idle, key=lambda s: 0 if s.worker and s.worker.scope == scope else 1 if not s.worker else 2)
+            slot = min(idle, key=lambda s: 0 if s.worker and s.worker.serves(scope) else 1 if not s.worker else 2)
             slot.busy = True
             return slot
 
@@ -538,15 +562,29 @@ class GPUSandbox:
             pid = worker.proc.pid if worker.proc is not None else None
             logger.exception("Could not stop GPU worker (pid %s)", pid)
 
-    def _discard(self, slot: _Slot) -> None:
+    def _discard(self, slot: _Slot, reason: str | None = None) -> None:
         worker, slot.worker = slot.worker, None
         if worker is not None:
+            slot.replacing = reason
             self._close(worker)
+
+    @staticmethod
+    def _start(slot: _Slot, scope: str) -> None:
+        started = time.monotonic()
+        slot.worker = _Worker(scope, slot.gpu_id)
+        seconds = time.monotonic() - started
+        if slot.replacing:
+            logger.info("Replaced the GPU worker (%s); ready in %.1f s", slot.replacing, seconds)
+        else:
+            logger.info("Started a GPU worker; ready in %.1f s", seconds)
+        slot.replacing = None
 
     def _release(self, slot: _Slot, keep: bool) -> None:
         try:
-            if not keep or slot.stale:
+            if slot.stale:
                 self._discard(slot)
+            elif not keep:
+                self._discard(slot, "the last job did not finish")
         finally:
             with self._lock:
                 slot.busy = slot.stale = False
@@ -562,8 +600,12 @@ class GPUSandbox:
         slot = self._acquire(scope)
         keep = False
         try:
-            if slot.worker is not None and (slot.worker.scope != scope or not slot.worker.alive):
-                self._discard(slot)
+            if slot.worker is not None:
+                if not slot.worker.alive:
+                    self._discard(slot, "it had exited")
+                elif not slot.worker.serves(scope):
+                    changed = slot.worker.scope == scope
+                    self._discard(slot, "the folder was recreated" if changed else "the job needs another folder")
             job.check_cancelled()
             request = {
                 "action": "run",
@@ -580,9 +622,9 @@ class GPUSandbox:
                     slot.worker.send(request)
                 except OSError as exc:
                     logger.warning("Replacing the idle GPU worker: %s", exc)
-                    self._discard(slot)
+                    self._discard(slot, "it did not take the job")
             if slot.worker is None:
-                slot.worker = _Worker(scope, slot.gpu_id)
+                self._start(slot, scope)
                 slot.worker.send(request)
             worker = slot.worker
             result = self._follow(worker, job, job_seconds(clip), on_progress, on_phase_progress, on_warning, on_vram)

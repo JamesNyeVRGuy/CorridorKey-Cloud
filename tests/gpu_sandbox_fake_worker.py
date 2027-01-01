@@ -62,6 +62,22 @@ def _hold(clip_root: str, own_mb: int, child_mb: int) -> None:
     del data
 
 
+def _leave_child(clip_root: str) -> None:
+    """Start a child that tries to leave the process group and outlives the job."""
+    read, write = os.pipe()
+    child = os.fork()
+    if child == 0:
+        _attempt(os.setsid)
+        os.write(write, b"x")
+        time.sleep(60)
+        os._exit(0)
+    os.read(read, 1)
+    os.close(read)
+    os.close(write)
+    with open(os.path.join(clip_root, "child.pid"), "w", encoding="utf-8") as stream:
+        stream.write(str(child))
+
+
 def _fill_requests() -> None:
     """Fill the worker's own request pipe, so the parent cannot write to it."""
     fd = os.open("/proc/self/fd/0", os.O_WRONLY | os.O_NONBLOCK)
@@ -84,7 +100,15 @@ def _probe(clip_root: str, targets: dict) -> dict:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unix_client:
         unix_connect = _attempt(lambda: unix_client.connect(targets["unix_socket"]))
 
+    sibling = {}
+    if "sibling" in targets:
+        sibling = {
+            "read_sibling": _attempt(lambda: open(targets["sibling"], "rb").read(1)),
+            "write_sibling": _attempt(lambda: write(targets["sibling"])),
+        }
+
     return {
+        **sibling,
         "env": dict(os.environ),
         "inet": _attempt(lambda: _open_socket(socket.AF_INET, socket.SOCK_STREAM)),
         "inet6": _attempt(lambda: _open_socket(socket.AF_INET6, socket.SOCK_DGRAM)),
@@ -126,6 +150,8 @@ class FakeService:
                 os.write(2, b"flood\n" * 1000)  # far more than a pipe holds
         if mode == "oom":
             raise RuntimeError("CUDA out of memory")
+        if mode == "leave_child":
+            _leave_child(clip.root_path)
         if mode == "probe":
             report = json.dumps(_probe(clip.root_path, job.params["targets"]))
             with open(os.path.join(clip.root_path, "probe.json"), "w", encoding="utf-8") as stream:

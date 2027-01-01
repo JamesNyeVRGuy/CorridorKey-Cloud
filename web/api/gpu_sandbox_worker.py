@@ -1,4 +1,4 @@
-"""Long-lived GPU worker for one organization's clips.
+"""Long-lived GPU worker for one clip, or for one folder of clips (see ``job_scope``).
 
 Started by ``gpu_sandbox`` with an allowlisted environment as
 ``python -I gpu_sandbox_worker.py``. The first line on stdin is the
