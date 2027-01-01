@@ -59,6 +59,11 @@ def is_local_claimer(claimer_id: str | None) -> bool:
     return bool(claimer_id) and (claimer_id == LOCAL_CLAIMER or claimer_id.startswith(LOCAL_CLAIMER_PREFIX))
 
 
+def _org_key(org_id: str | None) -> str:
+    """Normalize None/empty org IDs so orgless jobs share one group."""
+    return org_id or ""
+
+
 class JobStatus(Enum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -224,22 +229,29 @@ class GPUJobQueue:
         """Add a job to the queue. Returns False if duplicate detected.
 
         PREVIEW_REPROCESS uses replacement semantics — any existing preview
-        reprocess in the queue is replaced by the new one (latest-only).
+        reprocess in the queue for the same org is replaced by the new one (latest-only).
         """
         with self._lock:
-            # PREVIEW_REPROCESS: replace existing queued preview jobs (latest-only)
+            job_org = _org_key(job.org_id)
+            # PREVIEW_REPROCESS: replace existing queued preview jobs for this org (latest-only)
             if job.job_type == JobType.PREVIEW_REPROCESS:
-                replaced = [j for j in self._queue if j.job_type == JobType.PREVIEW_REPROCESS]
+                replaced = [
+                    j for j in self._queue if j.job_type == JobType.PREVIEW_REPROCESS and _org_key(j.org_id) == job_org
+                ]
                 for old in replaced:
                     self._queue.remove(old)
                     old.status = JobStatus.CANCELLED
                     logger.debug(f"Preview reprocess [{old.id}] replaced by [{job.id}]")
             else:
-                # Deduplication: reject if same clip+job_type already queued or running
+                # Deduplication: reject if same org+clip+job_type already queued or running
                 # Sharded jobs (shard_group set) bypass dedup — they're intentional splits
                 if not job.shard_group:
                     for existing in self._queue:
-                        if existing.clip_name == job.clip_name and existing.job_type == job.job_type:
+                        if (
+                            existing.clip_name == job.clip_name
+                            and existing.job_type == job.job_type
+                            and _org_key(existing.org_id) == job_org
+                        ):
                             logger.warning(
                                 f"Duplicate job rejected: {job.job_type.value} for '{job.clip_name}' "
                                 f"(already queued as {existing.id})"
@@ -249,6 +261,7 @@ class GPUJobQueue:
                         if (
                             running.clip_name == job.clip_name
                             and running.job_type == job.job_type
+                            and _org_key(running.org_id) == job_org
                             and running.status == JobStatus.RUNNING
                         ):
                             logger.warning(

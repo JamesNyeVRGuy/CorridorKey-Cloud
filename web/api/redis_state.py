@@ -202,6 +202,13 @@ local job_type = ARGV[4]
 local clip_name = ARGV[5]
 local shard_group = ARGV[6]
 local is_preview = ARGV[7]
+local org_id = ARGV[8] or ""
+
+local function org_key(v)
+    if v == nil or v == cjson.null or v == "" then return "" end
+    return tostring(v)
+end
+local job_org = org_key(org_id)
 
 if is_preview == "1" then
     local queued_ids = redis.call('ZRANGE', queue_key, 0, -1)
@@ -209,7 +216,7 @@ if is_preview == "1" then
         local qjson = redis.call('GET', 'ck:job:' .. qid)
         if qjson then
             local qjob = cjson.decode(qjson)
-            if qjob.job_type == "preview_reprocess" then
+            if qjob.job_type == "preview_reprocess" and org_key(qjob.org_id) == job_org then
                 redis.call('ZREM', queue_key, qid)
                 qjob.status = "cancelled"
                 redis.call('SET', 'ck:job:' .. qid, cjson.encode(qjob))
@@ -223,7 +230,8 @@ else
             local qjson = redis.call('GET', 'ck:job:' .. qid)
             if qjson then
                 local qjob = cjson.decode(qjson)
-                if qjob.clip_name == clip_name and qjob.job_type == job_type then
+                if qjob.clip_name == clip_name and qjob.job_type == job_type
+                   and org_key(qjob.org_id) == job_org then
                     return 0
                 end
             end
@@ -234,7 +242,7 @@ else
             if rjson then
                 local rjob = cjson.decode(rjson)
                 if rjob.clip_name == clip_name and rjob.job_type == job_type
-                   and rjob.status == "running" then
+                   and rjob.status == "running" and org_key(rjob.org_id) == job_org then
                     return 0
                 end
             end
@@ -498,6 +506,7 @@ class RedisJobState:
                 job.clip_name,
                 job.shard_group or "",
                 "1" if job.job_type == JobType.PREVIEW_REPROCESS else "0",
+                job.org_id or "",
             ],
         )
         submitted = int(result) == 1
