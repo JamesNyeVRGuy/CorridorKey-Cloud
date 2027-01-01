@@ -639,7 +639,8 @@ the API process either. Each GPU has one worker process:
   settings, `CK_WEIGHTS_DIR`, `CK_VMS_DIR`, media limits), so it holds no
   database, Redis, JWT, GoTrue, SMTP, storage, webhook or Hugging Face secret;
 - Landlock limits it to one clip (with sign-in off, the whole clips folder),
-  the model weights, the Python and system libraries, the GPU devices and a private scratch directory. It
+  the model weights, the Python and system libraries, the GPU devices and a
+  private scratch directory. It
   cannot create symlinks or special files among the clips, and it may execute
   only `ffmpeg`;
 - a seccomp filter denies every socket family except creating Unix stream and
@@ -658,8 +659,7 @@ domain, and one worker serves every clip.
 
 The cost is loading the model once per clip: about 15 seconds on an RTX 4070,
 longer from a slow disk. At 1.5 seconds per frame that adds about 3% to a
-300-frame clip, and much more to very short clips. The loading time counts
-towards the organization's GPU credits.
+300-frame clip, and much more to very short clips.
 
 `CK_LOCAL_GPU_SCOPE=org` lets one worker serve all of an organization's clips,
 and replaces it only when a job belongs to another organization. It is faster,
