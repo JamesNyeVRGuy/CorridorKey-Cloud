@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { getStoredUser, storeTokens, type AuthUser } from '@/lib/auth';
+import { loadUserOrgs } from '@/lib/stores/orgs';
 import { LoadingState } from '@/components/AsyncState';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -156,6 +157,7 @@ export default function ProfilePage() {
 				method: 'DELETE',
 			});
 			await loadOrgs();
+			void loadUserOrgs();
 		} catch {
 			// silently fail
 		} finally {

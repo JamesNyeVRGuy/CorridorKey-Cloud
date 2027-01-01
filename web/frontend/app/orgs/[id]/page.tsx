@@ -4,7 +4,8 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { LoadError, LoadingState } from '@/components/AsyncState';
 import { getStoredUser } from '@/lib/auth';
-import { loadUserOrgs } from '@/lib/stores/orgs';
+import { canShowOrgsNav } from '@/lib/orgAccess';
+import { loadUserOrgs, useOrgs } from '@/lib/stores/orgs';
 import { toast } from '@/lib/stores/toasts';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { Button } from '@/components/ui/button';
@@ -47,13 +48,17 @@ interface Member {
 interface Credits {
 	contributed_hours: number;
 	consumed_hours: number;
-	balance_seconds: number;
+	/** null = no limit */
+	available_seconds: number | null;
 }
 
 interface Storage {
 	used_gb: number;
 	quota_gb: number;
 	percent_used: number;
+	/** Other team orgs of the same owner on the same quota */
+	shared_with: number;
+	shared_used_gb: number;
 }
 
 interface Preferences {
@@ -75,7 +80,8 @@ const FORMATS: Record<string, string> = { json: 'JSON', discord: 'Discord', slac
 
 const subscribeNoop = () => () => {};
 const getUserIdSnapshot = () => getStoredUser()?.id ?? '';
-const getUserIdServerSnapshot = () => '';
+const getUserTierSnapshot = () => getStoredUser()?.tier ?? '';
+const getUserServerSnapshot = () => '';
 
 async function authFetch<T>(path: string, opts?: RequestInit): Promise<T> {
 	const token = localStorage.getItem('ck:auth_token');
@@ -115,7 +121,10 @@ export default function OrgDetailPage() {
 	);
 	const [newWebhookFormat, setNewWebhookFormat] = useState('json');
 
-	const userId = useSyncExternalStore(subscribeNoop, getUserIdSnapshot, getUserIdServerSnapshot);
+	const userId = useSyncExternalStore(subscribeNoop, getUserIdSnapshot, getUserServerSnapshot);
+	const userTier = useSyncExternalStore(subscribeNoop, getUserTierSnapshot, getUserServerSnapshot);
+	const userOrgs = useOrgs((s) => s.userOrgs);
+	const showOrgsNav = canShowOrgsNav(userTier, userOrgs);
 
 	const loadAll = useCallback(async () => {
 		const [orgRes, membersRes, creditsRes, storageRes, alRes, prefsRes, hooksRes] =
@@ -242,8 +251,9 @@ export default function OrgDetailPage() {
 
 	const deleteOrg = async () => {
 		await authFetch(`/api/orgs/${orgId}`, { method: 'DELETE' });
-		void loadUserOrgs();
-		router.push('/orgs');
+		await loadUserOrgs();
+		const refreshed = useOrgs.getState().userOrgs;
+		router.push(canShowOrgsNav(getStoredUser()?.tier, refreshed) ? '/orgs' : '/clips');
 	};
 
 	/** Runs a change and reports a failure instead of losing it. */
@@ -280,23 +290,23 @@ export default function OrgDetailPage() {
 					<PageHeader
 						title={org.name}
 						badge={<OrgTypeBadge personal={org.personal} />}
-						back={{ href: '/orgs', label: 'Organizations' }}
+						back={showOrgsNav ? { href: '/orgs', label: 'Organizations' } : { href: '/profile', label: 'Profile' }}
 					/>
 
 					<Stats>
 						{credits && (
 							<Stat
-								label="Credit balance"
-								value={`${(credits.balance_seconds / 3600).toFixed(1)}h`}
-								tone={credits.balance_seconds >= 0 ? 'good' : 'bad'}
-								detail={`${credits.contributed_hours}h in · ${credits.consumed_hours}h out`}
+								label="GPU hours left"
+								value={credits.available_seconds === null ? 'No limit' : `${(Math.max(0, credits.available_seconds) / 3600).toFixed(1)}h`}
+								tone={credits.available_seconds === null || credits.available_seconds > 0 ? 'good' : 'bad'}
+								detail={`${credits.consumed_hours}h used so far`}
 							/>
 						)}
 						{storage && (
 							<Stat
 								label="Storage"
 								value={`${storage.used_gb} GB`}
-								detail={`of ${storage.quota_gb} GB`}
+								detail={storage.shared_with > 0 ? `${storage.shared_used_gb} of ${storage.quota_gb} GB used by all the owner's teams` : `of ${storage.quota_gb} GB`}
 								percent={storage.percent_used}
 							/>
 						)}

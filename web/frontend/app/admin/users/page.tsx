@@ -3,6 +3,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { adminFetch } from '../adminFetch';
 import { getStoredUser } from '@/lib/auth';
+import { formatCreditsLeft, formatGrantResult } from '@/lib/credits';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import ContextMenu, { type MenuItem } from '@/components/ContextMenu';
 import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
@@ -19,6 +20,31 @@ interface GrantResult {
 	msg: string;
 	ok: boolean;
 	failures?: { org_id: string; error: string }[];
+}
+
+interface UserActivityCredit {
+	org_id: string;
+	org_name: string;
+	personal: boolean;
+	available_seconds: number | null;
+	contributed_seconds: number;
+	consumed_seconds: number;
+}
+
+interface UserActivity {
+	credits: UserActivityCredit[];
+	credit_ratio: number;
+	totals: {
+		contributed_hours: number;
+		consumed_hours: number;
+	};
+	jobs: {
+		total: number;
+		completed: number;
+		failed: number;
+		running: number;
+		frames: number;
+	};
 }
 
 interface RowMenuState {
@@ -79,13 +105,16 @@ export default function AdminUsersPage() {
 
 	// Expandable user detail
 	const [expandedUser, setExpandedUser] = useState<string | null>(null);
-	const [userActivity, setUserActivity] = useState<any>(null);
+	const expandedUserRef = useRef<string | null>(null);
+	const activityRequestId = useRef(0);
+	const [userActivity, setUserActivity] = useState<{ userId: string; data: UserActivity } | null>(null);
 	const [activityLoading, setActivityLoading] = useState(false);
 	const [activityError, setActivityError] = useState<string | null>(null);
 
 	// Credit grant (single user)
+	const [grantOrgId, setGrantOrgId] = useState('');
 	const [grantHours, setGrantHours] = useState('');
-	const [grantInProgress, setGrantInProgress] = useState(false);
+	const [grantInProgressFor, setGrantInProgressFor] = useState<string | null>(null);
 	const [grantResult, setGrantResult] = useState<{ msg: string; ok: boolean } | null>(null);
 
 	// Bulk selection
@@ -379,52 +408,94 @@ export default function AdminUsersPage() {
 		}
 	}
 
-	async function grantCredits(orgId: string) {
-		const hours = parseFloat(grantHours);
-		if (!hours || isNaN(hours)) {
-			setGrantResult({ msg: 'Enter a valid number of hours', ok: false });
-			return;
+	const loadActivity = useCallback(async (userId: string, opts?: { silent?: boolean }) => {
+		const requestId = ++activityRequestId.current;
+		const silent = opts?.silent === true;
+		const isCurrent = () =>
+			requestId === activityRequestId.current && expandedUserRef.current === userId;
+		if (!silent) {
+			setActivityLoading(true);
+			setActivityError(null);
 		}
-		setGrantInProgress(true);
-		setGrantResult(null);
 		try {
-			const res = await adminFetch('/api/admin/credits/grant', {
-				method: 'POST',
-				body: JSON.stringify({ org_id: orgId, hours }),
-			});
-			const bal = (res.balance_seconds / 3600).toFixed(1);
-			const msg = `${hours > 0 ? '+' : ''}${hours}h applied. Balance: ${bal}h`;
-			setGrantResult({ msg, ok: true });
-			setStatusMessage(msg);
-			setGrantHours('');
+			const data = (await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}/activity`)) as UserActivity;
+			if (isCurrent()) {
+				setUserActivity({ userId, data });
+				setActivityError(null);
+			}
 		} catch (e) {
-			setGrantResult({ msg: e instanceof Error ? e.message : 'Failed', ok: false });
+			if (isCurrent() && !silent) {
+				setActivityError(e instanceof Error ? e.message : 'Failed to load activity');
+			}
 		} finally {
-			setGrantInProgress(false);
-		}
-	}
-
-	const loadActivity = useCallback(async (userId: string) => {
-		setActivityLoading(true);
-		setActivityError(null);
-		try {
-			setUserActivity(await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}/activity`));
-		} catch (e) {
-			setActivityError(e instanceof Error ? e.message : 'Failed to load activity');
-		} finally {
-			setActivityLoading(false);
+			if (isCurrent() && !silent) {
+				setActivityLoading(false);
+			}
 		}
 	}, []);
 
-	async function toggleExpand(userId: string) {
-		if (expandedUser === userId) {
-			setExpandedUser(null);
+	async function grantCredits(userId: string, orgId: string) {
+		if (!orgId) return;
+		const hours = parseFloat(grantHours);
+		if (!hours || isNaN(hours)) {
+			if (expandedUserRef.current === userId) {
+				setGrantResult({ msg: 'Enter a valid number of hours', ok: false });
+			}
 			return;
 		}
+		setGrantInProgressFor(userId);
+		if (expandedUserRef.current === userId) setGrantResult(null);
+		try {
+			const res = (await adminFetch('/api/admin/credits/grant', {
+				method: 'POST',
+				body: JSON.stringify({ org_id: orgId, hours }),
+			})) as { available_seconds: number | null };
+			const msg = formatGrantResult(hours, res.available_seconds);
+			setStatusMessage(msg);
+			if (expandedUserRef.current === userId) {
+				setGrantResult({ msg, ok: true });
+				setGrantHours('');
+				setUserActivity((prev) =>
+					prev && prev.userId === userId
+						? {
+								userId: prev.userId,
+								data: {
+									...prev.data,
+									credits: prev.data.credits.map((c) =>
+										c.org_id === orgId ? { ...c, available_seconds: res.available_seconds } : c,
+									),
+								},
+							}
+						: prev,
+				);
+				void loadActivity(userId, { silent: true });
+			}
+		} catch (e) {
+			if (expandedUserRef.current === userId) {
+				setGrantResult({ msg: e instanceof Error ? e.message : 'Failed', ok: false });
+			}
+		} finally {
+			setGrantInProgressFor((cur) => (cur === userId ? null : cur));
+		}
+	}
+
+	async function toggleExpand(userId: string) {
+		if (expandedUser === userId) {
+			activityRequestId.current++;
+			expandedUserRef.current = null;
+			setExpandedUser(null);
+			setUserActivity(null);
+			setActivityLoading(false);
+			setActivityError(null);
+			return;
+		}
+		expandedUserRef.current = userId;
 		setExpandedUser(userId);
+		setGrantOrgId('');
 		setGrantHours('');
 		setGrantResult(null);
 		setUserActivity(null);
+		setActivityError(null);
 		await loadActivity(userId);
 	}
 
@@ -764,6 +835,43 @@ export default function AdminUsersPage() {
 							const isMenuOpen = menu?.user.user_id === u.user_id;
 							const statusMeta = getStatusMeta(u);
 							const flags = flagsByUser.get(u.user_id);
+							const currentActivity =
+								isExpanded && userActivity?.userId === u.user_id ? userActivity.data : null;
+							const activityCredits = currentActivity?.credits ?? [];
+							const grantOrgs = activityCredits.map((c) => ({
+								org_id: c.org_id,
+								name: c.org_name,
+								personal: c.personal,
+								available_seconds: c.available_seconds,
+							}));
+							const defaultGrantOrgId =
+								grantOrgs.find((o) => o.personal)?.org_id ?? grantOrgs[0]?.org_id ?? '';
+							const selectedGrantOrgId =
+								isExpanded && grantOrgId && grantOrgs.some((o) => o.org_id === grantOrgId)
+									? grantOrgId
+									: defaultGrantOrgId;
+							const selectedGrantOrg =
+								grantOrgs.find((o) => o.org_id === selectedGrantOrgId) ?? null;
+							const selectedBalance = selectedGrantOrg
+								? (formatCreditsLeft(selectedGrantOrg.available_seconds) ?? 'No limit')
+								: null;
+							const grantReady =
+								currentActivity !== null && grantOrgs.length > 0 && Boolean(selectedGrantOrgId);
+							const showGrantControls =
+								currentActivity !== null ? grantOrgs.length > 0 : Boolean(u.orgs && u.orgs.length > 0);
+							const isGranting = grantInProgressFor === u.user_id;
+							const parsedGrantHours = parseFloat(grantHours);
+							const creditRatio = currentActivity?.credit_ratio;
+							const grantHint =
+								grantReady &&
+								grantHours.trim() !== '' &&
+								Number.isFinite(parsedGrantHours) &&
+								parsedGrantHours !== 0 &&
+								creditRatio != null &&
+								creditRatio !== 0 &&
+								creditRatio !== 1
+									? `${parsedGrantHours > 0 ? 'Adds' : 'Removes'} ${Number(Math.abs(parsedGrantHours * creditRatio).toFixed(2))}h of use`
+									: null;
 							const rowClass = [
 								styles['user-row'],
 								isExpanded ? styles.expanded : '',
@@ -957,24 +1065,24 @@ export default function AdminUsersPage() {
 																message={activityError}
 																onRetry={() => loadActivity(u.user_id)}
 															/>
-														) : userActivity ? (
+														) : currentActivity ? (
 															<div className={styles['detail-rows']}>
 																<div className={styles['detail-row']}>
 																	<span className={styles['detail-label']}>Jobs submitted</span>
 																	<span className={styles['detail-value']}>
-																		{userActivity.job_count ?? 0}
+																		{currentActivity.jobs.total}
 																	</span>
 																</div>
 																<div className={styles['detail-row']}>
 																	<span className={styles['detail-label']}>Frames processed</span>
 																	<span className={styles['detail-value']}>
-																		{userActivity.total_frames ?? 0}
+																		{currentActivity.jobs.frames}
 																	</span>
 																</div>
 																<div className={styles['detail-row']}>
-																	<span className={styles['detail-label']}>GPU time</span>
+																	<span className={styles['detail-label']}>GPU time used by their organizations</span>
 																	<span className={styles['detail-value']}>
-																		{((userActivity.total_gpu_seconds ?? 0) / 3600).toFixed(1)}h
+																		{currentActivity.totals.consumed_hours.toFixed(1)}h
 																	</span>
 																</div>
 															</div>
@@ -997,9 +1105,27 @@ export default function AdminUsersPage() {
 															))}
 														</select>
 													</label>
-													{u.orgs && u.orgs.length > 0 && (
+													{showGrantControls && (
 														<div className={styles['credit-grant']}>
 															<span className={styles['detail-label']}>Credits:</span>
+															{grantOrgs.length > 1 && (
+																<select
+																	className={styles['filter-select']}
+																	aria-label={`Organization for ${name}`}
+																	value={selectedGrantOrgId}
+																	disabled={!grantReady || isGranting}
+																	onChange={(e) => {
+																		setGrantOrgId(e.target.value);
+																		setGrantResult(null);
+																	}}
+																>
+																	{grantOrgs.map((org) => (
+																		<option key={org.org_id} value={org.org_id}>
+																			{`${org.name} (${formatCreditsLeft(org.available_seconds) ?? 'No limit'})`}
+																		</option>
+																	))}
+																</select>
+															)}
 															<input
 																type="number"
 																step="0.5"
@@ -1007,19 +1133,28 @@ export default function AdminUsersPage() {
 																aria-label={`Hours to grant to ${name}`}
 																placeholder="hours"
 																value={grantHours}
+																disabled={!grantReady || isGranting}
 																onChange={(e) => setGrantHours(e.target.value)}
 																onKeyDown={(e) => {
-																	if (e.key === 'Enter' && u.orgs?.[0]) grantCredits(u.orgs[0].org_id);
+																	if (e.key === 'Enter' && grantReady && !isGranting) {
+																		grantCredits(u.user_id, selectedGrantOrgId);
+																	}
 																}}
 															/>
+															{selectedBalance && (
+																<span className={styles['credit-left']}>{selectedBalance}</span>
+															)}
 															<button
 																type="button"
 																className={styles['btn-grant']}
-																onClick={() => grantCredits(u.orgs![0].org_id)}
-																disabled={grantInProgress}
+																onClick={() => grantCredits(u.user_id, selectedGrantOrgId)}
+																disabled={!grantReady || isGranting}
 															>
-																{grantInProgress ? '...' : 'Grant'}
+																{isGranting ? '...' : 'Grant'}
 															</button>
+															{grantHint && (
+																<span className={styles['grant-hint']}>{grantHint}</span>
+															)}
 															{grantResult && (
 																<span
 																	className={`${styles['grant-msg']} ${grantResult.ok ? styles['grant-ok'] : styles['grant-err']}`}
