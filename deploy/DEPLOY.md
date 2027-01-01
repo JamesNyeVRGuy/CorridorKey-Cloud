@@ -85,6 +85,7 @@ duration strings:
 - `CK_EDGE_READ_TIMEOUT` (default `0`): read timeout (`0` disables it for large uploads/downloads).
 - `CK_EDGE_WRITE_TIMEOUT` (default `0`): write timeout (`0` disables it for large uploads).
 - `CK_EDGE_RESPONSE_HEADER_TIMEOUT` (default `0`): wait time for API response headers (`0` disables it).
+- `CK_EDGE_STATIC_KEEP_HOURS` (default `48`): hours to keep previous builds' `/_next/static` files in the `edge-static` named volume mounted at `/srv/static/_next/static` on `caddy-edge`. Must be digits only; invalid values log a message and fall back to `48`. On startup, `web/edge-entrypoint.sh` copies `/srv/static-image/_next/static` into `/srv/static/_next/static`, refreshes their modification times, deletes older files from previous builds, and removes empty directories. Nothing is copied or deleted when `CK_EDGE_STATIC=false`. Brand files in `/srv/static` still come directly from the image. If an old edge container runs longer than `CK_EDGE_STATIC_KEEP_HOURS` without restarting, a new container starting on the same volume will remove the old container's files during cleanup.
 
 ### Edge-to-API mTLS and trusted proxies
 
@@ -313,7 +314,7 @@ tolerance for cards reporting slightly under nominal VRAM):
                 └──────────────────────┘
 ```
 
-- **caddy-edge**: Caddy 2 reverse proxy built from `web/Dockerfile.web` (`target: edge`) with `deploy/Caddyfile`, `.next/static`, and `public/` baked in. It serves `/_next/static/*` (immutable cache) and brand assets (1d + 7d SWR) directly, returns `404` for `/metrics`, and authenticates to `corridorkey-api:3443` with mTLS over the internal `api-proxy` network.
+- **caddy-edge**: Caddy 2 reverse proxy built from `web/Dockerfile.web` (`target: edge`) with `deploy/Caddyfile`, `.next/static` (copied into `/srv/static-image/_next/static` and synced into the `edge-static` volume at startup), and `public/` baked in. It serves `/_next/static/*` (immutable cache) and brand assets (1d + 7d SWR) directly, returns `404` for `/metrics`, and authenticates to `corridorkey-api:3443` with mTLS over the internal `api-proxy` network.
 - **corridorkey-web**: Next.js standalone server on internal port 3000 (no published ports, no full `node_modules`). Renders pages only; API calls, uploads, WebSockets, and static assets never pass through Node.
 - **corridorkey-api**: FastAPI served by `web/api/serve.py` with an mTLS edge listener on `:3443` and a plain-HTTP internal listener on `:3001` (healthcheck and Prometheus `/metrics`). Owns GPU access, Projects and model-weight mounts, and API environment settings.
 - **supabase-db**: Postgres 15 with Supabase extensions. Stores auth users and CK app state.
@@ -810,6 +811,8 @@ volumes:
 
 NFS is fine for project files (`CK_PROJECTS_DIR`) and model weights.
 
+Each Swarm node has its own local `edge-static` volume. Files from previous builds are kept per node, so if a client fetches a cached page from one node and an old chunk from another node that never ran that build, it can still get a `404`.
+
 **Swarm volumes survive `docker stack rm`.** To truly reset the DB:
 
 ```bash
@@ -980,7 +983,10 @@ services:
       CK_API_TLS_PORT: "3443"
       CK_WEB_UPSTREAM: corridorkey-web:3000
       CK_EDGE_STATIC: "true"
+      CK_EDGE_STATIC_KEEP_HOURS: "48"
       CK_EDGE_TRUSTED_PROXIES: ""
+    volumes:
+      - edge-static:/srv/static/_next/static
     secrets:
       - source: ck_edge_ca_crt
         target: /certs/ca.crt
@@ -1013,6 +1019,8 @@ volumes:
   supabase-db-data:
     driver: local
   redis-data:
+    driver: local
+  edge-static:
     driver: local
   projects:
 networks:
