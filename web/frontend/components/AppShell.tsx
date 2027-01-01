@@ -15,8 +15,11 @@ import { formatUploadPassLabel } from '@/lib/uploadProgress';
 import { refreshDevice, useSystem } from '@/lib/stores/system';
 import { refreshNodes, useNodes } from '@/lib/stores/nodes';
 import { useOrgs, switchOrg, loadUserOrgs } from '@/lib/stores/orgs';
+import { refreshCredits, useCredits } from '@/lib/stores/credits';
+import { formatCreditsLeft } from '@/lib/credits';
+import { canShowOrgsNav } from '@/lib/orgAccess';
 import { toast } from '@/lib/stores/toasts';
-import { logout, getStoredUser, initAuth, getActiveOrgId, syncMediaCookie } from '@/lib/auth';
+import { logout, getStoredUser, initAuth, syncMediaCookie } from '@/lib/auth';
 import GuidedTour from '@/components/GuidedTour';
 import VramMeter from '@/components/VramMeter';
 import Wordmark from '@/components/Wordmark';
@@ -133,7 +136,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const [mounted, setMounted] = useState(false);
 	const [authChecked, setAuthChecked] = useState(false);
 	const [authEnabled, setAuthEnabled] = useState(false);
-	const [creditBalance, setCreditBalance] = useState<{ hours: string; positive: boolean } | null>(null);
 	const [banner, setBanner] = useState<{ message: string; level: string } | null>(null);
 	const { active: live, connected } = useLiveStatus();
 	const {
@@ -151,6 +153,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const userOrgIds = new Set(userOrgs.map((org) => org.org_id));
 	const activeOrgId = useOrgs((s) => s.activeOrgId);
 	const activeOrg = userOrgs.find((org) => org.org_id === activeOrgId);
+	const availableSeconds = useCredits((s) => s.availableSeconds);
+	const creditsLabel = formatCreditsLeft(availableSeconds);
+	const lastOrgIdRef = useRef(activeOrgId);
 	const runningJobs = useJobs((s) => s.runningJobs);
 	const activeJobCount = useJobs((s) => s.runningJobs.length + s.queuedJobs.length);
 	const nodes = useNodes((s) => s.nodes);
@@ -183,7 +188,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		{ href: '/nodes', label: 'Nodes', icon: 'server' },
 		{ href: '/settings', label: 'Settings', icon: 'sliders' },
 	];
-	if (authEnabled) navItems.push({ href: '/orgs', label: 'Orgs', icon: 'org' });
+	if (authEnabled && canShowOrgsNav(user?.tier, userOrgs))
+		navItems.push({ href: '/orgs', label: 'Orgs', icon: 'org' });
 	if (authEnabled && user?.tier === 'platform_admin')
 		navItems.push({ href: '/admin', label: 'Admin', icon: 'shield' });
 
@@ -207,25 +213,6 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		}
 	}, []);
 
-	const refreshCredits = useCallback(async () => {
-		try {
-			const token = window.localStorage.getItem('ck:auth_token');
-			const headers: Record<string, string> = {};
-			if (token) headers['Authorization'] = `Bearer ${token}`;
-			// Use active org (from store or localStorage), not hardcoded first org
-			const orgId = getActiveOrgId();
-			if (orgId) {
-				const res = await fetch(`/api/orgs/${orgId}/credits`, { headers });
-				if (!res.ok) return;
-				const credits = await res.json();
-				const left = credits.available_seconds;
-				setCreditBalance(left == null ? null : { hours: (Math.max(0, left) / 3600).toFixed(1), positive: left > 0 });
-			}
-		} catch {
-			/* ignore */
-		}
-	}, []);
-
 	// Everything that socket events keep current, refetched over REST. The
 	// `jobs` topic covers jobs, clips and credits; `nodes` covers nodes.
 	const refreshLiveStores = useCallback(
@@ -237,7 +224,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 			}
 			if (nodes) refreshNodes();
 		},
-		[refreshCredits],
+		[],
 	);
 
 	const handleMessage = useCallback(
@@ -293,7 +280,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 				refreshNodes();
 			}
 		},
-		[refreshCredits],
+		[],
 	);
 
 	const initAppStores = useCallback(() => {
@@ -334,6 +321,14 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		useSystem.setState({ wsConnected: connected });
 	}, [connected]);
 
+	useEffect(() => {
+		if (lastOrgIdRef.current === activeOrgId) return;
+		lastOrgIdRef.current = activeOrgId;
+		if (!authChecked || isPublicPage || !authEnabled || !activeOrgId) return;
+		useCredits.setState({ availableSeconds: null, orgId: activeOrgId });
+		void refreshCredits();
+	}, [activeOrgId, authChecked, isPublicPage, authEnabled]);
+
 	// Re-check when navigating from public page (login/signup) to app page
 	useEffect(() => {
 		const isPublic =
@@ -368,6 +363,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 				const { enabled } = await initAuth();
 				if (cancelled) return;
 				setAuthEnabled(enabled);
+				useCredits.setState({ authEnabled: enabled });
 				if (enabled) {
 					if (!token && !isPublic) {
 						// No token on an app page — redirect to login
@@ -416,11 +412,15 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	}
 
 	function handleOrgSwitch(orgId: string) {
+		lastOrgIdRef.current = orgId;
 		switchOrg(orgId);
 		// Refresh all data-dependent stores for the new org context
 		refreshClips();
 		refreshJobs();
-		if (authEnabled) refreshCredits();
+		if (authEnabled) {
+			useCredits.setState({ availableSeconds: null, orgId });
+			void refreshCredits();
+		}
 	}
 
 	if (isPublicPage) {
@@ -565,20 +565,20 @@ export default function AppShell({ children }: { children: ReactNode }) {
 									</>
 								) : (
 									<>
-										{creditBalance && (
+										{creditsLabel && (
 											<div
 												title="GPU credits"
-												aria-label={`GPU hours left: ${creditBalance.hours}`}
+												aria-label={`GPU credits: ${creditsLabel}`}
 												role="status"
 												className={cx(
 													styles['credit-indicator'],
-													creditBalance.positive ? styles.positive : '',
-													!creditBalance.positive ? styles.negative : '',
+													(availableSeconds ?? 0) > 0 ? styles.positive : '',
+													(availableSeconds ?? 0) <= 0 ? styles.negative : '',
 												)}
 											>
 												<span className={styles['credit-icon']}>GPU</span>
 												<span className={styles['credit-amt']}>
-													{creditBalance.hours}h left
+													{creditsLabel}
 												</span>
 											</div>
 										)}

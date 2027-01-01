@@ -3,6 +3,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { adminFetch } from '../adminFetch';
 import { getStoredUser } from '@/lib/auth';
+import { formatCreditsLeft } from '@/lib/credits';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import ContextMenu, { type MenuItem } from '@/components/ContextMenu';
 import { EmptyState, LoadError, LoadingState } from '@/components/AsyncState';
@@ -19,6 +20,31 @@ interface GrantResult {
 	msg: string;
 	ok: boolean;
 	failures?: { org_id: string; error: string }[];
+}
+
+interface UserActivityCredit {
+	org_id: string;
+	org_name: string;
+	personal: boolean;
+	available_seconds: number | null;
+	contributed_seconds: number;
+	consumed_seconds: number;
+}
+
+interface UserActivity {
+	credits: UserActivityCredit[];
+	credit_ratio: number;
+	totals: {
+		contributed_hours: number;
+		consumed_hours: number;
+	};
+	jobs: {
+		total: number;
+		completed: number;
+		failed: number;
+		running: number;
+		frames: number;
+	};
 }
 
 interface RowMenuState {
@@ -79,11 +105,12 @@ export default function AdminUsersPage() {
 
 	// Expandable user detail
 	const [expandedUser, setExpandedUser] = useState<string | null>(null);
-	const [userActivity, setUserActivity] = useState<any>(null);
+	const [userActivity, setUserActivity] = useState<UserActivity | null>(null);
 	const [activityLoading, setActivityLoading] = useState(false);
 	const [activityError, setActivityError] = useState<string | null>(null);
 
 	// Credit grant (single user)
+	const [grantOrgId, setGrantOrgId] = useState('');
 	const [grantHours, setGrantHours] = useState('');
 	const [grantInProgress, setGrantInProgress] = useState(false);
 	const [grantResult, setGrantResult] = useState<{ msg: string; ok: boolean } | null>(null);
@@ -388,15 +415,25 @@ export default function AdminUsersPage() {
 		setGrantInProgress(true);
 		setGrantResult(null);
 		try {
-			const res = await adminFetch('/api/admin/credits/grant', {
+			const res = (await adminFetch('/api/admin/credits/grant', {
 				method: 'POST',
 				body: JSON.stringify({ org_id: orgId, hours }),
-			});
-			const bal = (res.balance_seconds / 3600).toFixed(1);
-			const msg = `${hours > 0 ? '+' : ''}${hours}h applied. Balance: ${bal}h`;
+			})) as { available_seconds: number | null };
+			const leftText = formatCreditsLeft(res.available_seconds) ?? 'No limit';
+			const msg = `${hours > 0 ? '+' : ''}${hours}h granted. ${leftText}.`;
 			setGrantResult({ msg, ok: true });
 			setStatusMessage(msg);
 			setGrantHours('');
+			setUserActivity((prev) =>
+				prev
+					? {
+							...prev,
+							credits: prev.credits.map((c) =>
+								c.org_id === orgId ? { ...c, available_seconds: res.available_seconds } : c,
+							),
+						}
+					: prev,
+			);
 		} catch (e) {
 			setGrantResult({ msg: e instanceof Error ? e.message : 'Failed', ok: false });
 		} finally {
@@ -408,7 +445,8 @@ export default function AdminUsersPage() {
 		setActivityLoading(true);
 		setActivityError(null);
 		try {
-			setUserActivity(await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}/activity`));
+			const data = (await adminFetch(`/api/admin/users/${encodeURIComponent(userId)}/activity`)) as UserActivity;
+			setUserActivity(data);
 		} catch (e) {
 			setActivityError(e instanceof Error ? e.message : 'Failed to load activity');
 		} finally {
@@ -422,6 +460,7 @@ export default function AdminUsersPage() {
 			return;
 		}
 		setExpandedUser(userId);
+		setGrantOrgId('');
 		setGrantHours('');
 		setGrantResult(null);
 		setUserActivity(null);
@@ -764,6 +803,46 @@ export default function AdminUsersPage() {
 							const isMenuOpen = menu?.user.user_id === u.user_id;
 							const statusMeta = getStatusMeta(u);
 							const flags = flagsByUser.get(u.user_id);
+							const activityCredits = isExpanded ? (userActivity?.credits ?? []) : [];
+							const grantOrgs =
+								activityCredits.length > 0
+									? activityCredits.map((c) => ({
+											org_id: c.org_id,
+											name: c.org_name,
+											personal: c.personal,
+											available_seconds: c.available_seconds,
+											hasCredits: true,
+										}))
+									: (u.orgs ?? []).map((o) => ({
+											org_id: o.org_id,
+											name: o.name,
+											personal: false,
+											available_seconds: null as number | null,
+											hasCredits: false,
+										}));
+							const defaultGrantOrgId =
+								grantOrgs.find((o) => o.personal)?.org_id ?? grantOrgs[0]?.org_id ?? '';
+							const selectedGrantOrgId =
+								isExpanded && grantOrgId && grantOrgs.some((o) => o.org_id === grantOrgId)
+									? grantOrgId
+									: defaultGrantOrgId;
+							const selectedGrantOrg =
+								grantOrgs.find((o) => o.org_id === selectedGrantOrgId) ?? null;
+							const selectedBalance =
+								selectedGrantOrg?.hasCredits
+									? (formatCreditsLeft(selectedGrantOrg.available_seconds) ?? 'No limit')
+									: null;
+							const parsedGrantHours = parseFloat(grantHours);
+							const creditRatio = isExpanded ? userActivity?.credit_ratio : undefined;
+							const grantHint =
+								grantHours.trim() !== '' &&
+								Number.isFinite(parsedGrantHours) &&
+								parsedGrantHours !== 0 &&
+								creditRatio != null &&
+								creditRatio !== 0 &&
+								creditRatio !== 1
+									? `${parsedGrantHours > 0 ? 'Adds' : 'Removes'} ${Number(Math.abs(parsedGrantHours * creditRatio).toFixed(2))}h of use`
+									: null;
 							const rowClass = [
 								styles['user-row'],
 								isExpanded ? styles.expanded : '',
@@ -962,19 +1041,19 @@ export default function AdminUsersPage() {
 																<div className={styles['detail-row']}>
 																	<span className={styles['detail-label']}>Jobs submitted</span>
 																	<span className={styles['detail-value']}>
-																		{userActivity.job_count ?? 0}
+																		{userActivity.jobs.total}
 																	</span>
 																</div>
 																<div className={styles['detail-row']}>
 																	<span className={styles['detail-label']}>Frames processed</span>
 																	<span className={styles['detail-value']}>
-																		{userActivity.total_frames ?? 0}
+																		{userActivity.jobs.frames}
 																	</span>
 																</div>
 																<div className={styles['detail-row']}>
-																	<span className={styles['detail-label']}>GPU time</span>
+																	<span className={styles['detail-label']}>GPU time used by their organizations</span>
 																	<span className={styles['detail-value']}>
-																		{((userActivity.total_gpu_seconds ?? 0) / 3600).toFixed(1)}h
+																		{userActivity.totals.consumed_hours.toFixed(1)}h
 																	</span>
 																</div>
 															</div>
@@ -997,9 +1076,28 @@ export default function AdminUsersPage() {
 															))}
 														</select>
 													</label>
-													{u.orgs && u.orgs.length > 0 && (
+													{grantOrgs.length > 0 && (
 														<div className={styles['credit-grant']}>
 															<span className={styles['detail-label']}>Credits:</span>
+															{grantOrgs.length > 1 && (
+																<select
+																	className={styles['filter-select']}
+																	aria-label={`Organization for ${name}`}
+																	value={selectedGrantOrgId}
+																	onChange={(e) => {
+																		setGrantOrgId(e.target.value);
+																		setGrantResult(null);
+																	}}
+																>
+																	{grantOrgs.map((org) => (
+																		<option key={org.org_id} value={org.org_id}>
+																			{org.hasCredits
+																				? `${org.name} (${formatCreditsLeft(org.available_seconds) ?? 'No limit'})`
+																				: org.name}
+																		</option>
+																	))}
+																</select>
+															)}
 															<input
 																type="number"
 																step="0.5"
@@ -1009,17 +1107,23 @@ export default function AdminUsersPage() {
 																value={grantHours}
 																onChange={(e) => setGrantHours(e.target.value)}
 																onKeyDown={(e) => {
-																	if (e.key === 'Enter' && u.orgs?.[0]) grantCredits(u.orgs[0].org_id);
+																	if (e.key === 'Enter' && selectedGrantOrgId) grantCredits(selectedGrantOrgId);
 																}}
 															/>
+															{selectedBalance && (
+																<span className={styles['credit-left']}>{selectedBalance}</span>
+															)}
 															<button
 																type="button"
 																className={styles['btn-grant']}
-																onClick={() => grantCredits(u.orgs![0].org_id)}
-																disabled={grantInProgress}
+																onClick={() => grantCredits(selectedGrantOrgId)}
+																disabled={grantInProgress || !selectedGrantOrgId}
 															>
 																{grantInProgress ? '...' : 'Grant'}
 															</button>
+															{grantHint && (
+																<span className={styles['grant-hint']}>{grantHint}</span>
+															)}
 															{grantResult && (
 																<span
 																	className={`${styles['grant-msg']} ${grantResult.ok ? styles['grant-ok'] : styles['grant-err']}`}

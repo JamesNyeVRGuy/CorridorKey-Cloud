@@ -161,26 +161,28 @@ export default function OrgsPage() {
 							</Card>
 						);
 					})}
-					<Card title="New organization" hint="Share clips, storage and GPU credits with your team.">
-						{createError && <Message>{createError}</Message>}
-						{teams.limit !== null && (
-							<Hint>
-								{`${teams.owned} of ${teams.limit} team organizations used. Free hours and team storage are shared between all your organizations.`}
-							</Hint>
-						)}
-						{!full && (<InlineForm onSubmit={() => void createOrg()}>
-							<Input
-								type="text"
-								aria-label="Name of the new organization"
-								value={newOrgName}
-								onChange={(e) => setNewOrgName(e.target.value)}
-								placeholder="Studio name"
-							/>
-							<Button type="submit" disabled={creating || !newOrgName.trim()}>
-								{creating ? 'Creating…' : 'Create'}
-							</Button>
-						</InlineForm>)}
-					</Card>
+					{teams.limit !== 0 && (
+						<Card title="New organization" hint="Share clips, storage and GPU credits with your team.">
+							{createError && <Message>{createError}</Message>}
+							{teams.limit !== null && (
+								<Hint>
+									{`${teams.owned} of ${teams.limit} team organizations used. Free hours and team storage are shared between all your organizations.`}
+								</Hint>
+							)}
+							{!full && (<InlineForm onSubmit={() => void createOrg()}>
+								<Input
+									type="text"
+									aria-label="Name of the new organization"
+									value={newOrgName}
+									onChange={(e) => setNewOrgName(e.target.value)}
+									placeholder="Studio name"
+								/>
+								<Button type="submit" disabled={creating || !newOrgName.trim()}>
+									{creating ? 'Creating…' : 'Create'}
+								</Button>
+							</InlineForm>)}
+						</Card>
+					)}
 				</CardGrid>
 			)}
 		</Page>

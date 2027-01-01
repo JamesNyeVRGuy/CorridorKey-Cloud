@@ -367,6 +367,7 @@
 .credit-amt {
 	font-size: 13px;
 	font-weight: 600;
+	font-variant-numeric: tabular-nums;
 }
 .credit-indicator.positive .credit-amt {
 	color: var(--state-complete);

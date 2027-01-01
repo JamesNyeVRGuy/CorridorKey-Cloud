@@ -4,7 +4,8 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { LoadError, LoadingState } from '@/components/AsyncState';
 import { getStoredUser } from '@/lib/auth';
-import { loadUserOrgs } from '@/lib/stores/orgs';
+import { canShowOrgsNav } from '@/lib/orgAccess';
+import { loadUserOrgs, useOrgs } from '@/lib/stores/orgs';
 import { toast } from '@/lib/stores/toasts';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { Button } from '@/components/ui/button';
@@ -79,7 +80,8 @@ const FORMATS: Record<string, string> = { json: 'JSON', discord: 'Discord', slac
 
 const subscribeNoop = () => () => {};
 const getUserIdSnapshot = () => getStoredUser()?.id ?? '';
-const getUserIdServerSnapshot = () => '';
+const getUserTierSnapshot = () => getStoredUser()?.tier ?? '';
+const getUserServerSnapshot = () => '';
 
 async function authFetch<T>(path: string, opts?: RequestInit): Promise<T> {
 	const token = localStorage.getItem('ck:auth_token');
@@ -119,7 +121,10 @@ export default function OrgDetailPage() {
 	);
 	const [newWebhookFormat, setNewWebhookFormat] = useState('json');
 
-	const userId = useSyncExternalStore(subscribeNoop, getUserIdSnapshot, getUserIdServerSnapshot);
+	const userId = useSyncExternalStore(subscribeNoop, getUserIdSnapshot, getUserServerSnapshot);
+	const userTier = useSyncExternalStore(subscribeNoop, getUserTierSnapshot, getUserServerSnapshot);
+	const userOrgs = useOrgs((s) => s.userOrgs);
+	const showOrgsNav = canShowOrgsNav(userTier, userOrgs);
 
 	const loadAll = useCallback(async () => {
 		const [orgRes, membersRes, creditsRes, storageRes, alRes, prefsRes, hooksRes] =
@@ -246,8 +251,9 @@ export default function OrgDetailPage() {
 
 	const deleteOrg = async () => {
 		await authFetch(`/api/orgs/${orgId}`, { method: 'DELETE' });
-		void loadUserOrgs();
-		router.push('/orgs');
+		await loadUserOrgs();
+		const refreshed = useOrgs.getState().userOrgs;
+		router.push(canShowOrgsNav(getStoredUser()?.tier, refreshed) ? '/orgs' : '/clips');
 	};
 
 	/** Runs a change and reports a failure instead of losing it. */
@@ -284,7 +290,7 @@ export default function OrgDetailPage() {
 					<PageHeader
 						title={org.name}
 						badge={<OrgTypeBadge personal={org.personal} />}
-						back={{ href: '/orgs', label: 'Organizations' }}
+						back={showOrgsNav ? { href: '/orgs', label: 'Organizations' } : { href: '/profile', label: 'Profile' }}
 					/>
 
 					<Stats>
