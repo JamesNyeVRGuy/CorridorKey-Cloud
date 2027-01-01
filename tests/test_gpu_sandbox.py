@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import socket
 import struct
@@ -59,6 +60,7 @@ _SECRETS = (
 def _environment(monkeypatch, tmp_path):
     for name in (
         "CK_LOCAL_GPU_SANDBOX",
+        "CK_LOCAL_GPU_SCOPE",
         "CK_LOCAL_GPU_MEMORY_MB",
         "CK_LOCAL_GPU_SECONDS_PER_FRAME",
         "CK_MEDIA_SANDBOX",
@@ -79,6 +81,11 @@ def _clip(clips_dir: Path, name: str = "shot") -> Path:
     frames.mkdir(parents=True)
     assert cv2.imwrite(str(frames / "frame_000000.png"), np.zeros((16, 24, 3), np.uint8))
     return clips_dir / name
+
+
+def _sign_in_on(monkeypatch, base: Path) -> None:
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    monkeypatch.setattr(org_isolation, "_base_clips_dir", str(base))
 
 
 @pytest.fixture
@@ -171,11 +178,17 @@ def test_confinement_is_applied_with_the_policy(monkeypatch):
     assert calls["syscalls"] == {"allow_exec": True, "allow_processes": True, "allow_unix_sockets": True}
 
 
-def test_scope_is_the_organization_folder(monkeypatch, tmp_path):
-    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
-    monkeypatch.setattr(org_isolation, "_base_clips_dir", str(tmp_path))
+@pytest.mark.parametrize(
+    ("setting", "per_org"),
+    [(None, False), ("", False), ("clip", False), ("organization", False), ("org", True), (" ORG ", True)],
+)
+def test_scope_is_the_clip_unless_set_to_org(monkeypatch, tmp_path, setting, per_org):
+    _sign_in_on(monkeypatch, tmp_path)
+    if setting is not None:
+        monkeypatch.setenv("CK_LOCAL_GPU_SCOPE", setting)
     clip = _clip(tmp_path / "org-a")
-    assert gpu_sandbox.job_scope(str(clip), str(tmp_path / "org-a")) == os.path.realpath(tmp_path / "org-a")
+    expected = tmp_path / "org-a" if per_org else clip
+    assert gpu_sandbox.job_scope(str(clip), str(tmp_path / "org-a")) == os.path.realpath(expected)
     # No organization: the base directory would expose every tenant.
     assert gpu_sandbox.job_scope(str(clip), str(tmp_path)) == os.path.realpath(clip)
     with pytest.raises(CorridorKeyError):
@@ -252,6 +265,85 @@ def test_callbacks_fire_and_the_worker_is_reused_within_a_scope(pool, events, tm
     assert _worker_pid(other) != _worker_pid(first)
     with pytest.raises(ProcessLookupError):
         os.kill(_worker_pid(first), 0)
+
+
+@linux_only
+@pytest.mark.parametrize("setting", ["clip", "org"])
+def test_with_sign_in_on_the_worker_is_reused_for_the_same_clip(pool, events, monkeypatch, tmp_path, setting):
+    _sign_in_on(monkeypatch, tmp_path)
+    monkeypatch.setenv("CK_LOCAL_GPU_SCOPE", setting)
+    org = tmp_path / "org-a"
+    _clip(org, "one"), _clip(org, "two")
+    queue = InMemoryJobState()
+
+    def run(name: str) -> int:
+        job = _submit(queue, name)
+        _run(queue, job, org)
+        assert job.status == JobStatus.COMPLETED, job.error_message
+        return _worker_pid(org / name)
+
+    pid = run("one")
+    assert run("one") == pid
+    other = run("two")
+    assert (other == pid) == (setting == "org")
+    assert _alive(pid) == (setting == "org")
+
+
+@linux_only
+@needs_landlock
+@pytest.mark.parametrize(("setting", "outcome"), [("clip", "PermissionError"), ("org", "allowed")])
+def test_another_clip_of_the_organization_is_out_of_reach(pool, events, monkeypatch, tmp_path, setting, outcome):
+    _sign_in_on(monkeypatch, tmp_path)
+    monkeypatch.setenv("CK_LOCAL_GPU_SCOPE", setting)
+    org = tmp_path / "org-a"
+    clip = _clip(org)
+    sibling = _clip(org, "other") / "Frames" / "frame_000000.png"
+    nowhere = str(tmp_path / "nowhere")
+    targets = dict.fromkeys(("other_org", "app_secret", "outside", "unix_socket"), nowhere)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="probe", targets={**targets, "sibling": str(sibling)})
+    _run(queue, job, org)
+    assert job.status == JobStatus.COMPLETED, job.error_message
+    seen = json.loads((clip / "probe.json").read_text())
+    assert (seen["read_sibling"], seen["write_sibling"], seen["write_clip"]) == (outcome, outcome, "allowed")
+
+
+@linux_only
+def test_a_recreated_clip_gets_a_new_worker(pool, events, monkeypatch, tmp_path, caplog):
+    _sign_in_on(monkeypatch, tmp_path)
+    org = tmp_path / "org-a"
+    clip = _clip(org)
+    queue = InMemoryJobState()
+    with caplog.at_level("INFO", logger="web.api.gpu_sandbox"):
+        _run(queue, _submit(queue), org)
+        first = _worker_pid(clip)
+        shutil.rmtree(clip)
+        _clip(org)
+        job = _submit(queue)
+        _run(queue, job, org)
+    assert job.status == JobStatus.COMPLETED, job.error_message
+    assert _worker_pid(clip) != first
+    logged = [r.getMessage() for r in caplog.records if r.name == "web.api.gpu_sandbox"]
+    assert any(line.startswith("Started a GPU worker; ready in ") for line in logged)
+    assert any(line.startswith("Replaced the GPU worker (the folder was recreated); ready in ") for line in logged)
+    assert not any("shot" in line or "org-a" in line for line in logged)
+
+
+@linux_only
+def test_closing_a_worker_ends_every_process_it_started(pool, events, tmp_path):
+    clip = _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="leave_child")
+    _run(queue, job, tmp_path)
+    assert job.status == JobStatus.COMPLETED, job.error_message
+    child = int((clip / "child.pid").read_text())
+    assert _alive(child)
+    gpu_sandbox.unload()
+    try:
+        _wait_for(lambda: not _alive(child), 5)
+    finally:
+        if _alive(child):
+            os.kill(child, signal.SIGKILL)
 
 
 @linux_only

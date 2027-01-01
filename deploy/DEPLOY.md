@@ -638,8 +638,8 @@ the API process either. Each GPU has one worker process:
 - its environment is an allowlist (system paths, `CUDA_*`, `NVIDIA_*`, ROCm
   settings, `CK_WEIGHTS_DIR`, `CK_VMS_DIR`, media limits), so it holds no
   database, Redis, JWT, GoTrue, SMTP, storage, webhook or Hugging Face secret;
-- Landlock limits it to one organization's clips, the model weights, the Python
-  and system libraries, the GPU devices and a private scratch directory. It
+- Landlock limits it to one clip (with sign-in off, the whole clips folder),
+  the model weights, the Python and system libraries, the GPU devices and a private scratch directory. It
   cannot create symlinks or special files among the clips, and it may execute
   only `ffmpeg`;
 - a seccomp filter denies every socket family except creating Unix stream and
@@ -649,12 +649,23 @@ the API process either. Each GPU has one worker process:
 - input headers are checked (type, dimensions, size) before the engine opens a
   file.
 
-The worker keeps the model loaded and serves following jobs of the same
-organization. A job for another organization gets a new process, which loads
-the model again (seconds to tens of seconds, depending on the disk). On a
-server where organizations alternate often, expect that cost per switch. A
-failed job also replaces the worker. A job with no organization on a
-multi-tenant server is limited to its own clip.
+The worker keeps the model loaded for following jobs it is allowed to serve.
+With sign-in on, that means jobs on the same clip (retries, pipeline steps,
+shards). A job on another clip gets a new process, so that an upload which takes
+over a worker through a decoder flaw can touch only its own clip. A failed or
+stopped job also replaces the worker. With sign-in off there is one trust
+domain, and one worker serves every clip.
+
+The cost is loading the model once per clip: about 15 seconds on an RTX 4070,
+longer from a slow disk. At 1.5 seconds per frame that adds about 3% to a
+300-frame clip, and much more to very short clips. The loading time counts
+towards the organization's GPU credits.
+
+`CK_LOCAL_GPU_SCOPE=org` lets one worker serve all of an organization's clips,
+and replaces it only when a job belongs to another organization. It is faster,
+but a malicious upload can then read and change every clip in that organization,
+including later jobs of other users. A job with no organization is still limited
+to its own clip.
 
 Limits of this protection:
 
@@ -670,9 +681,10 @@ Limits of this protection:
   in compose) to cover those too.
 - Without Landlock (Linux older than 5.13) the file restrictions are absent and
   a warning is logged.
-- Clips must be real files below the organization folder. Projects that
-  reference a video elsewhere (`original_path`) cannot run while the sandbox is
-  on.
+- Clips must be real files below the folder the worker may read (see above).
+  Projects that reference a video elsewhere (`original_path`) cannot run while
+  the sandbox is on.
+- The clip that carried the exploit, and later jobs on it, are not protected.
 - Worker log lines go to the container log, not the admin log viewer.
 
 A sandboxed job always ends. The API kills its worker, and starts a new one for
@@ -693,6 +705,7 @@ within reach of a decoder exploit and without these limits. A warning is logged.
 | --- | --- | --- |
 | `CK_MEDIA_SANDBOX` | `on` | `off` decodes in the API process. Local development and tests only. |
 | `CK_LOCAL_GPU_SANDBOX` | `on` | `off` runs local GPU jobs unconfined. |
+| `CK_LOCAL_GPU_SCOPE` | `clip` | What a local GPU worker can touch with sign-in on. `org` reuses it across an organization's clips. Any other value means `clip`. |
 | `CK_LOCAL_GPU_SECONDS_PER_FRAME` | `30` | Time allowed per frame of a local GPU job, on top of 1800 seconds. `0` turns the limit off. |
 | `CK_LOCAL_GPU_MEMORY_MB` | `0` | Host memory for a local GPU job. `0` means 75% of the host or container limit, divided by the number of local GPUs. |
 | `CK_MEDIA_SANDBOX_WORKERS` | `4` | Concurrent decode workers per API process. |
