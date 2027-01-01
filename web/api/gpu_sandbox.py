@@ -33,12 +33,13 @@ import tempfile
 import threading
 import time
 
-from backend.clip_state import ClipState
+from backend.clip_state import ClipState, set_original_path_checker
 from backend.errors import CorridorKeyError, JobCancelledError
 
 from . import media_confine, media_sandbox
 
 logger = logging.getLogger(__name__)
+worker_logger = logging.getLogger(f"{__name__}.worker")
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _WORKER_SCRIPT = os.path.join(_HERE, "gpu_sandbox_worker.py")
@@ -69,6 +70,11 @@ _CANCEL_GRACE = 30.0
 _JOB_BASE_SECONDS = 1800
 _JOB_MAX_SECONDS = 86400
 _MEMORY_CHECK_SECONDS = 1.0
+_LOG_LINE_CHARS = 2000
+_LOG_LINES_PER_SECOND = 50
+# Terminal escape sequences, then anything else that could break a line or reorder it.
+_ESCAPES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]")
 
 
 def _off(name: str) -> bool:
@@ -284,6 +290,24 @@ def job_scope(clip_root: str, clips_dir: str) -> str:
     return scope if _within(root, scope) else root
 
 
+def original_path_allowed(clip_root: str, path: str) -> bool:
+    """With sign-in on, a source video outside its clip must be in the clip's organization folder."""
+    from .auth import AUTH_ENABLED
+    from .org_isolation import get_base_clips_dir
+
+    if not AUTH_ENABLED:
+        return True
+    owner, base = clip_root, get_base_clips_dir()
+    if base:
+        first = os.path.relpath(os.path.abspath(clip_root), os.path.abspath(base)).split(os.sep)[0]
+        if first not in (os.curdir, os.pardir):
+            owner = os.path.join(base, first)
+    return _within(os.path.realpath(path), os.path.realpath(owner))
+
+
+set_original_path_checker(original_path_allowed)
+
+
 def _check_video_input(clip) -> None:
     """Reject a mislabelled or oversized video before the engine gets the clip."""
     asset = clip.input_asset
@@ -311,30 +335,87 @@ def _vram(value) -> dict:
     if not isinstance(value, dict):
         return {}
     keys = ("total", "reserved", "allocated", "free")
-    out = {k: float(value[k]) for k in keys if isinstance(value.get(k), (int, float))}
+    # The range also drops NaN and infinity, which the API cannot send as JSON.
+    out = {k: float(value[k]) for k in keys if isinstance(value.get(k), (int, float)) and 0 <= value[k] < 1e6}
     out["name"] = _text(value.get("name", ""), 100)
     return out
+
+
+def _clean_log_line(raw: bytes) -> str:
+    # A progress bar redraws its line with \r: keep what a terminal would show.
+    text = raw.decode("utf-8", "replace").rstrip("\r").rsplit("\r", 1)[-1]
+    return _CONTROLS.sub("", _ESCAPES.sub("", text).replace("\t", " "))[:_LOG_LINE_CHARS]
+
+
+def _forward_log(stream, label: str) -> None:
+    """Log what a worker writes to stderr until the pipe closes.
+
+    Runs on its own thread and always reads, so the worker never waits for the API.
+    """
+    window, sent, dropped = 0.0, 0, 0
+    pending, overlong = b"", False
+
+    def report_dropped() -> None:
+        nonlocal dropped
+        if dropped:
+            worker_logger.warning("[gpu-worker %s] suppressed %d log lines", label, dropped)
+            dropped = 0
+
+    def emit(raw: bytes) -> None:
+        nonlocal window, sent, dropped
+        now = time.monotonic()
+        if now - window >= 1:
+            report_dropped()
+            window, sent = now, 0
+        if sent >= _LOG_LINES_PER_SECOND:
+            dropped += 1
+        elif line := _clean_log_line(raw):
+            sent += 1
+            worker_logger.info("[gpu-worker %s] %s", label, line)
+
+    with stream:
+        while chunk := stream.read(1 << 16):
+            if overlong:  # the rest of a line that was already logged
+                _, newline, chunk = chunk.partition(b"\n")
+                overlong = not newline
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                emit(line)
+            pending = pending[pending.rfind(b"\r", 0, -1) + 1 :]  # overwritten progress
+            if len(pending) > 4 * _LOG_LINE_CHARS:
+                emit(pending)
+                pending, overlong = b"", True
+    if pending:
+        emit(pending)
+    report_dropped()
 
 
 class _Worker:
     def __init__(self, scope: str, gpu_id: str | None):
         self.scope = scope
         self.reserved_bytes = 0
+        self.vram_info: dict = {}  # the last one it reported
         self.scratch = tempfile.mkdtemp(prefix="ck-gpu-", dir=os.environ.get("CK_TEMP_DIR", "").strip() or None)
         self._buffer = b""
         self.proc = None
+        self._log_thread = None
         try:
             policy = build_policy(scope, self.scratch)
             self.proc = subprocess.Popen(
                 [sys.executable, "-I", _WORKER_SCRIPT],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 env=child_env(self.scratch, gpu_id),
                 cwd=self.scratch,
                 bufsize=0,
                 close_fds=True,
                 start_new_session=True,
             )
+            self._log_thread = threading.Thread(
+                target=_forward_log, args=(self.proc.stderr, gpu_id or "0"), daemon=True, name="gpu-worker-log"
+            )
+            self._log_thread.start()
             # The worker can open these pipes itself, to fill or drain them. Never block on one.
             os.set_blocking(self.proc.stdin.fileno(), False)
             os.set_blocking(self.proc.stdout.fileno(), False)
@@ -400,6 +481,8 @@ class _Worker:
             self.proc.stdin.close()
             self.proc.stdout.close()
             self.proc.wait(timeout=30)
+        if self._log_thread is not None:
+            self._log_thread.join(timeout=2)  # it closes the pipe once the log is read
         shutil.rmtree(self.scratch, ignore_errors=True)
 
 
@@ -426,6 +509,14 @@ class GPUSandbox:
         """GPU memory held by the first GPU's idle worker (its cached model)."""
         worker = self._slots[0].worker
         return worker.reserved_bytes if worker is not None else 0
+
+    def vram_info(self) -> dict | None:
+        """The last VRAM report of a live worker, or None."""
+        for slot in self._slots:
+            worker = slot.worker
+            if worker is not None and worker.alive and worker.vram_info.get("total"):
+                return worker.vram_info
+        return None
 
     def _acquire(self, scope: str) -> _Slot:
         with self._lock:
@@ -561,9 +652,11 @@ class GPUSandbox:
             check_limits()
             for message in worker.receive(_POLL_SECONDS):
                 kind = message.get("type")
-                if kind == "done":
+                if kind == "done" and message.get("job_id") == job.id:
                     return message
                 check_limits()  # a flood of messages must not postpone them
+                if message.get("job_id") != job.id:
+                    continue  # left over from an earlier job
                 if kind == "progress":
                     on_progress(job.clip_name, _count(message.get("current")), _count(message.get("total")))
                 elif kind == "phase":
@@ -576,6 +669,7 @@ class GPUSandbox:
                 elif kind == "warning":
                     on_warning(_text(message.get("message", "")))
                 elif kind == "vram" and (vram := _vram(message.get("vram"))):
+                    worker.vram_info = vram
                     on_vram(vram)
 
     def unload(self) -> None:
@@ -627,6 +721,10 @@ def set_pool(pool: GPUSandbox | None) -> None:
     global _pool
     with _pool_lock:
         _pool = pool
+
+
+def current_vram_info() -> dict | None:
+    return _pool.vram_info() if _pool is not None else None
 
 
 def unload() -> None:

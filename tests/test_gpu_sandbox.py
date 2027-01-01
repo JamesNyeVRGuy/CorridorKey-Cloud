@@ -26,6 +26,7 @@ from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.service import CorridorKeyService
 from web.api import auth, gpu_sandbox, gpu_sandbox_worker, media_confine, org_isolation, worker
 from web.api.media_validate import InvalidMedia
+from web.api.routes import system
 from web.api.state import InMemoryJobState
 
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sandbox needs Linux")
@@ -326,6 +327,19 @@ def test_failures_fail_the_job_and_replace_the_worker(pool, events, tmp_path, mo
 
 
 @linux_only
+def test_a_repeated_done_does_not_complete_the_next_job(pool, events, tmp_path):
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    _run(queue, _submit(queue, fake="twice"), tmp_path)
+    process = pool._slots[0].worker.proc
+    time.sleep(1)  # the second "done" is now waiting in the pipe
+    job = _submit(queue, fake="oom")
+    _run(queue, job, tmp_path)
+    assert process.poll() is not None  # the same worker took the job, and its failure replaced it
+    assert job.status == JobStatus.FAILED
+
+
+@linux_only
 def test_invalid_input_fails_the_job_without_naming_files(pool, events, tmp_path):
     clip = _clip(tmp_path)
     (clip / "Frames" / "frame_000000.png").write_bytes(b"not a png")
@@ -347,6 +361,80 @@ def test_unload_stops_the_idle_worker(pool, events, tmp_path):
     gpu_sandbox.unload()
     assert process.poll() is not None
     assert pool._slots[0].worker is None
+
+
+# --- Worker logs ---
+
+
+def _worker_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "web.api.gpu_sandbox.worker"]
+
+
+@linux_only
+def test_worker_output_reaches_the_api_log_and_never_stalls_the_job(pool, events, tmp_path, caplog):
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="noisy")
+    with caplog.at_level("INFO"):
+        thread = _start(queue, job, tmp_path)
+        thread.join(timeout=60)
+        assert not thread.is_alive()
+        gpu_sandbox.unload()
+    assert job.status == JobStatus.COMPLETED, job.error_message
+    lines = _worker_lines(caplog)
+    assert "[gpu-worker 0] hello from the worker" in lines
+    assert len(lines) < 1000  # 100000 were written
+    assert any("suppressed" in line for line in lines)
+
+
+def _forwarded(caplog, data: bytes) -> list[str]:
+    read, write = os.pipe()
+    thread = threading.Thread(target=gpu_sandbox._forward_log, args=(os.fdopen(read, "rb", 0), "0"))
+    with caplog.at_level("INFO"):
+        thread.start()
+        with os.fdopen(write, "wb") as stream:
+            stream.write(data)
+        thread.join(timeout=10)
+    return [line.removeprefix("[gpu-worker 0] ") for line in _worker_lines(caplog)]
+
+
+def test_worker_log_lines_are_cleaned(caplog):
+    data = (
+        b"\x1b[31mred\x1b[0m \x1b]0;title\x07a\tb\x00\x08\xe2\x80\xa8c\r\n"
+        b" 10%|#\r 99%|##\r100%|###\n"
+        b"\n" + b"y" * 100_000 + b"\n" + b"bad \xff\nlast"
+    )
+    assert _forwarded(caplog, data) == ["red a bc", "100%|###", "y" * 2000, "bad \ufffd", "last"]
+
+
+def test_worker_log_lines_are_limited_per_second(caplog, monkeypatch):
+    monkeypatch.setattr(gpu_sandbox.time, "monotonic", lambda: 100.0)
+    lines = _forwarded(caplog, b"x\n" * 60)
+    assert lines == ["x"] * 50 + ["suppressed 10 log lines"]
+
+
+# --- VRAM without nvidia-smi ---
+
+
+@linux_only
+def test_vram_comes_from_the_worker_when_nvidia_smi_is_missing(pool, events, tmp_path, monkeypatch):
+    service = MagicMock()
+    service.get_vram_info.return_value = {}
+    monkeypatch.setattr(system, "get_service", lambda: service)
+    monkeypatch.setattr(system, "_nvidia_smi_vram", lambda: None)
+    assert not system.get_vram().available
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    _run(queue, _submit(queue), tmp_path)
+    info = system.get_vram()
+    assert (info.available, info.total, info.free, info.name) == (True, 8.0, 6.0, "fake")
+    gpu_sandbox.unload()
+    assert not system.get_vram().available
+
+
+def test_impossible_vram_values_are_dropped():
+    info = gpu_sandbox._vram({"total": float("nan"), "free": float("inf"), "reserved": 10**400, "allocated": -1})
+    assert info == {"name": ""}
 
 
 # --- Time, cancel and memory limits ---

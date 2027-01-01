@@ -214,8 +214,12 @@ def serve(service, jobs: Jobs, send) -> None:
         job.id = data["id"]
         jobs.start(job)
         result = {"type": "done"}
+
+        def reply(message: dict, job_id: str = job.id) -> None:
+            send({**message, "job_id": job_id})  # so the parent can tell jobs apart
+
         try:
-            result.update(status="completed", clip_state=run_job(service, request, job, send))
+            result.update(status="completed", clip_state=run_job(service, request, job, reply))
         except JobCancelledError:
             result.update(status="cancelled")
         except Exception as exc:
@@ -227,11 +231,11 @@ def serve(service, jobs: Jobs, send) -> None:
             )
         finally:
             jobs.finish()
-        send({**result, "reserved_bytes": _reserved_bytes()})
+        reply({**result, "reserved_bytes": _reserved_bytes()})
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")  # the API adds the time
     requests = sys.stdin.buffer
     reply = os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)  # engine prints go to the log, not the reply stream
