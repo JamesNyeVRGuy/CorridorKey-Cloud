@@ -344,7 +344,7 @@ def test_end_to_end_node_range_with_outside_collision(tmp_path: Path, monkeypatc
     client = TestClient(app)
 
     class Proxy:
-        def __init__(self, timeout=None, headers=None):
+        def __init__(self, headers=None, **_kwargs):
             self.headers = headers or {}
 
         def __enter__(self):
