@@ -218,8 +218,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
 				const res = await fetch(`/api/orgs/${orgId}/credits`, { headers });
 				if (!res.ok) return;
 				const credits = await res.json();
-				const hrs = (credits.balance_seconds / 3600).toFixed(1);
-				setCreditBalance({ hours: hrs, positive: credits.balance_seconds >= 0 });
+				const left = credits.available_seconds;
+				setCreditBalance(left == null ? null : { hours: (Math.max(0, left) / 3600).toFixed(1), positive: left > 0 });
 			}
 		} catch {
 			/* ignore */
@@ -568,7 +568,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 										{creditBalance && (
 											<div
 												title="GPU credits"
-												aria-label={`GPU credits: ${creditBalance.positive ? '+' : ''}${creditBalance.hours} hours`}
+												aria-label={`GPU hours left: ${creditBalance.hours}`}
 												role="status"
 												className={cx(
 													styles['credit-indicator'],
@@ -578,8 +578,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 											>
 												<span className={styles['credit-icon']}>GPU</span>
 												<span className={styles['credit-amt']}>
-													{creditBalance.positive ? '+' : ''}
-													{creditBalance.hours}h
+													{creditBalance.hours}h left
 												</span>
 											</div>
 										)}

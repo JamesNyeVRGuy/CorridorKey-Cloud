@@ -47,13 +47,17 @@ interface Member {
 interface Credits {
 	contributed_hours: number;
 	consumed_hours: number;
-	balance_seconds: number;
+	/** null = no limit */
+	available_seconds: number | null;
 }
 
 interface Storage {
 	used_gb: number;
 	quota_gb: number;
 	percent_used: number;
+	/** Other team orgs of the same owner on the same quota */
+	shared_with: number;
+	shared_used_gb: number;
 }
 
 interface Preferences {
@@ -286,17 +290,17 @@ export default function OrgDetailPage() {
 					<Stats>
 						{credits && (
 							<Stat
-								label="Credit balance"
-								value={`${(credits.balance_seconds / 3600).toFixed(1)}h`}
-								tone={credits.balance_seconds >= 0 ? 'good' : 'bad'}
-								detail={`${credits.contributed_hours}h in · ${credits.consumed_hours}h out`}
+								label="GPU hours left"
+								value={credits.available_seconds === null ? 'No limit' : `${(Math.max(0, credits.available_seconds) / 3600).toFixed(1)}h`}
+								tone={credits.available_seconds === null || credits.available_seconds > 0 ? 'good' : 'bad'}
+								detail={`${credits.consumed_hours}h used so far`}
 							/>
 						)}
 						{storage && (
 							<Stat
 								label="Storage"
 								value={`${storage.used_gb} GB`}
-								detail={`of ${storage.quota_gb} GB`}
+								detail={storage.shared_with > 0 ? `${storage.shared_used_gb} of ${storage.quota_gb} GB used by all the owner's teams` : `of ${storage.quota_gb} GB`}
 								percent={storage.percent_used}
 							/>
 						)}

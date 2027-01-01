@@ -6,7 +6,7 @@ import { getStoredUser } from '@/lib/auth';
 import { loadUserOrgs } from '@/lib/stores/orgs';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Badge, Card, CardGrid, InlineForm, Message, Meter, OrgTypeBadge, Page, PageHeader, Row, Rows } from '@/components/page';
+import { Badge, Card, CardGrid, Hint, InlineForm, Message, Meter, OrgTypeBadge, Page, PageHeader, Row, Rows } from '@/components/page';
 
 interface OrgInfo {
 	org_id: string;
@@ -17,7 +17,8 @@ interface OrgInfo {
 }
 
 interface OrgCredits {
-	balance_seconds: number;
+	/** null = no limit */
+	available_seconds: number | null;
 }
 
 interface OrgStorage {
@@ -52,6 +53,7 @@ export default function OrgsPage() {
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
 	const [newOrgName, setNewOrgName] = useState('');
+	const [teams, setTeams] = useState<{ owned: number; limit: number | null }>({ owned: 0, limit: null });
 	const [creating, setCreating] = useState(false);
 	const [createError, setCreateError] = useState('');
 	const [orgCredits, setOrgCredits] = useState<Map<string, OrgCredits>>(new Map());
@@ -63,9 +65,10 @@ export default function OrgsPage() {
 	const loadOrgs = useCallback(async () => {
 		setError(null);
 		try {
-			const res = await authFetch<{ orgs: OrgInfo[] }>('/api/orgs');
+			const res = await authFetch<{ orgs: OrgInfo[]; team_orgs_owned: number; team_orgs_limit: number | null }>('/api/orgs');
 			const list = res.orgs;
 			setOrgs(list);
+			setTeams({ owned: res.team_orgs_owned, limit: res.team_orgs_limit });
 			for (const org of list) {
 				authFetch<OrgCredits>(`/api/orgs/${org.org_id}/credits`)
 					.then((c) => setOrgCredits((prev) => new Map(prev).set(org.org_id, c)))
@@ -105,6 +108,7 @@ export default function OrgsPage() {
 		}
 	};
 
+	const full = teams.limit !== null && teams.owned >= teams.limit;
 	const isOwner = (org: OrgInfo): boolean => org.owner_id === userId;
 
 	useEffect(() => {
@@ -148,8 +152,8 @@ export default function OrgsPage() {
 							>
 								<Rows>
 									<Row label="Members">{orgMembers.get(org.org_id) ?? '—'}</Row>
-									<Row label="Credit balance">
-										{credits ? `${(credits.balance_seconds / 3600).toFixed(1)}h` : '—'}
+									<Row label="GPU hours left">
+										{!credits ? '—' : credits.available_seconds === null ? 'No limit' : `${(Math.max(0, credits.available_seconds) / 3600).toFixed(1)}h`}
 									</Row>
 									<Row label="Storage">{storage ? `${storage.used_gb} of ${storage.quota_gb} GB` : '—'}</Row>
 								</Rows>
@@ -159,7 +163,12 @@ export default function OrgsPage() {
 					})}
 					<Card title="New organization" hint="Share clips, storage and GPU credits with your team.">
 						{createError && <Message>{createError}</Message>}
-						<InlineForm onSubmit={() => void createOrg()}>
+						{teams.limit !== null && (
+							<Hint>
+								{`${teams.owned} of ${teams.limit} team organizations used. Free hours and team storage are shared between all your organizations.`}
+							</Hint>
+						)}
+						{!full && (<InlineForm onSubmit={() => void createOrg()}>
 							<Input
 								type="text"
 								aria-label="Name of the new organization"
@@ -170,7 +179,7 @@ export default function OrgsPage() {
 							<Button type="submit" disabled={creating || !newOrgName.trim()}>
 								{creating ? 'Creating…' : 'Create'}
 							</Button>
-						</InlineForm>
+						</InlineForm>)}
 					</Card>
 				</CardGrid>
 			)}
