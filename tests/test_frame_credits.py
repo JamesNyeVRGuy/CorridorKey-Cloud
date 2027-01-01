@@ -71,7 +71,7 @@ def _upload_frames(job: GPUJob, count: int, passes: list[str] | None = None) -> 
 class TestRatesAndEnvOverrides:
     def test_defaults(self):
         assert credit_guard.job_price("inference", 100) == 150.0
-        assert credit_guard.job_price("gvm_alpha", 100) == 250.0
+        assert credit_guard.job_price("gvm_alpha", 100) == 150.0
         assert credit_guard.job_price("videomama_alpha", 100) == 150.0
         assert credit_guard.job_price("video_extract", 100) == 0.0
         assert credit_guard.job_price("video_stitch", 100) == 0.0
@@ -79,12 +79,10 @@ class TestRatesAndEnvOverrides:
 
     def test_env_overrides(self, monkeypatch):
         monkeypatch.setenv("CK_CREDIT_SECONDS_PER_FRAME_INFERENCE", "2.0")
-        monkeypatch.setenv("CK_CREDIT_SECONDS_PER_FRAME_GVM", "4.0")
-        monkeypatch.setenv("CK_CREDIT_SECONDS_PER_FRAME_VIDEOMAMA", "0")
         rates = credit_guard._load_rates()
         assert rates["inference"] == 2.0
-        assert rates["gvm_alpha"] == 4.0
-        assert rates["videomama_alpha"] == 0.0
+        assert rates["gvm_alpha"] == 2.0
+        assert rates["videomama_alpha"] == 2.0
         assert rates["video_extract"] == 0.0
         assert rates["video_stitch"] == 0.0
 
@@ -220,8 +218,8 @@ class TestNodePricingAndCharging:
         assert nodes_routes.report_job_result("n1", req, None) == {"status": "ok"}
         assert nodes_routes.report_job_result("n1", req, None) == {"status": "ignored"}
 
-        assert consumed == [("user-org", 100.0)]
-        assert contributed == [("node-org", 100.0)]
+        assert consumed == [("user-org", 60.0)]
+        assert contributed == [("node-org", 60.0)]
 
     def test_finding2_completion_without_uploads_fails_and_partial_caps_charge(self, monkeypatch):
         queue = InMemoryJobState()

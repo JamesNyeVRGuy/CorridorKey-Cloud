@@ -12,11 +12,8 @@ Settings:
   (default 3600 = 1 hour). Allows new orgs to submit jobs before
   they've set up nodes.
 - CK_CREDIT_SECONDS_PER_FRAME_INFERENCE: credit GPU-seconds per frame for
-  inference jobs (default 1.5).
-- CK_CREDIT_SECONDS_PER_FRAME_GVM: credit GPU-seconds per frame for
-  gvm_alpha jobs (default 2.5).
-- CK_CREDIT_SECONDS_PER_FRAME_VIDEOMAMA: credit GPU-seconds per frame for
-  videomama_alpha jobs (default 1.5).
+  keying (default 1.5). The legacy gvm_alpha and videomama_alpha job types run
+  the same CorridorKey 2.0 inference, so they cost the same.
 Invalid, negative, or non-finite rate overrides fall back to their defaults.
 
 Hours an org earns with its nodes, or gets from an admin, are its own. Free
@@ -49,22 +46,20 @@ CREDIT_GRACE = float(os.environ.get("CK_CREDIT_GRACE", "3600").strip())
 # Fixed credit rates (GPU-seconds per frame) by job type. CPU jobs are free.
 _DEFAULT_RATES: dict[str, float] = {
     "inference": 1.5,
-    "gvm_alpha": 2.5,
+    "gvm_alpha": 1.5,
     "videomama_alpha": 1.5,
     "video_extract": 0.0,
     "video_stitch": 0.0,
 }
 
-_RATE_ENV_VARS: dict[str, str] = {
-    "inference": "CK_CREDIT_SECONDS_PER_FRAME_INFERENCE",
-    "gvm_alpha": "CK_CREDIT_SECONDS_PER_FRAME_GVM",
-    "videomama_alpha": "CK_CREDIT_SECONDS_PER_FRAME_VIDEOMAMA",
-}
+_RATE_ENV_VARS: dict[str, str] = dict.fromkeys(
+    ("inference", "gvm_alpha", "videomama_alpha"), "CK_CREDIT_SECONDS_PER_FRAME_INFERENCE"
+)
 
 # Default wall-clock seconds-per-frame estimates when no history is available.
 _DEFAULT_SPF = {
     "inference": 1.5,
-    "gvm_alpha": 2.5,
+    "gvm_alpha": 1.5,
     "videomama_alpha": 1.5,
     "video_extract": 0.05,
     "video_stitch": 0.02,
@@ -299,7 +294,7 @@ def org_credits_with_available(org_id: str) -> dict:
     }
 
 
-def owner_credit_lock(org_id: str | None):
+def owner_credit_lock(org_id: str | None, timeout: float = 60.0):
     """Per-owner lock protecting credit check + job submit across all orgs of an owner."""
     from contextlib import nullcontext
 
@@ -309,7 +304,7 @@ def owner_credit_lock(org_id: str | None):
         return nullcontext()
     org = get_org_store().get_org(org_id)
     key = org.owner_id if org and org.owner_id else org_id
-    return SharedLock(f"credits:{key}")
+    return SharedLock(f"credits:{key}", timeout=timeout)
 
 
 def _pending_seconds_by_org(

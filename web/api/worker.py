@@ -525,7 +525,8 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
 
     lock = None
     for attempt in range(3):
-        candidate = owner_credit_lock(job.org_id)
+        # Short: a node waits for this answer, and its request times out after 30 s.
+        candidate = owner_credit_lock(job.org_id, timeout=5.0)
         try:
             candidate.__enter__()
             lock = candidate
@@ -879,25 +880,22 @@ def worker_loop(
                 _wait_for_job_claim(stop_event)
                 continue
             pool_clips_dir = clips_dir
-            if job.org_id:
-                from .org_isolation import resolve_node_clips_dir
+            try:
+                if job.org_id:
+                    from .org_isolation import resolve_node_clips_dir
 
-                try:
-                    scoped = resolve_node_clips_dir(job.org_id)
-                except ValueError:
-                    msg = f"Organization '{job.org_id}' is deleted or missing"
-                    if queue.fail_job(job, msg) is not False:
-                        manager.send_job_status(
-                            job.id, JobStatus.FAILED.value, error=msg, org_id=job.org_id, clip_name=job.clip_name
-                        )
-                    continue
-                if scoped:
-                    pool_clips_dir = scoped
-            mismatch = verify_clip_frame_count(job, _find_clip(service, pool_clips_dir, job.clip_name))
-            if mismatch:
-                if queue.fail_job(job, mismatch) is not False:
+                    pool_clips_dir = resolve_node_clips_dir(job.org_id) or clips_dir
+                problem = verify_clip_frame_count(job, _find_clip(service, pool_clips_dir, job.clip_name))
+            except ValueError:
+                problem = f"Organization '{job.org_id}' is deleted or missing"
+            except Exception:
+                # Anything escaping here would end the dispatcher thread for good.
+                logger.exception("Could not check clip '%s' for job %s", job.clip_name, job.id)
+                problem = f"Could not read clip '{job.clip_name}'. Please resubmit."
+            if problem:
+                if queue.fail_job(job, problem) is not False:
                     manager.send_job_status(
-                        job.id, JobStatus.FAILED.value, error=mismatch, org_id=job.org_id, clip_name=job.clip_name
+                        job.id, JobStatus.FAILED.value, error=problem, org_id=job.org_id, clip_name=job.clip_name
                     )
                 continue
             if not gpu_subprocess_pool.submit(job, pool_clips_dir):

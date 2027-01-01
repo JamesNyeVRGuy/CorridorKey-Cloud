@@ -13,6 +13,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import fakeredis
 import pytest
 from starlette.requests import Request
 
@@ -317,6 +318,29 @@ def test_fix3_transfer_mode_stored_at_claim_for_ownerless_admin_node(env, monkey
     assert env.con == [("org", 7.5)]
 
 
+def test_expected_frames_are_fixed_at_claim(env, monkeypatch):
+    """An extraction that starts after the claim must not shrink what the node is paid for."""
+    clip_dir = _mk_clip(env.root, 12)
+    env.node.shared_storage = "/shared"
+    j = GPUJob(JobType.INFERENCE, "shot", org_id="org", billable_frames=12, params={"_clip_frame_count": 12})
+    env.q.submit(j)
+    assert asyncio.run(N.get_next_job("n1", SimpleNamespace(state=SimpleNamespace())))["job"] is not None
+    _mk_outputs(clip_dir, ["comp", "processed"], list(range(12)))
+    monkeypatch.setattr(N, "_expected_frame_indices", lambda *_: {0, 1})
+    N.report_job_result("n1", N.JobResultRequest(job_id=j.id, status="completed"), None)
+    assert env.con == [("org", 18.0)] and env.ctr == [("org", 18.0)]
+
+
+def test_claim_info_round_trip_in_redis(monkeypatch):
+    client = fakeredis.FakeStrictRedis(decode_responses=True)
+    monkeypatch.setattr(distributed, "shared_client", lambda: client)
+    j = GPUJob(JobType.INFERENCE, "shot", org_id="org")
+    assert N._get_claim_info(j) is None
+    for frames in (None, {1001, 1002, 1003, 1010}):
+        N._record_claim_info(j, True, frames)
+        assert N._get_claim_info(j) == ("shared", frames)
+
+
 # --- 4. Legacy JSON import scales old format once and skips new format ---
 
 
@@ -361,6 +385,7 @@ def test_fix5_chain_lock_failure_warns_without_failing_completed_job(monkeypatch
     q = InMemoryJobState()
     warned = []
     attempts = {"n": 0}
+    timeouts = []
 
     monkeypatch.setattr(
         orgs_mod, "get_org_store", lambda: SimpleNamespace(get_org=lambda o, **k: SimpleNamespace(owner_id="u"))
@@ -379,7 +404,9 @@ def test_fix5_chain_lock_failure_warns_without_failing_completed_job(monkeypatch
         def __exit__(self, *a):
             pass
 
-    monkeypatch.setattr("web.api.credit_guard.owner_credit_lock", lambda o: BusyLock())
+    monkeypatch.setattr(
+        "web.api.credit_guard.owner_credit_lock", lambda o, **k: timeouts.append(k["timeout"]) or BusyLock()
+    )
     monkeypatch.setattr(worker.time, "sleep", lambda *_: None)
 
     j = GPUJob(JobType.VIDEO_EXTRACT, "shot", org_id="o", params={"pipeline": True})
@@ -388,13 +415,15 @@ def test_fix5_chain_lock_failure_warns_without_failing_completed_job(monkeypatch
     worker._run_job_inner(CorridorKeyService(), claimed, q, str(tmp_path))
     assert claimed.status == JobStatus.COMPLETED
     assert attempts["n"] == 3
+    assert sum(timeouts) < 30  # the node agent gives up on its request after 30 s
     assert any("Pipeline stopped" in str(w) for w in warned)
 
 
 # --- 6. Missing clip fails at claim and multi-GPU pool path checks clip ---
 
 
-def test_fix6_missing_clip_fails_at_claim_and_pool_checks_clip(monkeypatch, tmp_path):
+@pytest.mark.parametrize("read_error", [False, True])
+def test_fix6_missing_clip_fails_at_claim_and_pool_checks_clip(monkeypatch, tmp_path, read_error):
     j = GPUJob(JobType.INFERENCE, "shot", billable_frames=1, params={"_clip_frame_count": 1})
     msg = worker.verify_clip_frame_count(j, None)
     assert msg is not None and "missing" in msg.lower()
@@ -434,6 +463,13 @@ def test_fix6_missing_clip_fails_at_claim_and_pool_checks_clip(monkeypatch, tmp_
     monkeypatch.setattr(worker.gpu_sandbox, "enabled", lambda: False)
     monkeypatch.setattr(worker, "is_draining", lambda: False)
     monkeypatch.setattr(worker.manager, "send_job_status", lambda *a, **k: stop.set())
+
+    if read_error:
+        # An unexpected error must fail the job, not end the dispatcher thread.
+        def _broken(*_a):
+            raise OSError("disk")
+
+        monkeypatch.setattr(worker, "_find_clip", _broken)
 
     t = threading.Thread(
         target=worker.worker_loop,

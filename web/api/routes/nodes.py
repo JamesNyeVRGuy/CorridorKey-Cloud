@@ -56,7 +56,7 @@ _UPLOAD_TRACK_TTL = 7 * 86400
 _SHARED_FALLBACK_SKEW_SECONDS = 300.0
 _uploaded_frames_local: dict[tuple[str, str], dict[str, set[str]]] = {}
 _shared_snapshots_local: dict[tuple[str, str], dict[str, dict[str, list[int]]]] = {}
-_transfer_mode_local: dict[tuple[str, str], str] = {}
+_claim_info_local: dict[tuple[str, str], dict] = {}
 _uploaded_frames_lock = threading.Lock()
 
 
@@ -97,29 +97,49 @@ def _transfer_key(job_id: str, token: str) -> str:
     return f"ck:job:{job_id}:xfer:{token}"
 
 
-def _record_transfer_mode(job: GPUJob, use_shared: bool) -> None:
-    mode = "shared" if use_shared else "http"
+def _record_claim_info(job: GPUJob, use_shared: bool, expected_indices: set[int] | None) -> None:
+    """Remember how files are transferred and which frames count, as decided when the job was claimed.
+
+    The clip can change while the job runs (an extraction may turn a video into
+    a growing frame folder), so the result must not be judged by its later state.
+    """
+    runs: list[list[int]] | None = None
+    if expected_indices is not None:
+        runs = []
+        for index in sorted(expected_indices):
+            if runs and index == runs[-1][1] + 1:
+                runs[-1][1] = index
+            else:
+                runs.append([index, index])
+    info = {"mode": "shared" if use_shared else "http", "frames": runs}
     token = _claim_token(job)
     from .. import distributed
 
     client = distributed.shared_client()
     if client is not None:
-        client.set(_transfer_key(job.id, token), mode, ex=_UPLOAD_TRACK_TTL)
+        client.set(_transfer_key(job.id, token), json.dumps(info), ex=_UPLOAD_TRACK_TTL)
         return
     with _uploaded_frames_lock:
-        _transfer_mode_local[(job.id, token)] = mode
+        _claim_info_local[(job.id, token)] = info
 
 
-def _get_transfer_mode(job: GPUJob) -> str | None:
+def _get_claim_info(job: GPUJob) -> tuple[str, set[int] | None] | None:
+    """Return (transfer mode, expected frame indices) stored at claim, or None if nothing is stored."""
     token = _claim_token(job)
     from .. import distributed
 
     client = distributed.shared_client()
     if client is not None:
-        val = client.get(_transfer_key(job.id, token))
-        return val if val in ("shared", "http") else None
-    with _uploaded_frames_lock:
-        return _transfer_mode_local.get((job.id, token))
+        raw = client.get(_transfer_key(job.id, token))
+        info = json.loads(raw) if raw else None
+    else:
+        with _uploaded_frames_lock:
+            info = _claim_info_local.get((job.id, token))
+    if info is None:
+        return None
+    runs = info["frames"]
+    frames = None if runs is None else {i for first, last in runs for i in range(first, last + 1)}
+    return info["mode"], frames
 
 
 def _take_output_snapshot(clip, passes: list[str]) -> dict[str, dict[str, list[int]]]:
@@ -294,7 +314,7 @@ def clear_uploaded_frames(job: GPUJob) -> None:
     with _uploaded_frames_lock:
         _uploaded_frames_local.pop((job.id, token), None)
         _shared_snapshots_local.pop((job.id, token), None)
-        _transfer_mode_local.pop((job.id, token), None)
+        _claim_info_local.pop((job.id, token), None)
 
 
 def _count_disk_frames(
@@ -1070,7 +1090,7 @@ async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Q
     if use_shared and not _may_use_shared_storage(node, owner_id, job):
         use_shared = False
         logger.info("Node %s: job %s uses file transfer, shared storage is not allowed for it", node_id, job.id)
-    _record_transfer_mode(job, use_shared)
+    _record_claim_info(job, use_shared, _expected_frame_indices(job, clip))
     if use_shared and clip is not None:
         _record_output_snapshot(job, clip, _enabled_output_passes(job))
 
@@ -1262,9 +1282,9 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
     if effective_status == "completed":
         from ..credit_guard import _effective_billable_frames, charge_job, job_price
 
-        stored_mode = _get_transfer_mode(job)
-        if stored_mode is not None:
-            use_shared = stored_mode == "shared"
+        claim_info = _get_claim_info(job)
+        if claim_info is not None:
+            use_shared = claim_info[0] == "shared"
         else:
             owner_id = (
                 (node.owner_user_id or (_get_node_owner_id(request, node_id) if request is not None else None))
@@ -1279,7 +1299,7 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
         billable = _effective_billable_frames(job, clip_frame_count=clip_frame_count)
         if job_price(job.job_type.value, 1) > 0 and billable > 0:
             passes = _enabled_output_passes(job)
-            expected_indices = _expected_frame_indices(job, clip)
+            expected_indices = claim_info[1] if claim_info is not None else _expected_frame_indices(job, clip)
             received = (
                 _count_disk_frames(job, clip, passes, expected_indices)
                 if use_shared
