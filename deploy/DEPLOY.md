@@ -414,15 +414,15 @@ Do these in order:
 
 ## Node token rotation
 
-A node using a per-node token replaces it automatically every `CK_NODE_TOKEN_ROTATE_DAYS` days. The replaced token keeps working for `CK_NODE_TOKEN_ROTATION_GRACE_SECONDS`. Using it after that returns 401 and writes a `node_token.used_after_rotation` audit entry (at most one per hour per token): a strong sign that the token was copied, so revoke it. Revoking a token also revokes every token linked to it by rotation.
+A node using a per-node token replaces it automatically every `CK_NODE_TOKEN_ROTATE_DAYS` days; the server refuses rotation more than an hour before that. The replaced token keeps working until the new one is first used, then for `CK_NODE_TOKEN_ROTATION_GRACE_SECONDS`. Using it after that returns 401, writes a `node_token.used_after_rotation` audit entry (at most one per hour per token) and shows **Used after replacement** on the token in **Nodes → Add Node**: a strong sign that the token was copied, so revoke it. Revoking a token also revokes every token linked to it by rotation.
 
 | Variable (server) | Default | Description |
 | --- | --- | --- |
 | `CK_NODE_TOKEN_ROTATE_DAYS` | `30` | Token age at which a node rotates; `0` turns rotation off |
-| `CK_NODE_TOKEN_ROTATION_GRACE_SECONDS` | `600` | How long the replaced token keeps working |
+| `CK_NODE_TOKEN_ROTATION_GRACE_SECONDS` | `600` | How long the replaced token keeps working after the new one is first used |
 | `CK_NODE_TOKEN_MAX_AGE_DAYS` | `0` (off) | Refuse never-rotated tokens older than this |
 
-**Nodes need somewhere to keep the new token.** The agent saves it to `node-token` in `CK_NODE_STATE_DIR` (`/app/.state` in the Docker image, `~/.corridorkey` otherwise), mode 0600, and uses it instead of `CK_AUTH_TOKEN`. Setting a different `CK_AUTH_TOKEN` takes precedence again. In a container the agent only rotates when that directory is a mounted volume, so an existing Docker node needs one added:
+**Nodes need somewhere to keep the new token.** The agent saves it to `node-token-<id>` in `CK_NODE_STATE_DIR` (`/app/.state` in the Docker image, `~/.corridorkey` otherwise), mode 0600, and uses it instead of `CK_AUTH_TOKEN`. `<id>` comes from the `CK_AUTH_TOKEN` value, so nodes sharing a folder do not overwrite each other. Setting a different `CK_AUTH_TOKEN` takes precedence again. In a container the agent only rotates when that directory is a mounted volume, so an existing Docker node needs one added:
 
 ```yaml
 services:
@@ -433,14 +433,14 @@ volumes:
   node-state:
 ```
 
-Without it the node keeps its original token and logs why. If a node is left with an expired token (for example its state volume was deleted), generate a new token and set it as `CK_AUTH_TOKEN`.
+Without it the node keeps its original token and logs why. If a node is left with an expired token (for example its state volume was deleted), **revoke the old token, then create a new one** and set it as `CK_AUTH_TOKEN`. A new token is refused for the same node ID until the old one is revoked. Two copies of a node must not share one token: give each its own.
 
 **Upgrading and rolling back.**
 
-- Stop all API replicas before upgrading to a version with rotation. A replica without it keeps accepting replaced tokens, does not revoke linked tokens, and can refuse a rotated node when it registers again.
+- Follow [Updating to this release](#updating-to-this-release). A server without rotation keeps accepting replaced tokens and does not revoke linked tokens.
 - Nodes on older agents keep working with their token; they just never rotate.
 - A node whose token is older than `CK_NODE_TOKEN_ROTATE_DAYS` rotates as soon as its agent is upgraded.
-- An older agent does not read `node-token`. If you roll back a node that has rotated, it sends the replaced token from `CK_AUTH_TOKEN`, is refused, and is logged as `node_token.used_after_rotation`. Generate a new token for it.
+- An older agent does not read the saved token. If you roll back a node that has rotated, it sends the replaced token from `CK_AUTH_TOKEN`, is refused, and is logged as `node_token.used_after_rotation`. Revoke the old token, then create a new one for it.
 
 **Maximum age is opt-in** because nodes on old agents, or without the volume, cannot rotate and will be refused once their token is too old. Before turning it on, upgrade every node and set it comfortably above `CK_NODE_TOKEN_ROTATE_DAYS`.
 

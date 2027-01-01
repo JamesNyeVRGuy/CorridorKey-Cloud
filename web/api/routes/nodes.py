@@ -886,14 +886,20 @@ def register_node(req: NodeRegisterRequest, request: Request):
 
 @router.post("/{node_id}/rotate-token")
 def rotate_node_token(node_id: str, request: Request):
-    """Replace this node's token. The old one keeps working for a short grace period."""
+    """Replace this node's token.
+
+    The old one keeps working until the new one is first used, then for a short grace period.
+    """
     _check_node_identity(request, node_id)
     token_hash = getattr(request.state, "node_token_hash", None)
     if token_hash is None:
         raise HTTPException(status_code=403, detail="Only a per-node token can be rotated")
-    from ..node_tokens import get_node_token_store, rotate_after
+    from ..node_tokens import RotationNotDue, get_node_token_store, rotate_after
 
-    successor = get_node_token_store().rotate(token_hash)
+    try:
+        successor = get_node_token_store().rotate(token_hash)
+    except RotationNotDue as e:
+        raise HTTPException(status_code=425, detail=str(e)) from None
     if successor is None:
         raise HTTPException(status_code=409, detail="This token has already been replaced")
     logger.info(f"Rotated the token of node {node_id}; new token {successor.token_preview}...")

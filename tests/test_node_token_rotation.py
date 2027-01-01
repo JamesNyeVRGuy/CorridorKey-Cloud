@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -109,9 +110,11 @@ def _rotate(client, token):
 
 @pytest.fixture
 def node(client, store):
-    """A registered node's token."""
+    """A registered node's token, due for rotation."""
     token = store.generate("org-a", "box", "user-a").token
     assert _register(client, token).status_code == 200
+    store_clock = node_tokens.time
+    store_clock.now += 30 * DAY
     return token
 
 
@@ -141,7 +144,7 @@ def test_old_token_works_during_grace_then_is_rejected_and_audited(client, store
     assert _ok(client, new) == 200 and _register(client, new).status_code == 200
     clock.now += 599
     assert _ok(client, node) == 200
-    assert not audit or audit[-1][0] == "node_token.rotated"
+    assert not audit
 
     clock.now += 2
     for _ in range(3):
@@ -156,20 +159,71 @@ def test_old_token_works_during_grace_then_is_rejected_and_audited(client, store
 
 def test_grace_period_is_configurable(client, store, clock, monkeypatch, node):
     monkeypatch.setenv("CK_NODE_TOKEN_ROTATION_GRACE_SECONDS", "5")
-    assert _rotate(client, node).status_code == 200
+    new = _rotate(client, node).json()["token"]
+    assert _ok(client, new) == 200
     clock.now += 6
     assert _ok(client, node) == 401
 
 
-def test_lost_reply_can_be_retried_without_extending_the_grace(client, store, clock, node):
-    lost = _rotate(client, node).json()["token"]
-    clock.now += 300
-    assert _register(client, node).status_code == 200  # an unused successor does not block the node
+@pytest.mark.parametrize("grace", ["0", "600"])
+def test_grace_starts_when_the_successor_is_first_used(client, store, clock, audit, monkeypatch, node, grace):
+    """A lost or unsaved reply must not lock the node out, however long it takes."""
+    monkeypatch.setenv("CK_NODE_TOKEN_ROTATION_GRACE_SECONDS", grace)
     new = _rotate(client, node).json()["token"]
-    assert store.validate(lost) is None
-    assert _ok(client, new) == 200
-    clock.now += 301
+    clock.now += 40 * DAY
+    assert _ok(client, node) == 200 and _register(client, node).status_code == 200
+    assert not audit
+
+    assert _ok(client, new) == 200  # first use
+    clock.now += float(grace)
     assert _ok(client, node) == 401
+    assert _ok(client, new) == 200
+
+
+def test_lost_reply_can_be_retried_and_unused_successors_are_deleted(client, store, clock, monkeypatch, node):
+    lost = _rotate(client, node).json()["token"]
+    assert _register(client, node).status_code == 200  # an unused successor does not block the node
+    monkeypatch.setenv("CK_NODE_TOKEN_ROTATE_DAYS", "90")  # a retry is not a new rotation
+    for _ in range(3):
+        new = _rotate(client, node).json()["token"]
+    assert store.validate(lost) is None
+    assert len(store.list_all()) == 2
+    assert _ok(client, new) == 200
+
+
+def test_rotation_before_it_is_due_is_refused(client, store, clock):
+    token = store.generate("org-a", "box", "user-a").token
+    assert _register(client, token).status_code == 200
+    clock.now += 30 * DAY - 3601
+    early = _rotate(client, token)
+    assert early.status_code == 425 and "not due" in early.json()["detail"]
+    assert len(store.list_all()) == 1
+    clock.now += 2  # the margin for clocks is one hour
+    assert _rotate(client, token).status_code == 200
+
+
+def test_rotation_is_refused_when_turned_off(client, store, monkeypatch, node):
+    monkeypatch.setenv("CK_NODE_TOKEN_ROTATE_DAYS", "0")
+    assert _rotate(client, node).status_code == 425
+
+
+def test_revoking_the_old_token_revokes_an_unused_successor(client, store, node):
+    new = _rotate(client, node).json()["token"]
+    assert store.revoke(node_tokens.hash_token(node))
+    assert store.validate(node) is None and store.validate(new) is None
+
+
+def test_rotate_rechecks_that_the_token_is_still_usable(store, clock, node):
+    token_hash = node_tokens.hash_token(node)
+    tokens = store._load()
+    tokens[token_hash]["expires_at"] = clock.now - 1
+    store._save(tokens)
+    assert store.rotate(token_hash) is None
+    tokens[token_hash]["expires_at"] = None
+    tokens[token_hash]["revoked"] = True
+    store._save(tokens)
+    assert store.rotate(token_hash) is None
+    assert len(store.list_all()) == 1
 
 
 def test_replaced_token_cannot_displace_a_successor_in_use(client, store, node):
@@ -192,6 +246,7 @@ def test_rotation_needs_a_bound_token_for_that_node(client, store, monkeypatch, 
 def test_revoking_any_token_in_a_chain_revokes_them_all(client, store, node, which):
     chain = [node]
     for _ in range(2):
+        node_tokens.time.now += 30 * DAY
         chain.append(_rotate(client, chain[-1]).json()["token"])
         assert _ok(client, chain[-1]) == 200
     unrelated = store.generate("org-a", "other", "user-a").token
@@ -203,6 +258,7 @@ def test_revoking_any_token_in_a_chain_revokes_them_all(client, store, node, whi
 
 def test_removing_a_node_revokes_tokens_still_in_grace(client, store, monkeypatch, node):
     new = _rotate(client, node).json()["token"]
+    assert _ok(client, new) == 200
     monkeypatch.setattr(mgmt_routes, "_require_node_access", lambda *_a, **_k: SimpleNamespace(org_id="org-a"))
     monkeypatch.setattr(mgmt_routes, "get_node_state", _NodeState)
     app = FastAPI()
@@ -212,7 +268,7 @@ def test_removing_a_node_revokes_tokens_still_in_grace(client, store, monkeypatc
     assert store.validate(new) is not None
 
 
-def test_listing_shows_the_grace_period_and_then_drops_the_old_token(client, store, clock, monkeypatch, node):
+def test_listing_drops_the_old_token_unless_someone_still_uses_it(client, store, clock, audit, monkeypatch, node):
     new = _rotate(client, node).json()["token"]
     viewer = UserContext(user_id="u-0", email="p@example.com", tier="platform_admin")
     monkeypatch.setattr(mgmt_routes, "get_current_user", lambda _req: viewer)
@@ -223,11 +279,16 @@ def test_listing_shows_the_grace_period_and_then_drops_the_old_token(client, sto
 
     def listed():
         rows = TestClient(app).get("/api/farm/tokens").json()["tokens"]
-        return {row["token_preview"][:8]: row["expires_at"] for row in rows}
+        return {row["token_preview"][:8]: (row["expires_at"], row["used_after_replacement_at"]) for row in rows}
 
-    assert listed() == {node[:8]: clock.now + 600, new[:8]: None}
+    assert listed() == {node[:8]: (None, None), new[:8]: (None, None)}
+    assert _ok(client, new) == 200
+    expiry = clock.now + 600
+    assert listed() == {node[:8]: (expiry, None), new[:8]: (None, None)}
     clock.now += 601
-    assert listed() == {new[:8]: None}
+    assert listed() == {new[:8]: (None, None)}
+    assert _ok(client, node) == 401
+    assert listed() == {node[:8]: (expiry, clock.now), new[:8]: (None, None)}
 
 
 def test_max_age_is_off_by_default(client, store, clock, node):
@@ -237,6 +298,7 @@ def test_max_age_is_off_by_default(client, store, clock, node):
 
 def test_max_age_refuses_only_tokens_that_never_rotated(client, store, clock, monkeypatch, node):
     rotated = _rotate(client, node).json()["token"]
+    assert _ok(client, rotated) == 200
     stale = store.generate("org-a", "stale", "user-a").token
     monkeypatch.setenv("CK_NODE_TOKEN_MAX_AGE_DAYS", "90")
     clock.now += 89 * DAY
@@ -244,6 +306,14 @@ def test_max_age_refuses_only_tokens_that_never_rotated(client, store, clock, mo
     clock.now += 2 * DAY
     assert store.validate(stale) is None
     assert _ok(client, rotated) == 200
+
+
+def test_max_age_still_applies_while_the_successor_is_unused(client, store, clock, monkeypatch, node):
+    assert _rotate(client, node).status_code == 200
+    monkeypatch.setenv("CK_NODE_TOKEN_MAX_AGE_DAYS", "40")
+    assert _ok(client, node) == 200
+    clock.now += 11 * DAY
+    assert _ok(client, node) == 401
 
 
 # --- Agent ---------------------------------------------------------------------------------
@@ -254,13 +324,13 @@ def test_new_token_is_saved_privately_and_overrides_the_env_token(tmp_path, monk
     state.replace("fake-rotated-token", 123.0)
     assert state.get() == "fake-rotated-token" and state.rotate_after == 123.0
     assert stat.S_IMODE(os.stat(state.path).st_mode) == 0o600
-    assert os.listdir(tmp_path / "s") == ["node-token"]
+    assert stat.S_IMODE(os.stat(tmp_path / "s").st_mode) == 0o700
+    assert os.listdir(tmp_path / "s") == [f"node-token-{node_tokens.hash_token('fake-env-token')[:12]}"]
 
     restarted = TokenState("fake-env-token", str(tmp_path / "s"))
     assert restarted.get() == "fake-rotated-token" and restarted.rotated_at == state.rotated_at
     restarted.replace("fake-third-token", None)  # still descends from the same env token
     assert TokenState("fake-env-token", str(tmp_path / "s")).get() == "fake-third-token"
-    assert TokenState("", str(tmp_path / "s")).get() == "fake-third-token"
     # An operator who sets a new token gets it, not the stale file.
     assert TokenState("fake-replacement", str(tmp_path / "s")).get() == "fake-replacement"
 
@@ -280,7 +350,8 @@ def test_failed_save_keeps_the_old_token(tmp_path, monkeypatch):
 
 
 def test_unreadable_state_file_falls_back_to_the_env_token(tmp_path):
-    (tmp_path / "node-token").write_text("not json")
+    with open(TokenState("fake-env-token", str(tmp_path)).path, "w") as f:
+        f.write("not json")
     assert TokenState("fake-env-token", str(tmp_path)).get() == "fake-env-token"
 
 
@@ -325,7 +396,7 @@ def agent(monkeypatch, node_state_dir):
         reply = agent.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
-        return httpx.Response(reply[0], json=reply[1])
+        return httpx.Response(reply[0], json=reply[1], request=httpx.Request(method, f"http://server{path}"))
 
     agent._api = api
     agent.token_state.rotate_after = clock.now - 1
@@ -430,3 +501,134 @@ def test_api_calls_send_the_current_token(monkeypatch, node_state_dir):
     agent.main_url = "http://server"
     agent._api("get", "/x")
     assert sent == ["Bearer fake-saved-token"]
+
+
+def test_nodes_sharing_a_directory_keep_their_own_tokens(tmp_path):
+    TokenState("fake-node-a", str(tmp_path)).replace("fake-rotated-a", None)
+    TokenState("fake-node-b", str(tmp_path)).replace("fake-rotated-b", None)
+    assert TokenState("fake-node-a", str(tmp_path)).get() == "fake-rotated-a"
+    assert TokenState("fake-node-b", str(tmp_path)).get() == "fake-rotated-b"
+
+
+def test_token_file_and_directory_are_synced(tmp_path, monkeypatch):
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(
+        state_mod.os, "fsync", lambda fd: (synced.append(stat.S_ISDIR(os.fstat(fd).st_mode)), real_fsync(fd))
+    )
+    TokenState("fake-env-token", str(tmp_path)).replace("fake-rotated-token", None)
+    assert synced == [False, True]
+
+
+def test_container_marker_from_the_node_image(monkeypatch):
+    monkeypatch.setattr(state_mod.os.path, "exists", lambda _p: False)
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.delenv("CK_NODE_CONTAINER", raising=False)
+    assert state_mod._in_container() is False
+    monkeypatch.setenv("CK_NODE_CONTAINER", "1")
+    assert state_mod._in_container() is True
+    dockerfile = Path(__file__).resolve().parents[1] / "web" / "Dockerfile.node"
+    assert "ENV CK_NODE_CONTAINER=1" in dockerfile.read_text()
+
+
+def test_agent_does_not_ask_without_somewhere_to_save(agent, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    monkeypatch.setattr(agent.token_state, "persistence_problem", lambda: "no volume there")
+    agent._rotate_token_if_due()
+    assert agent.calls == []
+    assert "no volume there" in caplog.text
+
+
+def test_not_due_keeps_the_token_and_does_not_retry_fast(agent):
+    agent.replies = [(425, {"detail": "This token is not due for rotation yet"}), ROTATED]
+    agent._rotate_token_if_due()
+    agent.clock.now += DAY - 1
+    agent._rotate_token_if_due()
+    assert len(agent.calls) == 1
+    assert agent.token_state.get() == "fake-env-token"
+
+
+def test_agent_uses_the_rotation_date_from_the_server(agent, monkeypatch):
+    monkeypatch.setattr(agent_mod, "enumerate_gpus", lambda: [])
+    agent.tray = None
+    agent.name = "n"
+    agent.shared_storage = None
+    agent._gpu_indices = [0]
+    agent._host_ip = lambda: "127.0.0.1"
+    due = agent.clock.now + 2 * DAY
+    agent.replies = [(200, {"token_rotate_after": due}), ROTATED]
+    assert agent._register()
+    assert agent.token_state.rotate_after == due
+    agent._rotate_token_if_due()
+    assert len(agent.calls) == 1
+    agent.clock.now = due
+    agent._rotate_token_if_due()
+    assert agent.token_state.get() == "fake-rotated-token"
+    assert agent.token_state.rotate_after == 2_000_000_000.0
+
+
+def test_heartbeat_loop_rotates(agent):
+    agent._stop = threading.Event()
+    agent._dismissed = False
+    agent.heartbeat_interval = 0
+    agent._heartbeat = lambda: True
+    agent.replies = [ROTATED]
+    rotate = agent._rotate_token_if_due
+
+    def once():
+        rotate()
+        agent._stop.set()
+
+    agent._rotate_token_if_due = once
+    agent._heartbeat_loop()
+    assert agent.token_state.get() == "fake-rotated-token"
+
+
+def _server(monkeypatch, accepted, status=401):
+    """An agent whose requests reach a server that only takes ``accepted``."""
+    sent = []
+    real_client = httpx.Client
+
+    def handler(request):
+        sent.append(request.headers["Authorization"])
+        return httpx.Response(200 if sent[-1] == f"Bearer {accepted}" else status)
+
+    monkeypatch.setattr(
+        agent_mod.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)
+    )
+    monkeypatch.setattr(agent_mod.config, "AUTH_TOKEN", "fake-env-token")
+    agent = NodeAgent.__new__(NodeAgent)
+    agent.main_url = "http://server"
+    agent.node_id = "n1"
+    return agent, sent
+
+
+def test_refused_token_is_replaced_by_one_saved_by_another_process(monkeypatch, node_state_dir):
+    agent, sent = _server(monkeypatch, "fake-saved-token")
+    assert agent.token_state.get() == "fake-env-token"
+    TokenState("fake-env-token", node_state_dir).replace("fake-saved-token", None)
+    assert agent._api("post", "/x").status_code == 200
+    assert sent == ["Bearer fake-env-token", "Bearer fake-saved-token"]
+    assert agent.token_state.get() == "fake-saved-token"
+
+
+def test_refused_token_with_nothing_newer_is_said_once(monkeypatch, node_state_dir, caplog):
+    agent, sent = _server(monkeypatch, "fake-other")
+    for _ in range(3):
+        assert agent._api("post", "/x").status_code == 401
+    assert len(sent) == 3
+    assert caplog.text.count("holds no newer one") == 1
+    assert "fake-env-token" not in caplog.text
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_already_replaced_reads_the_state_file_again(monkeypatch, node_state_dir, caplog, saved):
+    agent, sent = _server(monkeypatch, "fake-saved-token", status=409)
+    monkeypatch.setattr(state_mod, "_in_container", lambda: False)
+    agent.token_state.rotate_after = 0
+    if saved:
+        TokenState("fake-env-token", node_state_dir).replace("fake-saved-token", None)
+    assert agent._rotate_token() is False
+    assert len(sent) == 1
+    assert agent.token_state.get() == ("fake-saved-token" if saved else "fake-env-token")
+    assert ("was already replaced" in caplog.text) is not saved

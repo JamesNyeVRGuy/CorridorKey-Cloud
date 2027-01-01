@@ -140,6 +140,7 @@ ENV MPLCONFIGDIR=/app/.cache/matplotlib
 ENV HF_HOME=/app/.cache/huggingface
 ENV CK_TEMP_DIR=/tmp/ck-work
 ENV CK_NODE_STATE_DIR=/app/.state
+ENV CK_NODE_CONTAINER=1
 ENV CK_GPU_VENDOR=${GPU_VENDOR}
 
 CMD ["/app/.venv/bin/python", "-m", "web.node"]

@@ -38,8 +38,7 @@ _RESULT_RETRY_SECONDS = 300
 _RESULT_RETRY_MAX_DELAY = 30
 
 _ROTATION_CHECK_SECONDS = 24 * 3600
-# A lost or unsaved reply leaves the old token valid only for the server's grace
-# period (10 minutes by default), so these failures are retried quickly first.
+# A lost or unsaved reply is retried a few times before waiting a day.
 _ROTATION_RETRY_SECONDS = 60
 _ROTATION_QUICK_RETRIES = 5
 
@@ -233,11 +232,31 @@ class NodeAgent:
 
     def _api(self, method: str, path: str, **kwargs) -> httpx.Response:
         headers = kwargs.pop("headers", {})
+
+        def send(token: str) -> httpx.Response:
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            with httpx.Client(timeout=30, headers=headers) as client:
+                return getattr(client, method)(f"{self.main_url}{path}", **kwargs)
+
         token = self.token_state.get()
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        with httpx.Client(timeout=30, headers=headers) as client:
-            return getattr(client, method)(f"{self.main_url}{path}", **kwargs)
+        response = send(token)
+        if response.status_code == 401 and token and self._use_saved_token(token, response.status_code):
+            response = send(self.token_state.get())
+        return response
+
+    def _use_saved_token(self, refused: str, status: int) -> bool:
+        """Switch to a newer token from the state file, or say once why there is none."""
+        if self.token_state.reload(refused):
+            return True
+        if self.__dict__.get("_no_newer_token") != refused:
+            self._no_newer_token = refused
+            reason = "was already replaced" if status == 409 else "was refused"
+            logger.warning(
+                f"This node's token {reason} and {self.token_state.path} holds no newer one. "
+                "If another copy of this node uses the same token, give each copy its own."
+            )
+        return False
 
     def _note_auth(self, source: str, response: httpx.Response) -> None:
         """Say why the server refuses this node, without repeating it on every request."""
@@ -368,7 +387,14 @@ class NodeAgent:
             # Rotating without somewhere to keep the result would strand the node on restart.
             logger.info(f"Not rotating the node token: {problem}")
             return False
+        token = self.token_state.get()
         r = self._api("post", f"/api/nodes/{self.node_id}/rotate-token")
+        if r.status_code == 425:
+            logger.info("The server says the node token is not due for rotation yet")
+            return False
+        if r.status_code == 409:
+            self._use_saved_token(token, r.status_code)
+            return False
         if r.status_code != 200:
             logger.info(f"Token rotation not available ({r.status_code}), keeping the current token")
             return r.status_code >= 500

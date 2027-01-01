@@ -32,10 +32,13 @@ PREVIEW_LENGTH = 8
 IP_CHANGE_WARNING_SECONDS = 7 * 24 * 3600
 IP_ALERT_INTERVAL_SECONDS = 3600
 REUSE_REPORT_INTERVAL_SECONDS = 3600
+ROTATION_CLOCK_MARGIN_SECONDS = 3600  # a node may ask this long before its token is due
 _DAY = 24 * 3600
+# Token times come from the database, so replicas with different clocks agree.
+_DB_NOW = "EXTRACT(EPOCH FROM clock_timestamp())::float8"
 
 # The JSON fallback has no row locks.
-_json_lock = threading.Lock()
+_json_lock = threading.RLock()
 
 
 def hash_token(token: str) -> str:
@@ -52,8 +55,12 @@ def _env_number(name: str, default: float) -> float:
         return default
 
 
+class RotationNotDue(Exception):
+    """The token is too new to be rotated, or rotation is off."""
+
+
 def rotation_grace_seconds() -> float:
-    """How long a replaced token keeps working."""
+    """How long a replaced token keeps working once its successor has been used."""
     return max(0.0, _env_number("CK_NODE_TOKEN_ROTATION_GRACE_SECONDS", 600))
 
 
@@ -63,10 +70,10 @@ def rotate_after(created_at: float) -> float | None:
     return created_at + days * _DAY if days > 0 else None
 
 
-def _max_age_cutoff(now: float) -> float | None:
-    """Never-rotated tokens created before this are refused; None (the default) disables it."""
+def _max_age_seconds() -> float | None:
+    """Never-rotated tokens older than this are refused; None (the default) disables it."""
     days = _env_number("CK_NODE_TOKEN_MAX_AGE_DAYS", 0)
-    return now - days * _DAY if days > 0 else None
+    return days * _DAY if days > 0 else None
 
 
 @dataclass
@@ -86,7 +93,7 @@ class NodeToken:
     last_ip_changed_at: float = 0.0  # 0 until the token is used from a second address
     token: str = ""  # raw token; only set on the record that creates it
     ip_reported_at: float = 0.0  # last new-address alert
-    expires_at: float | None = None  # set when the token is replaced by rotation
+    expires_at: float | None = None  # set when the successor is first used
     rotated_from: str | None = None  # hash of the token this one replaced
     rotated_at: float | None = None  # when this token was replaced
     reuse_reported_at: float = 0.0  # last audit of use after expiry
@@ -109,6 +116,7 @@ class NodeToken:
             "revoked": self.revoked,
             "token_preview": self.token_preview + "...",
             "expires_at": self.expires_at,
+            "used_after_replacement_at": self.reuse_reported_at or None,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -196,7 +204,7 @@ def _report_reuse(record: NodeToken, client_ip: str | None) -> None:
 
 @contextmanager
 def _exclusive_cursor(conn) -> Generator:
-    """One transaction that rotation and revocation cannot interleave in.
+    """One transaction that rotation, first use and revocation cannot interleave in.
 
     Without the lock a revoke could miss a successor being inserted.
     """
@@ -249,6 +257,19 @@ class NodeTokenStore:
 
     # -- Public API ------------------------------------------------------------
 
+    def now(self) -> float:
+        """The clock that token times are measured against."""
+        from .database import get_pg_conn
+
+        with get_pg_conn() as conn:
+            if conn is not None:
+                cur = conn.cursor()
+                cur.execute(f"SELECT {_DB_NOW}")
+                value = cur.fetchone()[0]
+                cur.close()
+                return value
+        return time.time()
+
     def generate(self, org_id: str, label: str, created_by: str) -> NodeToken:
         """Generate a new node token for an org."""
         from .database import get_pg_conn
@@ -261,25 +282,28 @@ class NodeTokenStore:
             org_id=org_id,
             label=label,
             created_by=created_by,
-            created_at=time.time(),
         )
 
         with get_pg_conn() as conn:
             if conn is not None:
                 cur = conn.cursor()
                 cur.execute(
-                    """INSERT INTO ck.node_tokens
+                    f"""INSERT INTO ck.node_tokens
                        (token_hash, token_preview, org_id, label, created_by, created_at,
                         last_used_at, node_id, revoked)
-                       VALUES (%s, %s, %s, %s, %s, %s, 0, NULL, FALSE)""",
-                    (record.token_hash, record.token_preview, org_id, label, created_by, record.created_at),
+                       VALUES (%s, %s, %s, %s, %s, {_DB_NOW}, 0, NULL, FALSE)
+                       RETURNING created_at""",
+                    (record.token_hash, record.token_preview, org_id, label, created_by),
                 )
+                record.created_at = cur.fetchone()[0]
                 cur.close()
                 return record
 
-        tokens = self._load()
-        tokens[record.token_hash] = record._storage_dict()
-        self._save(tokens)
+        record.created_at = time.time()
+        with _json_lock:
+            tokens = self._load()
+            tokens[record.token_hash] = record._storage_dict()
+            self._save(tokens)
         return record
 
     def validate(self, token: str, client_ip: str | None = None) -> NodeToken | None:
@@ -289,6 +313,9 @@ class NodeTokenStore:
         concurrent revoke() cannot be overwritten: if the row was
         revoked between fetch and update, no row is updated and the
         caller sees the token as invalid.
+
+        The first use of a successor also starts the grace period of the
+        token it replaced, under the same lock as rotation.
 
         The same statement records ``client_ip``. The row is locked while the
         previous address and last alert are read, so a change of address is
@@ -300,131 +327,162 @@ class NodeTokenStore:
         if not token:
             return None
         token_hash = hash_token(token)
-        now = time.time()
-        due = now - IP_ALERT_INTERVAL_SECONDS
-        cutoff = _max_age_cutoff(now)
         record = None
 
         with get_pg_conn() as conn:
             if conn is not None:
                 cur = conn.cursor()
-                returning = ", ".join(f"t.{c}" for c in _COLUMNS)
                 cur.execute(
-                    f"""UPDATE ck.node_tokens t
-                        SET last_used_at = %(now)s,
-                            last_ip = COALESCE(%(ip)s, t.last_ip),
-                            last_ip_changed_at = CASE
-                                WHEN old.last_ip <> %(ip)s THEN %(now)s
-                                ELSE t.last_ip_changed_at
-                            END,
-                            ip_reported_at = CASE
-                                WHEN old.last_ip <> %(ip)s AND old.ip_reported_at <= %(due)s THEN %(now)s
-                                ELSE t.ip_reported_at
-                            END
-                        FROM (
-                            SELECT token_hash, last_ip, ip_reported_at FROM ck.node_tokens
-                            WHERE token_hash = %(hash)s FOR UPDATE
-                        ) old
-                        WHERE t.token_hash = old.token_hash AND t.revoked = FALSE
-                          AND EXISTS (
-                              SELECT 1 FROM ck.orgs o
-                              WHERE o.org_id = t.org_id AND o.deleted_at IS NULL
-                          )
-                          AND (t.expires_at IS NULL OR t.expires_at > %(now)s)
-                          AND (%(cutoff)s::float8 IS NULL OR t.rotated_from IS NOT NULL
-                               OR t.rotated_at IS NOT NULL OR t.created_at >= %(cutoff)s::float8)
-                        RETURNING {returning}, old.last_ip, old.ip_reported_at""",
-                    {"now": now, "due": due, "ip": client_ip, "hash": token_hash, "cutoff": cutoff},
+                    """SELECT 1 FROM ck.node_tokens
+                       WHERE token_hash = %s AND rotated_from IS NOT NULL AND last_used_at = 0""",
+                    (token_hash,),
                 )
-                row = cur.fetchone()
+                if cur.fetchone() is None:
+                    row = self._touch(cur, token_hash, client_ip)
+                else:
+                    with _exclusive_cursor(conn) as locked:
+                        row = self._touch(locked, token_hash, client_ip)
+                        if row:
+                            locked.execute(
+                                f"""UPDATE ck.node_tokens SET expires_at = {_DB_NOW} + %s
+                                    WHERE token_hash = %s AND expires_at IS NULL""",
+                                (rotation_grace_seconds(), _row_to_token(row[:-2]).rotated_from),
+                            )
                 cur.close()
                 if row:
-                    record, old_ip, reported_at = _row_to_token(row[:-2]), row[-2], row[-1]
+                    record, old_ip, report = _row_to_token(row[:-2]), row[-2], row[-1]
             else:
                 with _json_lock:
-                    tokens = self._load()
-                    data = tokens.get(token_hash)
-                    from .orgs import get_org_store
-
-                    if (
-                        data
-                        and self._usable(data, now, cutoff)
-                        and get_org_store().get_org(data.get("org_id", "")) is not None
-                    ):
-                        old_ip = data.get("last_ip")
-                        reported_at = data.get("ip_reported_at", 0.0)
-                        data["last_used_at"] = now
-                        if client_ip:
-                            data["last_ip"] = client_ip
-                            if old_ip and old_ip != client_ip:
-                                data["last_ip_changed_at"] = now
-                                if reported_at <= due:
-                                    data["ip_reported_at"] = now
-                        self._save(tokens)
-                        record = NodeToken(**self._clean(data))
+                    record, old_ip, report = self._touch_json(token_hash, client_ip)
 
         if record is None:
             self._note_rejected(token_hash, client_ip)
             return None
 
         # Outside the block above so the audit write does not hold a second connection.
-        if client_ip and old_ip and old_ip != client_ip and reported_at <= due:
+        if report:
             _report_ip_change(record, old_ip)
         return record
 
     @staticmethod
-    def _usable(data: dict, now: float, cutoff: float | None) -> bool:
+    def _touch(cur, token_hash: str, client_ip: str | None) -> tuple | None:
+        """Record a use. Returns the row, the previous address and whether to report a change."""
+        returning = ", ".join(f"t.{c}" for c in _COLUMNS)
+        changed = "old.last_ip <> %(ip)s"
+        due = f"old.ip_reported_at <= old.now - {IP_ALERT_INTERVAL_SECONDS}"
+        cur.execute(
+            f"""UPDATE ck.node_tokens t
+                SET last_used_at = old.now,
+                    last_ip = COALESCE(%(ip)s, t.last_ip),
+                    last_ip_changed_at = CASE WHEN {changed} THEN old.now ELSE t.last_ip_changed_at END,
+                    ip_reported_at = CASE WHEN {changed} AND {due} THEN old.now ELSE t.ip_reported_at END
+                FROM (
+                    SELECT token_hash, last_ip, ip_reported_at, {_DB_NOW} AS now FROM ck.node_tokens
+                    WHERE token_hash = %(hash)s FOR UPDATE
+                ) old
+                WHERE t.token_hash = old.token_hash AND t.revoked = FALSE
+                  AND EXISTS (
+                      SELECT 1 FROM ck.orgs o
+                      WHERE o.org_id = t.org_id AND o.deleted_at IS NULL
+                  )
+                  AND (t.expires_at IS NULL OR t.expires_at > old.now)
+                  AND (%(max_age)s::float8 IS NULL OR t.rotated_from IS NOT NULL
+                       OR t.created_at >= old.now - %(max_age)s::float8)
+                RETURNING {returning}, old.last_ip, COALESCE({changed} AND {due}, FALSE)""",
+            {"ip": client_ip, "hash": token_hash, "max_age": _max_age_seconds()},
+        )
+        return cur.fetchone()
+
+    def _touch_json(self, token_hash: str, client_ip: str | None) -> tuple:
+        from .orgs import get_org_store
+
+        now = time.time()
+        tokens = self._load()
+        data = tokens.get(token_hash)
+        if not data or not self._usable(data, now) or get_org_store().get_org(data.get("org_id", "")) is None:
+            return None, None, False
+        predecessor = tokens.get(data.get("rotated_from"))
+        if predecessor and not data["last_used_at"] and predecessor.get("expires_at") is None:
+            predecessor["expires_at"] = now + rotation_grace_seconds()
+        old_ip = data.get("last_ip")
+        report = False
+        data["last_used_at"] = now
+        if client_ip:
+            data["last_ip"] = client_ip
+            if old_ip and old_ip != client_ip:
+                data["last_ip_changed_at"] = now
+                if data.get("ip_reported_at", 0.0) <= now - IP_ALERT_INTERVAL_SECONDS:
+                    data["ip_reported_at"] = now
+                    report = True
+        self._save(tokens)
+        return NodeToken(**self._clean(data)), old_ip, report
+
+    @staticmethod
+    def _usable(data: dict, now: float) -> bool:
         record = NodeToken(**NodeTokenStore._clean(data))
         if record.revoked or record.is_expired(now):
             return False
-        return cutoff is None or bool(record.rotated_from or record.rotated_at) or record.created_at >= cutoff
+        max_age = _max_age_seconds()
+        return max_age is None or bool(record.rotated_from) or record.created_at >= now - max_age
 
     def _note_rejected(self, token_hash: str, client_ip: str | None) -> None:
         """Audit use of a replaced token, at most hourly so a retrying node cannot flood the log."""
         from .database import get_pg_conn
 
-        now = time.time()
-        due = now - REUSE_REPORT_INTERVAL_SECONDS
         record = None
         with get_pg_conn() as conn:
             if conn is not None:
                 cur = conn.cursor()
                 cur.execute(
-                    f"""UPDATE ck.node_tokens SET reuse_reported_at = %s
-                        WHERE token_hash = %s AND revoked = FALSE AND expires_at <= %s
-                          AND reuse_reported_at <= %s
+                    f"""UPDATE ck.node_tokens SET reuse_reported_at = {_DB_NOW}
+                        WHERE token_hash = %s AND revoked = FALSE AND expires_at <= {_DB_NOW}
+                          AND reuse_reported_at <= {_DB_NOW} - {REUSE_REPORT_INTERVAL_SECONDS}
                         RETURNING {_SELECT_COLS}""",
-                    (now, token_hash, now, due),
+                    (token_hash,),
                 )
                 row = cur.fetchone()
                 cur.close()
                 record = _row_to_token(row) if row else None
             else:
-                tokens = self._load()
-                data = tokens.get(token_hash)
-                if data:
-                    candidate = NodeToken(**self._clean(data))
-                    if not candidate.revoked and candidate.is_expired(now) and candidate.reuse_reported_at <= due:
-                        data["reuse_reported_at"] = now
-                        self._save(tokens)
-                        record = candidate
+                with _json_lock:
+                    now = time.time()
+                    tokens = self._load()
+                    data = tokens.get(token_hash)
+                    if data:
+                        candidate = NodeToken(**self._clean(data))
+                        due = candidate.reuse_reported_at <= now - REUSE_REPORT_INTERVAL_SECONDS
+                        if not candidate.revoked and candidate.is_expired(now) and due:
+                            data["reuse_reported_at"] = now
+                            self._save(tokens)
+                            record = candidate
         if record:
             _report_reuse(record, client_ip)
 
     def rotate(self, token_hash: str) -> NodeToken | None:
-        """Issue a successor and let this token expire after the grace period.
+        """Issue a successor for this token.
 
-        A token may be rotated again while its successor has never been used,
-        which covers a node that did not receive or could not save the reply.
-        The unused successor is revoked. Returns None if the token cannot be
-        rotated.
+        The token stays valid until the successor is first used, then for the
+        grace period. Until then it may be rotated again, which covers a node
+        that did not receive or could not save the reply: the unused successor
+        is deleted. Returns None if the token cannot be rotated.
+
+        Raises RotationNotDue for a token that has not been replaced before
+        and is not old enough.
         """
         from .database import get_pg_conn
 
-        now = time.time()
         raw = secrets.token_urlsafe(32)
 
-        def successor_of(old: NodeToken) -> NodeToken:
+        def check_due(old: NodeToken, now: float) -> None:
+            if old.rotated_at is not None:
+                return  # a retry of a rotation that was already allowed
+            due = rotate_after(old.created_at)
+            if due is None:
+                raise RotationNotDue("Token rotation is turned off")
+            if now < due - ROTATION_CLOCK_MARGIN_SECONDS:
+                raise RotationNotDue("This token is not due for rotation yet")
+
+        def successor_of(old: NodeToken, now: float) -> NodeToken:
             return replace(
                 old,
                 token=raw,
@@ -446,67 +504,70 @@ class NodeTokenStore:
                     )
                     row = cur.fetchone()
                     old = _row_to_token(row) if row else None
+                    cur.execute(f"SELECT {_DB_NOW}")
+                    now = cur.fetchone()[0]
                     if old is None or old.revoked or old.is_expired(now):
                         return None
+                    check_due(old, now)
+                    # The condition is in the DELETE so a successor being used right now is kept.
                     cur.execute(
-                        """SELECT 1 FROM ck.node_tokens
-                           WHERE rotated_from = %s AND revoked = FALSE AND last_used_at > 0""",
-                        (token_hash,),
+                        "DELETE FROM ck.node_tokens WHERE rotated_from = %s AND last_used_at = 0", (token_hash,)
+                    )
+                    cur.execute(
+                        "SELECT 1 FROM ck.node_tokens WHERE rotated_from = %s AND revoked = FALSE", (token_hash,)
                     )
                     if cur.fetchone():
                         return None
-                    cur.execute("UPDATE ck.node_tokens SET revoked = TRUE WHERE rotated_from = %s", (token_hash,))
-                    new = successor_of(old)
+                    new = successor_of(old, now)
                     values = new._storage_dict()
                     cur.execute(
                         f"""INSERT INTO ck.node_tokens ({_SELECT_COLS})
                             VALUES ({", ".join(["%s"] * len(_COLUMNS))})""",
                         tuple(values[name] for name in _COLUMNS),
                     )
-                    cur.execute(
-                        """UPDATE ck.node_tokens SET expires_at = COALESCE(expires_at, %s), rotated_at = %s
-                           WHERE token_hash = %s""",
-                        (now + rotation_grace_seconds(), now, token_hash),
-                    )
+                    cur.execute("UPDATE ck.node_tokens SET rotated_at = %s WHERE token_hash = %s", (now, token_hash))
                 return new
 
-        tokens = self._load()
-        data = tokens.get(token_hash)
-        old = NodeToken(**self._clean(data)) if data else None
-        if old is None or old.revoked or old.is_expired(now):
-            return None
-        successors = [d for d in tokens.values() if d.get("rotated_from") == token_hash]
-        if any(d["last_used_at"] > 0 and not d["revoked"] for d in successors):
-            return None
-        for unused in successors:
-            unused["revoked"] = True
-        new = successor_of(old)
-        tokens[new.token_hash] = new._storage_dict()
-        data["expires_at"] = old.expires_at or now + rotation_grace_seconds()
-        data["rotated_at"] = now
-        self._save(tokens)
-        return new
+        with _json_lock:
+            now = time.time()
+            tokens = self._load()
+            data = tokens.get(token_hash)
+            old = NodeToken(**self._clean(data)) if data else None
+            if old is None or old.revoked or old.is_expired(now):
+                return None
+            check_due(old, now)
+            successors = {h: d for h, d in tokens.items() if d.get("rotated_from") == token_hash}
+            if any(d["last_used_at"] > 0 and not d["revoked"] for d in successors.values()):
+                return None
+            for unused in (h for h, d in successors.items() if not d["last_used_at"]):
+                del tokens[unused]
+            new = successor_of(old, now)
+            tokens[new.token_hash] = new._storage_dict()
+            data["rotated_at"] = now
+            self._save(tokens)
+            return new
 
     def revoke_predecessors(self, node_id: str) -> None:
         """Revoke a node's replaced tokens that are still within their grace period."""
         from .database import get_pg_conn
 
-        now = time.time()
         with get_pg_conn() as conn:
             if conn is not None:
                 cur = conn.cursor()
                 cur.execute(
-                    "UPDATE ck.node_tokens SET revoked = TRUE WHERE node_id = %s AND expires_at > %s",
-                    (node_id, now),
+                    f"UPDATE ck.node_tokens SET revoked = TRUE WHERE node_id = %s AND expires_at > {_DB_NOW}",
+                    (node_id,),
                 )
                 cur.close()
                 return
 
-        tokens = self._load()
-        for data in tokens.values():
-            if data.get("node_id") == node_id and (data.get("expires_at") or 0) > now:
-                data["revoked"] = True
-        self._save(tokens)
+        with _json_lock:
+            now = time.time()
+            tokens = self._load()
+            for data in tokens.values():
+                if data.get("node_id") == node_id and (data.get("expires_at") or 0) > now:
+                    data["revoked"] = True
+            self._save(tokens)
 
     def mark_used_by_node(self, token_hash: str, node_id: str) -> None:
         """Associate a token with a specific node after registration."""
@@ -516,19 +577,20 @@ class NodeTokenStore:
             if conn is not None:
                 cur = conn.cursor()
                 cur.execute(
-                    """UPDATE ck.node_tokens
-                       SET node_id = %s, last_used_at = %s
+                    f"""UPDATE ck.node_tokens
+                       SET node_id = %s, last_used_at = {_DB_NOW}
                        WHERE token_hash = %s""",
-                    (node_id, time.time(), token_hash),
+                    (node_id, token_hash),
                 )
                 cur.close()
                 return
 
-        tokens = self._load()
-        if token_hash in tokens:
-            tokens[token_hash]["node_id"] = node_id
-            tokens[token_hash]["last_used_at"] = time.time()
-            self._save(tokens)
+        with _json_lock:
+            tokens = self._load()
+            if token_hash in tokens:
+                tokens[token_hash]["node_id"] = node_id
+                tokens[token_hash]["last_used_at"] = time.time()
+                self._save(tokens)
 
     def list_for_org(self, org_id: str) -> list[NodeToken]:
         """List all tokens for an org."""
@@ -593,11 +655,12 @@ class NodeTokenStore:
                     found = cur.rowcount > 0
                 return found
 
-        tokens = self._load()
-        chain = _chain(tokens, token_hash)
-        for linked in chain:
-            tokens[linked]["revoked"] = True
-        self._save(tokens)
+        with _json_lock:
+            tokens = self._load()
+            chain = _chain(tokens, token_hash)
+            for linked in chain:
+                tokens[linked]["revoked"] = True
+            self._save(tokens)
         return bool(chain)
 
     def delete(self, token_hash: str) -> bool:
@@ -612,11 +675,12 @@ class NodeTokenStore:
                 cur.close()
                 return found
 
-        tokens = self._load()
-        if token_hash not in tokens:
-            return False
-        del tokens[token_hash]
-        self._save(tokens)
+        with _json_lock:
+            tokens = self._load()
+            if token_hash not in tokens:
+                return False
+            del tokens[token_hash]
+            self._save(tokens)
         return True
 
 

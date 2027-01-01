@@ -4,7 +4,8 @@ Revision ID: 022
 Revises: 021
 Create Date: 2027-01-01
 
-``expires_at`` and ``rotated_at`` are set on a token when it is replaced,
+``rotated_at`` is set on a token when it is replaced and ``expires_at`` when its
+successor is first used,
 ``rotated_from`` holds the replaced token's hash on its successor, and
 ``reuse_reported_at`` limits how often use of an expired token is audited.
 """
@@ -30,6 +31,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     # Without expires_at a replaced token would become valid again.
     op.execute("UPDATE ck.node_tokens SET revoked = TRUE WHERE expires_at IS NOT NULL")
+    # A successor nobody used would stay valid with nothing linking it to its node's token.
+    op.execute("DELETE FROM ck.node_tokens WHERE rotated_from IS NOT NULL AND last_used_at = 0")
     op.execute("""
         ALTER TABLE ck.node_tokens
             DROP COLUMN IF EXISTS expires_at,

@@ -9,7 +9,8 @@ type GpuVendor = 'nvidia' | 'amd';
 
 interface NodeToken {
 	token_preview: string;
-	expires_at?: number | null; // set while a rotated token is in its grace period
+	expires_at?: number | null; // set once a rotated token's replacement has been used
+	used_after_replacement_at?: number | null;
 	ip_changed_recently?: boolean;
 	last_ip?: string | null; // platform admins only
 	label: string;
@@ -499,6 +500,11 @@ ${common}`;
 									{t.ip_changed_recently && (
 										<span className={`${styles.tokenWarning} mono`} title="If you did not move this node, revoke the token and create a new one.">
 											Used from a new address recently
+										</span>
+									)}
+									{t.used_after_replacement_at && (
+										<span className={`${styles.tokenWarning} mono`} title="Someone still uses this replaced token. Revoke it and create a new one.">
+											Used after replacement, {new Date(t.used_after_replacement_at * 1000).toLocaleString()}
 										</span>
 									)}
 									{t.last_ip && <span className={`${styles.tokenIp} mono`}>{t.last_ip}</span>}

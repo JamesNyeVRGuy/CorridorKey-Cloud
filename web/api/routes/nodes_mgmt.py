@@ -452,8 +452,10 @@ def list_node_tokens(request: Request, org_id: str | None = None):
         for o in user_orgs:
             if org_store.is_org_admin(o.org_id, user.user_id) or (o.personal and o.owner_id == user.user_id):
                 tokens.extend(token_store.list_for_org(o.org_id))
-    # Tokens that expired through rotation are history, not something to manage.
-    return {"tokens": [t.to_safe_dict(include_ips=user.is_admin) for t in tokens if t.revoked or not t.is_expired()]}
+    # Tokens that expired through rotation are history, unless someone is still using them.
+    now = token_store.now()
+    shown = [t for t in tokens if t.revoked or t.reuse_reported_at or not t.is_expired(now)]
+    return {"tokens": [t.to_safe_dict(include_ips=user.is_admin) for t in shown]}
 
 
 @router.delete("/tokens/{token_preview}")

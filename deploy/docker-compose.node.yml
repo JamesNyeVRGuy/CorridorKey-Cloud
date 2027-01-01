@@ -38,7 +38,7 @@ services:
       - node-weights-foundation:/app/vfms
       # HuggingFace cache volume
       - node-hf-cache:/app/.cache/huggingface
-      # Rotated node token (/app/.state/node-token). Must stay a writable volume:
+      # Rotated node token (/app/.state/node-token-<id>). Must stay a writable volume:
       # without it the agent does not rotate. It overrides CK_AUTH_TOKEN until that changes.
       - node-state:/app/.state
 
