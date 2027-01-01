@@ -78,6 +78,48 @@ def test_missing_token_closed(client, manager, auth_on, first):
     assert manager.connection_count == 0
 
 
+SITE = {"Host": "ck.example", "Origin": "https://ck.example"}
+
+
+def _with_cookie(headers, token=None):
+    return {**headers, "Cookie": f"ck_access={token or _token()}"}
+
+
+def test_session_cookie_is_used_for_an_empty_token(client, manager, auth_on):
+    with client.websocket_connect("/ws", headers=_with_cookie(SITE)) as sock:
+        sock.send_json({"type": "auth", "token": ""})
+        assert sock.receive_json()["type"] == "ready"
+        assert [c.user_id for c in manager._connections] == ["u1"]
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "null", None])
+def test_session_cookie_from_another_site_is_refused(client, manager, auth_on, origin):
+    headers = {"Host": "ck.example"} | ({"Origin": origin} if origin else {})
+    with client.websocket_connect("/ws", headers=_with_cookie(headers)) as sock:
+        sock.send_json({"type": "auth", "token": ""})
+        assert _close_of(sock) == (4001, "Missing token")
+    assert manager.connection_count == 0
+
+
+@pytest.mark.parametrize("first", ["not json", '{"type": "ping"}', '{"type": "auth"}', '{"type": "auth", "token": 5}'])
+def test_session_cookie_still_needs_an_auth_message(client, manager, auth_on, first):
+    with client.websocket_connect("/ws", headers=_with_cookie(SITE)) as sock:
+        sock.send_text(first)
+        assert _close_of(sock) == (4001, "Missing token")
+
+
+def test_silent_client_with_a_session_cookie_times_out(client, manager, auth_on, monkeypatch):
+    monkeypatch.setattr(ws, "AUTH_TIMEOUT_SECONDS", 0.05)
+    with client.websocket_connect("/ws", headers=_with_cookie(SITE)) as sock:
+        assert _close_of(sock) == (4001, "Missing token")
+
+
+def test_message_token_wins_over_the_session_cookie(client, manager, auth_on):
+    with client.websocket_connect("/ws", headers=_with_cookie(SITE)) as sock:
+        sock.send_json({"type": "auth", "token": "garbage"})
+        assert _close_of(sock) == (4001, "Invalid token")
+
+
 def test_binary_first_frame_closed(client, manager, auth_on):
     with client.websocket_connect("/ws") as sock:
         sock.send_bytes(b"\x00")

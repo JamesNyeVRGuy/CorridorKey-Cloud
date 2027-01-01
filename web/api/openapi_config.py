@@ -39,6 +39,8 @@ organization management.
 All API endpoints (except `/api/auth/*` and `/api/health`) require authentication
 when `CK_AUTH_ENABLED=true`.
 
+There are two ways to sign in: Bearer tokens for scripts, and cookies for browsers.
+
 ### JWT Bearer Token
 
 Include a Supabase-issued JWT in the `Authorization` header:
@@ -65,6 +67,21 @@ curl -X POST /api/auth/login \\
 curl -X POST /api/auth/refresh \\
   -H "X-Refresh-Token: <refresh_token>"
 ```
+
+### Browser Session Cookies
+
+Send `X-CK-Session: cookie` with `POST /api/auth/login`, `/api/auth/verify` or
+`/api/auth/refresh`. The API then stores the session in the HttpOnly cookies
+`ck_access` and `ck_refresh`, and the response body has `expires_at` but no tokens.
+The browser sends the cookies by itself, also when it opens `/ws`: send
+`{"type": "auth", "token": ""}` as the first message there.
+
+- `POST /api/auth/refresh` without `X-Refresh-Token` uses the refresh cookie. A 401
+  means the session is over. A 502 or 503 means try again later.
+- `POST /api/auth/logout` ends this session and clears the cookies.
+- A request that changes something and uses a cookie needs an `Origin` header from
+  the site itself. Otherwise the API answers 403 with the code `bad_origin`.
+- An `Authorization: Bearer` header always wins over the cookie and needs no `Origin`.
 
 ### Browser Media Authentication
 

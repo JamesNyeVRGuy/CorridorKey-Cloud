@@ -5,7 +5,8 @@ Disabled by default (CK_AUTH_ENABLED=false) for backward compatibility
 with single-user local deployments.
 
 When enabled, every request (except /api/auth/* and static assets)
-must carry a valid Authorization: Bearer <JWT> header.
+must carry a valid Authorization: Bearer <JWT> header or the HttpOnly
+session cookie (see session_cookies.py).
 """
 
 from __future__ import annotations
@@ -21,8 +22,10 @@ import jwt
 from fastapi import HTTPException, Request
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp
 
 from .pii import mask_email
+from .session_cookies import bad_origin, has_bearer, session_token, warn_if_file_host_uncovered
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +53,7 @@ PUBLIC_PATHS = {
     "/api/auth/signup",
     "/api/auth/register",
     "/api/auth/refresh",
+    "/api/auth/logout",  # must work with an expired access token
     "/api/auth/media-cookie/clear",
     "/api/auth/callback",
     "/api/auth/forgot-password",
@@ -345,6 +349,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
     except for public paths (auth endpoints, static assets, health).
     """
 
+    def __init__(self, app: ASGIApp) -> None:
+        super().__init__(app)
+        if AUTH_ENABLED:
+            warn_if_file_host_uncovered()
+
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         request.state.user = None
 
@@ -352,6 +361,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         path = request.url.path
+
+        # Before the public paths, so it covers login, refresh and sign-out too.
+        if bad_origin(request):
+            return JSONResponse(
+                status_code=403, content={"detail": "This request came from another site.", "code": "bad_origin"}
+            )
 
         # Skip auth for public paths
         if path in PUBLIC_PATHS or any(path.startswith(p) for p in PUBLIC_PREFIXES):
@@ -370,10 +385,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
         _DOCS_PATHS = {"/docs", "/redoc", "/openapi.json"}
         if path in _DOCS_PATHS:
             # Try to populate user context (best-effort) but don't block
-            auth_header = request.headers.get("Authorization", "")
-            if auth_header.startswith("Bearer "):
+            token, _ = session_token(request)
+            if token:
                 try:
-                    claims = _decode_jwt(auth_header[7:])
+                    claims = _decode_jwt(token)
                     app_metadata = claims.get("app_metadata", {})
                     tier, banned = account_state(claims.get("sub", ""), claims)
                     if not banned:
@@ -393,17 +408,13 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         # Browser media elements cannot set Authorization headers, so GETs
-        # under /api/preview accept the narrowly scoped HttpOnly media cookie.
-        # Other routes and methods continue to require the session Bearer token.
-        auth_header = request.headers.get("Authorization", "")
+        # under /api/preview also accept the narrowly scoped HttpOnly media cookie.
+        # Other routes and methods require the session itself.
+        token, _ = session_token(request)
         media_cookie = False
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:]
-        elif request.method == "GET" and path.startswith("/api/preview/"):
+        if not token and not has_bearer(request) and request.method == "GET" and path.startswith("/api/preview/"):
             token = request.cookies.get(MEDIA_COOKIE_NAME, "")
             media_cookie = bool(token)
-        else:
-            token = ""
 
         if not token:
             return JSONResponse(status_code=401, content={"detail": "Missing Authorization header"})
