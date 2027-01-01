@@ -150,6 +150,7 @@ services:
       dockerfile: web/Dockerfile.api
     # Must exceed CK_SHUTDOWN_DRAIN_SECONDS plus about 15s for thread joins.
     stop_grace_period: ${CK_STOP_GRACE_PERIOD:-45s}
+    init: true  # reaps processes left behind by killed workers
     restart: unless-stopped
     depends_on:
       supabase-db:

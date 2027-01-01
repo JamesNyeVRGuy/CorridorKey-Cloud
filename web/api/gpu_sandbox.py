@@ -10,6 +10,9 @@ Landlock rules cannot be widened or swapped once applied, so a worker belongs
 to the directory it was started for. It is reused, with its model loaded, for
 following jobs on the same directory and replaced when a job needs another one.
 
+The parent ends a job that ignores cancel, runs too long or uses too much
+memory by killing the worker.
+
 ``CK_LOCAL_GPU_SANDBOX=off`` runs GPU jobs as before, inside the API's trust.
 """
 
@@ -61,6 +64,11 @@ _ENV_PREFIXES = ("CUDA_", "NVIDIA_", "PYTORCH_", "HIP_", "HSA_", "ROCR_", "ROCM_
 _MAX_LINE = 1 << 20
 _START_TIMEOUT = 300.0
 _POLL_SECONDS = 0.2
+_SEND_TIMEOUT = 5.0
+_CANCEL_GRACE = 30.0
+_JOB_BASE_SECONDS = 1800
+_JOB_MAX_SECONDS = 86400
+_MEMORY_CHECK_SECONDS = 1.0
 
 
 def _off(name: str) -> bool:
@@ -84,6 +92,76 @@ def enabled() -> bool:
         _warn_once("The local GPU sandbox needs Linux; GPU jobs run unconfined")
         return False
     return True
+
+
+def _number_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = -1.0
+    if math.isfinite(value) and value >= 0:
+        return value
+    _warn_once(f"{name} must be a number of 0 or more; using {default:g}")
+    return default
+
+
+def job_seconds(clip) -> float | None:
+    """Longest a job on ``clip`` may run, or None for no limit.
+
+    Uses the API's own frame count: a worker cannot be trusted to report one.
+    """
+    per_frame = _number_env("CK_LOCAL_GPU_SECONDS_PER_FRAME", 30)
+    if not per_frame:
+        return None
+    asset = clip.input_asset
+    frames = max(0, asset.frame_count) if asset is not None else 0  # negative when the length is unknown
+    # Capped because a video header can claim any number of frames.
+    return min(_JOB_BASE_SECONDS + per_frame * frames, _JOB_MAX_SECONDS)
+
+
+def _read_text(path: str) -> str:
+    with open(path, encoding="utf-8", errors="replace") as stream:
+        return stream.read()
+
+
+def memory_limit(workers: int = 1) -> int:
+    """Bytes of host memory one worker and its children may use together."""
+    megabytes = _number_env("CK_LOCAL_GPU_MEMORY_MB", 0)
+    if megabytes:
+        return int(megabytes * 1024 * 1024)
+    total = int(re.search(r"^MemTotal:\s+(\d+)", _read_text("/proc/meminfo"), re.M)[1]) * 1024
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            total = min(total, int(_read_text(path)))
+        except (OSError, ValueError):  # no cgroup limit: the file is missing or says "max"
+            pass
+    return total * 3 // 4 // workers
+
+
+def group_usage(pgid: int) -> tuple[int, int]:
+    """Bytes held by the processes in group ``pgid``, and their lowest ``oom_score_adj``.
+
+    Counts anonymous, shared (pinned CUDA memory) and swapped memory, not mapped
+    files, which the kernel can reclaim. Pages shared between processes of the
+    group are counted once for each of them.
+    """
+    total, lowest = 0, 1000
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            # The process name is in parentheses and may contain spaces.
+            if int(_read_text(f"/proc/{name}/stat").rpartition(")")[2].split()[2]) != pgid:
+                continue
+            status = _read_text(f"/proc/{name}/status")
+            lowest = min(lowest, int(_read_text(f"/proc/{name}/oom_score_adj")))
+        except OSError:
+            continue  # the process is gone
+        total += sum(map(int, re.findall(r"^(?:RssAnon|RssShmem|VmSwap):\s+(\d+)", status, re.M))) * 1024
+    return total, lowest
 
 
 def _inherited(name: str) -> bool:
@@ -257,8 +335,13 @@ class _Worker:
                 close_fds=True,
                 start_new_session=True,
             )
-            self.send({"policy": policy})
+            # The worker can open these pipes itself, to fill or drain them. Never block on one.
+            os.set_blocking(self.proc.stdin.fileno(), False)
+            os.set_blocking(self.proc.stdout.fileno(), False)
+            self.send({"policy": policy}, _START_TIMEOUT)
             ready = self._wait_ready()
+            # Read now, before the worker has seen user media.
+            self.prefers_oom_kill = _read_text(f"/proc/{self.proc.pid}/oom_score_adj").strip() == "1000"
         except BaseException:
             self.close()
             raise
@@ -267,17 +350,25 @@ class _Worker:
         if not ready.get("seccomp"):
             _warn_once("Syscall filter unavailable: GPU workers are not cut off from the network")
 
-    def send(self, message: dict) -> None:
+    def send(self, message: dict, timeout: float | None = None) -> None:
+        """Raises TimeoutError if the worker does not take the whole message in time."""
         data = memoryview(json.dumps(message).encode() + b"\n")
+        deadline = time.monotonic() + (_SEND_TIMEOUT if timeout is None else timeout)
         while data:
-            data = data[self.proc.stdin.write(data) :]
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([], [self.proc.stdin], [], left)[1]:
+                raise TimeoutError("GPU worker does not read its requests")
+            data = data[self.proc.stdin.write(data) or 0 :]
 
     def receive(self, timeout: float) -> list[dict]:
         """Messages that arrive within ``timeout``. Raises EOFError once the worker is gone."""
         fd = self.proc.stdout.fileno()
         if not select.select([fd], [], [], timeout)[0]:
             return []
-        chunk = os.read(fd, 1 << 16)
+        try:
+            chunk = os.read(fd, 1 << 16)
+        except BlockingIOError:
+            return []
         if not chunk:
             raise EOFError("GPU worker exited")
         *lines, self._buffer = (self._buffer + chunk).split(b"\n")
@@ -347,13 +438,28 @@ class GPUSandbox:
             slot.busy = True
             return slot
 
+    @staticmethod
+    def _close(worker: _Worker) -> None:
+        try:
+            worker.close()
+        except Exception:
+            # A process stuck in the GPU driver survives SIGKILL for a while.
+            pid = worker.proc.pid if worker.proc is not None else None
+            logger.exception("Could not stop GPU worker (pid %s)", pid)
+
+    def _discard(self, slot: _Slot) -> None:
+        worker, slot.worker = slot.worker, None
+        if worker is not None:
+            self._close(worker)
+
     def _release(self, slot: _Slot, keep: bool) -> None:
-        if slot.worker is not None and (not keep or slot.stale):
-            slot.worker.close()
-            slot.worker = None
-        with self._lock:
-            slot.busy = slot.stale = False
-            self._lock.notify()
+        try:
+            if not keep or slot.stale:
+                self._discard(slot)
+        finally:
+            with self._lock:
+                slot.busy = slot.stale = False
+                self._lock.notify()
 
     def run(self, job, clip, clips_dir: str, *, on_progress, on_phase_progress, on_warning, on_vram) -> str:
         """Run ``job`` on ``clip`` in a worker and return the clip's new state.
@@ -366,29 +472,38 @@ class GPUSandbox:
         keep = False
         try:
             if slot.worker is not None and (slot.worker.scope != scope or not slot.worker.alive):
-                slot.worker.close()
-                slot.worker = None
+                self._discard(slot)
             job.check_cancelled()
+            request = {
+                "action": "run",
+                "clip_root": os.path.realpath(clip.root_path),
+                "job": {
+                    "id": job.id,
+                    "job_type": job.job_type.value,
+                    "clip_name": job.clip_name,
+                    "params": job.params,
+                },
+            }
+            if slot.worker is not None:
+                try:
+                    slot.worker.send(request)
+                except OSError as exc:
+                    logger.warning("Replacing the idle GPU worker: %s", exc)
+                    self._discard(slot)
             if slot.worker is None:
                 slot.worker = _Worker(scope, slot.gpu_id)
+                slot.worker.send(request)
             worker = slot.worker
-            worker.send(
-                {
-                    "action": "run",
-                    "clip_root": os.path.realpath(clip.root_path),
-                    "job": {
-                        "id": job.id,
-                        "job_type": job.job_type.value,
-                        "clip_name": job.clip_name,
-                        "params": job.params,
-                    },
-                }
-            )
-            result = self._follow(worker, job, on_progress, on_phase_progress, on_warning, on_vram)
+            result = self._follow(worker, job, job_seconds(clip), on_progress, on_phase_progress, on_warning, on_vram)
             worker.reserved_bytes = _count(result.get("reserved_bytes"))
             # A failure can leave the engine in a bad state: start over.
             keep = result.get("status") != "failed"
-        except (OSError, EOFError, ValueError, subprocess.SubprocessError) as exc:
+        except (OSError, EOFError, ValueError, subprocess.SubprocessError, CorridorKeyError) as exc:
+            # A worker that dies or hits a limit after a cancel still counts as cancelled.
+            if job.is_cancelled:
+                raise JobCancelledError(job.clip_name, job.current_frame) from exc
+            if isinstance(exc, CorridorKeyError):
+                raise
             code = slot.worker.proc.poll() if slot.worker is not None else None
             raise RuntimeError(f"GPU worker failed (exit status {code}): {exc}") from exc
         finally:
@@ -404,18 +519,51 @@ class GPUSandbox:
         logger.error("GPU worker job %s failed: %s\n%s", job.id, error, _text(result.get("traceback", ""), 8000))
         raise (CorridorKeyError if result.get("known") else RuntimeError)(error)
 
-    @staticmethod
-    def _follow(worker: _Worker, job, on_progress, on_phase_progress, on_warning, on_vram) -> dict:
-        """Relay a worker's messages to the callbacks until the job is done."""
-        cancel_sent = False
+    def _follow(
+        self, worker: _Worker, job, seconds: float | None, on_progress, on_phase_progress, on_warning, on_vram
+    ) -> dict:
+        """Relay a worker's messages to the callbacks until the job is done.
+
+        Raising makes the caller kill the worker.
+        """
+        deadline = None if seconds is None else time.monotonic() + seconds
+        limit = memory_limit(self.gpu_count)
+        next_memory_check = 0.0
+        cancel_deadline = None
+
+        def check_limits() -> None:
+            nonlocal next_memory_check, cancel_deadline
+            now = time.monotonic()
+            if job.is_cancelled:
+                if cancel_deadline is None:
+                    cancel_deadline = now + _CANCEL_GRACE
+                    try:
+                        worker.send({"action": "cancel", "job_id": job.id})
+                    except OSError as exc:
+                        logger.warning("Could not send cancel of job %s: %s", job.id, exc)
+                elif now >= cancel_deadline:
+                    logger.warning("GPU worker ignored cancel of job %s; stopping it", job.id)
+                    raise JobCancelledError(job.clip_name, job.current_frame)
+            if deadline is not None and now >= deadline:
+                logger.warning("Job %s passed its time limit of %.0f s", job.id, seconds)
+                raise CorridorKeyError("Processing took too long and was stopped.")
+            if now >= next_memory_check:
+                next_memory_check = now + _MEMORY_CHECK_SECONDS
+                used, oom_score = group_usage(worker.proc.pid)
+                if used > limit:
+                    logger.warning("Job %s used %d MB, over the limit of %d MB", job.id, used >> 20, limit >> 20)
+                    raise CorridorKeyError("Processing used too much memory and was stopped.")
+                if worker.prefers_oom_kill and oom_score < 1000:
+                    logger.warning("GPU worker of job %s lowered its oom_score_adj to %d", job.id, oom_score)
+                    raise CorridorKeyError("Processing changed a safety setting and was stopped.")
+
         while True:
-            if job.is_cancelled and not cancel_sent:
-                worker.send({"action": "cancel", "job_id": job.id})
-                cancel_sent = True
+            check_limits()
             for message in worker.receive(_POLL_SECONDS):
                 kind = message.get("type")
                 if kind == "done":
                     return message
+                check_limits()  # a flood of messages must not postpone them
                 if kind == "progress":
                     on_progress(job.clip_name, _count(message.get("current")), _count(message.get("total")))
                 elif kind == "phase":
@@ -441,7 +589,7 @@ class GPUSandbox:
                     idle.append(slot.worker)
                     slot.worker = None
         for worker in idle:
-            worker.close()
+            self._close(worker)
 
     close = unload
 

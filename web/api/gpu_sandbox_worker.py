@@ -48,11 +48,21 @@ class _PinnedFinder(importlib.abc.MetaPathFinder):
         return self.specs.get(fullname)
 
 
+def prefer_oom_kill() -> None:
+    """Have the kernel kill this process, not the API, when memory runs out. Children inherit it."""
+    try:
+        with open("/proc/self/oom_score_adj", "w", encoding="ascii") as stream:
+            stream.write("1000")
+    except OSError:
+        pass
+
+
 def confine(policy: dict) -> dict:
     """Restrict this process. Returns which kernel features took effect."""
     from web.api import media_confine
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    prefer_oom_kill()  # a compromised worker can lower it again; the parent watches for that
     applied = {"landlock": False, "seccomp": True}
     applied["landlock"] = media_confine.restrict_filesystem(
         read=policy["read"], write=policy["write"], execute=policy["execute"], links=policy["links"]
