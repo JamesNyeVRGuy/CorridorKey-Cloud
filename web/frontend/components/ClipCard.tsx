@@ -6,6 +6,7 @@ import Link from 'next/link';
 import { api } from '@/lib/api';
 import type { Clip } from '@/lib/api';
 import { pickThumbnailPass } from '@/lib/passes';
+import { getRetentionText } from '@/lib/retention';
 import { stateLabel } from '@/lib/utils';
 import styles from './ClipCard.module.css';
 
@@ -28,6 +29,7 @@ export default function ClipCard({ clip }: ClipCardProps) {
 	// api.preview.url() reads localStorage (auth token), so it must not run
 	// during render/SSR — resolve the thumbnail URL after mount instead.
 	const [thumbUrl, setThumbUrl] = useState<string | null>(null);
+	const [now, setNow] = useState<number | null>(null);
 
 	const thumbPass = pickThumbnailPass(clip);
 	useEffect(() => {
@@ -37,6 +39,15 @@ export default function ClipCard({ clip }: ClipCardProps) {
 				: null
 		);
 	}, [thumbPass, clip.name, clip.preview_rev]);
+
+	useEffect(() => {
+		setNow(Date.now() / 1000);
+	}, []);
+
+	const retentionBadge =
+		now != null
+			? getRetentionText({ retention: clip.retention, hasOutputs: clip.has_outputs, now }).badge
+			: null;
 
 	return (
 		<Link href={`/clips/${encodeURIComponent(clip.name)}`} className={styles.card}>
@@ -74,6 +85,9 @@ export default function ClipCard({ clip }: ClipCardProps) {
 						</>
 					)}
 				</div>
+				{retentionBadge && (
+					<span className={styles['retention-badge']}>{retentionBadge}</span>
+				)}
 				{clip.error_message ? (
 					<span className={styles['card-error']}>{clip.error_message}</span>
 				) : null}

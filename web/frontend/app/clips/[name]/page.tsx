@@ -45,7 +45,12 @@ import {
   paramsProblem,
   withV2Defaults,
 } from "@/lib/inferenceDefaults";
-import { formatCreditsLeft } from "@/lib/credits";
+import {
+  countSelectedFrames,
+  formatCreditsLeft,
+  scaleEstimateMinutes,
+} from "@/lib/credits";
+import { getRetentionText } from "@/lib/retention";
 import { refreshClips, useClips } from "@/lib/stores/clips";
 import { useCredits } from "@/lib/stores/credits";
 import { refreshJobs, useJobs } from "@/lib/stores/jobs";
@@ -63,7 +68,12 @@ import styles from "./page.module.css";
 
 type CostEstimates = Record<
   string,
-  { estimated_gpu_minutes: number; estimated_wall_clock_seconds: number }
+  {
+    estimated_gpu_minutes: number;
+    estimated_gpu_seconds?: number;
+    estimated_wall_clock_seconds: number;
+    frame_count: number;
+  }
 >;
 
 const STEP_BUTTONS: Record<StepId, string> = {
@@ -112,6 +122,7 @@ export default function ClipDetailPage() {
   const [clip, setClip] = useState<Clip | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [currentFrame, setCurrentFrame] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -178,11 +189,8 @@ export default function ClipDetailPage() {
     const estimates: CostEstimates = {};
     if (c.frame_count > 0) {
       try {
-        estimates.inference = await api.jobs.estimate(
-          "inference",
-          c.frame_count,
-          1,
-        );
+        const est = await api.jobs.estimate("inference", c.frame_count, 1);
+        estimates.inference = { ...est, frame_count: c.frame_count };
       } catch {
         /* the estimate is optional */
       }
@@ -212,6 +220,10 @@ export default function ClipDetailPage() {
       setLoading(false);
     }
   }, [fetchClip, applyClip]);
+
+  useEffect(() => {
+    setNow(Date.now() / 1000);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -259,6 +271,17 @@ export default function ClipDetailPage() {
     [outputPasses],
   );
   const hasDownloadableOutputs = outputPasses.length > 0;
+  const retentionNotice = useMemo(
+    () =>
+      clip && now != null
+        ? getRetentionText({
+            retention: clip.retention,
+            hasOutputs: hasDownloadableOutputs,
+            now,
+          }).notice
+        : null,
+    [clip, hasDownloadableOutputs, now],
+  );
 
   const activeJobForClip =
     runningJobs.find(
@@ -334,14 +357,31 @@ export default function ClipDetailPage() {
       : { state: "RAW", has_outputs: false, error_message: null },
     activeJobForClip,
   );
+  const frameTotal = clip?.frame_count ?? 0;
+  const ranged = params.frame_start != null || params.frame_end != null;
+  const selectedFrames = ranged
+    ? (params.frame_end ?? frameTotal - 1) - (params.frame_start ?? 0) + 1
+    : frameTotal;
+  const billableFrames = countSelectedFrames(
+    params.frame_start,
+    params.frame_end,
+    frameTotal,
+  );
   const estimateMinutes = (() => {
-    if (!clip || clip.frame_count <= 0 || nextStep.estimateTypes.length === 0)
+    if (!clip || billableFrames == null || nextStep.estimateTypes.length === 0)
       return null;
     let total = 0;
     for (const t of nextStep.estimateTypes) {
       const est = costEstimates[t];
       if (!est) return null;
-      total += est.estimated_gpu_minutes;
+      const scaled = scaleEstimateMinutes(
+        est.estimated_gpu_minutes,
+        est.frame_count,
+        billableFrames,
+        est.estimated_gpu_seconds,
+      );
+      if (scaled == null) return null;
+      total += scaled;
     }
     return total;
   })();
@@ -370,11 +410,6 @@ export default function ClipDetailPage() {
     : [];
   const shared = { params, onChange: patchParams };
   // One line above the run button: what blocks the run, else the next step.
-  const frameTotal = clip?.frame_count ?? 0;
-  const ranged = params.frame_start != null || params.frame_end != null;
-  const selectedFrames = ranged
-    ? (params.frame_end ?? frameTotal - 1) - (params.frame_start ?? 0) + 1
-    : frameTotal;
   const showProblem = Boolean(
     problem &&
       (nextStep.kind === "pipeline" ||
@@ -449,6 +484,7 @@ export default function ClipDetailPage() {
               onMarkIn={clip.frame_count > 1 ? markIn : undefined}
               onMarkOut={clip.frame_count > 1 ? markOut : undefined}
               onClearMarks={clearMarks}
+              retentionNotice={retentionNotice}
             />
           </div>
 
@@ -570,13 +606,13 @@ export default function ClipDetailPage() {
                       exceedsCredits ? "text-destructive" : "text-muted-foreground",
                     )}
                     data-tour="clip-cost"
-                    title="Estimated GPU time"
+                    title="Fixed price per frame. Free when your own GPU runs it."
                   >
                     {creditsLabel
                       ? exceedsCredits
-                        ? `~${estimateMinutes.toFixed(1)} GPU min, only ${creditsLabel}`
-                        : `~${estimateMinutes.toFixed(1)} GPU min · ${creditsLabel}`
-                      : `~${estimateMinutes.toFixed(1)} GPU min`}
+                        ? `${estimateMinutes.toFixed(1)} GPU min, only ${creditsLabel}`
+                        : `${estimateMinutes.toFixed(1)} GPU min · ${creditsLabel}`
+                      : `${estimateMinutes.toFixed(1)} GPU min`}
                   </span>
                 )}
               </div>
@@ -689,6 +725,18 @@ export default function ClipDetailPage() {
                     {hasDownloadableOutputs && (
                       <>
                         <DropdownMenuLabel>Download</DropdownMenuLabel>
+                        {retentionNotice && (
+                          <p
+                            className={cn(
+                              "px-2 pb-1.5 text-xs leading-snug",
+                              retentionNotice.urgent
+                                ? "text-[var(--state-raw)]"
+                                : "text-muted-foreground",
+                            )}
+                          >
+                            {retentionNotice.text}
+                          </p>
+                        )}
                         {outputPasses.map((pass) => (
                           <DropdownMenuItem key={pass} asChild>
                             <a href={api.preview.downloadUrl(clip.name, pass)}>
@@ -713,6 +761,18 @@ export default function ClipDetailPage() {
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
+              {retentionNotice && (
+                <p
+                  className={cn(
+                    "text-xs leading-snug [overflow-wrap:anywhere]",
+                    retentionNotice.urgent
+                      ? "text-[var(--state-raw)]"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  {retentionNotice.text}
+                </p>
+              )}
             </footer>
           </aside>
         </div>

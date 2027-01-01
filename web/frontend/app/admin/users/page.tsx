@@ -33,7 +33,6 @@ interface UserActivityCredit {
 
 interface UserActivity {
 	credits: UserActivityCredit[];
-	credit_ratio: number;
 	totals: {
 		contributed_hours: number;
 		consumed_hours: number;
@@ -860,18 +859,6 @@ export default function AdminUsersPage() {
 							const showGrantControls =
 								currentActivity !== null ? grantOrgs.length > 0 : Boolean(u.orgs && u.orgs.length > 0);
 							const isGranting = grantInProgressFor === u.user_id;
-							const parsedGrantHours = parseFloat(grantHours);
-							const creditRatio = currentActivity?.credit_ratio;
-							const grantHint =
-								grantReady &&
-								grantHours.trim() !== '' &&
-								Number.isFinite(parsedGrantHours) &&
-								parsedGrantHours !== 0 &&
-								creditRatio != null &&
-								creditRatio !== 0 &&
-								creditRatio !== 1
-									? `${parsedGrantHours > 0 ? 'Adds' : 'Removes'} ${Number(Math.abs(parsedGrantHours * creditRatio).toFixed(2))}h of use`
-									: null;
 							const rowClass = [
 								styles['user-row'],
 								isExpanded ? styles.expanded : '',
@@ -1152,9 +1139,6 @@ export default function AdminUsersPage() {
 															>
 																{isGranting ? '...' : 'Grant'}
 															</button>
-															{grantHint && (
-																<span className={styles['grant-hint']}>{grantHint}</span>
-															)}
 															{grantResult && (
 																<span
 																	className={`${styles['grant-msg']} ${grantResult.ok ? styles['grant-ok'] : styles['grant-err']}`}

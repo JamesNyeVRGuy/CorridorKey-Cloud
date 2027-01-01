@@ -11,7 +11,15 @@ function cx(...names: (string | false | null | undefined)[]): string {
 	return names.filter(Boolean).join(' ');
 }
 
-export default function UploadModal({ upload, projects }: { upload: ClipUpload; projects: Project[] }) {
+export default function UploadModal({
+	upload,
+	projects,
+	retentionHint = null,
+}: {
+	upload: ClipUpload;
+	projects: Project[];
+	retentionHint?: string | null;
+}) {
 	const u = upload;
 	const dialogRef = useRef<HTMLDivElement | null>(null);
 	const titleId = useId();
@@ -168,6 +176,9 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 								</span>
 							))}
 						</div>
+						{retentionHint && (
+							<p className={styles['retention-hint']}>{retentionHint}</p>
+						)}
 						<p className={styles['modal-hint']}>{FRAME_FORMATS_HINT}</p>
 						<div className={styles['modal-actions']}>
 							<button type="button" className={styles['btn-primary']} onClick={u.startUpload}>

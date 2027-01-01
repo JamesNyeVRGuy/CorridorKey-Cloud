@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import styles from './page.module.css';
+import { hasTeamOrg } from '@/lib/orgAccess';
 import ConfirmDialog from '@/components/ConfirmDialog';
 
 type GpuVendor = 'nvidia' | 'amd';
@@ -102,7 +103,7 @@ export default function NodeSetupPage() {
 	const [setupInfo, setSetupInfo] = useState<{ main_url: string; image: string } | null>(null);
 
 	// Token generation
-	const [userOrgs, setUserOrgs] = useState<{ org_id: string; name: string }[]>([]);
+	const [userOrgs, setUserOrgs] = useState<{ org_id: string; name: string; personal?: boolean }[]>([]);
 	const [selectedOrgId, setSelectedOrgId] = useState('');
 	const [tokenLabel, setTokenLabel] = useState('');
 	const [tokenGenerating, setTokenGenerating] = useState(false);
@@ -125,7 +126,7 @@ export default function NodeSetupPage() {
 					authFetch('/api/farm/tokens'),
 				]);
 				setSetupInfo(setup);
-				const orgs: { org_id: string; name: string }[] = orgsRes?.orgs ?? [];
+				const orgs: { org_id: string; name: string; personal?: boolean }[] = orgsRes?.orgs ?? [];
 				setUserOrgs(orgs);
 				setNodeTokens(tokensRes?.tokens ?? []);
 				if (orgs.length > 0) setSelectedOrgId((cur) => cur || orgs[0].org_id);
@@ -321,16 +322,18 @@ ${common}`;
 					<>
 						<h2 className={styles.stepTitle}>Generate an auth token</h2>
 						<div className={styles.tokenForm}>
-							<label className={styles.field}>
-								<span className={styles.fieldLabel}>Organization</span>
-								<select className={styles.select} value={selectedOrgId} onChange={(e) => setSelectedOrgId(e.target.value)}>
-									{userOrgs.map((org) => (
-										<option key={org.org_id} value={org.org_id}>
-											{org.name}
-										</option>
-									))}
-								</select>
-							</label>
+							{hasTeamOrg(userOrgs) && (
+								<label className={styles.field}>
+									<span className={styles.fieldLabel}>Organization</span>
+									<select className={styles.select} value={selectedOrgId} onChange={(e) => setSelectedOrgId(e.target.value)}>
+										{userOrgs.map((org) => (
+											<option key={org.org_id} value={org.org_id}>
+												{org.name}
+											</option>
+										))}
+									</select>
+								</label>
+							)}
 							<label className={styles.field}>
 								<span className={styles.fieldLabel}>Node label</span>
 								<input
@@ -488,7 +491,7 @@ ${common}`;
 								<div className={styles.tokenRow} key={t.token_preview}>
 									<span className={styles.tokenPreview}>{t.token_preview}</span>
 									<span className={styles.tokenName}>{t.label}</span>
-									<span className={styles.tokenOrg}>{orgMap[t.org_id] || 'Unknown'}</span>
+									{hasTeamOrg(userOrgs) && <span className={styles.tokenOrg}>{orgMap[t.org_id] || 'Unknown'}</span>}
 									{t.node_id ? (
 										<span className={`${styles.tokenStatus} ${styles.connected}`}>Connected</span>
 									) : (

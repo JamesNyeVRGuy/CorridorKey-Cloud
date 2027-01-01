@@ -173,6 +173,7 @@ async function sendUpload<T>(path: string, form: FormData, onProgress?: UploadPr
 }
 
 // --- Types ---
+import type { ClipRetention, RetentionPolicy } from '@/lib/retention';
 
 export interface ClipAsset {
 	path: string;
@@ -202,6 +203,7 @@ export interface Clip {
 	width: number | null;
 	height: number | null;
 	fps: number | null;
+	retention?: ClipRetention | null;
 }
 
 export interface AlphaHintInfo { present: boolean; kind: 'image' | 'sequence' | null; frames: number; width: number; height: number; filename: string | null; uploaded_at: number | null }
@@ -210,6 +212,7 @@ export interface AlphaHintParams { enabled: boolean; strength: number; internal_
 export interface ClipListResponse {
 	clips: Clip[];
 	clips_dir: string;
+	retention_policy?: RetentionPolicy | null;
 }
 
 export type JobPhase = '' | 'downloading' | 'first_pass' | 'keying' | 'uploading';
@@ -381,7 +384,7 @@ export const api = {
 		submitExtract: (clip_names: string[]) =>
 			request<JobBatch>('POST', '/api/jobs/extract', { clip_names }),
 		estimate: (jobType: string, frameCount: number, numShards = 1) =>
-			request<{ estimated_gpu_minutes: number; estimated_wall_clock_seconds: number; avg_seconds_per_frame: number; based_on_history: number }>(
+			request<{ estimated_gpu_minutes: number; estimated_gpu_seconds?: number; estimated_wall_clock_seconds: number; avg_seconds_per_frame: number; based_on_history: number }>(
 				'GET', `/api/jobs/estimate?job_type=${jobType}&frame_count=${frameCount}&num_shards=${numShards}`),
 		getLog: (jobId: string) => request<Record<string, unknown>>('GET', `/api/jobs/${jobId}/log`),
 		cancel: (jobId: string) => request<unknown>('DELETE', `/api/jobs/${jobId}`),

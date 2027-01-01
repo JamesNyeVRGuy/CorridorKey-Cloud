@@ -17,7 +17,7 @@ import { refreshNodes, useNodes } from '@/lib/stores/nodes';
 import { useOrgs, switchOrg, loadUserOrgs } from '@/lib/stores/orgs';
 import { refreshCredits, useCredits } from '@/lib/stores/credits';
 import { formatCreditsLeft } from '@/lib/credits';
-import { canShowOrgsNav } from '@/lib/orgAccess';
+import { canShowOrgsNav, hasTeamOrg } from '@/lib/orgAccess';
 import { toast } from '@/lib/stores/toasts';
 import { logout, getStoredUser, initAuth, syncMediaCookie } from '@/lib/auth';
 import GuidedTour from '@/components/GuidedTour';
@@ -150,6 +150,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	const storesFetchedAt = useRef(0);
 
 	const userOrgs = useOrgs((s) => s.userOrgs);
+	const deletedOrgs = useOrgs((s) => s.deletedOrgs);
 	const userOrgIds = new Set(userOrgs.map((org) => org.org_id));
 	const activeOrgId = useOrgs((s) => s.activeOrgId);
 	const activeOrg = userOrgs.find((org) => org.org_id === activeOrgId);
@@ -188,7 +189,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		{ href: '/nodes', label: 'Nodes', icon: 'server' },
 		{ href: '/settings', label: 'Settings', icon: 'sliders' },
 	];
-	if (authEnabled && canShowOrgsNav(user?.tier, userOrgs))
+	if (authEnabled && canShowOrgsNav(user?.tier, userOrgs, deletedOrgs))
 		navItems.push({ href: '/orgs', label: 'Orgs', icon: 'org' });
 	if (authEnabled && user?.tier === 'platform_admin')
 		navItems.push({ href: '/admin', label: 'Admin', icon: 'shield' });
@@ -488,10 +489,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
 										<Select value={activeOrgId} onValueChange={handleOrgSwitch}>
 											<SelectTrigger
 												className="w-full min-w-0 rounded-(--radius-sm) border-(--border-control) bg-(--surface-3) px-2.5 text-xs text-(--text-primary) transition-[border-color,background-color,box-shadow] hover:border-(--text-secondary) hover:bg-(--surface-4) data-[size=default]:h-(--control-h) *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:truncate [&>svg]:transition-transform data-[state=open]:[&>svg]:rotate-180"
-												aria-label="Switch workspace"
+												aria-label="Switch organization"
 												title={activeOrg?.name}
 											>
-												<SelectValue placeholder="Switch workspace" />
+												<SelectValue placeholder="Switch organization" />
 											</SelectTrigger>
 											<SelectContent
 												sideOffset={4}
@@ -512,7 +513,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 									</div>
 								) : (
 									authEnabled &&
-									userOrgs.length === 1 && (
+									hasTeamOrg(userOrgs) && (
 										<div className={styles['org-label']}>{userOrgs[0]?.name}</div>
 									)
 								)}
