@@ -4,6 +4,7 @@ import { Suspense, useState, type KeyboardEvent } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { AuthError, login } from '@/lib/auth';
+import { consumeAfterAuthPath } from '@/lib/entry';
 import styles from './page.module.css';
 
 const SUSPENDED = 'This account has been suspended.';
@@ -31,7 +32,7 @@ function LoginForm() {
 			if (session.user.tier === 'pending') {
 				router.push(`/pending?email=${encodeURIComponent(email)}`);
 			} else {
-				router.push('/clips');
+				router.push(consumeAfterAuthPath());
 			}
 		} catch (e) {
 			if (e instanceof AuthError && e.code === 'email_not_confirmed') {

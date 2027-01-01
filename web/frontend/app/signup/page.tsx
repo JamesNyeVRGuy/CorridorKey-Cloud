@@ -4,6 +4,7 @@ import { Suspense, useEffect, useRef, useState, type KeyboardEvent } from 'react
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { login } from '@/lib/auth';
+import { consumeAfterAuthPath } from '@/lib/entry';
 import styles from './page.module.css';
 
 interface TurnstileApi {
@@ -136,7 +137,7 @@ function SignupForm() {
 			// status "active": the account is confirmed, sign in right away.
 			try {
 				await login(email, password);
-				router.push('/clips');
+				router.push(consumeAfterAuthPath());
 			} catch {
 				router.push('/login');
 			}

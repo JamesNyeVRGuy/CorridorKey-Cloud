@@ -112,7 +112,7 @@
 	}
 
 	# Unversioned public brand assets: 1 day freshness + 7 days stale-while-revalidate.
-	@brand_assets path /Corridor_Digital_Logo.svg /favicon.svg /og-image.png
+	@brand_assets path /Corridor_Digital_Logo.svg /favicon.svg /og-image.png /landing/*
 	handle @brand_assets {
 		handle @static_enabled {
 			root * /srv/static
