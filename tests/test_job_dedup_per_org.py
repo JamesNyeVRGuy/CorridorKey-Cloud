@@ -234,10 +234,14 @@ class TestInferenceRoutePerOrg:
         user_b = UserContext(user_id="user-b", email="b@test.com", tier="member")
 
         clip_a = SimpleNamespace(
-            name="shot_010", root_path=os.path.join(str(tmp_path), org_a.org_id, "shot_010"), input_asset=None
+            name="shot_010",
+            root_path=os.path.join(str(tmp_path), org_a.org_id, "shot_010"),
+            input_asset=SimpleNamespace(asset_type="sequence", frame_count=10),
         )
         clip_b = SimpleNamespace(
-            name="shot_010", root_path=os.path.join(str(tmp_path), org_b.org_id, "shot_010"), input_asset=None
+            name="shot_010",
+            root_path=os.path.join(str(tmp_path), org_b.org_id, "shot_010"),
+            input_asset=SimpleNamespace(asset_type="sequence", frame_count=10),
         )
         service = MagicMock()
         service.scan_clips.side_effect = lambda d: [clip_a] if org_a.org_id in d else [clip_b]
@@ -287,7 +291,11 @@ class TestInferenceRoutePerOrg:
 
         service = MagicMock()
         service.scan_clips.side_effect = lambda d: [
-            SimpleNamespace(name="shot_010", root_path=os.path.join(d, "shot_010"), input_asset=None)
+            SimpleNamespace(
+                name="shot_010",
+                root_path=os.path.join(d, "shot_010"),
+                input_asset=SimpleNamespace(asset_type="sequence", frame_count=10),
+            )
         ]
 
         monkeypatch.setattr(jobs_mod, "get_queue", lambda: queue)
