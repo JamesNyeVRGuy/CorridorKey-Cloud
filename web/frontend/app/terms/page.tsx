@@ -58,6 +58,8 @@ export default function TermsPage() {
 			<h2>5. GPU Credits & Nodes</h2>
 			<p>
 				You can earn processing credits by contributing GPU compute via a node.
+				You earn them when your node runs other people's jobs. Your own jobs on
+				your own node are free and don't earn credits.
 				Credits are non-transferable and have no cash value. We may adjust the
 				credit ratio at any time to maintain fair resource sharing.
 			</p>

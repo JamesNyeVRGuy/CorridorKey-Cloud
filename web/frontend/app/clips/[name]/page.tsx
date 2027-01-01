@@ -607,7 +607,7 @@ export default function ClipDetailPage() {
                       exceedsCredits ? "text-destructive" : "text-muted-foreground",
                     )}
                     data-tour="clip-cost"
-                    title="Cost: fixed price per frame on any GPU"
+                    title="Fixed price per frame. Free when your own GPU runs it."
                   >
                     {creditsLabel
                       ? exceedsCredits
