@@ -16,6 +16,7 @@ import { useDefaultOutputConfig, useDefaultParams } from '@/lib/stores/settings'
 import { toast } from '@/lib/stores/toasts';
 import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import UploadModal from './UploadModal';
+import { UPLOAD_ACCEPT } from './uploadFormats';
 import { useClipUpload } from './useClipUpload';
 import styles from './page.module.css';
 
@@ -515,7 +516,7 @@ export default function ClipsPage() {
 							{uploading ? `Uploading ${uploadProgress}%` : 'Upload'}
 							<input
 								type="file"
-								accept=".mp4,.mov,.avi,.mkv,.mxf,.webm,.m4v,.zip,.png,.jpg,.jpeg,.exr,.tif,.tiff,.bmp,.dpx"
+								accept={UPLOAD_ACCEPT}
 								multiple
 								hidden
 								onChange={onFileInput}

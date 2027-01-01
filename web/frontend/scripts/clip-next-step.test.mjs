@@ -200,3 +200,9 @@ test('advancedSteps COMPLETE without outputs drops inference', () => {
 test('advancedSteps EXTRACTING keeps extract', () => {
 	assert.deepEqual(advancedSteps(flags('EXTRACTING'), 'pipeline'), ['extract']);
 });
+
+test('an errored clip without readable frames is not called a processing failure', () => {
+	const s = getNextStep(clip('ERROR', { frame_count: 0, error_message: ".dpx frames can't be keyed." }), null);
+	assert.equal(s.title, 'Cannot key this clip');
+	assert.match(s.description, /\.dpx frames/);
+});

@@ -24,8 +24,6 @@ import traceback
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _PACKAGES = ("web", "backend", "device_utils", "corridorkey")
-# The suffixes the engine reads from a frame directory.
-_FRAME_SUFFIXES = (".exr", ".png", ".jpg", ".jpeg")
 
 logger = logging.getLogger("web.api.gpu_sandbox_worker")
 
@@ -85,6 +83,7 @@ def count_video_frames(path: str) -> int:
 
 def validate_inputs(clip, params: dict) -> None:
     """Check every file the engine is about to decode. Raises InvalidMedia."""
+    from backend.frame_numbers import FRAME_EXTS
     from web.api.media_validate import Limits, image_size, video_format
 
     limits = Limits.from_env()
@@ -94,7 +93,7 @@ def validate_inputs(clip, params: dict) -> None:
             video_format(asset.path)
         else:
             for name in os.listdir(asset.path):
-                if name.lower().endswith(_FRAME_SUFFIXES):
+                if os.path.splitext(name)[1].lower() in FRAME_EXTS:
                     image_size(os.path.join(asset.path, name), limits)
     hint_dir = os.path.join(clip.root_path, "AlphaHint")
     if params.get("inference_params", {}).get("alpha_hint") and os.path.isdir(hint_dir):

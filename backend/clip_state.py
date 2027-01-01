@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from .errors import ClipScanError, InvalidStateTransitionError
+from .frame_numbers import SUPPORTED_FRAMES_TEXT, unsupported_images
 from .natural_sort import natsorted
 from .project import is_image_file as _is_image_file
 from .project import is_video_file as _is_video_file
@@ -395,6 +396,16 @@ class ClipEntry:
         # Check COMPLETE first: outputs exist and cover all input frames.
         # v2 note: alpha_asset is no longer required — v2 inference needs only
         # an input asset, so completed outputs alone mark the clip COMPLETE.
+        # An older upload may hold only frames the engine cannot read: say so on the clip.
+        asset = self.input_asset
+        if asset is not None and asset.asset_type == "sequence" and asset.frame_count == 0:
+            bad = unsupported_images(os.listdir(asset.path))
+            if bad:
+                formats = ", ".join(sorted({os.path.splitext(f)[1].lower() for f in bad}))
+                self.state = ClipState.ERROR
+                self.error_message = f"{formats} frames can't be keyed. {SUPPORTED_FRAMES_TEXT}"
+                return
+
         if self.input_asset is not None:
             completed = self.completed_stems()
             if completed and len(completed) >= self.input_asset.frame_count:

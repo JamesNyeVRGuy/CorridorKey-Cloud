@@ -3,6 +3,7 @@
 import { useId, useRef } from 'react';
 import type { Project } from '@/lib/api';
 import { useDialogFocus } from '@/lib/useDialogFocus';
+import { FRAME_FORMATS_HINT } from './uploadFormats';
 import type { ClipUpload } from './useClipUpload';
 import styles from './page.module.css';
 
@@ -167,6 +168,7 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 								</span>
 							))}
 						</div>
+						<p className={cx(styles['modal-hint'], 'mono')}>{FRAME_FORMATS_HINT}</p>
 						<div className={styles['modal-actions']}>
 							<button type="button" className={cx(styles['btn-primary'], 'mono')} onClick={u.startUpload}>
 								Upload

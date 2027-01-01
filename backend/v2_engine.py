@@ -55,7 +55,7 @@ from corridorkey.video_io import corridorkey_despill_average_srgb, make_checker
 
 from .engine import ClipRun, FrameResult, safe_offload
 from .errors import CorridorKeyError, FrameReadError, JobCancelledError
-from .frame_numbers import resolve_frame_numbers, unique_trailing_numbers
+from .frame_numbers import FRAME_EXTS, resolve_frame_numbers, unique_trailing_numbers
 from .validators import ensure_output_dirs, validate_write
 
 logger = logging.getLogger(__name__)
@@ -193,9 +193,7 @@ def _source_frames(
     source = Path(input_path)
     destination.mkdir(parents=True, exist_ok=True)
     if source.is_dir():
-        names = natsorted(
-            path.name for path in source.iterdir() if path.suffix.lower() in {".exr", ".png", ".jpg", ".jpeg"}
-        )
+        names = natsorted(path.name for path in source.iterdir() if path.suffix.lower() in FRAME_EXTS)
         all_numbers = _dir_frame_numbers(
             names, source_frame_offset=source_frame_offset, frame_numbering=frame_numbering
         )
@@ -541,7 +539,7 @@ def run_clip_inference(
         extensions = {
             Path(name).suffix.lower()
             for name in natsorted(path.name for path in source.iterdir())
-            if Path(name).suffix.lower() in {".exr", ".png", ".jpg", ".jpeg"}
+            if Path(name).suffix.lower() in FRAME_EXTS
         }
         mixed_frame_extensions = len(extensions) > 1
     adjust_linear = bool(getattr(params, "input_is_linear", False)) and (
@@ -569,9 +567,7 @@ def run_clip_inference(
     if source.is_dir() and frame_range is None and input_for_runtime == source:
         from backend.natural_sort import natsorted
 
-        names = natsorted(
-            path.name for path in source.iterdir() if path.suffix.lower() in {".exr", ".png", ".jpg", ".jpeg"}
-        )
+        names = natsorted(path.name for path in source.iterdir() if path.suffix.lower() in FRAME_EXTS)
         frame_numbers = _dir_frame_numbers(
             names, source_frame_offset=source_frame_offset, frame_numbering=frame_numbering
         )

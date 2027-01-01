@@ -20,7 +20,8 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile
 
-from backend.project import compute_clip_preview_rev
+from backend.frame_numbers import FRAME_EXTS, SUPPORTED_FRAMES_TEXT, is_sidecar_file, list_names
+from backend.project import compute_clip_preview_rev, is_image_file
 
 from .. import media_sandbox
 from ..deps import get_service
@@ -45,8 +46,6 @@ def _validate_image_magic(data: bytes, ext: str) -> None:
         ".png": data.startswith(b"\x89PNG\r\n\x1a\n"),
         ".jpg": data.startswith(b"\xff\xd8\xff"),
         ".jpeg": data.startswith(b"\xff\xd8\xff"),
-        ".tif": data.startswith((b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")),
-        ".tiff": data.startswith((b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")),
         ".exr": data.startswith(b"\x76\x2f\x31\x01"),
     }
     if ext in signatures and not signatures[ext]:
@@ -119,9 +118,12 @@ def _extract_alpha_zip(archive: zipfile.ZipFile, destination: str) -> list[str]:
 
     validated = [(info, _validate_zip_member(info)) for info in infos]
     files = [(info, name) for info, name in validated if not info.is_dir()]
-    image_extensions = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"}
-    if any(os.path.splitext(name)[1].lower() not in image_extensions for _, name in files):
-        raise HTTPException(400, "Alpha hint ZIP may contain image files only")
+    files = [(info, name) for info, name in files if not is_sidecar_file(name)]
+    bad = [name for _, name in files if os.path.splitext(name)[1].lower() not in FRAME_EXTS]
+    if bad:
+        raise HTTPException(
+            400, f"Alpha hint ZIP may contain image files only, not {list_names(bad)}. {SUPPORTED_FRAMES_TEXT}"
+        )
     ordered = sorted(files, key=lambda pair: natural_sort_key(pair[1]))
     total = 0
     extracted = []
@@ -165,18 +167,8 @@ def _clip_to_schema(clip) -> ClipSchema:
                 video_info = media_sandbox.cached_probe_video(clip.input_asset.path)
                 width, height, fps = video_info.get("width"), video_info.get("height"), video_info.get("fps")
             elif os.path.isdir(clip.input_asset.path):
-                frame_files = sorted(
-                    f
-                    for f in os.listdir(clip.input_asset.path)
-                    if os.path.splitext(f)[1].lower() in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"}
-                )
-                # Same frame set the inference endpoint validates (_IMAGE_EXTS).
-                from backend.project import _IMAGE_EXTS
-
-                sequence = [
-                    f for f in os.listdir(clip.input_asset.path) if os.path.splitext(f)[1].lower() in _IMAGE_EXTS
-                ]
-                linear_capable = bool(sequence) and all(f.lower().endswith(".exr") for f in sequence)
+                frame_files = sorted(f for f in os.listdir(clip.input_asset.path) if is_image_file(f))
+                linear_capable = bool(frame_files) and all(f.lower().endswith(".exr") for f in frame_files)
                 if frame_files:
                     width, height = media_sandbox.image_size(os.path.join(clip.input_asset.path, frame_files[0]))
         except Exception:
@@ -377,8 +369,8 @@ def _decode_alpha_frame(path: str, ext: str) -> np.ndarray:
 def upload_alpha_hint(name: str, request: Request, file: UploadFile):
     clip = _find_clip(request, name)
     ext = os.path.splitext(os.path.basename(file.filename or "upload"))[1].lower()
-    if ext not in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr", ".mp4", ".mov", ".zip"}:
-        raise HTTPException(400, "Unsupported alpha hint type")
+    if ext not in FRAME_EXTS | {".mp4", ".mov", ".zip"}:
+        raise HTTPException(400, f"Unsupported alpha hint type. {SUPPORTED_FRAMES_TEXT} MP4, MOV and ZIP also work.")
     from ..storage_quota import check_storage_quota, finish_upload
     from .upload import _MAX_UPLOAD_BYTES
 
@@ -450,7 +442,7 @@ def upload_alpha_hint(name: str, request: Request, file: UploadFile):
                     )
                 if not cv2.imwrite(os.path.join(outdir, f"{i:06d}.png"), image):
                     raise HTTPException(400, "Could not normalize alpha hint")
-            hint_kind = "image" if ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".exr"} else "sequence"
+            hint_kind = "image" if ext in FRAME_EXTS else "sequence"
             with open(os.path.join(outdir, ".alpha_hint.json"), "w", encoding="utf-8") as metadata:
                 json.dump({"kind": hint_kind}, metadata)
             target = os.path.join(clip.root_path, "AlphaHint")
