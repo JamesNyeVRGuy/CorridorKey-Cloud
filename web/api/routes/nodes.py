@@ -512,8 +512,11 @@ def _reject_node_takeover(request: Request, node_id: str) -> None:
         return
     token_org = getattr(request.state, "node_org_id", None)
     token_owner = getattr(request.state, "node_token_owner_id", None)
-    if (existing.org_id and existing.org_id != token_org) or (
-        existing.owner_user_id and token_owner and existing.owner_user_id != token_owner
+    other_org = existing.org_id and existing.org_id != token_org
+    other_owner = existing.owner_user_id and token_owner and existing.owner_user_id != token_owner
+    # A colleague may replace the (now revoked) token of a node in the same org.
+    if other_org or (
+        other_owner and not (existing.org_id and get_org_store().is_member(existing.org_id, existing.owner_user_id))
     ):
         raise HTTPException(status_code=403, detail="This node id belongs to another owner")
     if not existing.org_id and not existing.owner_user_id and existing.is_alive:

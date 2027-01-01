@@ -415,17 +415,19 @@ Do these in order:
 A node token works until someone revokes or re-rolls it. It does not expire, and a node whose container or volumes were deleted can register again with the same token.
 
 - **Revoke** stops the token at once.
-- **Re-roll** stops the token at once and shows a new one with the same label and organization. Set it as `CK_AUTH_TOKEN` on the node and restart it. With the same `CK_NODE_NAME` the node keeps its name, schedule and visibility. The new token also works for a renamed node.
+- **Re-roll** stops the token at once and shows a new one with the same label and organization. Set it as `CK_AUTH_TOKEN` on the node and restart it. With the same `CK_NODE_NAME` the node keeps its name, schedule and visibility. The new token also works for a renamed node. Wait until the node is idle: a running job is started again elsewhere.
 
-People can do both for the tokens they created, as long as they belong to the organization. Organization admins can also revoke all tokens of their organization, and platform admins all tokens. They cannot re-roll someone else's token, because the new one would still count as its creator's: revoke it and create a new one instead. Both actions write an audit entry (`node_token.revoked`, `node_token.rerolled`).
+People can do both for the tokens they created, as long as they belong to the organization. Organization admins can also revoke all tokens of their organization, and platform admins all tokens. They cannot re-roll someone else's token, because the new one would still count as its creator's: revoke it, create a new one and set it on the node. The node keeps its settings and now belongs to the person who created the new token. If the previous creator has left the organization, first remove the node on the **Nodes** page. Both actions write an audit entry (`node_token.revoked`, `node_token.rerolled`).
 
 ### New-address alerts
 
-The server remembers the last 20 addresses each token was used from (IPv6 by /64 network). When a token is used from an address it has not seen before, its owner gets an alert on the site and an email. The token keeps working.
+The server knows up to 20 addresses for each token (IPv6 by /64 network). When a token is used from an address it has not seen before, its owner gets an alert on the site and an email. The token keeps working.
 
 - The first address of a token never alerts, and neither does an address that is already known. Migration 022 starts with the last address of each token.
-- **This was me** closes the alert. If the token was used from yet another new address in the meantime, the alert stays open. Only the token's creator can close it.
-- At most one email per token per day. It goes to the person who created the token, or to the organization's owner if that person has left. Without SMTP there is only the alert on the site. The link in the email uses `CK_SITE_URL` (or `SITE_URL`).
+- The alert lists up to 5 new addresses, always including the first one, and how many more there were. They stay new until someone confirms them.
+- **This was me** closes the alert and makes the listed addresses known. If another new address was added in the meantime, the alert stays open. Only the token's creator can close it.
+- At most one email per token per day, and at most 5 per person per day. A later one is delayed: it goes out with a request of the node once it is allowed, if the alert is still open. Without SMTP there is only the alert on the site.
+- The email goes to the person who created the token, or to the organization's owner if that person has left. Its link uses `CK_SITE_URL` (or `SITE_URL`).
 - The alert also says when the old and the new address are both in use, which usually means two machines share the token.
 - Each new address writes a `node_token.ip_changed` audit entry, at most one per hour per token.
 - Addresses are shown to the token's creator and to platform admins, not to other organization admins.

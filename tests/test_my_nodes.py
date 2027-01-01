@@ -6,6 +6,7 @@ import json
 import smtplib
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -16,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from tests.test_legacy_state_import_postgres import backend  # noqa: F401  (fixture)
 from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
-from web.api import database, node_tokens
+from web.api import database, node_tokens, rate_limit
 from web.api import email as email_mod
 from web.api import orgs as orgs_mod
 from web.api.auth import UserContext
@@ -26,7 +27,7 @@ from web.api.routes import nodes_mgmt
 from web.api.state import InMemoryNodeState
 from web.api.users import UserStore
 
-HOME, MOVED, THIRD = "198.51.100.1", "203.0.113.9", "192.0.2.7"
+HOME, MOVED, THIRD, THIEF = "198.51.100.1", "203.0.113.9", "192.0.2.7", "203.0.113.66"
 REGISTER = {"host": "h", "gpu_name": "g", "vram_total_gb": 24, "vram_free_gb": 24}
 USERS = ("creator", "member", "former", "orgadmin", "owner", "outsider", "platform")
 NOT_ADMIN = ("member", "former", "outsider")
@@ -64,6 +65,10 @@ def env(request, monkeypatch):
     audits, mails, clock = [], [], [1_800_000_000.0]
     monkeypatch.setattr("web.api.audit.audit_log", lambda action, **kw: audits.append((action, kw)))
     monkeypatch.setattr(node_tokens, "time", SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(rate_limit, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic))
+    limit = node_tokens._recipient_limit
+    monkeypatch.setattr(limit, "_windows", defaultdict(list))
+    monkeypatch.setattr(limit, "_last_cleanup", clock[0])
     monkeypatch.setattr(email_mod, "_SMTP_HOST", "smtp.test")
     monkeypatch.setattr(email_mod, "_FROM_EMAIL", "noreply@example.test")
     monkeypatch.setenv("CK_SITE_URL", "https://farm.example.test")
@@ -97,10 +102,11 @@ def env(request, monkeypatch):
         )
 
     def sent():
-        """Mails sent so far, once the mail threads are done."""
-        for thread in threading.enumerate():
-            if thread.name == "node-address-mail":
-                thread.join(10)
+        """Mails sent so far, once the mail thread has nothing left to do."""
+        deadline = time.monotonic() + 20
+        while node_tokens._mail_queue.unfinished_tasks:
+            assert time.monotonic() < deadline, "the mail thread is stuck"
+            time.sleep(0.002)
         return mails
 
     def alert_of(token):
@@ -328,6 +334,38 @@ def test_rerolled_token_works_for_a_renamed_node(env):
     assert env.register(token, "renamed").status_code == 200
 
 
+def test_colleague_replaces_the_token_of_a_node(env):
+    """The documented way for an admin: revoke, create an own token, register the same node."""
+    old = env.new()
+    env.register(old.token, "rig")
+    headers = {"X-Test-User": "owner"}
+    assert env.client.put("/api/farm/rig/visibility", json={"visibility": "shared"}, headers=headers).status_code == 200
+    new = env.new("orgadmin")
+    assert env.register(new.token, "rig").status_code == 403  # the old token still works
+
+    assert env.call("DELETE", f"/tokens/{old.token_preview}", "orgadmin").status_code == 200
+    other = env.new("outsider", org_id=env.orgs.create_org("Other", "outsider").org_id)
+    assert env.register(other.token, "rig").status_code == 403
+    assert env.nodes.get_node("rig").owner_user_id == "creator"
+
+    assert env.register(new.token, "rig").status_code == 200
+    node = env.nodes.get_node("rig")
+    assert node.owner_user_id == "orgadmin" and node.visibility == "shared"
+    (entry,) = env.call("GET", "/my-nodes", "creator").json()["nodes"]
+    assert entry["node_name"] is None and entry["node_status"] == "offline"
+
+
+def test_node_of_someone_who_left_must_be_removed_first(env):
+    old = env.new()
+    env.register(old.token, "rig")
+    env.orgs.remove_member(env.org.org_id, "creator")
+    env.call("DELETE", f"/tokens/{old.token_preview}", "orgadmin")
+    new = env.new("orgadmin")
+    assert env.register(new.token, "rig").status_code == 403
+    assert env.client.delete("/api/farm/rig", headers={"X-Test-User": "orgadmin"}).status_code == 200
+    assert env.register(new.token, "rig").status_code == 200
+
+
 def test_simultaneous_rerolls_have_one_winner(env):
     record = env.new()
     ready = threading.Barrier(6)
@@ -348,6 +386,37 @@ def test_losing_a_reroll_race_gives_404(env, monkeypatch):
     assert env.call("POST", f"/tokens/{record.token_preview}/reroll", "creator").status_code == 404
 
 
+@pytest.mark.parametrize("change", ["revoke", "delete", "generate", "mark_used_by_node"])
+def test_json_changes_survive_a_request_in_progress(env, memory_storage, monkeypatch, change):
+    if isinstance(database._backend, database.PostgresBackend):
+        pytest.skip("JSON fallback only")
+    record = env.new()
+    reading, go_on, real = threading.Event(), threading.Event(), memory_storage.get_setting
+
+    def slow_read(key, default=None):
+        value = real(key, default)
+        if key == "node_tokens" and not reading.is_set():
+            reading.set()
+            go_on.wait(0.3)
+        return value
+
+    monkeypatch.setattr(memory_storage, "get_setting", slow_read)
+    args = {"generate": (env.org.org_id, "new", "creator"), "mark_used_by_node": (record.token_hash, "rig")}
+    with ThreadPoolExecutor(1) as pool:
+        request = pool.submit(env.tokens.validate, record.token)
+        assert reading.wait(5)
+        getattr(env.tokens, change)(*args.get(change, (record.token_hash,)))
+        go_on.set()
+        request.result()
+    tokens = {t.token_hash: t for t in env.tokens.list_all()}
+    if change == "revoke":
+        assert tokens[record.token_hash].revoked
+    elif change == "mark_used_by_node":
+        assert tokens[record.token_hash].node_id == "rig"
+    else:
+        assert len(tokens) == {"delete": 0, "generate": 2}[change]
+
+
 # --- Alerts -------------------------------------------------------------------------------
 
 
@@ -363,6 +432,7 @@ def test_new_address_opens_an_alert_once(env):
 
     _use(env, record, MOVED, MOVED, None)
     opened = {"ip": MOVED, "previous_ip": HOME, "at": env.clock[0], "both_active": False}
+    opened |= {"addresses": [{"ip": MOVED, "at": env.clock[0]}], "more": 0}
     assert env.call("GET", "/my-nodes/alerts", "creator").json() == {
         "alerts": [{"token_preview": record.token_preview, "label": "box", "node_name": None, **opened}]
     }
@@ -376,28 +446,42 @@ def test_new_address_opens_an_alert_once(env):
     assert env.alert_of(record.token) is None and len(env.sent()) == 1
 
 
-def test_dismiss_leaves_an_alert_about_a_newer_address_open(env):
+def test_dismiss_confirms_only_what_was_shown(env):
     record = env.new()
     path = f"/tokens/{record.token_preview}/alert/dismiss"
-    _use(env, record, HOME, MOVED, THIRD)
+    _use(env, record, HOME, MOVED)
+    seen = env.call("GET", "/my-nodes/alerts", "creator").json()["alerts"][0]["at"]
+    _use(env, record, THIRD)  # even in the same instant
 
-    response = env.call("POST", path, "creator", {"ip": MOVED})
+    response = env.call("POST", path, "creator", {"at": seen})
     assert response.status_code == 409 and "another new address" in response.json()["detail"]
     assert env.alert_of(record.token)["ip"] == THIRD
-    assert env.call("POST", path, "orgadmin", {"ip": MOVED}).status_code == 404
+    assert env.call("POST", path, "orgadmin", {"at": seen}).status_code == 404
 
+    seen = env.call("GET", "/my-nodes", "creator").json()["nodes"][0]["alert"]["at"]
     for _ in range(2):  # a second click finds nothing left to close
-        assert env.call("POST", path, "creator", {"ip": THIRD}).json() == {"status": "dismissed"}
+        assert env.call("POST", path, "creator", {"at": seen}).json() == {"status": "dismissed"}
         assert env.alert_of(record.token) is None
+    _use(env, record, MOVED, THIRD, HOME)
+    assert env.alert_of(record.token) is None
 
 
-@pytest.mark.parametrize("body", [None, {}, {"ip": None}])
-def test_dismiss_without_an_address_closes_any_alert(env, body):
+@pytest.mark.parametrize("body", [None, {}, {"at": None}])
+def test_dismiss_without_a_time_closes_any_alert(env, body):
     record = env.new()
     _use(env, record, HOME, MOVED, THIRD)
     path = f"/tokens/{record.token_preview}/alert/dismiss"
     assert env.call("POST", path, "creator", body).status_code == 200
     assert env.alert_of(record.token) is None
+
+
+def test_dismiss_with_an_address_is_refused(env):
+    """The former body. Ignoring it would close an alert nobody has seen."""
+    record = env.new()
+    _use(env, record, HOME, MOVED)
+    path = f"/tokens/{record.token_preview}/alert/dismiss"
+    assert env.call("POST", path, "creator", {"ip": MOVED}).status_code == 422
+    assert env.alert_of(record.token) is not None
 
 
 def test_dismiss_decides_on_the_latest_alert(env):
@@ -410,8 +494,13 @@ def test_dismiss_decides_on_the_latest_alert(env):
     watcher.autocommit = True
     try:
         with ThreadPoolExecutor(1) as pool, blocker.cursor() as cur, watcher.cursor() as waiting:
-            cur.execute("UPDATE ck.node_tokens SET alert = alert || jsonb_build_object('ip', %s::text)", (THIRD,))
-            dismiss = pool.submit(env.tokens.dismiss_alert, record.token_hash, MOVED)
+            cur.execute(
+                """UPDATE ck.node_tokens SET alert = jsonb_set(alert, '{addresses}', jsonb_build_array(
+                       jsonb_build_object('key', %(ip)s::text, 'ip', %(ip)s::text, 'at', 1900000000.5)
+                   ) || (alert -> 'addresses'))""",
+                {"ip": THIRD},
+            )
+            dismiss = pool.submit(env.tokens.dismiss_alert, record.token_hash, env.clock[0])
             deadline, count = time.monotonic() + 10, 0
             while not count and time.monotonic() < deadline:
                 waiting.execute("SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
@@ -441,9 +530,11 @@ def test_moving_connection_updates_the_alert_without_both_active(env):
     _use(env, record, THIRD, THIRD)
     assert env.alert_of(record.token) == {
         "ip": THIRD,
-        "previous_ip": MOVED,
+        "previous_ip": HOME,
         "at": env.clock[0],
         "both_active": False,
+        "addresses": [{"ip": THIRD, "at": env.clock[0]}, {"ip": MOVED, "at": env.clock[0] - 60}],
+        "more": 0,
     }
 
 
@@ -462,16 +553,64 @@ def test_ipv6_is_compared_by_64(env):
     assert alert["ip"] == "2001:db8:0:2::1" and alert["both_active"] is False
 
 
+def _dismiss(env, record, at=None):
+    return env.call("POST", f"/tokens/{record.token_preview}/alert/dismiss", "creator", {"at": at})
+
+
+def _listed(alert):
+    return [a["ip"] for a in alert["addresses"]]
+
+
+def test_flood_cannot_hide_the_first_address_or_push_out_the_owner(env):
+    """The review's attack: open an alert, then flood until the owner's own address is the new one."""
+    record = env.new()
+    _use(env, record, HOME, THIEF)
+    for i in range(40):
+        env.clock[0] += 1
+        _use(env, record, f"2001:db8:0:{i:x}::1")
+    _use(env, record, HOME)
+
+    alert = env.alert_of(record.token)
+    newest = [f"2001:db8:0:{i:x}::1" for i in (39, 38, 37, 36)]
+    assert _listed(alert) == [*newest, THIEF] and alert["more"] == 36
+    assert alert["ip"] == newest[0] and alert["previous_ip"] == HOME and alert["both_active"] is True
+    assert len(env.tokens.list_all()[0].alert["addresses"]) == node_tokens.MAX_ALERT_ADDRESSES
+
+    # Only the listed addresses become known.
+    assert _dismiss(env, record, alert["at"]).status_code == 200
+    _use(env, record, HOME, THIEF, *newest)
+    assert env.alert_of(record.token) is None
+    _use(env, record, "2001:db8:0:1e::1")
+    assert env.alert_of(record.token)["ip"] == "2001:db8:0:1e::1"
+
+
+def test_own_move_does_not_mask_an_earlier_address(env):
+    record = env.new()
+    _use(env, record, HOME, THIEF, HOME, MOVED)
+    alert = env.alert_of(record.token)
+    assert _listed(alert) == [MOVED, THIEF] and alert["previous_ip"] == HOME and alert["more"] == 0
+
+
+def test_unlisted_address_in_use_while_dismissing_alerts_again(env):
+    record = env.new()
+    _use(env, record, HOME, THIEF, *(f"10.0.0.{i}" for i in range(8)), "10.0.0.1")
+    assert "10.0.0.1" not in _listed(env.alert_of(record.token))
+    _dismiss(env, record)
+    _use(env, record, "10.0.0.1")
+    assert _listed(env.alert_of(record.token)) == ["10.0.0.1"]
+
+
 def test_known_addresses_are_bounded_and_drop_the_least_recently_used(env):
     record = env.new()
     for i in range(node_tokens.MAX_KNOWN_IPS + 5):
         env.clock[0] += 1
         _use(env, record, f"10.0.0.{i}")
+        _dismiss(env, record)
         env.clock[0] += 1
-        _use(env, record, HOME)
+        _use(env, record, "10.0.0.0")
     known = env.tokens.list_all()[0].known_ips
     assert len(known) == node_tokens.MAX_KNOWN_IPS
-    assert HOME in known and "10.0.0.24" in known and "10.0.0.0" not in known
+    assert "10.0.0.0" in known and "10.0.0.24" in known and "10.0.0.1" not in known
 
 
 def test_odd_addresses_never_fail_a_request(env):
@@ -534,6 +673,89 @@ def test_one_mail_a_day(env):
     assert len(env.sent()) == 2
 
 
+def test_mail_held_back_by_the_daily_limit_goes_out_later(env):
+    record = env.new()
+    _use(env, record, HOME, MOVED)
+    _dismiss(env, record)
+    env.clock[0] += 3600
+    _use(env, record, THIEF)
+    env.clock[0] += 82799
+    _use(env, record, HOME)
+    assert len(env.sent()) == 1
+    env.clock[0] += 1
+    _use(env, record, HOME, THIEF)  # any request of the token will do
+    assert len(env.sent()) == 2 and THIEF in env.sent()[1][3]
+    for _ in range(3):
+        env.clock[0] += 86400
+        _use(env, record, HOME, THIEF)
+    assert len(env.sent()) == 2
+
+
+def test_dismissed_alert_is_not_mailed_later(env):
+    record = env.new()
+    _use(env, record, HOME, MOVED, THIEF)
+    _dismiss(env, record)
+    env.clock[0] += 2 * 86400
+    _use(env, record, HOME, THIEF)
+    assert len(env.sent()) == 1
+
+
+def test_five_mails_a_day_per_recipient(env, monkeypatch):
+    """An ex-member with many tokens must not fill the owner's mailbox."""
+    records = [env.new("former") for _ in range(8)]
+    env.orgs.remove_member(env.org.org_id, "former")
+    lookups = []
+    real = node_tokens._alert_recipient
+    monkeypatch.setattr(node_tokens, "_alert_recipient", lambda r: lookups.append(1) or real(r))
+    for record in records:
+        _use(env, record, HOME, MOVED)
+    assert len(env.sent()) == 5 and len(lookups) == 8
+
+    for _ in range(5):  # refused mails are not tried again on every request
+        for record in records:
+            _use(env, record, MOVED)
+    env.sent()
+    assert len(lookups) == 8
+    env.clock[0] += 7200  # tried, and still over the limit
+    for record in records:
+        _use(env, record, MOVED)
+    assert len(env.sent()) == 5 and len(lookups) == 11
+    env.clock[0] += 86400
+    for record in records:
+        _use(env, record, MOVED)
+    assert len(env.sent()) == 8
+
+
+def test_burst_of_alerts_uses_one_thread_and_fails_no_request(env):
+    records = [env.new(label=str(i)) for i in range(150)]
+    for record in records:
+        _use(env, record, HOME)
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(lambda r: _use(env, r, MOVED), records))
+    assert sum(t.name == "node-address-mail" for t in threading.enumerate()) == 1
+    assert len(env.sent()) == 5
+
+
+def test_full_mail_queue_delays_mails_and_logs_once(env, monkeypatch, caplog):
+    release, mails = threading.Event(), []
+    monkeypatch.setattr(email_mod, "send_email", lambda *a: release.wait(20) and mails.append(a))
+    monkeypatch.setattr(node_tokens, "MAX_ALERT_EMAILS_PER_RECIPIENT", 0)  # no limit
+    records = [env.new(label=str(i)) for i in range(120)]
+    try:
+        for record in records:
+            _use(env, record, HOME, MOVED)
+        assert node_tokens._mail_queue.full()
+        assert caplog.text.count("Too many new-address mails are waiting") == 1
+    finally:
+        release.set()
+        env.sent()
+    assert 100 <= len(mails) <= 102
+    for record in records:
+        _use(env, record, MOVED)
+        env.sent()
+    assert len(mails) == 120
+
+
 @pytest.mark.parametrize("gone", ["left", "deleted"])
 def test_mail_goes_to_the_org_owner_once_the_creator_is_gone(env, gone):
     record = env.new()
@@ -542,18 +764,24 @@ def test_mail_goes_to_the_org_owner_once_the_creator_is_gone(env, gone):
     else:
         env.users.delete_user("creator")
     _use(env, record, HOME, MOVED)
-    assert [to for to, *_ in env.sent()] == ["owner@example.test"]
+    ((to, _subject, html, text),) = env.sent()
+    assert to == "owner@example.test"
+    for part in (html, text):
+        assert "If not, revoke the token under Nodes, Add node." in part
+        assert "https://farm.example.test/nodes/setup" in part
+        assert "re-roll" not in part and "#my-nodes" not in part
 
 
 def test_mail_content(env):
     record = env.new(label="<b>box</b>\r\nBcc: x@example.test")
-    env.register(record.token, "rig", HOME)
-    env.register(record.token, "rig", MOVED)
+    env.register(record.token, 'rig". Fix it at https://evil.example/login', HOME)
+    env.tokens.validate(record.token, client_ip=MOVED)
     ((to, subject, html, text),) = env.sent()
     assert to == "creator@example.test" and "\n" not in subject
     when = time.strftime("%Y-%m-%d at %H:%M UTC", time.gmtime(env.clock[0]))
     for part in (html, text):
-        assert HOME in part and MOVED in part and when in part and "rig" in part
+        assert HOME in part and MOVED in part and when in part and "box" in part
+        assert "evil" not in part  # whoever holds the token chooses the node name
         assert "https://farm.example.test/nodes#my-nodes" in part
         assert "If you moved this node or your internet address changed, you can ignore this." in part
         assert "If not, re-roll or revoke the token" in part
@@ -561,15 +789,15 @@ def test_mail_content(env):
     assert "<b>box" not in html and "&lt;b&gt;box" in html
 
 
-@pytest.mark.parametrize("broken", ["thread", "lookup", "smtp"])
+@pytest.mark.parametrize("broken", ["queue", "lookup", "smtp"])
 def test_mail_trouble_does_not_affect_the_node(env, monkeypatch, broken):
     def fail(*_a, **_k):
         raise RuntimeError("broken")
 
     record = env.new()
     _use(env, record, HOME)
-    if broken == "thread":
-        monkeypatch.setattr(node_tokens, "_start_new_address_email", fail)
+    if broken == "queue":
+        monkeypatch.setattr(node_tokens, "_queue_mail", fail)
     elif broken == "lookup":
         monkeypatch.setattr(node_tokens, "_alert_recipient", fail)
     else:
@@ -586,7 +814,7 @@ def test_slow_mail_server_does_not_delay_the_node(env, monkeypatch):
     record = env.new()
     try:
         _use(env, record, HOME, MOVED)  # returns while the mail is still being sent
-        assert any(t.name == "node-address-mail" for t in threading.enumerate())
+        assert node_tokens._mail_queue.unfinished_tasks
     finally:
         release.set()
 

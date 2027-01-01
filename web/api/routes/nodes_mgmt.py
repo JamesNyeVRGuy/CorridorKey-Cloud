@@ -20,7 +20,7 @@ from collections.abc import Callable
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from ..auth import AUTH_ENABLED, UserContext, get_current_user
 from ..deps import get_node_state
@@ -552,19 +552,21 @@ def reroll_node_token(token_preview: str, request: Request):
 
 
 class DismissAlertRequest(BaseModel):
-    ip: str | None = None  # the address the user was shown
+    model_config = ConfigDict(extra="forbid")
+
+    at: float | None = None  # the alert's "at" as the user received it
 
 
 @router.post("/tokens/{token_preview}/alert/dismiss")
 def dismiss_node_token_alert(token_preview: str, request: Request, req: DismissAlertRequest | None = None):
     """Close the new-address alert on one of my own tokens ("This was me").
 
-    With an ip, a newer alert about another address stays open and gives 409.
+    With an at, the alert stays open and gives 409 if an address was added since.
     """
     user = _signed_in_user(request)
     # Only the creator can vouch for an address; an org admin revokes or re-rolls instead.
     target = _find_token(token_preview, lambda t: not t.revoked and _is_my_token(user, t))
-    dismissed = get_node_token_store().dismiss_alert(target.token_hash, req.ip if req else None)
+    dismissed = get_node_token_store().dismiss_alert(target.token_hash, req.at if req else None)
     if dismissed is None:
         raise _token_not_found()
     if not dismissed:

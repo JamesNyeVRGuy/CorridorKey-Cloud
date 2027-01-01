@@ -19,12 +19,18 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import logging
+import queue
 import secrets
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from .rate_limit import _SlidingWindow
+
+if TYPE_CHECKING:
+    from .users import UserRecord
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +38,11 @@ PREVIEW_LENGTH = 8
 IP_CHANGE_WARNING_SECONDS = 7 * 24 * 3600
 IP_ALERT_INTERVAL_SECONDS = 3600
 ALERT_EMAIL_INTERVAL_SECONDS = 24 * 3600
+ALERT_EMAIL_RETRY_SECONDS = 3600  # after a mail was refused by the recipient's daily limit
+MAX_ALERT_EMAILS_PER_RECIPIENT = 5  # per day
 MAX_KNOWN_IPS = 20
+MAX_ALERT_ADDRESSES = 20  # unconfirmed addresses an open alert remembers
+MAX_LISTED_ADDRESSES = 5  # of those, how many the owner is shown
 
 # The JSON fallback has no row locks.
 _json_lock = threading.Lock()
@@ -56,6 +66,13 @@ def address_key(ip: str) -> str:
     return str(address)
 
 
+def _listed(addresses: list[dict]) -> list[dict]:
+    """The addresses the owner is shown: the newest ones and always the first."""
+    if len(addresses) <= MAX_LISTED_ADDRESSES:
+        return addresses
+    return [*addresses[: MAX_LISTED_ADDRESSES - 1], addresses[-1]]
+
+
 @dataclass
 class NodeToken:
     """A per-node authentication token."""
@@ -74,7 +91,9 @@ class NodeToken:
     token: str = ""  # raw token; only set on the record returned by generate()
     ip_reported_at: float = 0.0  # last new-address audit entry
     known_ips: dict[str, float] = field(default_factory=dict)  # address_key -> last use
-    alert: dict[str, Any] | None = None  # open alert: key, ip, previous_ip, at, both_active
+    # Open alert: previous_ip, both_active, mailed, count, and addresses (key, ip, at),
+    # newest first. The last entry is always the one that opened the alert.
+    alert: dict[str, Any] | None = None
     alert_emailed_at: float = 0.0
 
     def _storage_dict(self) -> dict[str, Any]:
@@ -101,7 +120,15 @@ class NodeToken:
         """The open alert for the token's owner. A revoked token has none."""
         if self.revoked or not self.alert:
             return None
-        return {name: self.alert[name] for name in ("ip", "previous_ip", "at", "both_active")}
+        listed = _listed(self.alert["addresses"])
+        return {
+            "ip": listed[0]["ip"],
+            "previous_ip": self.alert["previous_ip"],
+            "at": listed[0]["at"],
+            "both_active": self.alert["both_active"],
+            "addresses": [{"ip": a["ip"], "at": a["at"]} for a in listed],
+            "more": self.alert["count"] - len(listed),
+        }
 
     def to_safe_dict(self, *, include_ips: bool = False) -> dict[str, Any]:
         """Dict for listing. Node IPs are for platform admins only."""
@@ -164,72 +191,116 @@ def _report_ip_change(record: NodeToken, old_ip: str) -> None:
     )
 
 
-def _alert_recipient(record: NodeToken) -> str:
-    """Email of the token's creator, or of the organization's owner once the creator has left."""
+def _alert_recipient(record: NodeToken) -> UserRecord | None:
+    """The token's creator, or the organization's owner once the creator has left."""
     from .orgs import get_org_store
     from .users import get_user_store
 
     orgs, users = get_org_store(), get_user_store()
     org = orgs.get_org(record.org_id)
     if org is None:
-        return ""
+        return None
     if record.created_by and (record.created_by == org.owner_id or orgs.is_member(org.org_id, record.created_by)):
         creator = users.get_user(record.created_by)
         if creator and creator.email:
-            return creator.email
-    owner = users.get_user(org.owner_id)
-    return owner.email if owner else ""
+            return creator
+    return users.get_user(org.owner_id)
 
 
-def _email_new_address(record: NodeToken, old_ip: str, at: float) -> None:
-    """Runs on its own thread: nothing here may reach the node request."""
-    try:
-        from .deps import get_node_state
-        from .email import send_node_address_email
-
-        to = _alert_recipient(record)
-        if not to:
-            return
-        node = get_node_state().get_node(record.node_id) if record.node_id else None
-        send_node_address_email(
-            to,
-            label=record.label,
-            node_name=node.name if node and node.org_id == record.org_id else "",
-            ip=record.last_ip or "",
-            previous_ip=old_ip,
-            at=datetime.fromtimestamp(at, UTC),
-        )
-    except Exception:
-        logger.warning("Could not send the new-address mail for node token %s...", record.token_preview, exc_info=True)
+# One thread sends all mails, so they use at most one database connection.
+_mail_queue: queue.Queue[tuple[NodeToken, float]] = queue.Queue(maxsize=100)
+_mail_lock = threading.Lock()
+_mail_thread: threading.Thread | None = None
+_mail_full_logged = False
+_recipient_limit = _SlidingWindow("node_alert_mail", stale_after=ALERT_EMAIL_INTERVAL_SECONDS)
 
 
-def _start_new_address_email(record: NodeToken, old_ip: str, at: float) -> None:
+def _can_queue_mail() -> bool:
+    """If False, a due mail stays due and the token's next request tries again."""
+    global _mail_full_logged
     from .email import is_smtp_configured
 
-    if is_smtp_configured():
-        threading.Thread(
-            target=_email_new_address, args=(record, old_ip, at), daemon=True, name="node-address-mail"
-        ).start()
+    if not is_smtp_configured():
+        return False
+    full = _mail_queue.full()
+    if full and not _mail_full_logged:
+        logger.warning("Too many new-address mails are waiting; delaying further ones")
+    _mail_full_logged = full
+    return not full
+
+
+def _queue_mail(record: NodeToken, claimed_at: float) -> None:
+    global _mail_thread
+    try:
+        _mail_queue.put_nowait((record, claimed_at))
+    except queue.Full:
+        logger.warning("Dropped the new-address mail for node token %s...: queue full", record.token_preview)
+        return
+    with _mail_lock:
+        if _mail_thread is None or not _mail_thread.is_alive():
+            _mail_thread = threading.Thread(target=_mail_loop, daemon=True, name="node-address-mail")
+            _mail_thread.start()
+
+
+def _mail_loop() -> None:
+    while True:
+        record, claimed_at = _mail_queue.get()
+        try:
+            _email_new_address(record, claimed_at)
+        except Exception:
+            logger.warning(
+                "Could not send the new-address mail for node token %s...", record.token_preview, exc_info=True
+            )
+        finally:
+            _mail_queue.task_done()
+
+
+def _email_new_address(record: NodeToken, claimed_at: float) -> None:
+    from .email import send_node_address_email
+
+    recipient, alert = _alert_recipient(record), record.alert_dict()
+    if recipient is None or not recipient.email or alert is None:
+        return
+    allowed, _ = _recipient_limit.check_and_record(
+        recipient.user_id, MAX_ALERT_EMAILS_PER_RECIPIENT, ALERT_EMAIL_INTERVAL_SECONDS
+    )
+    if not allowed:
+        get_node_token_store().defer_alert_email(record.token_hash, claimed_at)
+        return
+    send_node_address_email(
+        recipient.email,
+        label=record.label,
+        addresses=[a["ip"] for a in alert["addresses"]],
+        more=alert["more"],
+        previous_ip=alert["previous_ip"],
+        at=datetime.fromtimestamp(alert["at"], UTC),
+        is_creator=recipient.user_id == record.created_by,
+    )
 
 
 def _track_address(data: dict, ip: str, now: float) -> bool:
-    """JSON fallback for the address part of validate(). Returns True for a never-seen address."""
-    key, old_ip, alert = address_key(ip), data.get("last_ip"), data.get("alert")
-    known = data.get("known_ips") or ({address_key(old_ip): data.get("last_used_at", 0.0)} if old_ip else {})
-    is_new = bool(old_ip) and old_ip != ip and key not in known
+    """JSON fallback for the address part of _VALIDATE_SQL. Returns True for a never-seen address."""
+    key, alert = address_key(ip), data.get("alert")
+    known = data.get("known_ips") or {}
+    addresses = alert["addresses"] if alert else []
+    is_new = bool(known) and key not in known and all(a["key"] != key for a in addresses)
     if is_new:
+        at = max(now, addresses[0]["at"] + 0.001) if addresses else now
+        addresses = [{"key": key, "ip": ip, "at": at}, *addresses]
+        if len(addresses) > MAX_ALERT_ADDRESSES:
+            del addresses[-2]
         data["alert"] = {
-            "key": key,
-            "ip": ip,
-            "previous_ip": old_ip,
-            "at": now,
+            "previous_ip": alert["previous_ip"] if alert else data.get("last_ip"),
             "both_active": bool(alert and alert["both_active"]),
+            "mailed": False,
+            "count": (alert["count"] if alert else 0) + 1,
+            "addresses": addresses,
         }
-    elif alert and key in known and key != alert["key"]:
-        data["alert"] = {**alert, "both_active": True}
-    known[key] = now
-    data["known_ips"] = dict(sorted(known.items(), key=lambda item: item[1], reverse=True)[:MAX_KNOWN_IPS])
-    if old_ip and old_ip != ip:
+    elif key in known or not known:
+        data["known_ips"] = {**known, key: now}
+        if alert:
+            alert["both_active"] = True
+    if data.get("last_ip") and data["last_ip"] != ip:
         data["last_ip_changed_at"] = now
     data["last_ip"] = ip
     return is_new
@@ -237,6 +308,11 @@ def _track_address(data: dict, ip: str, now: float) -> bool:
 
 # One statement, so a concurrent revoke() cannot be overwritten and every
 # decision about the address is made under the row lock.
+#
+# A never-seen address goes into the open alert, not into known_ips: only
+# dismiss_alert() makes it known. So whoever holds a copied token cannot push
+# the owner's addresses out. An alert's times always increase, because
+# dismiss_alert() uses the newest one to tell whether the owner saw everything.
 _VALIDATE_SQL = f"""
     UPDATE ck.node_tokens t
     SET last_used_at = %(now)s,
@@ -245,39 +321,76 @@ _VALIDATE_SQL = f"""
         ip_reported_at = CASE WHEN old.audit_due THEN %(now)s ELSE t.ip_reported_at END,
         alert_emailed_at = CASE WHEN old.email_due THEN %(now)s ELSE t.alert_emailed_at END,
         known_ips = CASE
-            WHEN %(key)s::text IS NULL THEN t.known_ips
-            WHEN old.is_known THEN t.known_ips || jsonb_build_object(%(key)s::text, %(now)s::float8)
-            ELSE (
-                SELECT jsonb_object_agg(k, v) FROM (
-                    SELECT k, v
-                    FROM jsonb_each(t.known_ips || jsonb_build_object(%(key)s::text, %(now)s::float8)) AS e(k, v)
-                    ORDER BY v::text::float8 DESC LIMIT %(max_known)s
-                ) newest
-            )
+            WHEN old.is_known OR (old.is_first AND %(key)s::text IS NOT NULL)
+            THEN t.known_ips || jsonb_build_object(%(key)s::text, %(now)s::float8)
+            ELSE t.known_ips
         END,
-        alert = CASE
-            WHEN old.is_new THEN jsonb_build_object(
-                'key', %(key)s::text, 'ip', %(ip)s::text, 'previous_ip', old.last_ip, 'at', %(now)s::float8,
-                'both_active', COALESCE((t.alert ->> 'both_active')::boolean, FALSE)
-            )
-            WHEN old.is_known AND t.alert ->> 'key' <> %(key)s THEN t.alert || '{{"both_active": true}}'
-            ELSE t.alert
-        END
+        alert = CASE WHEN old.email_due THEN old.next_alert || '{{"mailed": true}}' ELSE old.next_alert END
     FROM (
-        SELECT *, is_new AND ip_reported_at <= %(audit_before)s AS audit_due,
-               is_new AND alert_emailed_at <= %(email_before)s AS email_due
+        SELECT token_hash, last_ip, is_known, is_first, next_alert,
+               is_new AND ip_reported_at <= %(audit_before)s AS audit_due,
+               COALESCE(
+                   %(can_mail)s AND NOT (next_alert ->> 'mailed')::boolean AND alert_emailed_at <= %(email_before)s,
+                   FALSE
+               ) AS email_due
         FROM (
-            SELECT *, COALESCE(NOT is_known AND last_ip <> %(ip)s, FALSE) AS is_new
+            SELECT *, CASE
+                WHEN is_new THEN jsonb_build_object(
+                    'previous_ip', COALESCE(alert ->> 'previous_ip', last_ip),
+                    'both_active', COALESCE((alert ->> 'both_active')::boolean, FALSE),
+                    'mailed', FALSE,
+                    'count', COALESCE((alert ->> 'count')::int, 0) + 1,
+                    'addresses', jsonb_build_array(jsonb_build_object(
+                        'key', %(key)s::text, 'ip', %(ip)s::text,
+                        'at', GREATEST(%(now)s::float8, (alert #>> '{{addresses,0,at}}')::float8 + 0.001)
+                    )) || CASE
+                        WHEN alert IS NULL THEN '[]'::jsonb
+                        WHEN jsonb_array_length(alert -> 'addresses') >= %(max_addresses)s
+                        THEN (alert -> 'addresses') - (-2)
+                        ELSE alert -> 'addresses'
+                    END
+                )
+                WHEN is_known THEN alert || '{{"both_active": true}}'
+                ELSE alert
+            END AS next_alert
             FROM (
-                SELECT token_hash, last_ip, ip_reported_at, alert_emailed_at,
-                       COALESCE(known_ips ? %(key)s::text, FALSE) AS is_known
-                FROM ck.node_tokens WHERE token_hash = %(hash)s FOR UPDATE
-            ) locked
-        ) compared
+                SELECT *, %(key)s::text IS NOT NULL AND NOT (is_first OR is_known OR in_alert) AS is_new
+                FROM (
+                    SELECT token_hash, last_ip, ip_reported_at, alert_emailed_at, alert,
+                           known_ips = '{{}}'::jsonb AS is_first,
+                           COALESCE(known_ips ? %(key)s::text, FALSE) AS is_known,
+                           COALESCE(
+                               alert -> 'addresses' @> jsonb_build_array(jsonb_build_object('key', %(key)s::text)),
+                               FALSE
+                           ) AS in_alert
+                    FROM ck.node_tokens WHERE token_hash = %(hash)s FOR UPDATE
+                ) locked
+            ) compared
+        ) tracked
     ) old
     WHERE t.token_hash = old.token_hash AND t.revoked = FALSE
       AND EXISTS (SELECT 1 FROM ck.orgs o WHERE o.org_id = t.org_id AND o.deleted_at IS NULL)
     RETURNING {", ".join(f"t.{c}" for c in _COLUMNS)}, old.last_ip, old.audit_due, old.email_due
+"""
+
+_DISMISS_SQL = f"""
+    UPDATE ck.node_tokens t
+    SET alert = CASE WHEN (t.alert #>> '{{addresses,0,at}}')::float8 <> %(at)s::float8 THEN t.alert END,
+        known_ips = CASE
+            WHEN t.alert IS NULL OR (t.alert #>> '{{addresses,0,at}}')::float8 <> %(at)s::float8 THEN t.known_ips
+            ELSE (
+                SELECT jsonb_object_agg(k, v) FROM (
+                    SELECT k, v FROM jsonb_each(t.known_ips || (
+                        SELECT jsonb_object_agg(a ->> 'key', %(now)s::float8)
+                        FROM jsonb_array_elements(t.alert -> 'addresses') WITH ORDINALITY AS listed(a, n)
+                        WHERE n < {MAX_LISTED_ADDRESSES} OR n = jsonb_array_length(t.alert -> 'addresses')
+                    )) AS e(k, v)
+                    ORDER BY v::text::float8 DESC LIMIT {MAX_KNOWN_IPS}
+                ) newest
+            )
+        END
+    WHERE t.token_hash = %(hash)s AND t.revoked = FALSE
+    RETURNING t.alert IS NULL
 """
 
 
@@ -337,9 +450,10 @@ class NodeTokenStore:
                 cur.close()
                 return record
 
-        tokens = self._load()
-        tokens[record.token_hash] = record._storage_dict()
-        self._save(tokens)
+        with _json_lock:
+            tokens = self._load()
+            tokens[record.token_hash] = record._storage_dict()
+            self._save(tokens)
         return record
 
     def validate(self, token: str, client_ip: str | None = None) -> NodeToken | None:
@@ -353,7 +467,9 @@ class NodeTokenStore:
         The same statement records ``client_ip``. An address this token has not
         used before opens an alert for the owner; the token keeps working. The
         row is locked while that is decided, so the audit entry (one an hour)
-        and the mail (one a day) hold across requests and API replicas.
+        and the mail (one a day) hold across requests and API replicas. A mail
+        that is not allowed yet goes out with a later request, from any address,
+        while the alert is still open.
         """
         from .database import get_pg_conn
 
@@ -364,6 +480,7 @@ class NodeTokenStore:
         now = time.time()
         audit_before = now - IP_ALERT_INTERVAL_SECONDS
         email_before = now - ALERT_EMAIL_INTERVAL_SECONDS
+        can_mail = _can_queue_mail()
 
         with get_pg_conn() as conn:
             if conn is not None:
@@ -377,7 +494,8 @@ class NodeTokenStore:
                         "hash": token_hash,
                         "audit_before": audit_before,
                         "email_before": email_before,
-                        "max_known": MAX_KNOWN_IPS,
+                        "can_mail": can_mail,
+                        "max_addresses": MAX_ALERT_ADDRESSES,
                     },
                 )
                 row = cur.fetchone()
@@ -399,11 +517,15 @@ class NodeTokenStore:
                     old_ip = data.get("last_ip")
                     is_new = bool(client_ip) and _track_address(data, client_ip, now)
                     audit_due = is_new and data.get("ip_reported_at", 0.0) <= audit_before
-                    email_due = is_new and data.get("alert_emailed_at", 0.0) <= email_before
+                    alert = data.get("alert")
+                    email_due = bool(
+                        can_mail and alert and not alert["mailed"] and data.get("alert_emailed_at", 0.0) <= email_before
+                    )
                     if audit_due:
                         data["ip_reported_at"] = now
                     if email_due:
                         data["alert_emailed_at"] = now
+                        alert["mailed"] = True
                     data["last_used_at"] = now
                     self._save(tokens)
                     record = NodeToken(**self._clean(data))
@@ -413,7 +535,7 @@ class NodeTokenStore:
             if audit_due:
                 _report_ip_change(record, old_ip)
             if email_due:
-                _start_new_address_email(record, old_ip, now)
+                _queue_mail(record, now)
         except Exception:
             logger.warning("Could not report a new address for node token %s...", record.token_preview, exc_info=True)
         return record
@@ -434,11 +556,12 @@ class NodeTokenStore:
                 cur.close()
                 return
 
-        tokens = self._load()
-        if token_hash in tokens:
-            tokens[token_hash]["node_id"] = node_id
-            tokens[token_hash]["last_used_at"] = time.time()
-            self._save(tokens)
+        with _json_lock:
+            tokens = self._load()
+            if token_hash in tokens:
+                tokens[token_hash]["node_id"] = node_id
+                tokens[token_hash]["last_used_at"] = time.time()
+                self._save(tokens)
 
     def list_for_org(self, org_id: str) -> list[NodeToken]:
         """List all tokens for an org."""
@@ -550,24 +673,20 @@ class NodeTokenStore:
             self._save(tokens)
             return record
 
-    def dismiss_alert(self, token_hash: str, ip: str | None = None) -> bool | None:
-        """Close the open alert, if any. With *ip*, only if it is still about that address.
+    def dismiss_alert(self, token_hash: str, at: float | None = None) -> bool | None:
+        """Close the open alert, if any, and make the addresses it listed known.
 
-        Returns False if the alert is about another address and stays open, and
-        None if the token is gone or revoked.
+        With *at* (the alert's time as the owner saw it), only if no address was
+        added since. Returns False if one was and the alert stays open, and None
+        if the token is gone or revoked.
         """
         from .database import get_pg_conn
 
+        now = time.time()
         with get_pg_conn() as conn:
             if conn is not None:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        """UPDATE ck.node_tokens
-                           SET alert = CASE WHEN alert ->> 'ip' <> %s THEN alert END
-                           WHERE token_hash = %s AND revoked = FALSE
-                           RETURNING alert IS NULL""",
-                        (ip, token_hash),
-                    )
+                    cur.execute(_DISMISS_SQL, {"at": at, "now": now, "hash": token_hash})
                     row = cur.fetchone()
                     return row[0] if row else None
 
@@ -576,11 +695,40 @@ class NodeTokenStore:
             data = tokens.get(token_hash)
             if not data or data.get("revoked"):
                 return None
-            if ip is not None and data.get("alert") and data["alert"]["ip"] != ip:
-                return False
-            data["alert"] = None
-            self._save(tokens)
+            alert = data.get("alert")
+            if alert:
+                if at is not None and alert["addresses"][0]["at"] != at:
+                    return False
+                known = {**data["known_ips"], **{a["key"]: now for a in _listed(alert["addresses"])}}
+                data["known_ips"] = dict(sorted(known.items(), key=lambda kv: kv[1], reverse=True)[:MAX_KNOWN_IPS])
+                data["alert"] = None
+                self._save(tokens)
             return True
+
+    def defer_alert_email(self, token_hash: str, claimed_at: float) -> None:
+        """Give back a mail claimed by validate() but not sent, to be tried again in an hour."""
+        from .database import get_pg_conn
+
+        retry = claimed_at - ALERT_EMAIL_INTERVAL_SECONDS + ALERT_EMAIL_RETRY_SECONDS
+        with get_pg_conn() as conn:
+            if conn is not None:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """UPDATE ck.node_tokens
+                           SET alert = alert || '{"mailed": false}', alert_emailed_at = %s
+                           WHERE token_hash = %s AND alert_emailed_at = %s""",
+                        (retry, token_hash, claimed_at),
+                    )
+                return
+
+        with _json_lock:
+            tokens = self._load()
+            data = tokens.get(token_hash)
+            if data and data.get("alert_emailed_at") == claimed_at:
+                data["alert_emailed_at"] = retry
+                if data.get("alert"):
+                    data["alert"]["mailed"] = False
+                self._save(tokens)
 
     def revoke(self, token_hash: str) -> bool:
         """Revoke a token. Returns True if found."""
@@ -597,12 +745,13 @@ class NodeTokenStore:
                 cur.close()
                 return found
 
-        tokens = self._load()
-        if token_hash not in tokens:
-            return False
-        tokens[token_hash]["revoked"] = True
-        self._save(tokens)
-        return True
+        with _json_lock:
+            tokens = self._load()
+            if token_hash not in tokens:
+                return False
+            tokens[token_hash]["revoked"] = True
+            self._save(tokens)
+            return True
 
     def delete(self, token_hash: str) -> bool:
         """Delete a token entirely."""
@@ -616,12 +765,13 @@ class NodeTokenStore:
                 cur.close()
                 return found
 
-        tokens = self._load()
-        if token_hash not in tokens:
-            return False
-        del tokens[token_hash]
-        self._save(tokens)
-        return True
+        with _json_lock:
+            tokens = self._load()
+            if token_hash not in tokens:
+                return False
+            del tokens[token_hash]
+            self._save(tokens)
+            return True
 
 
 # Singleton

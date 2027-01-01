@@ -190,30 +190,36 @@ def send_password_reset_email(to: str, link: str) -> bool:
     return send_email(to, "Reset your CorridorKey password", html, text)
 
 
-def send_node_address_email(to: str, *, label: str, node_name: str, ip: str, previous_ip: str, at: datetime) -> bool:
-    """Tell a node token's owner that the token was used from a new address. *at* is in UTC."""
+def send_node_address_email(
+    to: str, *, label: str, addresses: list[str], more: int, previous_ip: str, at: datetime, is_creator: bool
+) -> bool:
+    """Tell people that a node token was used from a new address. *at* is in UTC.
 
-    def short(text: str) -> str:
-        return " ".join(text.split())[:80]
-
-    label, node_name = short(label), short(node_name)
-    if node_name and node_name != label:
-        subject = (
-            f'The token "{label}" of your node "{node_name}"' if label else f'The token of your node "{node_name}"'
-        )
+    The node's own name stays out: whoever holds the token chooses it.
+    """
+    label = " ".join(label.split())[:80]
+    if is_creator:
+        token = f'Your node token "{label}"' if label else "One of your node tokens"
+        action, button, path = "re-roll or revoke the token", "Open my nodes", "/nodes#my-nodes"
+        outro = "The token keeps working until you re-roll or revoke it."
     else:
-        subject = f'Your node token "{label}"' if label else "One of your node tokens"
+        token = f'The node token "{label}" of your organization' if label else "A node token of your organization"
+        action, button, path = "revoke the token under Nodes, Add node", "Open node tokens", "/nodes/setup"
+        outro = "You get this because the person who created the token has left. It keeps working until you revoke it."
+    new = f"New address: {addresses[0]}." if len(addresses) == 1 else f"New addresses: {', '.join(addresses)}"
+    if len(addresses) > 1:
+        new += f" and {more} more." if more else "."
     html, text = _button_mail(
         "Node used from a new address",
-        f"{subject} was used from a new address on {at:%Y-%m-%d} at {at:%H:%M} UTC. "
-        f"New address: {ip}. Previous address: {previous_ip}. "
+        f"{token} was used from a new address on {at:%Y-%m-%d} at {at:%H:%M} UTC. {new} "
+        f"Previous address: {previous_ip}. "
         "If you moved this node or your internet address changed, you can ignore this. "
-        "If not, re-roll or revoke the token.",
-        "Open my nodes",
-        f"{site_url()}/nodes#my-nodes",
-        "The token keeps working until you re-roll or revoke it.",
+        f"If not, {action}.",
+        button,
+        f"{site_url()}{path}",
+        outro,
     )
-    return send_email(to, "Your CorridorKey node was used from a new address", html, text)
+    return send_email(to, "A CorridorKey node was used from a new address", html, text)
 
 
 def send_password_changed_email(to: str, *, sessions_revoked: bool = True) -> bool:
