@@ -7,12 +7,7 @@ import type { Project } from '@/lib/api';
 import { refreshClips } from '@/lib/stores/clips';
 import { refreshJobs } from '@/lib/stores/jobs';
 import { useAutoExtractFrames } from '@/lib/stores/settings';
-
-const VIDEO_EXTS = ['.mp4', '.mov', '.avi', '.mkv', '.mxf', '.webm', '.m4v'];
-const IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.exr', '.tif', '.tiff', '.bmp', '.dpx'];
-const isVideo = (name: string) => VIDEO_EXTS.some((ext) => name.toLowerCase().endsWith(ext));
-const isImage = (name: string) => IMAGE_EXTS.some((ext) => name.toLowerCase().endsWith(ext));
-const isZip = (name: string) => name.toLowerCase().endsWith('.zip');
+import { isImage, isVideo, isZip, unsupportedImagesMessage } from './uploadFormats';
 
 export type UploadStatus = 'choose' | 'uploading' | 'extracting' | 'done';
 export type FileProgress = { name: string; progress: number; done: boolean };
@@ -46,9 +41,14 @@ export function useClipUpload(projects: Project[], loadProjects: () => Promise<v
 	}
 
 	function handleFiles(files: FileList | File[]) {
+		const refused = unsupportedImagesMessage(Array.from(files, (f) => f.name));
+		if (refused) {
+			setUploadError(refused);
+			return;
+		}
 		const valid = Array.from(files).filter((f) => isVideo(f.name) || isImage(f.name) || isZip(f.name));
 		if (valid.length === 0) {
-			setUploadError('No supported files. Use videos, images, or zipped frames.');
+			setUploadError('No supported files. Use videos, PNG, JPG or EXR images, or zipped frames.');
 			return;
 		}
 		setPendingFiles(valid);

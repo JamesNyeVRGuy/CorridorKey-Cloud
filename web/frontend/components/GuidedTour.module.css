@@ -1,125 +1,88 @@
-.tour-overlay {
+.tour {
+	--glide: 0.42s cubic-bezier(0.3, 0.7, 0.2, 1);
 	position: fixed;
 	inset: 0;
 	z-index: 8500;
-	background: rgba(0, 0, 0, 0.5);
-	animation: tour-fade 0.2s ease;
+	animation: tour-in 0.3s ease both;
+	transition: opacity 0.2s ease;
 }
+.tour[data-closing] { animation: none; opacity: 0; pointer-events: none; }
 
-@keyframes tour-fade {
+@keyframes tour-in {
 	from { opacity: 0; }
-	to { opacity: 1; }
 }
 
-.tour-tooltip {
-	position: fixed;
-	z-index: 8501;
-	background: var(--surface-2);
-	border: 1px solid var(--border-active);
-	border-radius: var(--radius-md);
-	padding: var(--sp-4);
-	max-width: 280px;
-	box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5), 0 0 0 1px var(--accent-muted);
-	animation: tour-pop 0.2s ease;
-}
+/* Keeps clicks off the page; the dimming itself is the spotlight's shadow. */
+.blocker { position: absolute; inset: 0; }
 
-@keyframes tour-pop {
-	from { opacity: 0; transform: scale(0.95); }
-	to { opacity: 1; transform: scale(1); }
-}
-
-.tour-tooltip.right { transform: translateY(-50%); }
-.tour-tooltip.left { transform: translate(-100%, -50%); }
-.tour-tooltip.bottom { transform: translateX(-50%); }
-.tour-tooltip.top { transform: translate(-50%, -100%); }
-
-/* Arrow */
-.tour-tooltip::before {
-	content: '';
+.spotlight {
 	position: absolute;
-	width: 8px;
-	height: 8px;
+	top: 0;
+	left: 0;
+	border-radius: var(--radius-lg);
+	box-shadow: 0 0 0 2px var(--accent), 0 0 0 200vmax rgba(0, 0, 0, 0.66);
+	pointer-events: none;
+}
+.spotlight[data-ready] { transition: transform var(--glide), width var(--glide), height var(--glide); }
+
+.card {
+	position: absolute;
+	top: 0;
+	left: 0;
+	box-sizing: border-box;
+	width: min(360px, calc(100vw - 24px));
+	padding: var(--sp-5);
 	background: var(--surface-2);
 	border: 1px solid var(--border-active);
-	transform: rotate(45deg);
+	border-radius: var(--radius-lg);
+	box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
 }
-.tour-tooltip.right::before { left: -5px; top: 50%; margin-top: -4px; border-right: none; border-top: none; }
-.tour-tooltip.left::before { right: -5px; top: 50%; margin-top: -4px; border-left: none; border-bottom: none; }
-.tour-tooltip.bottom::before { top: -5px; left: 50%; margin-left: -4px; border-bottom: none; border-right: none; }
-.tour-tooltip.top::before { bottom: -5px; left: 50%; margin-left: -4px; border-top: none; border-left: none; }
+.card[data-ready] { transition: transform var(--glide); }
 
-.tour-header {
-	display: flex;
-	justify-content: space-between;
-	align-items: center;
-	margin-bottom: var(--sp-2);
+/* New text fades in while the card is still gliding. */
+.body { animation: tour-text 0.35s ease both; }
+@keyframes tour-text {
+	from { opacity: 0; transform: translateY(6px); }
 }
 
-.tour-title {
-	font-size: 12px;
+.title {
+	margin: 0 0 6px;
+	font-size: 20px;
 	font-weight: 700;
-	letter-spacing: 0.12em;
-	color: var(--accent);
+	letter-spacing: -0.02em;
+	color: var(--text-primary);
 }
+.text { margin: 0; font-size: 16px; line-height: 1.5; color: var(--text-secondary); }
 
-.tour-skip {
-	font-size: 12px;
-	letter-spacing: 0.06em;
-	color: var(--text-tertiary);
-	background: none;
-	border: none;
-	cursor: pointer;
-	padding: 2px 4px;
-}
-.tour-skip:hover { color: var(--text-secondary); }
+.footer { display: flex; align-items: center; gap: var(--sp-2); margin-top: var(--sp-4); }
+.spacer { flex: 1; }
+.count { font-size: 14px; color: var(--text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
 
-.tour-text {
-	font-size: 13px;
-	line-height: 1.5;
-	color: var(--text-secondary);
-	margin-bottom: var(--sp-3);
-}
-
-.tour-next {
-	display: flex;
-	align-items: center;
-	gap: 6px;
-	font-size: 12px;
+.quiet, .next {
+	min-height: 40px;
+	padding: 0 14px;
+	font-size: 14px;
 	font-weight: 600;
-	letter-spacing: 0.08em;
-	padding: 6px 14px;
-	background: var(--accent);
-	color: #000;
+	white-space: nowrap;
 	border: none;
-	border-radius: var(--radius-sm);
+	border-radius: var(--radius-md);
 	cursor: pointer;
-	transition: background 0.15s;
+	transition: background 0.15s, color 0.15s;
 }
-.tour-next:hover { background: #fff; }
+.quiet { background: transparent; color: var(--text-secondary); padding: 0 10px; }
+.quiet:hover { color: var(--text-primary); }
+.next { min-width: 76px; background: var(--accent); color: #000; }
+.next:hover { background: var(--accent-hover); }
+.quiet:focus-visible, .next:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 2px; }
 
-/*
- * Phones: anchoring next to the target pushes the popover (and its Skip
- * button) off-screen, so dock it to the bottom of the viewport instead.
- * !important overrides the inline top/left computed for wider screens.
- */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
 @media (max-width: 767px) {
-	.tour-tooltip,
-	.tour-tooltip.right,
-	.tour-tooltip.left,
-	.tour-tooltip.bottom,
-	.tour-tooltip.top {
-		top: auto !important;
-		right: 12px;
-		bottom: calc(12px + env(safe-area-inset-bottom, 0px));
-		left: 12px !important;
-		max-width: none;
-		max-height: 60svh;
-		overflow-y: auto;
-		transform: none;
-		animation: none;
-	}
+	.card { padding: var(--sp-4); }
+	.quiet, .next { min-height: 44px; }
+}
 
-	.tour-tooltip::before {
-		display: none;
-	}
+@media (prefers-reduced-motion: reduce) {
+	.tour, .body { animation: none; }
+	.spotlight[data-ready], .card[data-ready] { transition: none; }
 }

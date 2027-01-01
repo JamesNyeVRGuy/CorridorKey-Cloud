@@ -5,8 +5,9 @@ Applied by a process to itself, so it needs no extra container privileges:
 - rlimits: address space, CPU time, file size, open files, no core dumps.
 - Landlock: only the listed paths can be opened. This also covers
   ``/proc/<pid>/environ`` of the API process, which runs as the same user.
-- seccomp: no sockets (so no network), no new processes, no ptrace, and no
-  signals to other processes.
+- seccomp: no sockets (so no network), no new processes, no ptrace, no
+  signals to other processes, and no leaving the process group (so killing the
+  group reaches every child).
 
 Standard library only: this is loaded in children that have a minimal setup.
 """
@@ -159,6 +160,8 @@ _ARCHES = {
             "fork": 57,
             "vfork": 58,
             "ptrace": 101,
+            "setpgid": 109,
+            "setsid": 112,
             "rt_sigqueueinfo": 129,
             "mount": 165,
             "umount2": 166,
@@ -188,6 +191,8 @@ _ARCHES = {
             "mount": 40,
             "unshare": 97,
             "ptrace": 117,
+            "setpgid": 154,
+            "setsid": 157,
             "tkill": 130,
             "rt_sigqueueinfo": 138,
             "socket": 198,

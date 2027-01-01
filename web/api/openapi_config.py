@@ -39,6 +39,8 @@ organization management.
 All API endpoints (except `/api/auth/*` and `/api/health`) require authentication
 when `CK_AUTH_ENABLED=true`.
 
+There are two ways to sign in: Bearer tokens for scripts, and cookies for browsers.
+
 ### JWT Bearer Token
 
 Include a Supabase-issued JWT in the `Authorization` header:
@@ -65,6 +67,22 @@ curl -X POST /api/auth/login \\
 curl -X POST /api/auth/refresh \\
   -H "X-Refresh-Token: <refresh_token>"
 ```
+
+### Browser Session Cookies
+
+Send `X-CK-Session: cookie` with `POST /api/auth/login`, `/api/auth/verify` or
+`/api/auth/refresh`. The API then stores the session in the HttpOnly cookies
+`ck_access_<id>` and `ck_refresh_<id>`, and the response body has `expires_at` but no
+tokens. `<id>` is fixed for each deployment.
+The browser sends the cookies by itself, also when it opens `/ws`: send
+`{"type": "auth", "token": ""}` as the first message there.
+
+- `POST /api/auth/refresh` without `X-Refresh-Token` uses the refresh cookie. A 401
+  means the session is over. A 502 or 503 means try again later.
+- `POST /api/auth/logout` ends this session and clears the cookies.
+- A request that changes something and uses a cookie needs an `Origin` header from
+  the site itself. Otherwise the API answers 403 with the code `bad_origin`.
+- An `Authorization: Bearer` header always wins over the cookie and needs no `Origin`.
 
 ### Browser Media Authentication
 
@@ -205,7 +223,10 @@ resp = requests.post(f"{BASE}/api/jobs/inference", headers=HEADERS, json={
     "clip_names": ["my_clip"],
     "params": {"despill_strength": 0.8}
 })
-jobs = resp.json()
+result = resp.json()
+jobs = result["queued"]
+# Clips over a GPU hour, frame or job limit: [{"clip_name": ..., "reason": ...}]
+left_out = result["left_out"]
 
 # Check job status
 status = requests.get(f"{BASE}/api/jobs", headers=HEADERS).json()
@@ -225,7 +246,7 @@ curl -H "Authorization: Bearer $TOKEN" $BASE/api/clips
 # Submit pipeline job
 curl -X POST -H "Authorization: Bearer $TOKEN" \\
   -H "Content-Type: application/json" \\
-  -d '{"clip_names":["shot_01"],"alpha_method":"gvm"}' \\
+  -d '{"clip_names":["shot_01"]}' \\
   $BASE/api/jobs/pipeline
 
 # Upload video
@@ -249,7 +270,7 @@ TAG_METADATA = [
     },
     {
         "name": "jobs",
-        "description": "GPU job submission and management — inference, GVM alpha, VideoMaMa, "
+        "description": "GPU job submission and management — inference, "
         "full pipeline, sharded inference, job cancellation and priority. "
         "Inference and pipeline requests accept a legacy optional `engine` field, but all jobs run CorridorKey 2.0. "
         "Requires `member` tier. Job submissions are rate-limited per tier.",
@@ -268,7 +289,7 @@ TAG_METADATA = [
     {
         "name": "upload",
         "description": "File upload — video files, image frame sequences (ZIP), alpha hints, "
-        "and VideoMaMa masks. Uploads create new projects/clips automatically. "
+        "and mask hints. Uploads create new projects/clips automatically. "
         "Requires `member` tier. Subject to storage quotas.",
     },
     {

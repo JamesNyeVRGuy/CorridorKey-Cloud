@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useNodes, refreshNodes, type NodeInfo } from '@/lib/stores/nodes';
-import { api } from '@/lib/api';
+import { api, authFetch } from '@/lib/api';
 import { toast } from '@/lib/stores/toasts';
 import { getStoredUser } from '@/lib/auth';
 import { useJobs } from '@/lib/stores/jobs';
@@ -17,7 +17,7 @@ import styles from './page.module.css';
 
 const NodeGraph = dynamic(() => import('@/components/nodes/NodeGraph'), {
 	ssr: false,
-	loading: () => <div className={styles.graphLoading}><span className="mono">Loading 3D node view…</span></div>,
+	loading: () => <div className={styles.graphLoading}><span>Loading 3D node view…</span></div>,
 });
 
 const VIEW_STORAGE_KEY = 'ck:nodes_view';
@@ -407,10 +407,9 @@ export default function NodesPage() {
 	async function toggleVisibility(node: NodeInfo) {
 		const next = node.visibility === 'shared' ? 'private' : 'shared';
 		try {
-			const token = localStorage.getItem('ck:auth_token');
-			const res = await fetch(`/api/farm/${node.node_id}/visibility`, {
+			const res = await authFetch(`/api/farm/${node.node_id}/visibility`, {
 				method: 'PUT',
-				headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ visibility: next }),
 			});
 			if (!res.ok) throw new Error(`Visibility update failed (${res.status})`);
@@ -438,11 +437,11 @@ export default function NodesPage() {
 	function scoreBar(label: string, kind: string, points: number | undefined, max: number): ReactNode {
 		return (
 			<div className={styles.scoreBarRow}>
-				<span className={`${styles.scoreBarLabel} mono`}>{label}</span>
+				<span className={styles.scoreBarLabel}>{label}</span>
 				<div className={styles.scoreBar}>
 					<div className={cx(styles.scoreBarFill, styles[kind])} style={{ width: `${((points ?? 0) / max) * 100}%` }} />
 				</div>
-				<span className={`${styles.scoreBarValue} mono`}>
+				<span className={styles.scoreBarValue}>
 					{points ?? 0}/{max}
 				</span>
 			</div>
@@ -454,39 +453,39 @@ export default function NodesPage() {
 		const expanded = expandedNode === node.node_id;
 		const bd = node.reputation?.breakdown;
 		return (
-			<div key={node.node_id} data-node-id={node.node_id} className={cx(styles.nodeCard, expanded && styles.expanded, selectedNodeId === node.node_id && styles.selectedFromGraph)} data-tour="nodes-overview">
+			<div key={node.node_id} data-node-id={node.node_id} className={cx(styles.nodeCard, expanded && styles.expanded, selectedNodeId === node.node_id && styles.selectedFromGraph)}>
 				<button className={styles.cardMain} onClick={() => setExpandedNode(expanded ? null : node.node_id)}>
 					<div className={styles.cardTop}>
 						<span className={cx(styles.statusDot, styles[sc])} />
 						<span className={styles.nodeName}>{node.name}</span>
-						<span className={cx(styles.statusLabel, 'mono', styles[sc])}>{statusLabel(node)}</span>
+						<span className={cx(styles.statusLabel, styles[sc])}>{statusLabel(node)}</span>
 					</div>
 					{node.gpus?.length > 0 ? (
 						node.gpus.map((gpu, i) => (
 							<div className={styles.gpuRow} key={i}>
-								<span className={`${styles.gpuName} mono`}>{gpu.name}</span>
+								<span className={styles.gpuName}>{gpu.name}</span>
 								<div className={styles.vramBarSm}>
 									<div className={styles.vramUsed} style={{ width: `${vramPct(gpu.vram_total_gb, gpu.vram_free_gb)}%` }} />
 								</div>
-								<span className={`${styles.vramText} mono`}>{gpu.vram_free_gb.toFixed(0)}G</span>
+								<span className={styles.vramText}>{gpu.vram_free_gb.toFixed(0)}G</span>
 							</div>
 						))
 					) : node.gpu_name ? (
 						<div className={styles.gpuRow}>
-							<span className={`${styles.gpuName} mono`}>{node.gpu_name}</span>
-							<span className={`${styles.vramText} mono`}>{node.vram_total_gb.toFixed(0)}G</span>
+							<span className={styles.gpuName}>{node.gpu_name}</span>
+							<span className={styles.vramText}>{node.vram_total_gb.toFixed(0)}G</span>
 						</div>
 					) : null}
 					<div className={styles.cardFooter}>
-						<span className={`${styles.score} mono`} title="Reputation score" data-tour="nodes-reputation">
+						<span className={styles.score} title="Reputation score" data-tour="nodes-reputation">
 							{node.reputation?.score ?? '—'}
 						</span>
 						{node.schedule?.enabled && (
-							<span className={`${styles.tagSched} mono`}>
+							<span className={styles.tagSched}>
 								{node.schedule.start}–{node.schedule.end}
 							</span>
 						)}
-						{node.model_compiled && <span className={`${styles.tagCompiled} mono`}>COMPILED</span>}
+						{node.model_compiled && <span className={styles.tagCompiled}>Compiled</span>}
 					</div>
 				</button>
 
@@ -495,23 +494,23 @@ export default function NodesPage() {
 						<div className={styles.actionGroup} role="group" aria-labelledby={`diagnostics-${node.node_id}`}>
 							<h3 id={`diagnostics-${node.node_id}`} className={styles.actionHeading}>Diagnostics</h3>
 							<div className={styles.expandActions}>
-								<button type="button" className={`${styles.btnSm} mono`} onClick={() => toggleHealth(node.node_id)}>HEALTH</button>
-								<button type="button" className={`${styles.btnSm} mono`} onClick={() => toggleMetrics(node.node_id)}>METRICS</button>
-								<button type="button" className={`${styles.btnSm} mono`} onClick={() => toggleLogs(node.node_id)}>LOGS</button>
+								<button type="button" className={styles.btnSm} onClick={() => toggleHealth(node.node_id)}>Health</button>
+								<button type="button" className={styles.btnSm} onClick={() => toggleMetrics(node.node_id)}>Metrics</button>
+								<button type="button" className={styles.btnSm} onClick={() => toggleLogs(node.node_id)}>Logs</button>
 							</div>
 						</div>
 						{node.can_manage && <div className={styles.actionGroup} role="group" aria-labelledby={`manage-${node.node_id}`}>
 							<h3 id={`manage-${node.node_id}`} className={styles.actionHeading}>Manage</h3>
 							<div className={styles.expandActions}>
-								<button type="button" className={`${styles.btnSm} mono`} onClick={() => togglePause(node)}>{node.paused ? 'RESUME' : 'PAUSE'}</button>
-								<button type="button" className={`${styles.btnSm} mono`} onClick={() => openScheduleEditor(node)}>SCHEDULE</button>
-								<button type="button" className={`${styles.btnSm} mono`} onClick={() => openTypesEditor(node)}>ACCEPTED TYPES</button>
-								<button type="button" className={cx(styles.visibilityToggle, 'mono', node.visibility === 'shared' && styles.shared)} onClick={() => toggleVisibility(node)}>{node.visibility === 'shared' ? 'SHARED' : 'PRIVATE'}</button>
+								<button type="button" className={styles.btnSm} onClick={() => togglePause(node)}>{node.paused ? 'Resume' : 'Pause'}</button>
+								<button type="button" className={styles.btnSm} onClick={() => openScheduleEditor(node)}>Schedule</button>
+								<button type="button" className={styles.btnSm} onClick={() => openTypesEditor(node)}>Accepted types</button>
+								<button type="button" className={cx(styles.visibilityToggle, node.visibility === 'shared' && styles.shared)} onClick={() => toggleVisibility(node)}>{node.visibility === 'shared' ? 'Shared' : 'Private'}</button>
 							</div>
 						</div>}
 						{node.can_manage && <div className={styles.dangerZone} role="group" aria-labelledby={`danger-${node.node_id}`}>
 							<h3 id={`danger-${node.node_id}`} className={styles.actionHeading}>Danger zone</h3>
-							<button type="button" className={`${styles.btnSm} ${styles.btnDangerSm} mono`} onClick={() => setRemovingNode({ nodeId: node.node_id, name: node.name })}>Remove node</button>
+							<button type="button" className={`${styles.btnSm} ${styles.btnDangerSm}`} onClick={() => setRemovingNode({ nodeId: node.node_id, name: node.name })}>Remove node</button>
 						</div>}
 
 						<div className={styles.expandInfo}>
@@ -525,17 +524,17 @@ export default function NodesPage() {
 							</div>
 							<div className={styles.infoRow}>
 								<span className={styles.infoLabel}>Accepted</span>
-								<span className="mono">{formatTypes(node)}</span>
+								<span>{formatTypes(node)}</span>
 							</div>
 							{!node.can_manage && <div className={styles.infoRow}>
 								<span className={styles.infoLabel}>Visibility</span>
-								<span className={cx(styles.visibilityBadge, 'mono', node.visibility === 'shared' && styles.shared)}>
-									{node.visibility === 'shared' ? 'SHARED' : 'PRIVATE'}
+								<span className={cx(styles.visibilityBadge, node.visibility === 'shared' && styles.shared)}>
+									{node.visibility === 'shared' ? 'Shared' : 'Private'}
 								</span>
 							</div>}
 							<div className={styles.infoRow}>
 								<span className={styles.infoLabel}>Version</span>
-								<span className="mono">
+								<span>
 									{node.agent_version?.substring(0, 8) || '—'}
 								</span>
 							</div>
@@ -549,8 +548,8 @@ export default function NodesPage() {
 										{bd?.transfer && scoreBar('Transfer', 'transfer', bd.transfer.points, 10)}
 										{!!bd?.security_penalty?.points && (
 											<div className={styles.scoreBarRow}>
-												<span className={`${styles.scoreBarLabel} mono`}>Penalty</span>
-												<span className={`${styles.scoreBarValue} ${styles.penalty} mono`}>{bd.security_penalty.points}</span>
+												<span className={styles.scoreBarLabel}>Penalty</span>
+												<span className={`${styles.scoreBarValue} ${styles.penalty}`}>{bd.security_penalty.points}</span>
 											</div>
 										)}
 									</div>
@@ -560,10 +559,10 @@ export default function NodesPage() {
 
 						{editingSchedule === node.node_id && (
 							<div className={styles.editorPanel}>
-								<span className={`${styles.editorTitle} mono`}>
-									SCHEDULE
+								<span className={styles.editorTitle}>
+									Schedule
 									{scheduleTz && (
-										<span className={`${styles.editorTitleTz} mono`}>
+										<span className={styles.editorTitleTz}>
 											({scheduleTz.abbreviation || scheduleTz.timezone} · server now {scheduleTz.server_time})
 										</span>
 									)}
@@ -578,39 +577,39 @@ export default function NodesPage() {
 									Enabled
 								</label>
 								<div className={styles.editorRow}>
-									<input type="time" value={scheduleStart} onChange={(e) => setScheduleStart(e.target.value)} className={`${styles.inputSm} mono`} />
+									<input type="time" value={scheduleStart} onChange={(e) => setScheduleStart(e.target.value)} className={styles.inputSm} />
 									<span>to</span>
-									<input type="time" value={scheduleEnd} onChange={(e) => setScheduleEnd(e.target.value)} className={`${styles.inputSm} mono`} />
+									<input type="time" value={scheduleEnd} onChange={(e) => setScheduleEnd(e.target.value)} className={styles.inputSm} />
 								</div>
 								<div className={styles.editorActions}>
-									<button className={`${styles.btnSm} mono`} onClick={saveSchedule}>SAVE</button>
-									<button className={`${styles.btnSm} mono`} onClick={() => setEditingSchedule(null)}>CANCEL</button>
+									<button className={styles.btnSm} onClick={saveSchedule}>Save</button>
+									<button className={styles.btnSm} onClick={() => setEditingSchedule(null)}>Cancel</button>
 								</div>
 							</div>
 						)}
 
 						{editingTypes === node.node_id && (
 							<div className={styles.editorPanel}>
-								<span className={`${styles.editorTitle} mono`}>ACCEPTED TYPES</span>
+								<span className={styles.editorTitle}>Accepted types</span>
 								<div className={styles.typeToggles}>
 									{ALL_JOB_TYPES.map((t) => (
 										<label className={styles.typeToggle} key={t.value}>
 											<input type="checkbox" checked={selectedTypes.has(t.value)} onChange={() => toggleType(t.value)} />
-											<span className="mono">{t.label}</span>
+											<span>{t.label}</span>
 										</label>
 									))}
 								</div>
-								<p className={`${styles.typeHint} mono`}>Empty = accept all types</p>
+								<p className={styles.typeHint}>Empty = accept all types</p>
 								<div className={styles.editorActions}>
-									<button className={`${styles.btnSm} mono`} onClick={saveTypes}>SAVE</button>
-									<button className={`${styles.btnSm} mono`} onClick={() => setEditingTypes(null)}>CANCEL</button>
+									<button className={styles.btnSm} onClick={saveTypes}>Save</button>
+									<button className={styles.btnSm} onClick={() => setEditingTypes(null)}>Cancel</button>
 								</div>
 							</div>
 						)}
 
 						{viewingHealth === node.node_id && (
 							<div className={styles.healthPanel}>
-								<div className={`${styles.healthLegend} mono`}>
+								<div className={styles.healthLegend}>
 									<span>
 										<span className={styles.legendDot} style={{ background: '#009ADA' }} /> CPU
 									</span>
@@ -621,7 +620,7 @@ export default function NodesPage() {
 								{healthData.length >= 2 ? (
 									<canvas ref={healthCanvas} className={styles.healthCanvas} />
 								) : (
-									<span className={`mono ${styles.emptyHint}`}>No health data yet</span>
+									<span className={styles.emptyHint}>No health data yet</span>
 								)}
 							</div>
 						)}
@@ -632,27 +631,27 @@ export default function NodesPage() {
 									<>
 										<div className={styles.metricsStats}>
 											<div className={styles.metricCard}>
-												<span className={`${styles.metricLabel} mono`}>JOBS</span>
-												<span className={`${styles.metricValue} mono`}>{metricsData.reputation.stats.completed_jobs}</span>
-												<span className={`${styles.metricSub} mono`}>{metricsData.reputation.stats.failed_jobs} failed</span>
+												<span className={styles.metricLabel}>Jobs</span>
+												<span className={styles.metricValue}>{metricsData.reputation.stats.completed_jobs}</span>
+												<span className={styles.metricSub}>{metricsData.reputation.stats.failed_jobs} failed</span>
 											</div>
 											<div className={styles.metricCard}>
-												<span className={`${styles.metricLabel} mono`}>FRAMES</span>
-												<span className={`${styles.metricValue} mono`}>{metricsData.reputation.stats.total_frames.toLocaleString()}</span>
-												<span className={`${styles.metricSub} mono`}>
+												<span className={styles.metricLabel}>Frames</span>
+												<span className={styles.metricValue}>{metricsData.reputation.stats.total_frames.toLocaleString()}</span>
+												<span className={styles.metricSub}>
 													{formatDuration(metricsData.reputation.stats.total_processing_seconds)} GPU time
 												</span>
 											</div>
 											<div className={styles.metricCard}>
-												<span className={`${styles.metricLabel} mono`}>AVG FPS</span>
-												<span className={`${styles.metricValue} mono`}>{metricsData.reputation.breakdown.speed.value.toFixed(2)}</span>
+												<span className={styles.metricLabel}>Avg FPS</span>
+												<span className={styles.metricValue}>{metricsData.reputation.breakdown.speed.value.toFixed(2)}</span>
 											</div>
 											<div className={styles.metricCard}>
-												<span className={`${styles.metricLabel} mono`}>TRANSFER</span>
-												<span className={`${styles.metricValue} mono`}>
+												<span className={styles.metricLabel}>Transfer</span>
+												<span className={styles.metricValue}>
 													{metricsData.reputation.breakdown.transfer.combined_mbps.toFixed(1)}
 												</span>
-												<span className={`${styles.metricSub} mono`}>
+												<span className={styles.metricSub}>
 													DL {metricsData.reputation.breakdown.transfer.download_mbps.toFixed(1)} / UL{' '}
 													{metricsData.reputation.breakdown.transfer.upload_mbps.toFixed(1)} MB/s
 												</span>
@@ -661,9 +660,9 @@ export default function NodesPage() {
 
 										{metricsData.jobs.length > 0 ? (
 											<div className={styles.metricsHistory}>
-												<span className={`${styles.editorTitle} mono`}>RECENT JOBS</span>
+												<span className={styles.editorTitle}>Recent jobs</span>
 												<div className={styles.historyTable}>
-													<div className={`${styles.historyHeader} mono`}>
+													<div className={styles.historyHeader}>
 														<span>Type</span>
 														<span>Status</span>
 														<span>Frames</span>
@@ -671,7 +670,7 @@ export default function NodesPage() {
 														<span>Duration</span>
 													</div>
 													{metricsData.jobs.map((job) => (
-														<div className={`${styles.historyRow} mono`} key={job.job_id}>
+														<div className={styles.historyRow} key={job.job_id}>
 															<span>{formatJobType(job.job_type)}</span>
 															<span
 																className={cx(
@@ -690,11 +689,11 @@ export default function NodesPage() {
 												</div>
 											</div>
 										) : (
-											<span className={`mono ${styles.emptyHint}`}>No job history yet</span>
+											<span className={styles.emptyHint}>No job history yet</span>
 										)}
 									</>
 								) : (
-									<span className={`mono ${styles.emptyHint}`}>Failed to load metrics</span>
+									<span className={styles.emptyHint}>Failed to load metrics</span>
 								)}
 							</div>
 						)}
@@ -710,7 +709,7 @@ export default function NodesPage() {
 	const selectedNode = selectedNodeId ? nodes.find((n) => n.node_id === selectedNodeId) ?? null : null;
 	const panelNode = panelNodeId ? nodes.find((n) => n.node_id === panelNodeId) ?? null : null;
 	const statsMarkup = (
-		<section className={cx(styles.fleetStats, showGraph && styles.fleetStatsDocked, showGraph && !!selectedNode && styles.fleetStatsShifted, 'mono')} aria-label="Farm summary">
+		<section className={cx(styles.fleetStats, showGraph && styles.fleetStatsDocked, showGraph && !!selectedNode && styles.fleetStatsShifted)} aria-label="Farm summary">
 			<div className={styles.stat}><span className={cx(styles.statDot, styles.online)} /> <span><strong>{onlineCount} / {nodes.length}</strong><small>Online</small></span></div>
 			<div className={styles.stat}><span className={cx(styles.statDot, styles.busy)} /> <span><strong>{busyCount}</strong><small>Busy</small></span></div>
 			<div className={styles.stat}><span><strong>{totalGpus}</strong><small>GPUs · {totalVram.toFixed(0)} GB VRAM</small></span></div>
@@ -723,10 +722,10 @@ export default function NodesPage() {
 			<title>Nodes — CorridorKey</title>
 			<header className={styles.pageHeader}>
 				<div className={styles.headerLeft}>
-					<h1 className={styles.pageTitle}>Render Farm</h1>
+					<h1 className={styles.pageTitle}>Render farm</h1>
 				</div>
 				<div className={styles.headerActions}>
-					<div className={`${styles.viewToggle} mono`} role="tablist" aria-label="Node view mode">
+					<div className={styles.viewToggle} role="tablist" aria-label="Node view mode">
 						<button
 							type="button"
 							role="tab"
@@ -750,18 +749,18 @@ export default function NodesPage() {
 							List
 						</button>
 					</div>
-					<button className={`${styles.btnGhost} mono`} onClick={() => refreshNodes()}>Refresh</button>
-					<Link href="/nodes/setup" className={`${nodes.length === 0 ? styles.btnGhost : styles.btnPrimary} mono`} data-tour={nodes.length > 0 ? 'nodes-token' : undefined}>+ Add Node</Link>
+					<button className={styles.btnGhost} onClick={() => refreshNodes()}>Refresh</button>
+					<Link href="/nodes/setup" className={`${nodes.length === 0 ? styles.btnGhost : styles.btnPrimary}`} data-tour={nodes.length > 0 ? 'nodes-token' : undefined}>+ Add node</Link>
 				</div>
 			</header>
 
 			{webglUnavailable && (
-				<div className={`${styles.webglNotice} mono`} role="status">
+				<div className={styles.webglNotice} role="status">
 					3D view unavailable — showing list view.
 				</div>
 			)}
 
-			<div id="nodes-panel" role="tabpanel" aria-labelledby={showGraph ? 'nodes-tab-graph' : 'nodes-tab-list'}>
+			<div id="nodes-panel" role="tabpanel" data-tour="nodes-overview" aria-labelledby={showGraph ? 'nodes-tab-graph' : 'nodes-tab-list'}>
 			{showGraph ? (
 				<div className={styles.graphStage}>
 					<NodeGraph
@@ -791,26 +790,26 @@ export default function NodesPage() {
 			{!showGraph && isAdmin && localGpus.length > 0 && (
 				<div className={styles.localCard} data-tour="nodes-local-gpu">
 					<div className={styles.localHeader}>
-						<span className={`${styles.localLabel} mono`}>LOCAL SERVER GPU</span>
+						<span className={styles.localLabel}>Local server GPU</span>
 						<label className={styles.toggleRow}>
 							<input type="checkbox" checked={localGpuEnabled} onChange={toggleLocalGpu} className={styles.toggle} />
-							<span className={`${styles.toggleText} mono`}>{localGpuEnabled ? 'ENABLED' : 'DISABLED'}</span>
+							<span className={styles.toggleText}>{localGpuEnabled ? 'Enabled' : 'Disabled'}</span>
 						</label>
 					</div>
 					{!localGpuCapable && localGpuReason && (
-						<div className={`${styles.localCpu} mono`}>
+						<div className={styles.localCpu}>
 							Local GPU unavailable: {localGpuReason}
 						</div>
 					)}
 					<div className={styles.localGpus}>
 						{localGpus.map((gpu, i) => (
 							<div className={styles.localGpu} key={i}>
-								<span className={`${styles.gpuName} mono`}>{gpu.name}</span>
+								<span className={styles.gpuName}>{gpu.name}</span>
 								<div className={styles.vramBarWrap}>
 									<div className={styles.vramBar}>
 										<div className={styles.vramUsed} style={{ width: `${vramPct(gpu.vram_total_gb, gpu.vram_free_gb)}%` }} />
 									</div>
-									<span className={`${styles.vramLabel} mono`}>
+									<span className={styles.vramLabel}>
 										{gpu.vram_free_gb?.toFixed(1) ?? 'N/A'} / {gpu.vram_total_gb.toFixed(1)} GB
 									</span>
 								</div>
@@ -818,7 +817,7 @@ export default function NodesPage() {
 						))}
 					</div>
 					{localCpu && (
-						<div className={`${styles.localCpu} mono`}>
+						<div className={styles.localCpu}>
 							CPU: {localCpu.cpu_percent.toFixed(0)}% · RAM: {localCpu.ram_free_gb?.toFixed(1) ?? 'N/A'} / {localCpu.ram_total_gb.toFixed(1)} GB
 						</div>
 					)}
@@ -831,8 +830,8 @@ export default function NodesPage() {
 						<section className={styles.nodeGroup}>
 							<header className={styles.groupHeader}>
 								<span className={cx(styles.groupDot, styles.online)} />
-								<h2 className={`${styles.groupTitle} mono`}>ONLINE</h2>
-								<span className={`${styles.groupCount} mono`}>{onlineNodes.length}</span>
+								<h2 className={styles.groupTitle}>Online</h2>
+								<span className={styles.groupCount}>{onlineNodes.length}</span>
 							</header>
 							<div className={styles.nodeGrid}>{onlineNodes.map(renderNodeCard)}</div>
 						</section>
@@ -842,9 +841,9 @@ export default function NodesPage() {
 						<section className={styles.nodeGroup}>
 							<header className={styles.groupHeader}>
 								<span className={cx(styles.groupDot, styles.outdated)} />
-								<h2 className={`${styles.groupTitle} mono`}>OUTDATED</h2>
-								<span className={`${styles.groupCount} mono`}>{outdatedNodes.length}</span>
-								<span className={`${styles.groupHint} mono`}>update to rejoin online</span>
+								<h2 className={styles.groupTitle}>Outdated</h2>
+								<span className={styles.groupCount}>{outdatedNodes.length}</span>
+								<span className={styles.groupHint}>update to rejoin online</span>
 							</header>
 							<div className={styles.nodeGrid}>{outdatedNodes.map(renderNodeCard)}</div>
 						</section>
@@ -854,20 +853,20 @@ export default function NodesPage() {
 						<section className={cx(styles.nodeGroup, offlineCollapsed && styles.collapsed)}>
 							<button
 								type="button"
-								className={`${styles.groupHeader} ${styles.groupToggle} mono`}
+								className={`${styles.groupHeader} ${styles.groupToggle}`}
 								onClick={() => setOfflineCollapsed(!offlineCollapsed)}
 							>
 								<span className={cx(styles.groupDot, styles.offline)} />
-								<h2 className={`${styles.groupTitle} mono`}>OFFLINE</h2>
-								<span className={`${styles.groupCount} mono`}>{offlineNodes.length}</span>
-								<span className={`${styles.groupChevron} mono`}>{offlineCollapsed ? '▸' : '▾'}</span>
+								<h2 className={styles.groupTitle}>Offline</h2>
+								<span className={styles.groupCount}>{offlineNodes.length}</span>
+								<span className={styles.groupChevron}>{offlineCollapsed ? '▸' : '▾'}</span>
 							</button>
 							{!offlineCollapsed && <div className={styles.nodeGrid}>{offlineNodes.map(renderNodeCard)}</div>}
 						</section>
 					)}
 				</>
 			) : (
-				<EmptyState title="Connect your first render node" hint="Install the node agent on a workstation to add GPU capacity to your organization." action={<div className={styles.emptyActions}><Link href="/nodes/setup" className={`${styles.btnPrimary} mono`} data-tour="nodes-token">Set up a node</Link><Link href="/nodes/setup#requirements" className={styles.requirementsLink}>Node requirements</Link></div>} />
+				<EmptyState title="Connect your first render node" hint="Install the node agent on a workstation to add GPU capacity to your organization." action={<div className={styles.emptyActions}><Link href="/nodes/setup" className={styles.btnPrimary} data-tour="nodes-token">Set up a node</Link><Link href="/nodes/setup#requirements" className={styles.requirementsLink}>Node requirements</Link></div>} />
 			)}
 			</div>
 			{removingNode && <ConfirmDialog role="alertdialog" danger title={`Remove ${removingNode.name}?`} body="The node is disconnected and will not reconnect until its agent is restarted and registers again." confirmLabel="Remove node" typedConfirm={removingNode.name} onCancel={() => setRemovingNode(null)} onConfirm={removeNode} />}

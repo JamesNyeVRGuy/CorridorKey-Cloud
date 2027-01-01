@@ -1,10 +1,9 @@
-/** Raw fetch wrapper used by the admin pages (token from localStorage, no refresh/retry). */
+import { authFetch } from '@/lib/api';
+
+/** JSON fetch wrapper used by the admin pages. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function adminFetch(path: string, opts?: RequestInit): Promise<any> {
-	const token = localStorage.getItem('ck:auth_token');
-	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-	if (token) headers['Authorization'] = `Bearer ${token}`;
-	const res = await fetch(path, { ...opts, headers });
+	const res = await authFetch(path, { ...opts, headers: { 'Content-Type': 'application/json' } });
 	if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
 	return res.json();
 }

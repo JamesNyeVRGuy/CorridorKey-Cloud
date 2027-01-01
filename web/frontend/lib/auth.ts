@@ -69,8 +69,18 @@ export async function login(email: string, password: string): Promise<AuthSessio
 	return session;
 }
 
+let refreshing: Promise<AuthSession | null> | null = null;
+
+/** Refresh the sign-in. Calls made while one is running share its result. */
+export function refreshToken(): Promise<AuthSession | null> {
+	refreshing ??= runRefresh().finally(() => {
+		refreshing = null;
+	});
+	return refreshing;
+}
+
 /** Refresh the access token via server proxy. */
-export async function refreshToken(): Promise<AuthSession | null> {
+async function runRefresh(): Promise<AuthSession | null> {
 	const refresh = localStorage.getItem(REFRESH_KEY);
 	if (!refresh) return null;
 

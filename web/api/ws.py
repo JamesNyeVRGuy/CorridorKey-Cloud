@@ -1,8 +1,9 @@
 """WebSocket endpoint and connection manager for real-time updates.
 
 Supports JWT authentication (CRKY-13): when auth is enabled, the client's
-first message must be {"type": "auth", "token": "<JWT>"}. The token is never
-read from the URL, which ends up in proxy and access logs. Connections
+first message must be {"type": "auth", "token": "<JWT>"}. An empty token means
+"use my session cookie", which is accepted only from our own pages. The token is
+never read from the URL, which ends up in proxy and access logs. Connections
 without a valid token are closed. When auth is disabled, all connections
 are accepted (backward compatible).
 
@@ -550,25 +551,27 @@ def _handle_client_message(ws: WebSocket, raw: str) -> str | None:
 _pending_auth = 0
 
 
-async def _receive_auth_token(ws: WebSocket) -> str:
-    """Read the first message. Returns "" if it is not a usable auth message."""
+async def _receive_auth_token(ws: WebSocket) -> str | None:
+    """Read the first message. Returns None if it is not a usable auth message."""
     try:
         message = json.loads(await asyncio.wait_for(ws.receive_text(), AUTH_TIMEOUT_SECONDS))
     except (TimeoutError, ValueError, KeyError):  # KeyError: binary frame
-        return ""
+        return None
     if not isinstance(message, dict) or message.get("type") != "auth":
-        return ""
+        return None
     token = message.get("token")
-    return token if isinstance(token, str) else ""
+    return token if isinstance(token, str) else None
 
 
 async def websocket_endpoint(ws: WebSocket) -> None:
     """WebSocket endpoint with optional JWT authentication.
 
     When CK_AUTH_ENABLED=true, requires an auth message carrying a JWT
-    within AUTH_TIMEOUT_SECONDS. When disabled, accepts all connections.
+    (or an empty token plus the session cookie) within AUTH_TIMEOUT_SECONDS.
+    When disabled, accepts all connections.
     """
     from .auth import AUTH_ENABLED, AccountStoreUnavailable, TokenRevoked, account_state
+    from .session_cookies import access_cookie_name, origin_allowed
 
     user_id = ""
     org_ids: list[str] = []
@@ -589,6 +592,8 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             return
         finally:
             _pending_auth -= 1
+        if token == "" and origin_allowed(ws):
+            token = ws.cookies.get(access_cookie_name(), "")
         if not token:
             logger.debug("WebSocket rejected: no auth message")
             await ws.close(code=4001, reason="Missing token")

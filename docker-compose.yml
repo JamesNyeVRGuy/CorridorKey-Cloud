@@ -61,5 +61,3 @@ services:
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
       - ./CorridorKeyModule/checkpoints:/app/CorridorKeyModule/checkpoints
-      - ./gvm_core/weights:/app/gvm_core/weights
-      - ./VideoMaMaInferenceModule/checkpoints:/app/VideoMaMaInferenceModule/checkpoints

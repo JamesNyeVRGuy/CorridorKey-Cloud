@@ -14,8 +14,8 @@
 	align-items: center;
 	gap: 10px;
 	padding: 10px 14px;
-	border-radius: var(--radius-md, 8px);
-	font-size: 13px;
+	border-radius: var(--radius-md);
+	font-size: 14px;
 	color: var(--text-primary, #fff);
 	background: var(--surface-3, #1c1b17);
 	border: 1px solid var(--border, rgba(255, 255, 255, 0.07));
@@ -34,7 +34,7 @@
 	background: none;
 	border: none;
 	color: var(--text-tertiary, #605f56);
-	font-size: 18px;
+	font-size: 20px;
 	cursor: pointer;
 	line-height: 1;
 	padding: 0 2px;

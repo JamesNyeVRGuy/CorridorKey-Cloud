@@ -13,9 +13,9 @@
 
 .page-title {
 	font-family: var(--font-sans);
-	font-size: 20px;
+	font-size: var(--text-title);
 	font-weight: 700;
-	letter-spacing: -0.01em;
+	letter-spacing: -0.03em;
 }
 
 .header-actions {
@@ -28,12 +28,12 @@
 	align-items: center;
 	gap: var(--sp-2);
 	padding: var(--sp-2) var(--sp-3);
-	font-size: 12px;
+	font-size: 13px;
 	font-weight: 500;
 	color: var(--text-secondary);
 	background: transparent;
 	border: 1px solid var(--border);
-	border-radius: 6px;
+	border-radius: var(--radius-md);
 	cursor: pointer;
 	transition: all 0.15s;
 }
@@ -46,24 +46,24 @@
 	justify-content: center;
 	min-height: var(--control-h);
 	padding: var(--sp-2) var(--sp-4);
-	font-size: 13px;
+	font-size: 14px;
 	font-weight: 600;
 	color: #000;
 	background: var(--accent);
 	border: 1px solid var(--accent);
-	border-radius: 6px;
+	border-radius: var(--radius-md);
 	text-decoration: none;
 	cursor: pointer;
 	transition: background 0.15s;
 }
-.btn-primary:hover { background: #fff; border-color: #fff; }
+.btn-primary:hover { background: var(--accent-hover); }
 
 .btn-link {
 	background: none;
 	border: none;
 	color: var(--text-secondary);
 	font-family: inherit;
-	font-size: 13px;
+	font-size: 14px;
 	padding: var(--sp-2);
 	cursor: pointer;
 	transition: color 0.15s;
@@ -73,10 +73,10 @@
 .btn-danger-text {
 	background: none;
 	border: 1px solid transparent;
-	border-radius: 6px;
+	border-radius: var(--radius-md);
 	color: var(--state-error);
 	font-family: inherit;
-	font-size: 12px;
+	font-size: 13px;
 	font-weight: 500;
 	padding: var(--sp-2) var(--sp-3);
 	cursor: pointer;
@@ -96,9 +96,8 @@
 
 .tab {
 	padding: var(--sp-2) var(--sp-4);
-	font-size: 12px;
+	font-size: 13px;
 	font-weight: 600;
-	letter-spacing: 0.06em;
 	color: var(--text-tertiary);
 	background: none;
 	border: none;
@@ -119,9 +118,9 @@
 	min-width: 18px;
 	height: 18px;
 	padding: 0 5px;
-	font-size: 12px;
+	font-size: 13px;
 	background: var(--surface-4);
-	border-radius: 9px;
+	border-radius: var(--radius-lg);
 	color: var(--text-secondary);
 }
 .tab.active .tab-badge { background: rgba(255, 242, 3, 0.15); color: var(--accent); }
@@ -138,9 +137,9 @@
 	padding: 7px 10px;
 	background: var(--surface-2);
 	border: 1px solid var(--border);
-	border-radius: 6px;
+	border-radius: var(--radius-md);
 	color: var(--text-primary);
-	font-size: 12px;
+	font-size: 13px;
 }
 .filter-search:focus { border-color: var(--accent); }
 .filter-search::placeholder { color: var(--text-tertiary); }
@@ -149,15 +148,15 @@
 	padding: 7px 10px;
 	background: var(--surface-2);
 	border: 1px solid var(--border);
-	border-radius: 6px;
+	border-radius: var(--radius-md);
 	color: var(--text-primary);
-	font-size: 12px;
+	font-size: 13px;
 }
 
 /* Job list */
 .job-list {
 	border: 1px solid var(--border);
-	border-radius: 8px;
+	border-radius: var(--radius-md);
 	overflow: hidden;
 	background: var(--surface-1);
 }
@@ -188,12 +187,12 @@
 .type-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 
 .shard-group-label {
-	font-size: 12px; font-weight: 600; color: var(--secondary);
-	padding: 1px 5px; border: 1px solid var(--secondary-muted); border-radius: 3px; letter-spacing: 0.06em;
+	font-size: 13px; font-weight: 600; color: var(--secondary);
+	padding: 1px 5px; border: 1px solid var(--secondary-muted); border-radius: var(--radius-sm);
 }
-.shard-group-clip { font-size: 13px; font-weight: 600; color: var(--text-primary); }
-.shard-group-info { margin-left: auto; font-size: 12px; color: var(--text-secondary); }
-.shard-group-expand { font-size: 12px; color: var(--text-tertiary); margin-left: var(--sp-1); }
+.shard-group-clip { font-size: 14px; font-weight: 600; color: var(--text-primary); }
+.shard-group-info { margin-left: auto; font-size: 13px; color: var(--text-secondary); }
+.shard-group-expand { font-size: 13px; color: var(--text-tertiary); margin-left: var(--sp-1); }
 
 /* History header */
 .history-header {
@@ -202,8 +201,8 @@
 }
 
 .clear-btn {
-	font-size: 12px; letter-spacing: 0.06em; color: var(--text-tertiary);
-	background: transparent; border: 1px solid var(--border); border-radius: 4px;
+	font-size: 13px; color: var(--text-tertiary);
+	background: transparent; border: 1px solid var(--border); border-radius: var(--radius-sm);
 	padding: 4px 8px; cursor: pointer; transition: color 0.15s;
 }
 .clear-btn:hover { color: var(--text-secondary); }
