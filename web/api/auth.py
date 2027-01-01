@@ -447,7 +447,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                         from .gpu_credits import STARTER_CREDITS, add_contributed
 
                         if STARTER_CREDITS > 0:
-                            add_contributed(personal_org.org_id, STARTER_CREDITS)
+                            add_contributed(personal_org.org_id, STARTER_CREDITS, kind="starter")
                     logger.info("Auto-created personal org for user_id=%s", user_id)
             except Exception:
                 logger.warning("Auto-registration failed for user_id=%s", user_id, exc_info=True)

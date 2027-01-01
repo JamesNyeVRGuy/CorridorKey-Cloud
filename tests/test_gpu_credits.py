@@ -1,5 +1,7 @@
 """Tests for GPU credit tracking (CRKY-6, CRKY-185)."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from web.api.gpu_credits import (
@@ -125,8 +127,8 @@ class TestMonthlyGrant:
         assert result["disabled"] is True
         assert result["granted"] == 0
 
-    def test_cycle_skips_pending_personal_orgs(self, credits_store, monkeypatch):
-        """Personal orgs owned by pending users must not receive monthly grants."""
+    def test_cycle_grants_once_per_confirmed_account(self, credits_store, monkeypatch):
+        """Only the personal orgs of confirmed, unbanned owners get monthly credits."""
         from web.api.gpu_credits import run_monthly_grant_cycle
 
         class FakeOrg:
@@ -136,15 +138,22 @@ class TestMonthlyGrant:
                 self.personal = personal
 
         class FakeUser:
-            def __init__(self, tier):
+            def __init__(self, tier, banned=False):
                 self.tier = tier
+                self.banned = banned
 
         orgs = [
             FakeOrg("org-approved", "user-1", personal=True),
             FakeOrg("org-pending", "user-2", personal=True),
-            FakeOrg("org-team", "user-2", personal=False),
+            FakeOrg("org-banned", "user-3", personal=True),
+            FakeOrg("org-gone", "user-4", personal=True),
+            FakeOrg("org-team", "user-1", personal=False),
         ]
-        tiers = {"user-1": "member", "user-2": "pending"}
+        users = {
+            "user-1": FakeUser("member"),
+            "user-2": FakeUser("pending"),
+            "user-3": FakeUser("member", banned=True),
+        }
 
         class FakeOrgStore:
             def list_orgs(self):
@@ -152,19 +161,18 @@ class TestMonthlyGrant:
 
         class FakeUserStore:
             def get_user(self, uid):
-                t = tiers.get(uid)
-                return FakeUser(t) if t else None
+                return users.get(uid)
 
         monkeypatch.setattr("web.api.gpu_credits.get_org_store", lambda: FakeOrgStore(), raising=False)
         monkeypatch.setattr("web.api.orgs.get_org_store", lambda: FakeOrgStore())
         monkeypatch.setattr("web.api.users.get_user_store", lambda: FakeUserStore())
 
         result = run_monthly_grant_cycle(seconds=3600, period="2026-04")
-        assert result["granted"] == 2  # approved personal + team org
-        assert result["skipped"] == 1  # pending personal
-        assert get_org_credits("org-approved").contributed_seconds == 3600
-        assert get_org_credits("org-pending").contributed_seconds == 0
-        assert get_org_credits("org-team").contributed_seconds == 3600
+        assert result["granted"] == 1
+        assert result["skipped"] == 3
+        assert get_org_credits("org-approved").free_seconds == 3600
+        for org_id in ("org-pending", "org-banned", "org-gone", "org-team"):
+            assert get_org_credits(org_id).contributed_seconds == 0
 
     def test_cycle_is_idempotent_across_reruns(self, credits_store, monkeypatch):
         from web.api.gpu_credits import run_monthly_grant_cycle
@@ -172,8 +180,8 @@ class TestMonthlyGrant:
         class FakeOrg:
             def __init__(self, org_id):
                 self.org_id = org_id
-                self.owner_id = "user"
-                self.personal = False
+                self.owner_id = org_id
+                self.personal = True
 
         class FakeOrgStore:
             def list_orgs(self):
@@ -181,7 +189,7 @@ class TestMonthlyGrant:
 
         class FakeUserStore:
             def get_user(self, uid):
-                return None
+                return SimpleNamespace(tier="member", banned=False)
 
         monkeypatch.setattr("web.api.orgs.get_org_store", lambda: FakeOrgStore())
         monkeypatch.setattr("web.api.users.get_user_store", lambda: FakeUserStore())

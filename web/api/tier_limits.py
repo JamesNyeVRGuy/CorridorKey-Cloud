@@ -56,6 +56,15 @@ TIER_LIMITS = {
     },
 }
 
+# Team orgs one account may own, besides its personal org. None = no limit.
+MAX_TEAM_ORGS: dict[str, int | None] = {
+    "pending": 0,
+    "member": 0,
+    "contributor": 2,
+    "org_admin": 3,
+    "platform_admin": None,
+}
+
 
 def _contributed_frames(user_id: str) -> int:
     """Total frames contributed by all nodes owned by this user's orgs."""

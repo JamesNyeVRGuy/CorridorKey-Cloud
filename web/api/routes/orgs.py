@@ -13,8 +13,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from ..auth import AUTH_ENABLED, UserContext, get_current_user
-from ..orgs import get_org_store
+from ..orgs import OrgLimitReached, get_org_store
 from ..tier_guard import require_authenticated, require_member
+from ..tier_limits import MAX_TEAM_ORGS
 from ..users import get_user_store
 
 logger = logging.getLogger(__name__)
@@ -54,19 +55,35 @@ def list_my_orgs(request: Request):
     user = _get_user(request)
     store = get_org_store()
     orgs = store.list_user_orgs(user.user_id)
-    return {"orgs": [o.to_dict() for o in orgs]}
+    return {
+        "orgs": [o.to_dict() for o in orgs],
+        "team_orgs_owned": sum(o.owner_id == user.user_id and not o.personal for o in orgs),
+        "team_orgs_limit": MAX_TEAM_ORGS.get(user.tier, 0),
+    }
 
 
 @router.post("", dependencies=[Depends(require_member)])
 def create_org(req: CreateOrgRequest, request: Request):
-    """Create a new org. Requires at least member tier."""
+    """Create a new team org if the user's tier has a free slot."""
     if not AUTH_ENABLED:
         raise HTTPException(status_code=400, detail="Auth is not enabled")
     user = _get_user(request)
     if not req.name or not req.name.strip():
         raise HTTPException(status_code=400, detail="Org name is required")
     store = get_org_store()
-    org = store.create_org(name=req.name.strip(), owner_id=user.user_id)
+    limit = MAX_TEAM_ORGS.get(user.tier, 0)
+    try:
+        org = store.create_team_org(req.name.strip(), user.user_id, limit)
+    except OrgLimitReached:
+        if limit == 0:
+            detail = "Team organizations are for contributors. Ask an admin if you need one."
+        else:
+            # Tiers are changed by admins, not automatically on GPU contribution.
+            detail = (
+                f"Your account can own {limit} team organization{'' if limit == 1 else 's'}. "
+                "Delete one first, or ask an admin to raise your limit."
+            )
+        raise HTTPException(status_code=403, detail=detail) from None
     return org.to_dict()
 
 
@@ -95,7 +112,13 @@ def delete_org(org_id: str, request: Request):
         raise HTTPException(status_code=400, detail="Cannot delete personal org")
     if not user.is_admin and org.owner_id != user.user_id:
         raise HTTPException(status_code=403, detail="Only the org owner can delete this org")
-    store.delete_org(org_id)
+    if store.delete_org(org_id):
+        from ..credit_guard import CREDIT_RATIO
+        from ..gpu_credits import settle_deleted_org
+
+        personal = store.get_personal_org(org.owner_id)
+        if personal:
+            settle_deleted_org(org_id, personal.org_id, CREDIT_RATIO)
     return {"status": "deleted"}
 
 
@@ -198,10 +221,9 @@ def get_credits(org_id: str, request: Request):
         raise HTTPException(status_code=404, detail="Org not found")
     if not user.is_admin and not store.is_member(org_id, user.user_id):
         raise HTTPException(status_code=403, detail="Not a member of this org")
-    from ..gpu_credits import get_org_credits
+    from ..credit_guard import org_credits_with_available
 
-    credits = get_org_credits(org_id)
-    return credits.to_dict()
+    return org_credits_with_available(org_id)
 
 
 @router.get("/{org_id}/storage", dependencies=[Depends(require_authenticated)])

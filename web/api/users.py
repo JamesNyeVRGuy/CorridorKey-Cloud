@@ -1025,7 +1025,7 @@ def activate_user(user_id: str, *, actor: str = "", warnings: list[str] | None =
             from .gpu_credits import STARTER_CREDITS, add_contributed
 
             if STARTER_CREDITS > 0:
-                add_contributed(personal_org.org_id, STARTER_CREDITS)
+                add_contributed(personal_org.org_id, STARTER_CREDITS, kind="starter")
         except Exception:
             logger.exception("activate_user: starter credit grant failed for %s", user_id)
             warnings.append("starter_credits_failed")

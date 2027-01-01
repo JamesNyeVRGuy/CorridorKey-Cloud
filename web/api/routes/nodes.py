@@ -968,6 +968,9 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
         from ..node_reputation import record_job_failed
 
         record_job_failed(node_id)
+        from ..usage_log import record_failed_job
+
+        record_failed_job(job.org_id, elapsed)
 
     get_node_state().set_idle(node_id)
 

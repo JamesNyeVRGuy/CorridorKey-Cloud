@@ -7,7 +7,8 @@ tier management (approve/reject), and user deletion.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -193,7 +194,7 @@ def set_user_tier(user_id: str, req: SetTierRequest, request: Request):
         from ..gpu_credits import STARTER_CREDITS, add_contributed
 
         if STARTER_CREDITS > 0:
-            add_contributed(personal_org.org_id, STARTER_CREDITS)
+            add_contributed(personal_org.org_id, STARTER_CREDITS, kind="starter")
         _confirm_gotrue_email(user_id, user.email, [])
 
     audit_from_request(
@@ -262,16 +263,16 @@ def grant_credits(req: GrantCreditsRequest, request: Request):
         raise HTTPException(status_code=404, detail="Org not found")
 
     seconds = req.hours * 3600
-    add_contributed(req.org_id, seconds)
+    add_contributed(req.org_id, seconds, kind="admin")
 
     action = "credits.granted" if req.hours > 0 else "credits.revoked"
     audit_from_request(
         action, request, target_type="org", target_id=req.org_id, details={"hours": req.hours, "seconds": seconds}
     )
 
-    from ..gpu_credits import get_org_credits
+    from ..credit_guard import org_credits_with_available
 
-    return get_org_credits(req.org_id).to_dict()
+    return org_credits_with_available(req.org_id)
 
 
 @router.post("/credits/grant/bulk")
@@ -285,7 +286,8 @@ def grant_credits_bulk(req: BulkGrantCreditsRequest, request: Request):
     can surface individual errors to the operator and retry just the
     failures.
     """
-    from ..gpu_credits import add_contributed, get_org_credits
+    from ..credit_guard import org_credits_with_available
+    from ..gpu_credits import add_contributed
 
     if req.hours == 0:
         raise HTTPException(status_code=400, detail="Hours must be non-zero")
@@ -319,8 +321,8 @@ def grant_credits_bulk(req: BulkGrantCreditsRequest, request: Request):
             continue
 
         try:
-            add_contributed(org_id, seconds)
-            credits = get_org_credits(org_id).to_dict()
+            add_contributed(org_id, seconds, kind="admin")
+            credits = org_credits_with_available(org_id)
             results.append({"org_id": org_id, "ok": True, "balance": credits})
             granted += 1
         except Exception as e:
@@ -424,6 +426,35 @@ def get_platform_stats():
     }
 
 
+@router.get("/usage")
+def get_usage(by: Literal["day", "month"] = "day", count: int = Query(30, ge=1, le=366)):
+    """GPU hours granted, earned and used per UTC day or month, plus signups. Platform admin only."""
+    from .. import gpu_credits, usage_log
+
+    series = usage_log.usage_series(by, count)
+    signups = Counter(
+        datetime.fromtimestamp(u.signed_up_at, timezone.utc).strftime("%Y-%m-%d" if by == "day" else "%Y-%m-01")
+        for u in get_user_store().list_users()
+        if u.signed_up_at
+    )
+    for bucket in series:
+        bucket["signups"] = signups[bucket["start"]]
+
+    last_month, this_month = usage_log.usage_series("month", 2)
+    eligible, _ = gpu_credits.monthly_grant_orgs()
+    per_account = max(0.0, gpu_credits.MONTHLY_CREDITS) / 3600
+    return {
+        "series": series,
+        "this_month": this_month,
+        "last_month": last_month,
+        "monthly_grant": {
+            "accounts": len(eligible),
+            "hours_each": round(per_account, 2),
+            "hours_total": round(len(eligible) * per_account, 2),
+        },
+    }
+
+
 @router.get("/users/{user_id}/activity")
 def get_user_activity(user_id: str):
     """Get activity summary for a specific user. Platform admin only."""
@@ -435,18 +466,26 @@ def get_user_activity(user_id: str):
     org_store = get_org_store()
     user_orgs = org_store.list_user_orgs(user_id)
 
+    from .. import credit_guard
     from ..deps import get_queue
-    from ..gpu_credits import get_org_credits
 
     # Aggregate credits across all user's orgs
     total_contributed = 0.0
     total_consumed = 0.0
     org_credits = []
     for org in user_orgs:
-        credits = get_org_credits(org.org_id)
+        budget = credit_guard.get_budget(org.org_id)
+        credits = budget.org
         total_contributed += credits.contributed_seconds
         total_consumed += credits.consumed_seconds
-        org_credits.append({**credits.to_dict(), "org_name": org.name})
+        org_credits.append(
+            {
+                **credits.to_dict(),
+                "org_name": org.name,
+                "personal": org.personal,
+                "available_seconds": credit_guard.available_seconds(budget),
+            }
+        )
 
     # Count user's jobs
     queue = get_queue()
@@ -461,6 +500,7 @@ def get_user_activity(user_id: str):
             for o in user_orgs
         ],
         "credits": org_credits,
+        "credit_ratio": credit_guard.CREDIT_RATIO,
         "totals": {
             "contributed_hours": round(total_contributed / 3600, 2),
             "consumed_hours": round(total_consumed / 3600, 2),
@@ -470,6 +510,7 @@ def get_user_activity(user_id: str):
             "completed": len([j for j in user_jobs if j.status.value == "completed"]),
             "failed": len([j for j in user_jobs if j.status.value == "failed"]),
             "running": len([j for j in user_jobs if j.status.value == "running"]),
+            "frames": sum(int(j.total_frames if j.status.value == "completed" else j.current_frame) for j in user_jobs),
         },
     }
 
