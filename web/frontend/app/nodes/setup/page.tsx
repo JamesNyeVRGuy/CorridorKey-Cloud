@@ -6,6 +6,7 @@ import styles from './page.module.css';
 import { hasTeamOrg } from '@/lib/orgAccess';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { authFetch } from '@/lib/api';
+import { toast } from '@/lib/stores/toasts';
 
 type GpuVendor = 'nvidia' | 'amd';
 
@@ -89,6 +90,11 @@ async function fetchJson(path: string) {
 	return authFetch(path, { headers: { 'Content-Type': 'application/json' } }).then((r) => r.json());
 }
 
+// The section appears after its data loads, too late for the browser to follow the #tokens link itself.
+function scrollToIfLinked(el: HTMLElement | null) {
+	if (el && window.location.hash === `#${el.id}`) el.scrollIntoView();
+}
+
 function copyToClipboard(text: string) {
 	navigator.clipboard.writeText(text);
 }
@@ -154,9 +160,11 @@ export default function NodeSetupPage() {
 				const tokensRes = await fetchJson('/api/farm/tokens');
 				setNodeTokens(tokensRes?.tokens ?? []);
 				setStep(3);
+			} else {
+				toast.error(typeof data.detail === 'string' ? data.detail : 'Could not create the token. Try again.');
 			}
 		} catch {
-			/* ignore */
+			toast.error('Could not create the token. Try again.');
 		} finally {
 			setTokenGenerating(false);
 		}
@@ -220,14 +228,19 @@ ${common}`;
 	}, [setupInfo, generatedToken, generatedTokenLabel, gpuVendor, nodeImage]);
 
 	const orgMap = useMemo(() => Object.fromEntries(userOrgs.map((o) => [o.org_id, o.name])), [userOrgs]);
+	// Personal tokens are managed under My nodes; this list is for tokens of organizations the user administers.
+	const orgTokens = useMemo(() => {
+		const personal = new Set(userOrgs.filter((o) => o.personal).map((o) => o.org_id));
+		return nodeTokens.filter((t) => !personal.has(t.org_id));
+	}, [nodeTokens, userOrgs]);
 	const activeTokens = useMemo(
 		() =>
-			nodeTokens
+			orgTokens
 				.filter((t) => !t.revoked)
 				.sort((a, b) => (orgMap[a.org_id] || '').localeCompare(orgMap[b.org_id] || '')),
-		[nodeTokens, orgMap],
+		[orgTokens, orgMap],
 	);
-	const revokedTokens = nodeTokens.filter((t) => t.revoked);
+	const revokedTokens = orgTokens.filter((t) => t.revoked);
 
 	return (
 		<div className={styles.page}>
@@ -481,11 +494,21 @@ ${common}`;
 				)}
 			</div>
 
+			<div className={styles.tokenSection} data-tour="nodes-tokens">
+				<h2 className={styles.sectionTitle}>Your tokens</h2>
+				<p className={styles.stepHint}>
+					A token keeps working until you revoke or re-roll it, even if you delete the container or its volumes.
+				</p>
+				<Link href="/nodes#my-nodes" className={styles.myNodesLink}>
+					Manage your tokens in My nodes
+				</Link>
+			</div>
+
 			{(activeTokens.length > 0 || revokedTokens.length > 0) && (
-				<div className={styles.tokenSection}>
-					<h3 className={styles.sectionTitle}>Your tokens</h3>
+				<div id="tokens" ref={scrollToIfLinked} className={styles.tokenSection}>
+					<h3 className={styles.sectionTitle}>Organization tokens</h3>
 					{activeTokens.length > 0 && (
-						<div className={styles.tokenList} data-tour="nodes-tokens">
+						<div className={styles.tokenList}>
 							{activeTokens.map((t) => (
 								<div className={styles.tokenRow} key={t.token_preview}>
 									<span className={styles.tokenPreview}>{t.token_preview}</span>
@@ -502,7 +525,7 @@ ${common}`;
 									) : (
 										<span className={`${styles.tokenStatus} ${styles.unused}`}>Unused</span>
 									)}
-										<button type="button" className={styles.btnRevoke} onClick={() => setRevokingToken(t)}>
+									<button type="button" className={styles.btnRevoke} onClick={() => setRevokingToken(t)}>
 										Revoke
 									</button>
 								</div>

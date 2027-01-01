@@ -180,6 +180,7 @@ export default function OrgDetailPage() {
 		}
 	};
 
+	const [removingMember, setRemovingMember] = useState<{ id: string; name: string } | null>(null);
 	const removeMember = async (uid: string) => {
 		await fetchJson(`/api/orgs/${orgId}/members/${encodeURIComponent(uid)}`, {
 			method: 'DELETE',
@@ -341,7 +342,7 @@ export default function OrgDetailPage() {
 												</Select>
 												<RemoveButton
 													label={`Remove ${m.email || m.user_id}`}
-													onClick={() => attempt(() => removeMember(m.user_id))}
+													onClick={() => setRemovingMember({ id: m.user_id, name: m.email || m.user_id })}
 												/>
 											</>
 										) : (
@@ -502,6 +503,21 @@ export default function OrgDetailPage() {
 							/>
 						)}
 					</CardGrid>
+
+					{removingMember && (
+						<ConfirmDialog
+							role="alertdialog"
+							title={`Remove ${removingMember.name}?`}
+							body={`They lose access to ${org.name} right away. Nodes they registered for it are removed, and their node tokens for it stop working.`}
+							confirmLabel="Remove member"
+							danger
+							onCancel={() => setRemovingMember(null)}
+							onConfirm={() => {
+								setRemovingMember(null);
+								attempt(() => removeMember(removingMember.id));
+							}}
+						/>
+					)}
 
 					{confirmDelete && (
 						<ConfirmDialog

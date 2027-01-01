@@ -6,6 +6,8 @@ import { authFetch } from '@/lib/api';
 import { getStoredUser, storeTokens, type AuthUser } from '@/lib/auth';
 import { hasTeamOrg } from '@/lib/orgAccess';
 import { loadUserOrgs } from '@/lib/stores/orgs';
+import { toast } from '@/lib/stores/toasts';
+import ConfirmDialog from '@/components/ConfirmDialog';
 import { EmptyState, LoadingState } from '@/components/AsyncState';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -143,6 +145,7 @@ export default function AccountSettings() {
 		}
 	}
 
+	const [confirmLeave, setConfirmLeave] = useState<OrgInfo | null>(null);
 	async function leaveOrg(orgId: string) {
 		if (!user) return;
 		setLeavingOrg(orgId);
@@ -152,8 +155,8 @@ export default function AccountSettings() {
 			});
 			await loadOrgs();
 			void loadUserOrgs();
-		} catch {
-			// silently fail
+		} catch (e) {
+			toast.error(e instanceof Error ? e.message : 'Could not leave the organization');
 		} finally {
 			setLeavingOrg(null);
 		}
@@ -247,7 +250,7 @@ export default function AccountSettings() {
 										<Button
 											variant="outline"
 											size="sm"
-											onClick={() => void leaveOrg(org.org_id)}
+											onClick={() => setConfirmLeave(org)}
 											disabled={leavingOrg === org.org_id}
 										>
 											Leave
@@ -300,6 +303,21 @@ export default function AccountSettings() {
 					</Button>
 				</form>
 			</Card>
+
+			{confirmLeave && (
+				<ConfirmDialog
+					role="alertdialog"
+					title={`Leave ${confirmLeave.name}?`}
+					body="You lose access right away. Nodes you registered for it are removed, and your node tokens for it stop working."
+					confirmLabel="Leave organization"
+					danger
+					onCancel={() => setConfirmLeave(null)}
+					onConfirm={() => {
+						setConfirmLeave(null);
+						void leaveOrg(confirmLeave.org_id);
+					}}
+				/>
+			)}
 		</CardGrid>
 	);
 }

@@ -40,7 +40,7 @@ export const TOUR_STEPS: TourStep[] = [
 	{ id: 'nodes-token', selector: '[data-tour~="nodes-token"]', side: 'bottom', page: is('/nodes'), title: 'Add your GPU', text: 'The setup guide takes a few minutes, and keying for others earns you credits.' },
 	{ id: 'nodes-local-gpu', selector: '[data-tour~="nodes-local-gpu"]', side: 'bottom', page: is('/nodes'), title: 'This server\'s GPU', text: 'Turn it off to reserve it, or add a delay so other nodes get jobs first.' },
 	{ id: 'nodes-reputation', selector: '[data-tour~="nodes-reputation"]', side: 'bottom', page: is('/nodes'), title: 'Reputation', text: 'Nodes that finish jobs quickly and stay online score higher. Select a score to see why.' },
-	{ id: 'nodes-tokens', selector: '[data-tour~="nodes-tokens"]', side: 'top', page: is('/nodes/setup'), title: 'Node tokens', text: 'Each node signs in with its own token. Revoke one to disconnect that node.' },
+	{ id: 'nodes-tokens', selector: '[data-tour~="nodes-tokens"]', side: 'top', page: is('/nodes/setup'), title: 'Node tokens', text: 'Each node signs in with its own token. Re-roll or revoke yours under My nodes.' },
 
 	{ id: 'settings-outputs', selector: '[data-tour~="settings-outputs"]', side: 'left', page: is('/settings'), title: 'Default settings', text: 'New jobs start with these. You can still change them on each clip.' },
 ];
