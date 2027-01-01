@@ -81,7 +81,8 @@ export default function HeroStage({ reducedMotion }: HeroStageProps) {
 				return;
 			}
 			if (!video.src) {
-				const small = window.matchMedia('(max-width: 860px)').matches;
+				// Phones get only the middle of the picture, which is all they show, at full resolution.
+				const small = window.matchMedia('(max-width: 560px)').matches;
 				video.src = small ? '/landing/hero-small.mp4' : '/landing/hero.mp4';
 			}
 			// Autoplay can be refused, e.g. in low-power mode. The still images stay.
