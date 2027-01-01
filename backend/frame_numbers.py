@@ -34,9 +34,9 @@ def unsupported_images(names: list[str]) -> list[str]:
     )
 
 
-def list_names(names: list[str], limit: int = 5) -> str:
+def list_names(names: list[str], limit: int = 5, full_paths: bool = False) -> str:
     """Join file names for a message, shortening long lists."""
-    shown = ", ".join(os.path.basename(name) for name in names[:limit])
+    shown = ", ".join(name if full_paths else os.path.basename(name) for name in names[:limit])
     return f"{shown} and {len(names) - limit} more" if len(names) > limit else shown
 
 
