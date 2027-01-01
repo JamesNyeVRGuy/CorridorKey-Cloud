@@ -68,6 +68,17 @@ async function handle401(method: string, path: string, opts: RequestInit): Promi
 	return fetch(`${BASE}${path}`, { ...opts, headers: retryHeaders });
 }
 
+/** fetch() with the sign-in and org headers, refreshing an expired sign-in like the api calls do. */
+export async function authFetch(path: string, init: RequestInit = {}): Promise<Response> {
+	const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
+	await attachAuth(headers);
+	const opts: RequestInit = { ...init, headers };
+	const res = await fetch(`${BASE}${path}`, opts);
+	if (res.status !== 401) return res;
+	// If sign-in can't be renewed, callers still get the 401 and its message.
+	return (await handle401(opts.method ?? 'GET', path, opts)) ?? res;
+}
+
 /** Request failure that keeps the HTTP status and any Retry-After (seconds). */
 export class ApiError extends Error {
 	constructor(

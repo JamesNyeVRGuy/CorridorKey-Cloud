@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { authFetch } from '@/lib/api';
 import { getStoredUser, storeTokens, type AuthUser } from '@/lib/auth';
 import { hasTeamOrg } from '@/lib/orgAccess';
 import { loadUserOrgs } from '@/lib/stores/orgs';
@@ -19,11 +20,8 @@ interface OrgInfo {
 	created_at: number;
 }
 
-async function authFetch(path: string, opts?: RequestInit) {
-	const token = localStorage.getItem('ck:auth_token');
-	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-	if (token) headers['Authorization'] = `Bearer ${token}`;
-	const res = await fetch(path, { ...opts, headers });
+async function fetchJson(path: string, opts?: RequestInit) {
+	const res = await authFetch(path, { ...opts, headers: { 'Content-Type': 'application/json' } });
 	if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
 	return res.json();
 }
@@ -54,7 +52,7 @@ export default function ProfilePage() {
 
 	async function loadOrgs() {
 		try {
-			const res = await authFetch('/api/orgs');
+			const res = await fetchJson('/api/orgs');
 			setOrgs(res.orgs);
 		} catch {
 			setOrgs([]);
@@ -71,7 +69,7 @@ export default function ProfilePage() {
 		}
 		setSavingName(true);
 		try {
-			await authFetch('/api/auth/me', {
+			await fetchJson('/api/auth/me', {
 				method: 'PATCH',
 				body: JSON.stringify({ name: trimmed }),
 			});
@@ -114,13 +112,9 @@ export default function ProfilePage() {
 		setChangingPassword(true);
 		try {
 			// Password change via server proxy
-			const token = localStorage.getItem('ck:auth_token');
-			const res = await fetch('/api/auth/password', {
+			const res = await authFetch('/api/auth/password', {
 				method: 'PUT',
-				headers: {
-					'Content-Type': 'application/json',
-					Authorization: `Bearer ${token}`,
-				},
+				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
 					current_password: currentPassword,
 					password: newPassword,
@@ -154,7 +148,7 @@ export default function ProfilePage() {
 		if (!user) return;
 		setLeavingOrg(orgId);
 		try {
-			await authFetch(`/api/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(user.id)}`, {
+			await fetchJson(`/api/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(user.id)}`, {
 				method: 'DELETE',
 			});
 			await loadOrgs();
@@ -179,7 +173,7 @@ export default function ProfilePage() {
 			setEditName(current.name || '');
 			// Fetch latest name from server
 			try {
-				const me = await authFetch('/api/auth/me');
+				const me = await fetchJson('/api/auth/me');
 				if (me.name) {
 					current = { ...current, name: me.name };
 					if (!cancelled) {
@@ -192,7 +186,7 @@ export default function ProfilePage() {
 				/* ignore */
 			}
 			try {
-				const res = await authFetch('/api/orgs');
+				const res = await fetchJson('/api/orgs');
 				if (!cancelled) setOrgs(res.orgs);
 			} catch {
 				if (!cancelled) setOrgs([]);

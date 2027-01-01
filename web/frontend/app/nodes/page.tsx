@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useNodes, refreshNodes, type NodeInfo } from '@/lib/stores/nodes';
-import { api } from '@/lib/api';
+import { api, authFetch } from '@/lib/api';
 import { toast } from '@/lib/stores/toasts';
 import { getStoredUser } from '@/lib/auth';
 import { useJobs } from '@/lib/stores/jobs';
@@ -407,10 +407,9 @@ export default function NodesPage() {
 	async function toggleVisibility(node: NodeInfo) {
 		const next = node.visibility === 'shared' ? 'private' : 'shared';
 		try {
-			const token = localStorage.getItem('ck:auth_token');
-			const res = await fetch(`/api/farm/${node.node_id}/visibility`, {
+			const res = await authFetch(`/api/farm/${node.node_id}/visibility`, {
 				method: 'PUT',
-				headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ visibility: next }),
 			});
 			if (!res.ok) throw new Error(`Visibility update failed (${res.status})`);

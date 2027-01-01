@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { api } from '@/lib/api';
+import { api, authFetch } from '@/lib/api';
 import type { Job } from '@/lib/api';
 import { getStoredUser } from '@/lib/auth';
 import { useJobs, refreshJobs, clearDismissed } from '@/lib/stores/jobs';
@@ -131,9 +131,7 @@ export default function JobsPage() {
 		setIsAdmin(admin);
 		if (!admin) return;
 		let cancelled = false;
-		fetch('/api/admin/orgs', {
-			headers: { Authorization: `Bearer ${localStorage.getItem('ck:auth_token')}` },
-		})
+		authFetch('/api/admin/orgs')
 			.then((r) => r.json())
 			.then((data) => {
 				if (!cancelled) setOrgList(data.orgs ?? []);

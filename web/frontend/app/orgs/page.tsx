@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { LoadError, LoadingState } from '@/components/AsyncState';
+import { authFetch } from '@/lib/api';
 import { getStoredUser } from '@/lib/auth';
 import { formatDeletedStorageHint, formatPurgeNotice } from '@/lib/orgs';
 import { loadUserOrgs, useOrgs } from '@/lib/stores/orgs';
@@ -44,11 +45,8 @@ const subscribeNoop = () => () => {};
 const getUserIdSnapshot = () => getStoredUser()?.id ?? '';
 const getUserIdServerSnapshot = () => '';
 
-async function authFetch<T>(path: string, opts?: RequestInit): Promise<T> {
-	const token = localStorage.getItem('ck:auth_token');
-	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-	if (token) headers['Authorization'] = `Bearer ${token}`;
-	const res = await fetch(path, { ...opts, headers });
+async function fetchJson<T>(path: string, opts?: RequestInit): Promise<T> {
+	const res = await authFetch(path, { ...opts, headers: { 'Content-Type': 'application/json' } });
 	if (!res.ok) {
 		throw new Error(
 			((await res.json().catch(() => ({}))) as { detail?: string }).detail || res.statusText,
@@ -79,7 +77,7 @@ export default function OrgsPage() {
 	const loadOrgs = useCallback(async () => {
 		setError(null);
 		try {
-			const res = await authFetch<{
+			const res = await fetchJson<{
 				orgs: OrgInfo[];
 				deleted_orgs?: DeletedOrg[];
 				org_delete_grace_days?: number;
@@ -97,13 +95,13 @@ export default function OrgsPage() {
 			useOrgs.setState({ deleteGraceDays: graceDays });
 			setTeams({ owned: res.team_orgs_owned, limit: res.team_orgs_limit });
 			for (const org of list) {
-				authFetch<OrgCredits>(`/api/orgs/${org.org_id}/credits`)
+				fetchJson<OrgCredits>(`/api/orgs/${org.org_id}/credits`)
 					.then((c) => setOrgCredits((prev) => new Map(prev).set(org.org_id, c)))
 					.catch(() => {});
-				authFetch<OrgStorage>(`/api/orgs/${org.org_id}/storage`)
+				fetchJson<OrgStorage>(`/api/orgs/${org.org_id}/storage`)
 					.then((s) => setOrgStorage((prev) => new Map(prev).set(org.org_id, s)))
 					.catch(() => {});
-				authFetch<OrgMembers>(`/api/orgs/${org.org_id}/members`)
+				fetchJson<OrgMembers>(`/api/orgs/${org.org_id}/members`)
 					.then((m) =>
 						setOrgMembers((prev) =>
 							new Map(prev).set(org.org_id, m.members?.length ?? 0),
@@ -121,7 +119,7 @@ export default function OrgsPage() {
 		setCreating(true);
 		setCreateError('');
 		try {
-			await authFetch('/api/orgs', {
+			await fetchJson('/api/orgs', {
 				method: 'POST',
 				body: JSON.stringify({ name: newOrgName.trim() }),
 			});
@@ -139,7 +137,7 @@ export default function OrgsPage() {
 		setRestoringId(orgId);
 		setRestoreError('');
 		try {
-			await authFetch(`/api/orgs/${encodeURIComponent(orgId)}/restore`, {
+			await fetchJson(`/api/orgs/${encodeURIComponent(orgId)}/restore`, {
 				method: 'POST',
 			});
 			await loadOrgs();
