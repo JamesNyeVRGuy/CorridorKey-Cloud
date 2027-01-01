@@ -240,13 +240,14 @@ class ConnectionManager:
         """Close, all at once, connections already taken off the list."""
 
         async def _close(conn: AuthenticatedConnection) -> None:
+            # Freed first: a client that never answers must not keep the user from reconnecting.
+            if conn.ws_slot is not None:
+                slot, conn.ws_slot = conn.ws_slot, None
+                await asyncio.to_thread(self._release_user_slot, conn.user_id, slot)
             try:
                 await asyncio.wait_for(conn.ws.close(code=code, reason=reason), timeout)
             except Exception:
                 logger.debug("Could not close WebSocket", exc_info=True)
-            if conn.ws_slot is not None:
-                slot, conn.ws_slot = conn.ws_slot, None
-                await asyncio.to_thread(self._release_user_slot, conn.user_id, slot)
 
         if connections:
             await asyncio.gather(*(_close(c) for c in connections))

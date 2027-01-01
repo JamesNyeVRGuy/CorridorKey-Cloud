@@ -54,7 +54,7 @@ export default function ResetPasswordForm({
 			const data = await res.json().catch(() => ({}));
 			if (data.other_sessions_revoked === false) {
 				setWarning(
-					'Password updated. Other devices may still be signed in. Sign out on those devices, or ask an administrator to end your sessions.',
+					'Password updated. Other devices may still be signed in. Sign in and change your password again on the profile page to sign them out.',
 				);
 				return;
 			}

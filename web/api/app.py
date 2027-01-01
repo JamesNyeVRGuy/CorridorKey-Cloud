@@ -195,9 +195,7 @@ async def lifespan(app: FastAPI):
         with SharedLock("migrations", timeout=600):
             migrated = run_migrations()
     if not migrated:
-        app.state.migration_error = (
-            "Database migrations failed; check Alembic revision 015 and CK_MIGRATION_URL configuration."
-        )
+        app.state.migration_error = "Database migrations failed; see the log above, and check CK_MIGRATION_URL."
         logger.error(app.state.migration_error)
 
     # Postgres is required: raises here, at startup, when it is not available.

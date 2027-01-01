@@ -240,7 +240,9 @@ def test_revoke_tokens_sets_the_cutoff_and_kept_session(postgres_dsn, monkeypatc
         assert (before.tokens_valid_after, before.kept_session_id) == (0.0, "")
 
         start = int(time.time())
-        assert store.revoke_tokens(user_id, "sess-a")
+        with monkeypatch.context() as slow:  # the API host's clock is behind; the database's counts
+            slow.setattr("web.api.users.time.time", lambda: start - 500)
+            assert store.revoke_tokens(user_id, "sess-a")
         after = store.get_user(user_id)
         assert start <= after.tokens_valid_after <= time.time() and after.kept_session_id == "sess-a"
         assert "tokens_valid_after" not in after.to_dict()

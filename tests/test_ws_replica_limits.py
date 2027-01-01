@@ -113,6 +113,21 @@ class TestSharedUserConnectionCap:
 
         asyncio.run(exercise())
 
+    def test_slot_is_free_while_a_client_does_not_answer_the_close(self):
+        rep, client = _make_replica(fakeredis.FakeServer())
+        slots_while_closing = []
+
+        class _Silent(_FakeWS):
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                slots_while_closing.append(_slot_count(client, "u1"))
+
+        async def exercise():
+            assert await rep.connect(_Silent(), user_id="u1")
+            await rep.close_user("u1", 4001)
+
+        asyncio.run(exercise())
+        assert slots_while_closing == [0]
+
     def test_close_user_and_close_all_release_slots(self):
         server = fakeredis.FakeServer()
         rep_a, client_a = _make_replica(server)

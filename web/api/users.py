@@ -946,11 +946,10 @@ class UserStore:
     def revoke_tokens(self, user_id: str, keep_session: str = "") -> bool:
         """Refuse access tokens issued until now. Returns False if there is no such user.
 
-        The cut-off never moves back (another host's clock may be behind); the
-        kept session is always the latest change's.
+        The time is the database's, so all API hosts agree, and the cut-off never
+        moves back. The kept session is always the latest change's.
         """
         self._ensure_migrated()
-        cutoff = int(time.time())
         if self._use_pg:
             from .database import get_pg_conn
 
@@ -958,10 +957,13 @@ class UserStore:
                 if conn is not None:
                     cur = conn.cursor()
                     cur.execute(
-                        """UPDATE ck.users SET tokens_valid_after = GREATEST(COALESCE(tokens_valid_after, 0), %s),
+                        """UPDATE ck.users SET
+                               tokens_valid_after = GREATEST(
+                                   COALESCE(tokens_valid_after, 0), FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))
+                               ),
                                kept_session_id = %s
                            WHERE user_id = %s""",
-                        (cutoff, keep_session, user_id),
+                        (keep_session, user_id),
                     )
                     changed = cur.rowcount > 0
                     cur.close()
@@ -970,7 +972,7 @@ class UserStore:
         users = self._blob_load()
         if user_id not in users:
             return False
-        users[user_id]["tokens_valid_after"] = max(users[user_id].get("tokens_valid_after") or 0, cutoff)
+        users[user_id]["tokens_valid_after"] = max(users[user_id].get("tokens_valid_after") or 0, int(time.time()))
         users[user_id]["kept_session_id"] = keep_session
         self._blob_save(users)
         return True
