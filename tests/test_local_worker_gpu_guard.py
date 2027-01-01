@@ -322,3 +322,18 @@ def test_available_gpus_includes_local_device_name_when_capable(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", torch_mod)
 
     assert jobs_routes._get_available_gpus("inference") == ["NVIDIA RTX 4090"]
+
+
+def test_maintenance_mode_leaves_jobs_queued_until_it_ends(monkeypatch):
+    monkeypatch.setattr(worker, "local_gpu_capable", lambda force=False: (True, ""))
+    monkeypatch.setattr(worker, "_can_start_gpu_job", lambda: True)
+    answers = iter([True, True])
+    monkeypatch.setattr("web.api.routes.admin.is_maintenance_active", lambda: next(answers, False))
+    jobs = [GPUJob(job_type=t, clip_name="clip") for t in (JobType.VIDEO_EXTRACT, JobType.INFERENCE)]
+
+    paused = _FakeQueue(jobs)
+    assert _run_loop(monkeypatch, paused, max_waits=2) == []
+    assert paused.claim_calls == []
+
+    _run_loop(monkeypatch, paused, max_waits=4)
+    assert [job for _, job in paused.claimed] == jobs

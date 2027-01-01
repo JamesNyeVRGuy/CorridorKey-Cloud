@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { localInputToUtc, utcToLocalInput } from '@/lib/localTime';
 import { adminFetch } from '../adminFetch';
 import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import { LoadError, LoadingState } from '@/components/AsyncState';
@@ -38,9 +39,9 @@ export default function AdminSystemPage() {
 				if (cancelled) return;
 				setBannerMessage(banner.message || '');
 				setBannerLevel(banner.level || 'info');
-				setBannerExpiry(banner.expires_at || '');
-				setMaintenanceStart(maint.starts_at || '');
-				setMaintenanceEnd(maint.ends_at || '');
+				setBannerExpiry(utcToLocalInput(banner.expires_at));
+				setMaintenanceStart(utcToLocalInput(maint.starts_at));
+				setMaintenanceEnd(utcToLocalInput(maint.ends_at));
 				setMaintenanceReason(maint.reason || '');
 				setMaintenanceActive(maint.active || false);
 				setRetentionEnabled(retention.enabled ?? true);
@@ -58,7 +59,7 @@ export default function AdminSystemPage() {
 	async function putBanner(message: string, expiry: string) {
 		await adminFetch('/api/admin/banner', {
 			method: 'PUT',
-			body: JSON.stringify({ message, level: bannerLevel, expires_at: expiry || null }),
+			body: JSON.stringify({ message, level: bannerLevel, expires_at: localInputToUtc(expiry) }),
 		});
 	}
 	async function saveBanner() {
@@ -75,8 +76,8 @@ export default function AdminSystemPage() {
 			method: 'PUT',
 			body: JSON.stringify({
 				enabled,
-				starts_at: maintenanceStart || null,
-				ends_at: maintenanceEnd || null,
+				starts_at: localInputToUtc(maintenanceStart),
+				ends_at: localInputToUtc(maintenanceEnd),
 				reason: maintenanceReason,
 			}),
 		});
