@@ -472,6 +472,15 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
             )
 
 
+def _job_clips_dir(job: GPUJob, clips_dir: str) -> str:
+    """The clips folder of the job's organization, so a same-named clip elsewhere is never used."""
+    if job.org_id:
+        from .org_isolation import resolve_node_clips_dir
+
+        return resolve_node_clips_dir(job.org_id) or clips_dir
+    return clips_dir
+
+
 def _run_job(service: CorridorKeyService, job: GPUJob, queue: JobState, clips_dir: str) -> None:
     """Run a single job (called from thread pool). Job must already be claimed."""
     with _active_local_jobs_lock:
@@ -487,14 +496,7 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
     """Inner job execution logic."""
     manager.send_job_status(job.id, JobStatus.RUNNING.value, org_id=job.org_id, clip_name=job.clip_name)
 
-    # Use org-scoped clips dir if the job has an org_id
-    job_clips_dir = clips_dir
-    if job.org_id:
-        from .org_isolation import resolve_node_clips_dir
-
-        scoped = resolve_node_clips_dir(job.org_id)
-        if scoped:
-            job_clips_dir = scoped
+    job_clips_dir = _job_clips_dir(job, clips_dir)
 
     try:
         if job.job_type == JobType.VIDEO_EXTRACT:
@@ -654,15 +656,7 @@ def worker_loop(
                     return
                 manager.send_job_status(job_id, JobStatus.COMPLETED.value, org_id=oid, clip_name=clip_name)
                 manager.send_clip_state_changed(clip_name, clip_state, org_id=oid)
-                # Use org-scoped clips dir for pipeline chaining
-                sp_clips_dir = clips_dir
-                if oid:
-                    from .org_isolation import resolve_node_clips_dir
-
-                    scoped = resolve_node_clips_dir(oid)
-                    if scoped:
-                        sp_clips_dir = scoped
-                _chain_next_pipeline_step(job, queue, sp_clips_dir, service)
+                _chain_next_pipeline_step(job, queue, _job_clips_dir(job, clips_dir), service)
             else:
                 logger.error(f"Subprocess completed job {job_id} but job not found in queue")
                 manager.send_job_status(job_id, JobStatus.COMPLETED.value)
@@ -758,7 +752,7 @@ def worker_loop(
             if job is None:
                 _wait_for_job_claim(stop_event)
                 continue
-            if not gpu_subprocess_pool.submit(job, clips_dir):
+            if not gpu_subprocess_pool.submit(job, _job_clips_dir(job, clips_dir)):
                 # All GPUs busy (race), requeue
                 queue.requeue_job(job)
                 stop_event.wait(0.5)
