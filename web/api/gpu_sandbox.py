@@ -33,7 +33,7 @@ import tempfile
 import threading
 import time
 
-from backend.clip_state import ClipState
+from backend.clip_state import ClipState, set_original_path_checker
 from backend.errors import CorridorKeyError, JobCancelledError
 
 from . import media_confine, media_sandbox
@@ -288,6 +288,24 @@ def job_scope(clip_root: str, clips_dir: str) -> str:
             raise CorridorKeyError("Clip folder is outside the organization's storage")
         return root if not base or scope == os.path.realpath(base) else scope
     return scope if _within(root, scope) else root
+
+
+def original_path_allowed(clip_root: str, path: str) -> bool:
+    """With sign-in on, a source video outside its clip must be in the clip's organization folder."""
+    from .auth import AUTH_ENABLED
+    from .org_isolation import get_base_clips_dir
+
+    if not AUTH_ENABLED:
+        return True
+    owner, base = clip_root, get_base_clips_dir()
+    if base:
+        first = os.path.relpath(os.path.abspath(clip_root), os.path.abspath(base)).split(os.sep)[0]
+        if first not in (os.curdir, os.pardir):
+            owner = os.path.join(base, first)
+    return _within(os.path.realpath(path), os.path.realpath(owner))
+
+
+set_original_path_checker(original_path_allowed)
 
 
 def _check_video_input(clip) -> None:

@@ -324,6 +324,8 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, q
     clip = _find_clip(service, clips_dir, job.clip_name)
     if clip is None:
         raise CorridorKeyError(f"Clip '{job.clip_name}' not found")
+    if clip.input_asset is None and clip.error_message:  # refused source; a worker would not know
+        raise CorridorKeyError(clip.error_message)
     sandboxed = gpu_sandbox.enabled()
 
     def check_cancelled() -> None:
