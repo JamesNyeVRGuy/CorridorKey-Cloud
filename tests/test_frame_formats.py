@@ -52,7 +52,7 @@ def uploads(tmp_path, monkeypatch):
     root.mkdir()
     monkeypatch.setattr(upload_routes, "resolve_clips_dir", lambda request: str(root))
     monkeypatch.setattr(upload_routes, "get_service", lambda: SimpleNamespace(scan_clips=scan_clips_dir))
-    monkeypatch.setattr(upload_routes._clips_mod, "_clip_to_schema", lambda clip: clip.name)
+    monkeypatch.setattr(upload_routes._clips_mod, "_clip_to_schema", lambda clip, **_: clip.name)
     return root
 
 
