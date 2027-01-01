@@ -17,6 +17,7 @@ import {
 	STATUS_COLOR_VAR,
 	buildGraphAriaLabel,
 	computeOrbitLayouts,
+	computePanelViewOffset,
 	distributeLedsAcrossUnits,
 	getNodeGpuCount,
 	getNodePositionAtTime,
@@ -100,6 +101,7 @@ interface NodeVisual {
 }
 
 const PARTICLE_COUNT = 6;
+const PANEL_SHIFT_DURATION_MS = 280;
 const WHITE = new THREE.Color('#ffffff');
 const LED_OFF_COLOR = new THREE.Color('#3b3d42');
 
@@ -260,6 +262,7 @@ export default function NodeGraph({
 	const onSelectNodeRef = useRef(onSelectNode);
 	const onWebGLUnavailableRef = useRef(onWebGLUnavailable);
 	const syncSceneRef = useRef<(() => void) | null>(null);
+	const syncPanelOffsetRef = useRef<(() => void) | null>(null);
 
 	useEffect(() => {
 		onSelectNodeRef.current = onSelectNode;
@@ -281,6 +284,7 @@ export default function NodeGraph({
 		selectedNodeIdRef.current = selectedNodeId;
 		reducedMotionRef.current = reducedMotion;
 		syncSceneRef.current?.();
+		syncPanelOffsetRef.current?.();
 	}, [nodes, runningJobs, localGpuCount, selectedNodeId, reducedMotion]);
 
 	useEffect(() => {
@@ -333,6 +337,54 @@ export default function NodeGraph({
 		controls.minDistance = 5.5;
 		controls.maxDistance = 32;
 		controls.target.set(0, isPortrait ? -1.5 : -0.2, 0);
+
+		let viewWidth = width;
+		let viewHeight = height;
+		let hasViewOffset = false;
+		let panelTargetFactor = selectedNodeIdRef.current ? 1 : 0;
+		let panelFactor = panelTargetFactor;
+		let panelFromFactor = panelTargetFactor;
+		let panelAnimStartMs = 0;
+		let panelAnimating = false;
+
+		function applyCameraViewOffset(forceProjectionUpdate = false) {
+			const { offsetX, offsetY } = computePanelViewOffset(viewWidth, viewHeight, panelFactor);
+			if (offsetX === 0 && offsetY === 0) {
+				if (hasViewOffset) {
+					camera.clearViewOffset();
+					hasViewOffset = false;
+				} else if (forceProjectionUpdate) {
+					camera.updateProjectionMatrix();
+				}
+			} else {
+				camera.setViewOffset(viewWidth, viewHeight, offsetX, offsetY, viewWidth, viewHeight);
+				hasViewOffset = true;
+			}
+		}
+
+		function updatePanelTarget(nextTarget: number, immediate: boolean) {
+			if (nextTarget === panelTargetFactor) {
+				if (immediate && panelAnimating) {
+					panelFactor = panelTargetFactor;
+					panelAnimating = false;
+					applyCameraViewOffset();
+				}
+				return;
+			}
+			panelTargetFactor = nextTarget;
+			if (immediate) {
+				panelFactor = nextTarget;
+				panelFromFactor = nextTarget;
+				panelAnimating = false;
+				applyCameraViewOffset();
+				return;
+			}
+			panelFromFactor = panelFactor;
+			panelAnimStartMs = performance.now();
+			panelAnimating = true;
+		}
+
+		applyCameraViewOffset();
 
 		// Shared textures & geometries (all disposed on unmount)
 		const disposableSharedGeos: THREE.BufferGeometry[] = [];
@@ -820,6 +872,13 @@ export default function NodeGraph({
 		let contextLost = false;
 		let rafId = 0;
 
+		syncPanelOffsetRef.current = () => {
+			updatePanelTarget(
+				selectedNodeIdRef.current ? 1 : 0,
+				reducedMotionRef.current || contextLost || !isVisible || !isTabVisible,
+			);
+		};
+
 		function markInteraction() {
 			lastInteractionMs = Date.now();
 		}
@@ -964,8 +1023,10 @@ export default function NodeGraph({
 			for (const entry of entries) {
 				const w = Math.max(Math.round(entry.contentRect.width), 1);
 				const h = Math.max(Math.round(entry.contentRect.height), 1);
+				viewWidth = w;
+				viewHeight = h;
 				camera.aspect = w / h;
-				camera.updateProjectionMatrix();
+				applyCameraViewOffset(true);
 				renderer.setSize(w, h, false);
 			}
 		});
@@ -989,6 +1050,18 @@ export default function NodeGraph({
 
 		function renderFrame(nowMs: number) {
 			rafId = requestAnimationFrame(renderFrame);
+			if (panelAnimating) {
+				const t = Math.min(1, Math.max(0, (nowMs - panelAnimStartMs) / PANEL_SHIFT_DURATION_MS));
+				const eased = 1 - (1 - t) ** 3;
+				panelFactor = panelFromFactor + (panelTargetFactor - panelFromFactor) * eased;
+				if (t >= 1 || reducedMotionRef.current || contextLost || !isVisible || !isTabVisible) {
+					panelFactor = panelTargetFactor;
+					panelAnimating = false;
+				}
+				if (!contextLost) {
+					applyCameraViewOffset();
+				}
+			}
 			if (contextLost || !isVisible || !isTabVisible) {
 				lastFrameMs = nowMs;
 				return;
@@ -1116,6 +1189,7 @@ export default function NodeGraph({
 		return () => {
 			cancelAnimationFrame(rafId);
 			syncSceneRef.current = null;
+			syncPanelOffsetRef.current = null;
 			resizeObserver.disconnect();
 			intersectionObserver.disconnect();
 			canvas.removeEventListener('pointermove', onPointerMove);
