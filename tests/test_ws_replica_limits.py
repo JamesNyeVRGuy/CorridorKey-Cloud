@@ -591,25 +591,29 @@ class TestPasswordChangeClosesSockets:
     def test_rechecks_start_at_random_and_run_three_at_a_time(self, monkeypatch):
         self._auth_socket(monkeypatch, self._record())
         monkeypatch.setattr(ws.manager, "MAX_CONNECTIONS_PER_USER", 0)
-        ranges, running, peak = [], 0, 0
+        ranges, running, peak, done = [], 0, 0, 0
         lock = threading.Lock()
 
         def uniform(low, high):
             ranges.append((low, high))
-            return 0.05
+            return 0.5  # long enough for all 8 to sign in first, also on a slow machine
 
         def state(*_):
-            nonlocal running, peak
+            nonlocal running, peak, done
+            if len(ranges) < 8:
+                return "member", False  # signing in
             with lock:
                 running += 1
                 peak = max(peak, running)
             time.sleep(0.02)
             with lock:
                 running -= 1
+                done += 1
             return "member", False
 
         monkeypatch.setattr(ws.random, "uniform", uniform)
         monkeypatch.setattr(ws, "ACCOUNT_RECHECK_SECONDS", 30)
+        monkeypatch.setattr(auth, "account_state", state)
 
         class Sock(_FakeWS):
             messages = 0
@@ -618,8 +622,9 @@ class TestPasswordChangeClosesSockets:
                 self.messages += 1
                 if self.messages == 1:
                     return await super().receive_text()
-                monkeypatch.setattr(auth, "account_state", state)
-                await asyncio.sleep(0.5)
+                deadline = time.monotonic() + 10
+                while done < 8 and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
                 raise ws.WebSocketDisconnect()
 
         async def exercise():
@@ -627,8 +632,7 @@ class TestPasswordChangeClosesSockets:
 
         for _ in range(2):  # a second event loop gets its own semaphore
             ranges.clear()
-            peak = 0
-            monkeypatch.setattr(auth, "account_state", lambda *_: ("member", False))
+            peak = done = 0
             asyncio.run(exercise())
             assert ranges == [(0, 30)] * 8
             assert peak == 3
