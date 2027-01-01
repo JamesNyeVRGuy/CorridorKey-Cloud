@@ -10,6 +10,7 @@ import zipfile
 
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 
+from backend.frame_numbers import SUPPORTED_FRAMES_TEXT, is_sidecar_file, list_names, unsupported_images
 from backend.job_queue import GPUJob, JobType
 from backend.project import (
     create_project,
@@ -49,6 +50,24 @@ async def _save_upload(file: UploadFile, dest: str) -> None:
                     detail=f"Upload exceeds maximum size ({_MAX_UPLOAD_BYTES // (1024 * 1024)} MB)",
                 )
             f.write(chunk)
+
+
+def _is_frame(filename: str) -> bool:
+    return is_image_file(filename) and not is_sidecar_file(filename)
+
+
+def _folders(path: str) -> list[str]:
+    return [d for d in os.listdir(path) if os.path.isdir(os.path.join(path, d)) and not is_sidecar_file(d)]
+
+
+def _refuse_unsupported_frames(names: list[str]) -> None:
+    """Reject the whole ZIP, before extraction drops the files without notice."""
+    bad = unsupported_images(names)
+    if bad:
+        raise HTTPException(
+            status_code=400,
+            detail=f"These files can't be keyed: {list_names(bad)}. {SUPPORTED_FRAMES_TEXT}",
+        )
 
 
 @router.post("/video", summary="Upload video file")
@@ -192,22 +211,23 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
             extract_dir = os.path.join(tmpdir, "extracted")
             try:
                 with zipfile.ZipFile(zip_path, "r") as zf:
+                    _refuse_unsupported_frames(zf.namelist())
                     safe_extract_zip(zf, extract_dir)
             except zipfile.BadZipFile:
                 raise HTTPException(status_code=400, detail="Invalid zip file") from None
 
             # Find image files — may be at root or in a single subdirectory
-            image_files = [f for f in os.listdir(extract_dir) if is_image_file(f)]
+            image_files = [f for f in os.listdir(extract_dir) if _is_frame(f)]
             if not image_files:
-                subdirs = [d for d in os.listdir(extract_dir) if os.path.isdir(os.path.join(extract_dir, d))]
+                subdirs = _folders(extract_dir)
                 if len(subdirs) == 1:
                     subdir_path = os.path.join(extract_dir, subdirs[0])
-                    image_files = [f for f in os.listdir(subdir_path) if is_image_file(f)]
+                    image_files = [f for f in os.listdir(subdir_path) if _is_frame(f)]
                     if image_files:
                         extract_dir = subdir_path
 
             if not image_files:
-                raise HTTPException(status_code=400, detail="No image files found in zip")
+                raise HTTPException(status_code=400, detail=f"No image files found in zip. {SUPPORTED_FRAMES_TEXT}")
 
             # Create project structure manually (create_project expects video)
             from datetime import datetime
@@ -265,24 +285,24 @@ async def upload_images(
 ):
     """Upload one or more image files directly (no zip required).
 
-    Accepts PNG, JPG, EXR, TIFF, BMP, DPX files. When `project` is set,
+    Accepts PNG, JPG and EXR files. When `project` is set,
     adds to that existing project. Otherwise creates a new project.
     """
     if not files:
         raise HTTPException(status_code=400, detail="No files provided")
 
     # Validate all files are images
-    for f in files:
-        if not f.filename:
-            raise HTTPException(status_code=400, detail="File missing filename")
-        safe_name = os.path.basename(f.filename)
-        if not is_image_file(safe_name):
-            ext = os.path.splitext(safe_name)[1]
-            raise HTTPException(
-                status_code=400,
-                detail=f"Not a supported image format (got {ext}). "
-                "Supported: .png, .jpg, .jpeg, .exr, .tif, .tiff, .bmp, .dpx",
-            )
+    if any(not f.filename for f in files):
+        raise HTTPException(status_code=400, detail="File missing filename")
+    files = [f for f in files if not is_sidecar_file(os.path.basename(f.filename))]
+    if not files:
+        raise HTTPException(status_code=400, detail=f"No image files to upload. {SUPPORTED_FRAMES_TEXT}")
+    bad = [os.path.basename(f.filename) for f in files if not is_image_file(f.filename)]
+    if bad:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Not a supported image format: {list_names(bad)}. {SUPPORTED_FRAMES_TEXT}",
+        )
 
     check_storage_quota(request)
     try:
@@ -426,19 +446,20 @@ async def upload_videomama_mask(clip_name: str, file: UploadFile, request: Reque
             extract_dir = os.path.join(tmpdir, "extracted")
             try:
                 with zipfile.ZipFile(zip_path, "r") as zf:
+                    _refuse_unsupported_frames(zf.namelist())
                     safe_extract_zip(zf, extract_dir)
             except zipfile.BadZipFile:
                 raise HTTPException(status_code=400, detail="Invalid zip file") from None
 
-            image_files = [f for f in os.listdir(extract_dir) if is_image_file(f)]
+            image_files = [f for f in os.listdir(extract_dir) if _is_frame(f)]
             if not image_files:
-                subdirs = [d for d in os.listdir(extract_dir) if os.path.isdir(os.path.join(extract_dir, d))]
+                subdirs = _folders(extract_dir)
                 if len(subdirs) == 1:
                     extract_dir = os.path.join(extract_dir, subdirs[0])
-                    image_files = [f for f in os.listdir(extract_dir) if is_image_file(f)]
+                    image_files = [f for f in os.listdir(extract_dir) if _is_frame(f)]
 
             if not image_files:
-                raise HTTPException(status_code=400, detail="No image files found in zip")
+                raise HTTPException(status_code=400, detail=f"No image files found in zip. {SUPPORTED_FRAMES_TEXT}")
 
             mask_dir = os.path.join(clip.root_path, "VideoMamaMaskHint")
             os.makedirs(mask_dir, exist_ok=True)

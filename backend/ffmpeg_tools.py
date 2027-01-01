@@ -22,6 +22,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
+from .frame_numbers import FRAME_EXTS
+
 logger = logging.getLogger(__name__)
 
 _METADATA_FILENAME = ".video_metadata.json"
@@ -420,7 +422,7 @@ def stitch_video(
         raise RuntimeError("ffmpeg not found")
 
     # Count total frames
-    total_frames = len([f for f in os.listdir(in_dir) if f.lower().endswith((".png", ".jpg", ".jpeg", ".exr"))])
+    total_frames = len([f for f in os.listdir(in_dir) if os.path.splitext(f)[1].lower() in FRAME_EXTS])
 
     cmd = [
         ffmpeg,

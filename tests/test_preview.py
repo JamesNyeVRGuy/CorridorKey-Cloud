@@ -408,8 +408,8 @@ class TestMultiResPreviewAndCache:
             (["a.exr", "b.EXR"], True),
             (["a.exr", "b.png"], False),
             (["a.png"], False),
-            (["a.exr", "b.dpx"], False),
-            (["a.exr", "b.bmp"], False),
+            (["a.exr", "b.dpx"], True),
+            (["a.bmp"], False),
             ([], False),
         ],
     )
