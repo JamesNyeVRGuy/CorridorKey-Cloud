@@ -26,6 +26,7 @@ from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.service import CorridorKeyService
 from web.api import auth, gpu_sandbox, gpu_sandbox_worker, media_confine, org_isolation, worker
 from web.api.media_validate import InvalidMedia
+from web.api.routes import system
 from web.api.state import InMemoryJobState
 
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sandbox needs Linux")
@@ -397,6 +398,30 @@ def test_worker_log_lines_are_limited_per_second(caplog, monkeypatch):
     monkeypatch.setattr(gpu_sandbox.time, "monotonic", lambda: 100.0)
     lines = _forwarded(caplog, b"x\n" * 60)
     assert lines == ["x"] * 50 + ["suppressed 10 log lines"]
+
+
+# --- VRAM without nvidia-smi ---
+
+
+@linux_only
+def test_vram_comes_from_the_worker_when_nvidia_smi_is_missing(pool, events, tmp_path, monkeypatch):
+    service = MagicMock()
+    service.get_vram_info.return_value = {}
+    monkeypatch.setattr(system, "get_service", lambda: service)
+    monkeypatch.setattr(system, "_nvidia_smi_vram", lambda: None)
+    assert not system.get_vram().available
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    _run(queue, _submit(queue), tmp_path)
+    info = system.get_vram()
+    assert (info.available, info.total, info.free, info.name) == (True, 8.0, 6.0, "fake")
+    gpu_sandbox.unload()
+    assert not system.get_vram().available
+
+
+def test_impossible_vram_values_are_dropped():
+    info = gpu_sandbox._vram({"total": float("nan"), "free": float("inf"), "reserved": 10**400, "allocated": -1})
+    assert info == {"name": ""}
 
 
 # --- Time, cancel and memory limits ---

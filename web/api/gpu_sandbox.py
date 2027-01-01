@@ -317,7 +317,8 @@ def _vram(value) -> dict:
     if not isinstance(value, dict):
         return {}
     keys = ("total", "reserved", "allocated", "free")
-    out = {k: float(value[k]) for k in keys if isinstance(value.get(k), (int, float))}
+    # The range also drops NaN and infinity, which the API cannot send as JSON.
+    out = {k: float(value[k]) for k in keys if isinstance(value.get(k), (int, float)) and 0 <= value[k] < 1e6}
     out["name"] = _text(value.get("name", ""), 100)
     return out
 
@@ -375,6 +376,7 @@ class _Worker:
     def __init__(self, scope: str, gpu_id: str | None):
         self.scope = scope
         self.reserved_bytes = 0
+        self.vram_info: dict = {}  # the last one it reported
         self.scratch = tempfile.mkdtemp(prefix="ck-gpu-", dir=os.environ.get("CK_TEMP_DIR", "").strip() or None)
         self._buffer = b""
         self.proc = None
@@ -489,6 +491,14 @@ class GPUSandbox:
         """GPU memory held by the first GPU's idle worker (its cached model)."""
         worker = self._slots[0].worker
         return worker.reserved_bytes if worker is not None else 0
+
+    def vram_info(self) -> dict | None:
+        """The last VRAM report of a live worker, or None."""
+        for slot in self._slots:
+            worker = slot.worker
+            if worker is not None and worker.alive and worker.vram_info.get("total"):
+                return worker.vram_info
+        return None
 
     def _acquire(self, scope: str) -> _Slot:
         with self._lock:
@@ -639,6 +649,7 @@ class GPUSandbox:
                 elif kind == "warning":
                     on_warning(_text(message.get("message", "")))
                 elif kind == "vram" and (vram := _vram(message.get("vram"))):
+                    worker.vram_info = vram
                     on_vram(vram)
 
     def unload(self) -> None:
@@ -690,6 +701,10 @@ def set_pool(pool: GPUSandbox | None) -> None:
     global _pool
     with _pool_lock:
         _pool = pool
+
+
+def current_vram_info() -> dict | None:
+    return _pool.vram_info() if _pool is not None else None
 
 
 def unload() -> None:

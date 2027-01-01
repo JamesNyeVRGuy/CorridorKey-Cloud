@@ -180,9 +180,10 @@ def get_vram():
             name=smi["name"],
             available=True,
         )
-    # Fallback to PyTorch (only sees its own allocations)
-    service = get_service()
-    info = service.get_vram_info()
+    # Fallback to PyTorch (only sees its own allocations). GPU jobs run in worker
+    # processes, so their last report comes first.
+    info = gpu_sandbox.current_vram_info() if gpu_sandbox.enabled() else None
+    info = info or get_service().get_vram_info()
     if not info:
         return VRAMResponse(available=False)
     return VRAMResponse(
