@@ -773,6 +773,45 @@ comma-separated list; it overrides the derived default. The
 Avoid `CK_CORS_ORIGINS=*`. Any site can then call the API, but without cookies,
 so previews on a separate file host stop loading. The API logs a warning.
 
+### Session cookies
+
+The API supports two sign-in styles:
+
+- **Cookies**, for browsers. A client that sends `X-CK-Session: cookie` gets its
+  session in HttpOnly cookies, and no token in the response body.
+- **Bearer tokens**, for scripts. Without that header, `/api/auth/login` returns
+  the tokens in the body and sets no cookie.
+
+| Cookie | Holds | Lasts | Sent to |
+| ------ | ----- | ----- | ------- |
+| `ck_access_<id>` | Access token | Until the token expires (1 hour by default) | The site, and its subdomains when a domain applies |
+| `ck_refresh_<id>` | Refresh token | 30 days, renewed on each refresh | `/api/auth` on the site's own host only |
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `CK_COOKIE_SECURE` | empty | `true` or `false` forces the `Secure` flag. Empty sets it on https and not on http |
+| `CK_COOKIE_DOMAIN` | empty | Domain that receives the access cookie, for example `example.com`. Empty uses the `CK_SITE_URL` host when the `CKWEB_FILE_BASE` host is a subdomain of it, and no domain otherwise |
+| `CK_MEDIA_COOKIE_SECURE` | empty | Like `CK_COOKIE_SECURE`, used only when that one is empty |
+
+- `<id>` is a short hash of the `CK_SITE_URL` host. It keeps a second deployment
+  on a subdomain, such as `beta.example.com`, apart from the main one. Give each
+  deployment its own site URL, and all replicas of one deployment the same one.
+  Changing the host signs everyone out once.
+- With a domain, **every service on that domain and its subdomains receives the
+  access token**. Use one only if you control all of them.
+- If the file host is not a subdomain of the site (`files.example.com` and
+  `www.example.com`), set `CK_COOKIE_DOMAIN=example.com`. The API logs a warning
+  at startup when no domain covers both hosts, or when `CK_COOKIE_DOMAIN` does
+  not contain the site.
+- On a host outside the domain, such as a LAN address, the cookies are limited
+  to that host, so sign-in still works there.
+- A request that changes something and uses a cookie must come from the site
+  itself or from an origin in the CORS list. Otherwise the API answers 403
+  `bad_origin`. If every such request fails, a proxy is changing the `Host`
+  header: pass the original one on, or add the site to `CK_CORS_ORIGINS`.
+- Cookies ignore the port, so two local stacks on `localhost` sign each other
+  out. Open one of them on `127.0.0.1`.
+
 ## Docker Swarm Deployment
 
 Swarm deployments run the same three services as `docker-compose.web.yml`:

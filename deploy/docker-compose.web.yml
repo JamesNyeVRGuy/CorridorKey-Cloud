@@ -96,6 +96,9 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
+      - CK_COOKIE_SECURE=${CK_COOKIE_SECURE:-}
+      - CK_COOKIE_DOMAIN=${CK_COOKIE_DOMAIN:-}
+      - CK_MEDIA_COOKIE_SECURE=${CK_MEDIA_COOKIE_SECURE:-}
       - CK_CORS_ORIGINS=${CK_CORS_ORIGINS:-}
       - HF_HOME=/app/.cache/huggingface
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
