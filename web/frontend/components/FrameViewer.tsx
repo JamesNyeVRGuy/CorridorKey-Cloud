@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ChangeEvent, CSSProperties, PointerEvent, SyntheticEvent } from 'react';
-import { api, getFileTransferBase } from '@/lib/api';
+import { api, authFetch, getFileTransferBase } from '@/lib/api';
 import {
 	formatFrameCounter,
 	formatNotReadyHint,
@@ -505,15 +505,9 @@ export default function FrameViewer({
 		let stopped = false;
 		const timer = setInterval(async () => {
 			try {
-				const headers: Record<string, string> = {};
-				const tk = localStorage.getItem('ck:auth_token');
-				if (tk) headers['Authorization'] = `Bearer ${tk}`;
-				const orgId = localStorage.getItem('ck:active_org');
-				if (orgId) headers['X-Org-Id'] = orgId;
 				const base = getFileTransferBase();
-				const res = await fetch(
-					`${base}/api/preview/${encodeURIComponent(clipName)}/${selectedPass}/video/progress?fps=${playbackFps}`,
-					{ headers }
+				const res = await authFetch(
+					`${base}/api/preview/${encodeURIComponent(clipName)}/${selectedPass}/video/progress?fps=${playbackFps}`
 				);
 				const data = await res.json();
 				if (stopped) return;

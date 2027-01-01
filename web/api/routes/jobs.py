@@ -8,23 +8,31 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from backend.job_queue import GPUJob, JobType
+from backend.job_queue import OWN_NODES_ONLY, GPUJob, JobType
 
 from ..auth import get_current_user
-from ..credit_guard import check_credit_balance, estimate_gpu_seconds
+from ..credit_guard import (
+    check_credit_balance,
+    check_credit_balance_by_org,
+    estimate_wall_clock_seconds,
+    job_price,
+    job_price_for_job,
+    owner_credit_lock,
+    restrict_to_own_nodes,
+)
 from ..deps import get_node_state, get_queue, get_service
 from ..replica_liveness import is_local_claimer
+from ..result_verification import abandon, is_verification
 from ..schemas import (
     EngineChoice,
     ExtractJobRequest,
-    GVMJobRequest,
     InferenceJobRequest,
     InferenceParamsSchema,
+    JobBatchResponse,
     JobListResponse,
     JobSchema,
     OutputConfigSchema,
     PipelineJobRequest,
-    VideoMaMaJobRequest,
 )
 from ..tier_guard import require_admin, require_member
 
@@ -56,27 +64,74 @@ def _check_maintenance() -> None:
         raise HTTPException(status_code=503, detail="Server is in maintenance mode. Please try again later.")
 
 
-def _stamp_job(job: GPUJob, request: Request | None, estimated_seconds: float = 0, frame_count: int = 0) -> GPUJob:
-    """Set submitted_by and org_id from the authenticated user (CRKY-66).
+def _maybe_set_waiting_for_vram(job: GPUJob) -> None:
+    """Tag a job when connected nodes exist but none has enough VRAM to run it."""
+    if job.min_vram_gb <= 0 or job.error_message:
+        return
+    if job.job_type in (JobType.VIDEO_EXTRACT, JobType.VIDEO_STITCH):
+        return
+    from backend.job_queue import _WAITING_ENGINE_PREFIX
+    from backend.vram import vram_meets_requirement
+
+    nodes = [
+        n
+        for n in get_node_state().list_nodes()
+        if n.can_accept_jobs
+        and n.version_ok
+        and n.accepts_job_type(job.job_type.value)
+        and (not job.org_id or n.visibility == "shared" or n.org_id == job.org_id)
+    ]
+    if not nodes:
+        return
+    from ..worker import get_local_gpu_enabled, local_gpu_capable
+
+    if get_local_gpu_enabled() and local_gpu_capable()[0]:
+        return
+    for node in nodes:
+        positive = [g.vram_total_gb for g in node.gpus if g.vram_total_gb > 0]
+        max_vram = max(positive) if positive else node.vram_total_gb
+        if max_vram <= 0 or vram_meets_requirement(max_vram, job.min_vram_gb):
+            return
+    job.error_message = f"{_WAITING_ENGINE_PREFIX}at least {job.min_vram_gb:g} GB VRAM"
+
+
+def _stamp_job(
+    job: GPUJob,
+    request: Request | None,
+    estimated_seconds: float = 0,
+    frame_count: int = 0,
+    clip=None,
+) -> GPUJob:
+    """Set VRAM requirement, submitted_by, and org_id from the authenticated user (CRKY-66).
 
     Also checks tier limits and GPU credit balance before allowing submission.
     """
+    from .clips import set_job_min_vram
+
+    set_job_min_vram(job, clip)
     if request is None:
+        _maybe_set_waiting_for_vram(job)
         return job
     # Check tier limits (frame count + concurrent jobs) — CRKY-114
     from ..tier_limits import check_tier_limits
 
     check_tier_limits(request, frame_count=frame_count)
     # Check credit balance with projected cost (CRKY-37)
-    check_credit_balance(request, estimated_seconds=estimated_seconds)
+    from ..org_isolation import resolve_org_id
+
+    if not job.params.get(OWN_NODES_ONLY):
+        try:
+            check_credit_balance(request, estimated_seconds=estimated_seconds)
+        except HTTPException as exc:
+            if exc.status_code != 402 or not restrict_to_own_nodes(job, resolve_org_id(request)):
+                raise
     user = get_current_user(request)
     if user:
         job.submitted_by = user.user_id
         # Same org rules as resolve_clips_dir, so the job's org is the one whose
         # clips folder the clip was found in.
-        from ..org_isolation import resolve_org_id
-
         job.org_id = resolve_org_id(request)
+    _maybe_set_waiting_for_vram(job)
     return job
 
 
@@ -87,6 +142,26 @@ def _submit_jobs(jobs: list[GPUJob], request: Request) -> list[GPUJob]:
         _stamp_job(job, request)
         queue.submit(job)
     return jobs
+
+
+def _stamp_or_leave_out(job: GPUJob, request: Request, left_out: list[dict], **stamp_kwargs) -> bool:
+    """Stamp a job of a batch; a clip over a credit or tier limit is left out instead of failing the batch."""
+    try:
+        _stamp_job(job, request, **stamp_kwargs)
+    except HTTPException as exc:
+        if exc.status_code not in (402, 403, 429):
+            raise
+        left_out.append({"clip_name": job.clip_name, "reason": str(exc.detail), "error": exc})
+        return False
+    return True
+
+
+def _batch_result(queued: list[JobSchema], left_out: list[dict], nothing_queued: str) -> dict:
+    if queued:
+        return {"queued": queued, "left_out": left_out}
+    if left_out:
+        raise left_out[0]["error"]
+    raise HTTPException(status_code=409, detail=nothing_queued)
 
 
 def _job_to_schema(job: GPUJob, is_admin: bool = False) -> JobSchema:
@@ -136,23 +211,24 @@ def _job_to_schema(job: GPUJob, is_admin: bool = False) -> JobSchema:
 
 @router.get("/estimate", summary="Estimate GPU cost")
 def estimate_job_cost(job_type: str = "inference", frame_count: int = 0, num_shards: int = 1):
-    """Estimate GPU cost for a job based on historical data (CRKY-34)."""
+    """Price a job at the fixed per-frame rate and estimate wall-clock time from history."""
     from ..credit_guard import _DEFAULT_SPF
 
     if job_type not in _DEFAULT_SPF:
         raise HTTPException(status_code=400, detail=f"Unknown job type: {job_type}")
 
-    estimated_seconds = estimate_gpu_seconds(job_type, frame_count)
-    avg_spf = estimated_seconds / max(1, frame_count)
-    wall_clock = estimated_seconds / max(1, num_shards)
+    price_seconds = job_price(job_type, frame_count)
+    wall_seconds = estimate_wall_clock_seconds(job_type, frame_count)
+    avg_spf = wall_seconds / max(1, frame_count)
+    wall_clock = wall_seconds / max(1, num_shards)
 
     return {
         "job_type": job_type,
         "frame_count": frame_count,
         "num_shards": num_shards,
         "avg_seconds_per_frame": round(avg_spf, 3),
-        "estimated_gpu_seconds": round(estimated_seconds, 1),
-        "estimated_gpu_minutes": round(estimated_seconds / 60, 1),
+        "estimated_gpu_seconds": round(price_seconds, 1),
+        "estimated_gpu_minutes": round(price_seconds / 60, 1),
         "estimated_wall_clock_seconds": round(wall_clock, 1),
     }
 
@@ -172,6 +248,8 @@ def list_jobs(request: Request):
 
     def _visible(job):
         """Filter jobs by org — admins see all, members see their org's jobs only."""
+        if is_verification(job):
+            return False  # listed under /api/admin/verifications instead
         if not user or user.is_admin:
             return True
         if not job.org_id:
@@ -216,7 +294,28 @@ def list_jobs(request: Request):
     )
 
 
-@router.post("/inference", response_model=list[JobSchema], summary="Submit inference job")
+def _require_clip_with_frames(clip, clip_name: str) -> int:
+    if clip is None:
+        raise HTTPException(status_code=404, detail=f"Clip '{clip_name}' not found")
+    frame_count = int(clip.input_asset.frame_count or 0) if clip.input_asset else 0
+    if frame_count <= 0:
+        raise HTTPException(status_code=422, detail=f"Clip '{clip_name}' has no frames")
+    return frame_count
+
+
+def _submit_lock(request: Request):
+    from ..auth import AUTH_ENABLED
+    from ..org_isolation import resolve_org_id
+
+    if not AUTH_ENABLED:
+        return owner_credit_lock(None)
+    user = get_current_user(request)
+    if not user:
+        return owner_credit_lock(None)
+    return owner_credit_lock(resolve_org_id(request))
+
+
+@router.post("/inference", response_model=JobBatchResponse, summary="Submit inference job")
 def submit_inference(req: InferenceJobRequest, request: Request):
     """Submit CorridorKey inference for one or more clips. Requires alpha hints to be ready."""
     _check_maintenance()
@@ -235,33 +334,40 @@ def submit_inference(req: InferenceJobRequest, request: Request):
     clips = service.scan_clips(resolve_clips_dir(request))
     clip_map = {c.name: c for c in clips}
 
-    submitted = []
+    prepared = []
     for clip_name in req.clip_names:
         clip = clip_map.get(clip_name)
-        frame_count = clip.input_asset.frame_count if clip and clip.input_asset else 0
-        if clip:
-            _validate_linear_source(params, clip)
+        frame_count = _require_clip_with_frames(clip, clip_name)
+        _validate_linear_source(params, clip)
         frame_range = _validated_frame_range(params, frame_count)
-        if clip is not None:
-            _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
+        _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
         selected_frames = _selected_count(frame_count, frame_range)
-        est = estimate_gpu_seconds("inference", selected_frames)
+        est = job_price("inference", selected_frames)
 
         job = GPUJob(
             job_type=JobType.INFERENCE,
             clip_name=clip_name,
+            billable_frames=selected_frames,
             params={
                 "inference_params": _inference_params_dict(params, req.engine),
                 "output_config": output_config.model_dump(),
                 "frame_range": list(frame_range) if frame_range else None,
+                "_clip_frame_count": frame_count,
             },
         )
-        _stamp_job(job, request, estimated_seconds=est, frame_count=selected_frames)
-        if queue.submit(job):
-            submitted.append(_job_to_schema(job))
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
+        prepared.append((job, est, selected_frames, clip))
+
+    submitted = []
+    left_out = []
+    with _submit_lock(request):
+        for job, est, selected_frames, clip in prepared:
+            if not _stamp_or_leave_out(
+                job, request, left_out, estimated_seconds=est, frame_count=selected_frames, clip=clip
+            ):
+                continue
+            if queue.submit(job):
+                submitted.append(_job_to_schema(job))
+    return _batch_result(submitted, left_out, "All jobs rejected (duplicates)")
 
 
 def _inference_params_dict(params: InferenceParamsSchema, engine: str | None) -> dict:
@@ -349,6 +455,7 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
     clips = service.scan_clips(resolve_clips_dir(request))
     clip_map = {c.name: c for c in clips}
 
+    prepared = []
     for clip_name in req.clip_names:
         clip = clip_map.get(clip_name)
         if clip is None:
@@ -362,18 +469,26 @@ def submit_sharded_inference(req: ShardedInferenceRequest, request: Request):
         if req.params.alpha_hint and req.params.alpha_hint.enabled:
             _validate_alpha_hint_for_clip(clip_name, clip.root_path, req.params, frame_count, frame_range)
 
+        selected_frames = _selected_count(frame_count, frame_range)
+        est = job_price("inference", selected_frames)
         job = GPUJob(
             job_type=JobType.INFERENCE,
             clip_name=clip_name,
+            billable_frames=selected_frames,
             params={
                 "inference_params": _inference_params_dict(req.params, req.engine),
                 "output_config": req.output_config.model_dump(),
                 "frame_range": list(frame_range) if frame_range else None,
+                "_clip_frame_count": frame_count,
             },
         )
-        _stamp_job(job, request, frame_count=_selected_count(frame_count, frame_range))
-        if queue.submit(job):
-            submitted.append(_job_to_schema(job))
+        prepared.append((job, est, selected_frames, clip))
+
+    with _submit_lock(request):
+        for job, est, selected_frames, clip in prepared:
+            _stamp_job(job, request, estimated_seconds=est, frame_count=selected_frames, clip=clip)
+            if queue.submit(job):
+                submitted.append(_job_to_schema(job))
 
     if not submitted:
         raise HTTPException(status_code=409, detail="No jobs submitted")
@@ -403,8 +518,31 @@ def retry_shard_group(group_id: str, request: Request):
     """Re-submit failed shards from a group. Only the submitter or platform admin."""
     queue = get_queue()
     _check_shard_group_ownership(queue, group_id, request)
-    check_credit_balance(request)
-    new_jobs = queue.retry_failed_shards(group_id)
+    all_jobs = list(queue.queue_snapshot) + queue.running_jobs + list(queue.history_snapshot)
+    group_org_id = next((j.org_id for j in all_jobs if j.shard_group == group_id and j.org_id), None)
+    if group_org_id:
+        from ..orgs import get_org_store
+
+        if get_org_store().get_org(group_org_id) is None:
+            raise HTTPException(status_code=404, detail="Organization not found")
+    with owner_credit_lock(group_org_id) if group_org_id else _submit_lock(request):
+        failed_shards = [j for j in queue.history_snapshot if j.shard_group == group_id and j.status.value == "failed"]
+        retry_price = sum(
+            job_price_for_job(j, status="queued") for j in failed_shards if not j.params.get(OWN_NODES_ONLY)
+        )
+        if group_org_id:
+            from ..auth import AUTH_ENABLED
+
+            user = get_current_user(request)
+            own_only = bool(failed_shards) and all(j.params.get(OWN_NODES_ONLY) for j in failed_shards)
+            if AUTH_ENABLED and not own_only and (not user or not user.is_admin):
+                try:
+                    check_credit_balance_by_org(group_org_id, retry_price)
+                except ValueError as e:
+                    raise HTTPException(status_code=402, detail=str(e)) from None
+        else:
+            check_credit_balance(request, estimated_seconds=retry_price)
+        new_jobs = queue.retry_failed_shards(group_id)
     return {
         "status": "retried",
         "shard_group": group_id,
@@ -451,66 +589,7 @@ def _get_available_gpus(job_type: str, org_id: str | None = None) -> list[str]:
     return gpu_names
 
 
-@router.post("/gvm", response_model=list[JobSchema], summary="Submit GVM alpha generation")
-def submit_gvm(req: GVMJobRequest, request: Request):
-    """Generate alpha hints using Generative Video Matting."""
-    _check_maintenance()
-    queue = get_queue()
-    service = get_service()
-    submitted = []
-
-    from ..org_isolation import resolve_clips_dir
-
-    clips = service.scan_clips(resolve_clips_dir(request))
-    clip_map = {c.name: c for c in clips}
-
-    for clip_name in req.clip_names:
-        clip = clip_map.get(clip_name)
-        if clip is None:
-            continue
-        frame_count = clip.input_asset.frame_count if clip.input_asset else 0
-        est = estimate_gpu_seconds("gvm_alpha", frame_count)
-        job = GPUJob(job_type=JobType.GVM_ALPHA, clip_name=clip_name)
-        _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
-        if queue.submit(job):
-            submitted.append(_job_to_schema(job))
-
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
-
-
-@router.post("/videomama", response_model=list[JobSchema], summary="Submit VideoMaMa alpha generation")
-def submit_videomama(req: VideoMaMaJobRequest, request: Request):
-    """Generate alpha hints using VideoMaMa mask-driven matting for one or more clips."""
-    _check_maintenance()
-    from ..org_isolation import resolve_clips_dir
-
-    queue = get_queue()
-    service = get_service()
-    clips = service.scan_clips(resolve_clips_dir(request))
-    clip_map = {c.name: c for c in clips}
-
-    submitted = []
-    for clip_name in req.clip_names:
-        clip = clip_map.get(clip_name)
-        frame_count = clip.input_asset.frame_count if clip and clip.input_asset else 0
-        est = estimate_gpu_seconds("videomama_alpha", frame_count)
-
-        job = GPUJob(
-            job_type=JobType.VIDEOMAMA_ALPHA,
-            clip_name=clip_name,
-            params={"chunk_size": req.chunk_size},
-        )
-        _stamp_job(job, request, estimated_seconds=est, frame_count=frame_count)
-        if queue.submit(job):
-            submitted.append(_job_to_schema(job))
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
-
-
-@router.post("/pipeline", response_model=list[JobSchema])
+@router.post("/pipeline", response_model=JobBatchResponse)
 def submit_pipeline(req: PipelineJobRequest, request: Request):
     """Submit the first step of a full pipeline.
 
@@ -534,11 +613,10 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
     # Pipeline params stored on each job so the worker can chain the next step
     pipeline_params = {
         "pipeline": True,
-        "alpha_method": req.alpha_method,
         "inference_params": _inference_params_dict(params, req.engine),
         "output_config": output_config.model_dump(),
     }
-    submitted = []
+    prepared = []
     for clip_name in req.clip_names:
         clip = clip_map.get(clip_name)
         if not clip:
@@ -550,45 +628,75 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
         frame_range = None if state == "EXTRACTING" else _validated_frame_range(params, frame_count)
         if params.alpha_hint and params.alpha_hint.enabled:
             _validate_alpha_hint_for_clip(clip_name, clip.root_path, params, frame_count, frame_range)
+        selected_frames = _selected_count(frame_count, frame_range)
         clip_pipeline_params = {**pipeline_params, "frame_range": list(frame_range) if frame_range else None}
 
         if state == "EXTRACTING":
-            jobs = [GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, params=clip_pipeline_params)]
+            clip_pipeline_params["_estimated_billable_frames"] = selected_frames
+            jobs = [
+                GPUJob(
+                    job_type=JobType.VIDEO_EXTRACT,
+                    clip_name=clip_name,
+                    billable_frames=0,
+                    params=clip_pipeline_params,
+                )
+            ]
         elif state in ("RAW", "MASKED", "READY", "COMPLETE"):
-            jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=clip_name, params=clip_pipeline_params)]
+            clip_pipeline_params["_clip_frame_count"] = frame_count
+            jobs = [
+                GPUJob(
+                    job_type=JobType.INFERENCE,
+                    clip_name=clip_name,
+                    billable_frames=selected_frames,
+                    params=clip_pipeline_params,
+                )
+            ]
         else:
             continue
 
-        # Estimate the FULL remaining pipeline cost, not just this step.
-        # The pipeline auto-chains, so we need to project the total.
-        est = 0.0
-        est += estimate_gpu_seconds("inference", _selected_count(frame_count, frame_range))
+        # Check the GPU step price once for this clip's pipeline.
+        step_price = job_price("inference", selected_frames)
+        prepared.append((jobs, step_price, selected_frames, clip))
 
-        for job in jobs:
-            _stamp_job(job, request, estimated_seconds=est, frame_count=_selected_count(frame_count, frame_range))
-            est = 0  # only charge once for the whole pipeline
-            if queue.submit(job):
-                submitted.append(_job_to_schema(job))
+    submitted = []
+    left_out = []
+    with _submit_lock(request):
+        for jobs, step_price, selected_frames, clip in prepared:
+            est = step_price
+            for job in jobs:
+                if not _stamp_or_leave_out(
+                    job,
+                    request,
+                    left_out,
+                    estimated_seconds=est,
+                    frame_count=selected_frames,
+                    clip=clip,
+                ):
+                    continue
+                est = 0  # only charge once for the whole pipeline
+                if queue.submit(job):
+                    submitted.append(_job_to_schema(job))
 
-    if not submitted:
-        raise HTTPException(status_code=409, detail="No jobs submitted (clips may already be complete or duplicates)")
-    return submitted
+    return _batch_result(submitted, left_out, "No jobs submitted (clips may already be complete or duplicates)")
 
 
-@router.post("/extract", response_model=list[JobSchema], summary="Submit frame extraction")
+@router.post("/extract", response_model=JobBatchResponse, summary="Submit frame extraction")
 def submit_extract(req: ExtractJobRequest, request: Request):
     """Extract frames from video source files for one or more clips."""
+    from ..org_isolation import resolve_clips_dir
+
     _check_maintenance()
+    resolve_clips_dir(request)  # creates a new user's personal org, which the jobs are stamped with
     queue = get_queue()
     submitted = []
+    left_out = []
     for clip_name in req.clip_names:
-        job = GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name)
-        _stamp_job(job, request)
+        job = GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip_name, billable_frames=0)
+        if not _stamp_or_leave_out(job, request, left_out):
+            continue
         if queue.submit(job):
             submitted.append(_job_to_schema(job))
-    if not submitted:
-        raise HTTPException(status_code=409, detail="All jobs rejected (duplicates)")
-    return submitted
+    return _batch_result(submitted, left_out, "All jobs rejected (duplicates)")
 
 
 def _check_job_ownership(job: GPUJob, request: Request) -> None:
@@ -653,9 +761,8 @@ def set_job_priority(job_id: str, priority: int, request: Request):
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
     _check_job_ownership(job, request)
-    if job.status.value != "queued":
+    if job.status.value != "queued" or not queue.set_job_priority(job_id, priority):
         raise HTTPException(status_code=409, detail="Can only set priority on queued jobs")
-    job.priority = priority
     return {"status": "ok", "job_id": job_id, "priority": priority}
 
 
@@ -682,5 +789,8 @@ def get_job_log(job_id: str, request: Request):
 def cancel_all():
     """Cancel all running and queued jobs. Requires platform_admin."""
     queue = get_queue()
+    checks = [j for j in queue.queue_snapshot if is_verification(j)]
     queue.cancel_all()
+    for check in checks:
+        abandon(check, "cancelled by an admin")
     return {"status": "all_cancelled"}

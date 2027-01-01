@@ -143,7 +143,7 @@ test('EXTRACTING -> inference pipeline', () => {
 	assert.deepEqual(s.estimateTypes, ['inference']);
 });
 
-test('RAW -> pipeline with GVM + inference', () => {
+test('RAW -> pipeline with inference', () => {
 	const s = getNextStep(clip('RAW'), null);
 	assert.equal(s.kind, 'pipeline');
 	assert.equal(s.description, 'Key the footage with CorridorKey 2.0.');
@@ -200,6 +200,12 @@ test('advancedSteps COMPLETE without outputs drops inference', () => {
 
 test('advancedSteps EXTRACTING keeps extract', () => {
 	assert.deepEqual(advancedSteps(flags('EXTRACTING'), 'pipeline'), ['extract']);
+});
+
+test('an errored clip without readable frames is not called a processing failure', () => {
+	const s = getNextStep(clip('ERROR', { frame_count: 0, error_message: ".dpx frames can't be keyed." }), null);
+	assert.equal(s.title, 'Cannot key this clip');
+	assert.match(s.description, /\.dpx frames/);
 });
 
 test('Re-run keys a finished clip again, and is only offered next to Download', () => {

@@ -3,6 +3,7 @@
 import { useId, useRef } from 'react';
 import type { Project } from '@/lib/api';
 import { useDialogFocus } from '@/lib/useDialogFocus';
+import { FRAME_FORMATS_HINT } from './uploadFormats';
 import type { ClipUpload } from './useClipUpload';
 import styles from './page.module.css';
 
@@ -178,6 +179,7 @@ export default function UploadModal({
 						{retentionHint && (
 							<p className={styles['retention-hint']}>{retentionHint}</p>
 						)}
+						<p className={styles['modal-hint']}>{FRAME_FORMATS_HINT}</p>
 						<div className={styles['modal-actions']}>
 							<button type="button" className={styles['btn-primary']} onClick={u.startUpload}>
 								Upload

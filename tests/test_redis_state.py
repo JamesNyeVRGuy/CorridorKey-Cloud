@@ -121,7 +121,7 @@ class TestNodeInfoSerialization:
             gpus=[GPUSlot(index=0, name="RTX 4090", vram_total_gb=24.0, vram_free_gb=20.0)],
             schedule=NodeSchedule(enabled=True, start="09:00", end="17:00"),
             paused=True,
-            accepted_types=["inference", "gvm_alpha"],
+            accepted_types=["inference", "video_extract"],
             org_id="org-1",
             health_history=[{"ts": 1.0, "cpu": 50}],
             recent_logs=["line1", "line2"],
@@ -133,7 +133,7 @@ class TestNodeInfoSerialization:
         assert restored.schedule.enabled is True
         assert restored.schedule.start == "09:00"
         assert restored.paused is True
-        assert restored.accepted_types == ["inference", "gvm_alpha"]
+        assert restored.accepted_types == ["inference", "video_extract"]
         assert restored.health_history == [{"ts": 1.0, "cpu": 50}]
         assert restored.recent_logs == ["line1", "line2"]
 
@@ -337,12 +337,12 @@ class TestRedisJobState:
         assert claimed is not None
 
     def test_claim_respects_accepted_types(self, job_state):
-        job = _make_job(job_type=JobType.GVM_ALPHA)
+        job = _make_job(job_type=JobType.INFERENCE)
         job_state.submit(job)
-        # Node that only accepts inference
-        assert job_state.claim_job("node-1", accepted_types=["inference"]) is None
-        # Node that accepts gvm_alpha
-        claimed = job_state.claim_job("node-1", accepted_types=["gvm_alpha"])
+        # Node that only accepts preview_reprocess cannot claim inference
+        assert job_state.claim_job("node-1", accepted_types=["preview_reprocess"]) is None
+        # Node that accepts inference claims it
+        claimed = job_state.claim_job("node-1", accepted_types=["inference"])
         assert claimed is not None
 
     def test_claim_ignores_legacy_engine_capability_fields(self, job_state):

@@ -181,6 +181,8 @@ class NodeAgent:
             elapsed = _time.monotonic() - t0
             logger.info(f"Model pre-warmed in {elapsed:.1f}s (compiled={self._model_compiled})")
         except Exception as e:
+            self._prewarmed_service = None
+            self._release_gpu_memory()
             logger.warning(f"Pre-warm failed (will load on first job): {e}")
 
     @staticmethod
@@ -343,7 +345,8 @@ class NodeAgent:
         if not self._check_gpu_ready(gpu_index):
             return None
         try:
-            r = self._api("get", f"/api/nodes/{self.node_id}/next-job")
+            params = {"gpu_index": gpu_index} if gpu_index is not None else None
+            r = self._api("get", f"/api/nodes/{self.node_id}/next-job", params=params)
             if r.status_code == 404:
                 # Not registered — heartbeat will handle re-registration
                 return None
@@ -434,6 +437,18 @@ class NodeAgent:
         except Exception as e:
             logger.error(f"Failed to report result for {job_id}: {e}")
 
+    def _poll_for_gpus(self, gpu_indices: list[int]) -> tuple[int, dict | None]:
+        """Ask for a job for each GPU in turn, stopping at the first one offered.
+
+        The server only offers jobs that fit the GPU asked for, so a small card
+        without a suitable job must not keep a bigger one from asking.
+        """
+        for gpu_index in gpu_indices:
+            job_data = self._poll_job(gpu_index)
+            if job_data:
+                return gpu_index, job_data
+        return gpu_indices[0], None
+
     def _process_job_on_gpu(self, job_data: dict, gpu_index: int) -> None:
         """Process a job on a specific GPU, then release the GPU slot."""
         from backend.errors import JobCancelledError
@@ -466,7 +481,7 @@ class NodeAgent:
         input frames. Without this guard those jobs ride the normal completion
         path and show up as "completed 0 frames" in the user's UI.
         """
-        if job_type == "inference" or job_type in ("gvm_alpha", "videomama_alpha"):
+        if job_type == "inference":
             # Inference writes at least one of FG/Matte/Comp/Processed. Consider
             # the run successful if any of these has content.
             candidates = [os.path.join(clip_dir, "Output", sub) for sub in ("Processed", "Matte", "FG", "Comp")]
@@ -517,7 +532,10 @@ class NodeAgent:
                 if dl_stats.mbps > 0:
                     logger.info(f"Download complete: {dl_stats.mbps:.1f} MB/s")
                 if job_data.get("params", {}).get("frame_range"):
-                    job_data = {**job_data, "params": {**job_data["params"], "_frame_range_subset": True}}
+                    extra = {"_frame_range_subset": True}
+                    if job_data.get("frame_numbering"):
+                        extra["_frame_numbering"] = job_data["frame_numbering"]
+                    job_data = {**job_data, "params": {**job_data["params"], **extra}}
 
             if len(self._gpu_indices) == 1:
                 self._run_single_gpu(job_data, clips_dir)
@@ -618,10 +636,6 @@ class NodeAgent:
             # AlphaHint is clip-scoped: transfer all hint files so a single image
             # remains available for non-zero frame ranges and sequences are complete.
             passes = [("input", fr), ("alpha", None)]
-        elif job_type == "gvm_alpha":
-            passes = [("input", fr)]
-        elif job_type == "videomama_alpha":
-            passes = [("input", None), ("mask", None)]
 
         job_id = job_data["id"]
 
@@ -756,7 +770,6 @@ class NodeAgent:
             output_map = {k: v for k, v in all_passes.items() if k != "comp"}
             logger.info("Skipping comp pass upload (server generates previews on demand)")
 
-        # Only upload alpha hints for jobs that generate them (GVM/VideoMaMa)
         cancel_fn = (lambda: self._is_cancelled(job_id)) if job_id else None
 
         total_raw_bytes = 0
@@ -912,34 +925,6 @@ class NodeAgent:
                     output_config=output_config,
                     frame_range=tuple(frame_range) if frame_range else None,
                 )
-            elif job_type == JobType.GVM_ALPHA:
-                gvm_frame_range = params.get("frame_range")
-                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
-                if job_data.get("engine"):
-                    inf_params.engine = job_data["engine"]
-                service.run_gvm(
-                    clip,
-                    job=job,
-                    on_progress=on_progress,
-                    on_warning=on_warning,
-                    frame_range=tuple(gvm_frame_range) if gvm_frame_range else None,
-                    params=inf_params,
-                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
-                )
-            elif job_type == JobType.VIDEOMAMA_ALPHA:
-                chunk_size = params.get("chunk_size", 50)
-                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
-                if job_data.get("engine"):
-                    inf_params.engine = job_data["engine"]
-                service.run_videomama(
-                    clip,
-                    job=job,
-                    on_progress=on_progress,
-                    on_warning=on_warning,
-                    chunk_size=chunk_size,
-                    params=inf_params,
-                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
-                )
 
             # Don't report completed here — _process_job reports after upload
         except JobCancelledError:
@@ -949,9 +934,7 @@ class NodeAgent:
             # catches it and reports failed. Reporting "failed" inline
             # and falling through would let _process_job overwrite the
             # failed state with "completed" after running the upload
-            # step on zero output — the exact "COMPLETED 0 frames 0 fps"
-            # bug users saw when GVM crashed on PyInstaller metadata
-            # lookups like "No package metadata was found for imageio".
+            # step on zero output.
             logger.exception(f"Job {job_id} failed during GPU execution")
             raise
         finally:
@@ -1105,13 +1088,12 @@ class NodeAgent:
                 self._stop.wait(self.poll_interval)
                 continue
 
-            # Pick the first idle GPU that is actually free right now.
-            gpu_index = next((g for g in idle_gpus if self._check_gpu_ready(g)), None)
-            if gpu_index is None:
+            ready_gpus = [g for g in idle_gpus if self._check_gpu_ready(g)]
+            if not ready_gpus:
                 self._stop.wait(self.poll_interval)
                 continue
 
-            job_data = self._poll_job(gpu_index)
+            gpu_index, job_data = self._poll_for_gpus(ready_gpus)
             if job_data:
                 _idle_polls = 0  # reset backoff
                 with self._busy_lock:

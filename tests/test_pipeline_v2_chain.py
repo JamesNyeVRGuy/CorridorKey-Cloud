@@ -24,7 +24,6 @@ def test_video_extract_chains_to_one_unsharded_v2_inference(tmp_path, monkeypatc
         "clip",
         params={
             "pipeline": True,
-            "alpha_method": "gvm",
             "inference_params": {"engine": "v2", "despill_strength": 0.6},
             "output_config": {"fg_enabled": True},
         },

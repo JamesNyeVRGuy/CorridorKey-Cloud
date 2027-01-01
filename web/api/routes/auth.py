@@ -9,6 +9,10 @@ it off they are members immediately. Invite tokens are optional.
 
 Media-cookie issuance requires a valid session bearer token; clearing it is
 safe to call during logout without authentication.
+
+Login, verify, refresh and password change return tokens in the body by default.
+With ``X-CK-Session: cookie`` they set HttpOnly cookies instead and leave the
+tokens out of the body (see session_cookies.py).
 """
 
 from __future__ import annotations
@@ -36,16 +40,27 @@ from ..auth import (
     MEDIA_COOKIE_NAME,
     MEDIA_COOKIE_PATH,
     MEDIA_COOKIE_TTL,
+    SESSION_REVOKED_DETAIL,
     UserContext,
     _encode_media_token,
     effective_tier,
     is_banned,
     require_user,
+    token_revoked,
 )
 from ..database import get_storage
 from ..email import email_confirmation_required, is_smtp_configured, site_url
 from ..gotrue_admin import GoTrueError
 from ..pii import mask_email
+from ..session_cookies import (
+    clear_session_cookies,
+    cookie_body,
+    refresh_cookie_name,
+    session_token,
+    set_session_cookies,
+    wants_cookies,
+)
+from ..session_cookies import cookie_secure as _media_cookie_secure
 from ..tier_guard import require_admin
 from ..users import activate_user, get_user_store
 
@@ -83,16 +98,6 @@ def _user_dict(rec) -> dict:
     return {**rec.to_dict(), "banned": is_banned(rec)}
 
 
-def _media_cookie_secure(request: Request) -> bool:
-    """Use HTTPS automatically, with an override for local/proxy setups."""
-    setting = os.environ.get("CK_MEDIA_COOKIE_SECURE", "auto").strip().lower()
-    if setting in {"1", "true", "yes", "on"}:
-        return True
-    if setting in {"0", "false", "no", "off"}:
-        return False
-    return request.url.scheme == "https"
-
-
 @router.post("/media-cookie")
 def issue_media_cookie(request: Request):
     """Mint a short-lived HttpOnly token for browser-only media requests."""
@@ -105,6 +110,7 @@ def issue_media_cookie(request: Request):
             email=user.email,
             tier=user.tier,
             org_ids=list(user.org_ids),
+            raw_claims=user.raw_claims,
         )
     )
     response = Response(status_code=204, headers={"Cache-Control": "private, no-store"})
@@ -238,13 +244,45 @@ def _gotrue_confirmed(user_id: str) -> bool | None:
 def _bearer_claims(request: Request) -> dict:
     from ..auth import _decode_jwt
 
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
+    token, _ = session_token(request)
+    if not token:
         raise AuthError(401, "Authentication required", "unauthenticated")
     try:
-        return _decode_jwt(auth_header[7:])
+        claims = _decode_jwt(token)
     except Exception:
         raise AuthError(401, "Invalid token", "unauthenticated") from None
+    # These routes skip the middleware's check. A banned user still gets "banned".
+    rec = get_user_store().get_user(claims.get("sub", ""))
+    if not is_banned(rec) and token_revoked(rec, claims):
+        raise AuthError(401, SESSION_REVOKED_DETAIL, "session_revoked")
+    return claims
+
+
+def _session_id(token: str) -> str:
+    """Read session_id from a token GoTrue has just handed us."""
+    try:
+        return jwt.decode(token, options={"verify_signature": False}).get("session_id", "")
+    except jwt.InvalidTokenError:
+        return ""
+
+
+def _revoke_older_tokens(user_id: str, keep_session: str = "") -> bool:
+    """Cut off issued access tokens and close their sockets. False if the cut-off was not saved."""
+    from ..ws import manager
+
+    saved = False
+    for attempt in (1, 2):
+        try:
+            # No record means the API never admitted this user, so there is nothing to cut off.
+            get_user_store().revoke_tokens(user_id, keep_session)
+            saved = True
+            break
+        except Exception as e:
+            logger.error(
+                "Saving the token cut-off failed for user_id=%s attempt=%d: %s", user_id, attempt, type(e).__name__
+            )
+    manager.close_user_sync(user_id, 4001, keep_session=keep_session)
+    return saved
 
 
 @router.get("/me")
@@ -321,11 +359,11 @@ def update_profile(req: UpdateProfileRequest, request: Request):
     """Update the current user's display name."""
     from ..auth import _decode_jwt
 
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
+    token, _ = session_token(request)
+    if not token:
         raise HTTPException(status_code=401, detail="Authentication required")
     try:
-        claims = _decode_jwt(auth_header[7:])
+        claims = _decode_jwt(token)
         user_id = claims.get("sub", "")
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid token") from None
@@ -379,6 +417,14 @@ def _login_response(data: dict) -> dict:
     return out
 
 
+def _session_body(request: Request, response: Response, body: dict) -> dict:
+    """Hand over a new session the way the client asked for: cookies or tokens in the body."""
+    if not wants_cookies(request):
+        return body
+    set_session_cookies(response, request, body)
+    return cookie_body(body)
+
+
 def heal_legacy_user_id(user_id: str, email: str) -> str | None:
     """Return the GoTrue UUID for a local record, healing email-keyed ids.
 
@@ -417,7 +463,7 @@ def _login_refused(rec) -> None:
 
 @router.post("/login")
 @_auth_errors
-def login_proxy(req: LoginRequest):
+def login_proxy(req: LoginRequest, request: Request, response: Response):
     """Proxy login through the server so external users don't need direct GoTrue access.
 
     Wrong email and wrong password give the same generic 401. GoTrue only
@@ -469,7 +515,7 @@ def login_proxy(req: LoginRequest):
                 activate_user(record.user_id)
             except Exception:
                 logger.exception("login: activation failed for %s", record.user_id)
-        return _login_response(data)
+        return _session_body(request, response, _login_response(data))
     except (HTTPException, AuthError):
         raise
     except Exception as e:
@@ -477,46 +523,98 @@ def login_proxy(req: LoginRequest):
         raise HTTPException(status_code=401, detail="Login failed") from e
 
 
-@router.post("/refresh")
-def refresh_proxy(request: Request):
-    """Proxy token refresh through the server."""
+def _refresh_grant(refresh_token: str) -> dict:
+    """Trade a refresh token for a new session. Raises GoTrueError."""
+    import urllib.error
     import urllib.request
 
-    gotrue_url = os.environ.get(
-        "CK_GOTRUE_INTERNAL_URL", os.environ.get("CK_GOTRUE_URL", "http://localhost:54324")
-    ).strip()
+    gotrue_req = urllib.request.Request(
+        f"{gotrue_admin.gotrue_url()}/token?grant_type=refresh_token",
+        data=json.dumps({"refresh_token": refresh_token}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
     try:
-        refresh_token = request.headers.get("X-Refresh-Token", "")
-        if not refresh_token:
-            raise HTTPException(status_code=400, detail="X-Refresh-Token header required")
-        body = json.dumps({"refresh_token": refresh_token}).encode()
-        gotrue_req = urllib.request.Request(
-            f"{gotrue_url}/token?grant_type=refresh_token",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         with urllib.request.urlopen(gotrue_req, timeout=10) as resp:
             data = json.loads(resp.read())
-        user_id = (data.get("user") or {}).get("id")
-        if user_id:
-            rec = get_user_store().get_user(user_id)
-            if rec is not None and is_banned(rec):
-                return JSONResponse(status_code=403, content={"code": "banned"})
-        safe_keys = {
-            "access_token",
-            "refresh_token",
-            "token_type",
-            "expires_in",
-            "expires_at",
-            "user",
-        }
-        return {k: v for k, v in data.items() if k in safe_keys}
-    except HTTPException:
-        raise
+    except urllib.error.HTTPError as e:
+        raise GoTrueError(e.code) from e
     except Exception as e:
-        logger.error(f"GoTrue refresh proxy error: {e}")
-        raise HTTPException(status_code=401, detail="Token refresh failed") from e
+        raise GoTrueError(0, str(e)) from e
+    if not isinstance(data, dict) or not data.get("access_token"):
+        raise GoTrueError(502, "GoTrue refresh response had no access_token")
+    return data
+
+
+@router.post("/refresh")
+def refresh_proxy(request: Request, response: Response):
+    """Trade a refresh token for a new session.
+
+    The token comes from ``X-Refresh-Token`` or the refresh cookie. With the
+    cookie the answer never contains tokens, or any script in the page could ask
+    for them. ``X-Refresh-Token`` plus ``X-CK-Session: cookie`` moves an older
+    session into cookies.
+
+    401 means the session is over. 502 and 503 mean "try again", and the client
+    keeps its session.
+    """
+    refresh_token = request.headers.get("X-Refresh-Token", "")
+    use_cookies = not refresh_token or wants_cookies(request)
+    if not refresh_token:
+        refresh_token = request.cookies.get(refresh_cookie_name(), "")
+    if not refresh_token:
+        if wants_cookies(request):
+            raise HTTPException(status_code=401, detail=SESSION_REVOKED_DETAIL)
+        raise HTTPException(status_code=400, detail="X-Refresh-Token header required")
+    try:
+        data = _refresh_grant(refresh_token)
+    except GoTrueError as e:
+        # 429 says nothing about the token, so it must not end the session either.
+        if 400 <= e.status < 500 and e.status != 429:
+            # Cookies stay: another tab may have just stored newer ones.
+            raise HTTPException(status_code=401, detail="Token refresh failed") from e
+        logger.error("GoTrue refresh error: %s", e)
+        raise HTTPException(status_code=502, detail="Could not refresh the session. Try again later.") from e
+    user_id = (data.get("user") or {}).get("id")
+    if user_id:
+        try:
+            banned = is_banned(get_user_store().get_user(user_id))
+        except Exception as e:
+            logger.error("refresh: user lookup failed for user_id=%s: %s", user_id, type(e).__name__)
+            raise HTTPException(status_code=503, detail="Service temporarily unavailable. Please try again.") from e
+        if banned:
+            return JSONResponse(status_code=403, content={"code": "banned"})
+    body = {k: v for k, v in data.items() if k in _SAFE_TOKEN_KEYS}
+    if not use_cookies:
+        return body
+    set_session_cookies(response, request, body)
+    return cookie_body(body)
+
+
+@router.post("/logout", status_code=204)
+def logout(request: Request):
+    """End this browser's session and clear its cookies.
+
+    Other sessions of the user stay signed in. Always succeeds for the caller:
+    if GoTrue cannot be reached, the cookies are cleared anyway.
+    """
+    token, _ = session_token(request)
+    refresh_token = request.headers.get("X-Refresh-Token", "") or request.cookies.get(refresh_cookie_name(), "")
+    try:
+        try:
+            if not token:
+                raise GoTrueError(401, "No access token")
+            gotrue_admin.logout(token, scope="local")
+        except GoTrueError as e:
+            # GoTrue only ends a session for a valid access token, so get a new one if this expired.
+            if e.status not in (401, 403) or not refresh_token:
+                raise
+            gotrue_admin.logout(_refresh_grant(refresh_token)["access_token"], scope="local")
+    except Exception as e:
+        logger.warning("logout: could not end the GoTrue session: %s", e)
+    response = Response(status_code=204)
+    clear_session_cookies(response, request)
+    return response
 
 
 class ChangePasswordRequest(BaseModel):
@@ -559,7 +657,7 @@ def _revoke_temp_session(temp_token: str, current_token: str) -> None:
 
 @router.put("/password")
 @_auth_errors
-def change_password(req: ChangePasswordRequest, request: Request):
+def change_password(req: ChangePasswordRequest, request: Request, response: Response):
     """Change the caller's password after re-authenticating with the current password.
 
     Only forwards the password field to GoTrue's PUT /user — never email/metadata.
@@ -571,7 +669,7 @@ def change_password(req: ChangePasswordRequest, request: Request):
     user_id = claims.get("sub", "")
     if not user_id:
         raise AuthError(401, "Invalid token", "unauthenticated")
-    access_token = request.headers.get("Authorization", "")[7:]
+    access_token, from_cookie = session_token(request)
     client_ip = _client_ip(request)
 
     rec = get_user_store().get_user(user_id)
@@ -633,6 +731,9 @@ def change_password(req: ChangePasswordRequest, request: Request):
         logger.error("change_password: unexpected update error for user_id=%s: %s", user_id, type(e).__name__)
         raise AuthError(502, "Could not update password. Try again later.", "gotrue_unavailable") from e
 
+    # After GoTrue's update, so a token refreshed just before it is cut off too.
+    cutoff_saved = _revoke_older_tokens(user_id, claims.get("session_id", ""))
+
     # Revoke all other sessions (including the temporary verification session above).
     # One retry on transient failures; the response says whether it worked so the
     # user can be warned that other devices may still be signed in.
@@ -670,6 +771,8 @@ def change_password(req: ChangePasswordRequest, request: Request):
             fresh_tokens = _login_response(fresh)
             fresh_at = fresh.get("access_token", "") if isinstance(fresh, dict) else ""
             if fresh_at:
+                # Move the exemption to the session the caller now holds.
+                cutoff_saved = _revoke_older_tokens(user_id, _session_id(fresh_at))
                 gotrue_admin.logout(fresh_at, scope="others")
                 other_sessions_revoked = True
         except Exception as e2:
@@ -678,6 +781,8 @@ def change_password(req: ChangePasswordRequest, request: Request):
                 user_id,
                 type(e2).__name__,
             )
+
+    other_sessions_revoked = other_sessions_revoked and cutoff_saved
 
     if is_smtp_configured():
         try:
@@ -697,6 +802,9 @@ def change_password(req: ChangePasswordRequest, request: Request):
 
     result = {"status": "updated", "other_sessions_revoked": other_sessions_revoked}
     if fresh_tokens:
+        if fresh_tokens.get("access_token") and (from_cookie or wants_cookies(request)):
+            set_session_cookies(response, request, fresh_tokens)
+            fresh_tokens = cookie_body(fresh_tokens)
         result.update(fresh_tokens)
     return result
 
@@ -1003,7 +1111,7 @@ _VERIFY_TYPES = ("signup", "recovery")
 
 @router.post("/verify")
 @_auth_errors
-def verify_link(req: VerifyRequest):
+def verify_link(req: VerifyRequest, request: Request, response: Response):
     """Redeem the token hash from a mailed link (the /auth/confirm page calls this).
 
     Calls GoTrue POST /verify over the internal network, activates the user
@@ -1047,13 +1155,17 @@ def verify_link(req: VerifyRequest):
     if req.type == "signup":
         activate_user(uid)
         rec = store.get_user(uid) or rec
-    return {
-        "access_token": data["access_token"],
-        "refresh_token": data.get("refresh_token", ""),
-        "expires_in": data.get("expires_in"),
-        "user": _user_dict(rec),
-        "type": req.type,
-    }
+    return _session_body(
+        request,
+        response,
+        {
+            "access_token": data["access_token"],
+            "refresh_token": data.get("refresh_token", ""),
+            "expires_in": data.get("expires_in"),
+            "user": _user_dict(rec),
+            "type": req.type,
+        },
+    )
 
 
 RESET_TICKET_TTL = 15 * 60
@@ -1178,7 +1290,7 @@ def reset_password(req: ResetPasswordRequest):
             raise AuthError(401, "Reset link is invalid or has expired.", "invalid_or_expired_link") from e
         logger.error("GoTrue reset-password error: %s", e)
         raise AuthError(502, "Could not reset the password. Try again later.", "gotrue_unavailable") from e
-    return {"status": "ok"}
+    return {"status": "ok", "other_sessions_revoked": _revoke_older_tokens(uid)}
 
 
 @router.get("/invites", dependencies=[Depends(require_admin)])

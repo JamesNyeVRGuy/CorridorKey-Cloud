@@ -14,7 +14,7 @@ import InspectorSection from "./InspectorSection";
 import type { ParamsSectionProps } from "./types";
 
 const ACCEPT =
-  "image/png,image/jpeg,image/tiff,.exr,video/mp4,video/quicktime,.zip";
+  "image/png,image/jpeg,.exr,video/mp4,video/quicktime,.zip";
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);

@@ -23,6 +23,7 @@ from backend.job_queue import GPUJob, JobStatus
 
 from .distributed import run_once_per_interval
 from .replica_liveness import is_local_claimer, is_replica_alive, local_instance_id
+from .result_verification import abandon, expire_stale, is_verification
 from .state import JobState, NodeState
 from .ws import manager
 
@@ -39,10 +40,18 @@ _STALL_TIMEOUT = int(os.environ.get("CK_STALL_TIMEOUT", "600"))
 def release_job(queue: JobState, job: GPUJob) -> JobStatus:
     """Take a running job away from its node: back to the queue, or cancelled if the user asked."""
     if queue.is_cancel_requested(job):
-        queue.mark_cancelled(job)
+        if queue.mark_cancelled(job) is False:
+            return job.status
+        if job.org_id:
+            from .credit_guard import charge_job
+
+            charge_job(job, status=JobStatus.CANCELLED.value)
     else:
         queue.requeue_job(job)
-    manager.send_job_status(job.id, job.status.value, org_id=job.org_id, clip_name=job.clip_name)
+    if not is_verification(job):
+        manager.send_job_status(job.id, job.status.value, org_id=job.org_id, clip_name=job.clip_name)
+    elif job.status == JobStatus.CANCELLED:
+        abandon(job, "cancelled")
     return job.status
 
 
@@ -56,6 +65,7 @@ def _reap_once(queue: JobState, nodes: NodeState) -> None:
     1. Dead node: heartbeat timed out (existing behavior)
     2. Stalled job: node is alive but no progress for _STALL_TIMEOUT seconds
     """
+    expire_stale(queue)
     for job in list(queue.running_jobs):
         if job.status != JobStatus.RUNNING or not job.claimed_by:
             continue

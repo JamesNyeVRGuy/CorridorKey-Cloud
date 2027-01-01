@@ -25,6 +25,7 @@ from ..node_tokens import get_node_token_store
 from ..nodes import NodeInfo, NodeSchedule
 from ..orgs import get_org_store
 from ..replica_liveness import is_local_claimer
+from ..result_verification import public_job_type
 from ..tier_guard import require_member
 from ..ws import manager
 
@@ -283,7 +284,8 @@ def get_node_metrics(node_id: str, request: Request):
         fps = j.total_frames / duration if duration > 0 and j.total_frames > 0 else 0
         entry: dict = {
             "job_id": j.id,
-            "job_type": j.job_type.value,
+            # A check must look like any other job to the node's owner.
+            "job_type": public_job_type(j),
             "status": j.status.value,
             "total_frames": j.total_frames,
             "duration_seconds": round(duration, 1),
@@ -433,9 +435,12 @@ def list_node_tokens(request: Request, org_id: str | None = None):
         raise HTTPException(status_code=401, detail="Authentication required")
     token_store = get_node_token_store()
     if user.is_admin and not org_id:
-        tokens = token_store.list_all()
+        live_orgs = {o.org_id for o in get_org_store().list_orgs()}
+        tokens = [t for t in token_store.list_all() if t.org_id in live_orgs]
     elif org_id:
         org_store = get_org_store()
+        if not org_store.get_org(org_id):
+            raise HTTPException(status_code=404, detail="Org not found")
         if not user.is_admin and not org_store.is_org_admin(org_id, user.user_id):
             raise HTTPException(status_code=403, detail="Only org admins can view tokens")
         tokens = token_store.list_for_org(org_id)
@@ -466,9 +471,10 @@ def revoke_node_token(token_preview: str, request: Request):
     # Return 404 (not 403) to prevent cross-org token enumeration
     if not user.is_admin:
         org_store = get_org_store()
-        org = org_store.get_org(target.org_id)
-        is_personal_owner = org and org.personal and org.owner_id == user.user_id
-        if not org_store.is_org_admin(target.org_id, user.user_id) and not is_personal_owner:
+        org = org_store.get_org(target.org_id, include_deleted=True)
+        is_deleted_owner = org is not None and org.deleted_at is not None and org.owner_id == user.user_id
+        is_personal_owner = org is not None and org.deleted_at is None and org.personal and org.owner_id == user.user_id
+        if not org_store.is_org_admin(target.org_id, user.user_id) and not is_personal_owner and not is_deleted_owner:
             raise HTTPException(status_code=404, detail="Token not found")
     token_store.revoke(target.token)
     return {"status": "revoked"}

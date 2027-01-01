@@ -3,7 +3,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import styles from './page.module.css';
+import { hasTeamOrg } from '@/lib/orgAccess';
 import ConfirmDialog from '@/components/ConfirmDialog';
+import { authFetch } from '@/lib/api';
 
 type GpuVendor = 'nvidia' | 'amd';
 
@@ -81,11 +83,8 @@ sudo usermod -aG video,render $USER
 # Log out and back in, then verify:
 rocminfo | head`;
 
-async function authFetch(path: string, opts?: RequestInit) {
-	const token = localStorage.getItem('ck:auth_token');
-	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-	if (token) headers['Authorization'] = `Bearer ${token}`;
-	return fetch(path, { ...opts, headers }).then((r) => r.json());
+async function fetchJson(path: string) {
+	return authFetch(path, { headers: { 'Content-Type': 'application/json' } }).then((r) => r.json());
 }
 
 function copyToClipboard(text: string) {
@@ -102,7 +101,7 @@ export default function NodeSetupPage() {
 	const [setupInfo, setSetupInfo] = useState<{ main_url: string; image: string } | null>(null);
 
 	// Token generation
-	const [userOrgs, setUserOrgs] = useState<{ org_id: string; name: string }[]>([]);
+	const [userOrgs, setUserOrgs] = useState<{ org_id: string; name: string; personal?: boolean }[]>([]);
 	const [selectedOrgId, setSelectedOrgId] = useState('');
 	const [tokenLabel, setTokenLabel] = useState('');
 	const [tokenGenerating, setTokenGenerating] = useState(false);
@@ -120,12 +119,12 @@ export default function NodeSetupPage() {
 		(async () => {
 			try {
 				const [setup, orgsRes, tokensRes] = await Promise.all([
-					authFetch('/api/farm/setup'),
-					authFetch('/api/orgs'),
-					authFetch('/api/farm/tokens'),
+					fetchJson('/api/farm/setup'),
+					fetchJson('/api/orgs'),
+					fetchJson('/api/farm/tokens'),
 				]);
 				setSetupInfo(setup);
-				const orgs: { org_id: string; name: string }[] = orgsRes?.orgs ?? [];
+				const orgs: { org_id: string; name: string; personal?: boolean }[] = orgsRes?.orgs ?? [];
 				setUserOrgs(orgs);
 				setNodeTokens(tokensRes?.tokens ?? []);
 				if (orgs.length > 0) setSelectedOrgId((cur) => cur || orgs[0].org_id);
@@ -140,9 +139,9 @@ export default function NodeSetupPage() {
 		setTokenGenerating(true);
 		setGeneratedToken('');
 		try {
-			const res = await fetch('/api/farm/tokens', {
+			const res = await authFetch('/api/farm/tokens', {
 				method: 'POST',
-				headers: { Authorization: `Bearer ${localStorage.getItem('ck:auth_token')}`, 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ org_id: selectedOrgId, label: tokenLabel.trim() }),
 			});
 			const data = await res.json();
@@ -150,7 +149,7 @@ export default function NodeSetupPage() {
 				setGeneratedToken(data.token);
 				setGeneratedTokenLabel(tokenLabel.trim());
 				setTokenLabel('');
-				const tokensRes = await authFetch('/api/farm/tokens');
+				const tokensRes = await fetchJson('/api/farm/tokens');
 				setNodeTokens(tokensRes?.tokens ?? []);
 				setStep(3);
 			}
@@ -164,9 +163,8 @@ export default function NodeSetupPage() {
 	async function revokeToken() {
 		if (!revokingToken) return;
 		const prefix = revokingToken.token_preview.replace(/\.+$/, '');
-		const response = await fetch(`/api/farm/tokens/${encodeURIComponent(prefix)}`, {
+		const response = await authFetch(`/api/farm/tokens/${encodeURIComponent(prefix)}`, {
 			method: 'DELETE',
-			headers: { Authorization: `Bearer ${localStorage.getItem('ck:auth_token')}` },
 		});
 		if (!response.ok) throw new Error(`Token revocation failed (${response.status})`);
 		setNodeTokens((prev) => prev.map((t) => (t.token_preview === revokingToken.token_preview ? { ...t, revoked: true } : t)));
@@ -273,7 +271,7 @@ ${common}`;
 								onClick={() => setGpuVendor('nvidia')}
 							>
 								<span className={styles.gpuBrand}>NVIDIA</span>
-								<span className={styles.gpuDetail}>RTX 3060+ (12GB VRAM minimum)</span>
+								<span className={styles.gpuDetail}>RTX 20-series or newer, 4 GB VRAM (6 GB for 4K)</span>
 							</button>
 							<button
 								className={`${styles.gpuOption} ${gpuVendor === 'amd' ? styles.selected : ''}`}
@@ -321,16 +319,18 @@ ${common}`;
 					<>
 						<h2 className={styles.stepTitle}>Generate an auth token</h2>
 						<div className={styles.tokenForm}>
-							<label className={styles.field}>
-								<span className={styles.fieldLabel}>Organization</span>
-								<select className={styles.select} value={selectedOrgId} onChange={(e) => setSelectedOrgId(e.target.value)}>
-									{userOrgs.map((org) => (
-										<option key={org.org_id} value={org.org_id}>
-											{org.name}
-										</option>
-									))}
-								</select>
-							</label>
+							{hasTeamOrg(userOrgs) && (
+								<label className={styles.field}>
+									<span className={styles.fieldLabel}>Organization</span>
+									<select className={styles.select} value={selectedOrgId} onChange={(e) => setSelectedOrgId(e.target.value)}>
+										{userOrgs.map((org) => (
+											<option key={org.org_id} value={org.org_id}>
+												{org.name}
+											</option>
+										))}
+									</select>
+								</label>
+							)}
 							<label className={styles.field}>
 								<span className={styles.fieldLabel}>Node label</span>
 								<input
@@ -488,7 +488,7 @@ ${common}`;
 								<div className={styles.tokenRow} key={t.token_preview}>
 									<span className={styles.tokenPreview}>{t.token_preview}</span>
 									<span className={styles.tokenName}>{t.label}</span>
-									<span className={styles.tokenOrg}>{orgMap[t.org_id] || 'Unknown'}</span>
+									{hasTeamOrg(userOrgs) && <span className={styles.tokenOrg}>{orgMap[t.org_id] || 'Unknown'}</span>}
 									{t.node_id ? (
 										<span className={`${styles.tokenStatus} ${styles.connected}`}>Connected</span>
 									) : (

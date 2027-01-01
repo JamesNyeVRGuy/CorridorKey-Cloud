@@ -2,6 +2,10 @@
 
 Tracks disk usage per org and enforces configurable quotas.
 Upload endpoints check remaining quota before accepting files.
+
+The team quota belongs to the owner: all team orgs of one owner share it, so
+more orgs don't mean more storage. An org with its own quota set by an admin
+is counted on its own, and so is the personal org.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from fastapi import HTTPException, Request
 
 from . import distributed
 from .auth import AUTH_ENABLED, get_current_user
-from .org_isolation import get_base_clips_dir
+from .org_isolation import get_base_clips_dir, resolve_org_id
 from .orgs import get_org_store
 
 logger = logging.getLogger(__name__)
@@ -152,24 +156,57 @@ def get_org_quota(org_id: str) -> int:
     return DEFAULT_TEAM_QUOTA
 
 
+def get_quota_orgs(org_id: str) -> list[str]:
+    """The orgs whose files count against this org's quota, itself first."""
+    from .database import get_storage
+
+    overrides = get_storage().get_setting("storage_quotas", {})
+    store = get_org_store()
+    org = store.get_org(org_id)
+    if org is None or org.personal or org_id in overrides:
+        return [org_id]
+    return [org_id] + [
+        o.org_id
+        for o in store.list_owned_orgs(org.owner_id, include_deleted=True)
+        if o.org_id != org_id and not o.personal and (o.deleted_at is not None or o.org_id not in overrides)
+    ]
+
+
 def get_org_storage_info(org_id: str) -> dict:
     """Get storage usage and quota info for an org."""
     used = get_org_disk_usage(org_id)
     quota = get_org_quota(org_id)
+    sharing = get_quota_orgs(org_id)
+    others = sharing[1:]
+    other_usage = {oid: get_org_disk_usage(oid) for oid in others}
+    counted = used + sum(other_usage.values())
+    deleted_bytes = 0
+    if others:
+        store = get_org_store()
+        org = store.get_org(org_id)
+        if org is not None:
+            deleted_ids = {
+                o.org_id for o in store.list_owned_orgs(org.owner_id, include_deleted=True) if o.deleted_at is not None
+            }
+            deleted_bytes = sum(b for oid, b in other_usage.items() if oid in deleted_ids)
     return {
         "org_id": org_id,
         "used_bytes": used,
         "used_gb": round(used / _GB, 2),
         "quota_bytes": quota,
         "quota_gb": round(quota / _GB, 1),
-        "remaining_bytes": max(0, quota - used),
-        "remaining_gb": round(max(0, quota - used) / _GB, 2),
-        "percent_used": round(used / quota * 100, 1) if quota > 0 else 0,
+        "remaining_bytes": max(0, quota - counted),
+        "remaining_gb": round(max(0, quota - counted) / _GB, 2),
+        "percent_used": round(counted / quota * 100, 1) if quota > 0 else 0,
+        # Other team orgs of the same owner that share the quota, and the total they use together
+        "shared_with": len(sharing) - 1,
+        "shared_used_gb": round(counted / _GB, 2),
+        "deleted_gb": round(deleted_bytes / _GB, 2),
     }
 
 
 def check_storage_quota(request: Request, additional_bytes: int = 0) -> None:
-    """Check if the user's org has sufficient storage quota.
+    """Check if the org this upload goes to has sufficient storage quota.
 
     Also enforces max concurrent uploads per user.
     Raises HTTP 413 if over quota, 429 if too many concurrent uploads.
@@ -184,9 +221,8 @@ def check_storage_quota(request: Request, additional_bytes: int = 0) -> None:
     if user.is_admin:
         return
 
-    org_store = get_org_store()
-    user_orgs = org_store.list_user_orgs(user.user_id)
-    if not user_orgs:
+    org_id = resolve_org_id(request)
+    if not org_id:
         return  # No org — no quota to check, no slot to track
 
     # Concurrent upload limit (after org check to avoid slot leak for org-less users)
@@ -203,16 +239,17 @@ def check_storage_quota(request: Request, additional_bytes: int = 0) -> None:
 
     # The caller only releases after this returns, so release here on any failure
     try:
-        org = user_orgs[0]
-        used = get_org_disk_usage(org.org_id)
-        quota = get_org_quota(org.org_id)
+        sharing = get_quota_orgs(org_id)
+        used = sum(get_org_disk_usage(oid) for oid in sharing)
+        quota = get_org_quota(org_id)
 
         if used + additional_bytes > quota:
             used_gb = round(used / _GB, 1)
             quota_gb = round(quota / _GB, 1)
             raise HTTPException(
                 status_code=413,
-                detail=f"Storage quota exceeded: {used_gb} GB used of {quota_gb} GB. "
+                detail=f"Storage quota exceeded: {used_gb} GB used of {quota_gb} GB"
+                f"{' across all team organizations with the same owner' if len(sharing) > 1 else ''}. "
                 f"Delete clips or contact an admin to increase your quota.",
             )
     except BaseException:
@@ -240,7 +277,6 @@ def finish_upload(request: Request) -> None:
         return
     _release_upload_slot(request, user.user_id)
     # Invalidate cached disk usage so next check is fresh
-    org_store = get_org_store()
-    user_orgs = org_store.list_user_orgs(user.user_id)
-    if user_orgs:
-        invalidate_usage_cache(user_orgs[0].org_id)
+    org_id = resolve_org_id(request)
+    if org_id:
+        invalidate_usage_cache(org_id)
