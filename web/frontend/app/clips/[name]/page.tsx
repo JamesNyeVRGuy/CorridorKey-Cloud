@@ -320,7 +320,6 @@ export default function ClipDetailPage() {
       () =>
         api.jobs.submitPipeline(
           [clip!.name],
-          undefined,
           submitParams,
           outputConfig,
         ),

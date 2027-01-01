@@ -117,34 +117,27 @@ def _resolve_cors_origins() -> list[str]:
     return result
 
 
-def _track_consumed_credits(queue) -> None:
-    """Track GPU-seconds consumed by the most recently completed job (CRKY-6)."""
-    import time as _t
+def _add_cors(app: FastAPI) -> None:
+    """Allow the configured origins. "*" never comes with credentials."""
+    from fastapi.middleware.cors import CORSMiddleware
 
-    try:
-        history = queue.history_snapshot
-        if not history:
-            return
-        # Most recent completed job
-        job = history[-1]
-        if job.status.value != "completed":
-            logger.info(f"Credit tracking: job {job.id} status={job.status.value}, skipping")
-            return
-        if not job.org_id:
-            logger.info(f"Credit tracking: job {job.id} has no org_id, skipping")
-            return
-        if not job.started_at:
-            logger.info(f"Credit tracking: job {job.id} has no started_at, skipping")
-            return
-        elapsed = _t.time() - job.started_at
-        if elapsed <= 0:
-            return
-        from .gpu_credits import add_consumed
-
-        add_consumed(job.org_id, elapsed)
-        logger.info(f"Credit tracking: {elapsed:.1f}s consumed by org {job.org_id} (job {job.id})")
-    except Exception as e:
-        logger.debug(f"Credit tracking failed: {e}")
+    origins = _resolve_cors_origins()
+    if not origins:
+        return
+    any_origin = "*" in origins
+    if any_origin:
+        logger.warning(
+            "CK_CORS_ORIGINS contains *: cookies are not accepted from other origins, so previews on a "
+            "separate file host won't load. List the allowed origins instead."
+        )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"] if any_origin else origins,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        # With credentials, "*" would let any site on a shared domain read a signed-in user's data.
+        allow_credentials=not any_origin,
+    )
 
 
 def _save_history_snapshot(queue) -> None:
@@ -161,6 +154,7 @@ def _save_history_snapshot(queue) -> None:
                 "claimed_by": j.claimed_by,
                 "current_frame": j.current_frame,
                 "total_frames": j.total_frames,
+                "billable_frames": j.billable_frames,
                 "started_at": j.started_at,
                 "completed_at": j.completed_at,
                 "submitted_by": j.submitted_by,
@@ -224,9 +218,7 @@ async def lifespan(app: FastAPI):
         with SharedLock("migrations", timeout=600):
             migrated = run_migrations()
     if not migrated:
-        app.state.migration_error = (
-            "Database migrations failed; check Alembic revision 015 and CK_MIGRATION_URL configuration."
-        )
+        app.state.migration_error = "Database migrations failed; see the log above, and check CK_MIGRATION_URL."
         logger.error(app.state.migration_error)
 
     # Postgres is required: raises here, at startup, when it is not available.
@@ -235,9 +227,14 @@ async def lifespan(app: FastAPI):
     check_no_legacy_state(clips_dir)
 
     # Set base clips dir for org isolation (CRKY-10)
+    from .clip_retention import ensure_clips_root_id
     from .org_isolation import set_base_clips_dir
 
     set_base_clips_dir(clips_dir)
+    try:
+        ensure_clips_root_id(clips_dir)
+    except OSError:
+        logger.warning("Could not initialize clips root marker in %s", clips_dir, exc_info=True)
 
     # Restore persisted settings before starting workers
     from .worker import restore_settings
@@ -278,18 +275,24 @@ async def lifespan(app: FastAPI):
             job.claimed_by = jd.get("claimed_by")
             job.current_frame = jd.get("current_frame", 0)
             job.total_frames = jd.get("total_frames", 0)
+            raw_billable = jd.get("billable_frames")
+            job.billable_frames = None if raw_billable is None else max(0, int(raw_billable))
             job.started_at = jd.get("started_at", 0)
             job.completed_at = jd.get("completed_at", 0)
             job.submitted_by = jd.get("submitted_by")
             job.org_id = jd.get("org_id")
+            job.min_vram_gb = float(jd.get("min_vram_gb", 0) or 0)
             restored.append(job)
         queue.restore_history(restored)
         logger.info(f"Restored {len(saved_history)} jobs from history")
 
-    # Save history, track credits, and fire webhooks on job completion
+    # Save history and fire webhooks on job completion. Charging happens where
+    # the finished job object is known (worker.py / routes/nodes.py / reaper.py).
     def _persist_history(_clip_name: str) -> None:
-        _save_history_snapshot(queue)
-        _track_consumed_credits(queue)
+        try:
+            _save_history_snapshot(queue)
+        except Exception:
+            logger.warning("Failed to save job history snapshot", exc_info=True)
         # Fire webhook (CRKY-31)
         try:
             history = queue.history_snapshot
@@ -312,7 +315,10 @@ async def lifespan(app: FastAPI):
             pass
 
     def _persist_history_err(_clip_name: str, _error: str) -> None:
-        _save_history_snapshot(queue)
+        try:
+            _save_history_snapshot(queue)
+        except Exception:
+            logger.warning("Failed to save job history snapshot", exc_info=True)
         # Fire webhook for failure (CRKY-31)
         try:
             history = queue.history_snapshot
@@ -456,8 +462,6 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
     # RateLimit reads user context injected by Auth, so Auth must run before
     # RateLimit on the inbound path. Add RateLimit first (innermost), then
     # Auth. GZip, CORS, APIVersion, and TrustedEdgeHeaders are added afterwards.
-    from fastapi.middleware.cors import CORSMiddleware
-
     from .rate_limit import RateLimitMiddleware
 
     app.add_middleware(shutdown.DrainMiddleware)  # innermost: after auth and CORS
@@ -465,15 +469,7 @@ def create_app(*, mtls_enabled: bool | None = None, tls_port: int | None = None)
     app.add_middleware(AuthMiddleware)
     app.add_middleware(_MediaAwareGZipMiddleware, minimum_size=1000)
 
-    cors_origins = _resolve_cors_origins()
-    if cors_origins:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=cors_origins,
-            allow_methods=["*"],
-            allow_headers=["*"],
-            allow_credentials=True,
-        )
+    _add_cors(app)
 
     if AUTH_ENABLED:
         logger.info("Auth enabled — JWT validation active on API routes")

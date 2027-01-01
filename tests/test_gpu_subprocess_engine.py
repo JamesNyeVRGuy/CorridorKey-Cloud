@@ -15,8 +15,8 @@ def test_gpu_subprocess_forwards_prepass_engine_params_and_outputs(monkeypatch):
         def scan_clips(self, _clips_dir):
             return [clip]
 
-        def run_gvm(self, _clip, **kwargs):
-            calls.append(kwargs)
+        def run_inference(self, _clip, inf_params, **kwargs):
+            calls.append({"params": inf_params, **kwargs})
 
         def unload_engines(self):
             pass
@@ -41,7 +41,7 @@ def test_gpu_subprocess_forwards_prepass_engine_params_and_outputs(monkeypatch):
                 "clips_dir": "/clips",
                 "job": {
                     "id": "job-1",
-                    "job_type": "gvm_alpha",
+                    "job_type": "inference",
                     "clip_name": "clip",
                     "engine": "v1",
                     "params": {

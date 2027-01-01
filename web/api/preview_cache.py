@@ -19,6 +19,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .distributed import LockUnavailable, SharedLock
+
 logger = logging.getLogger(__name__)
 
 PREVIEW_CACHE_DIRNAME = ".preview_cache"
@@ -38,6 +40,8 @@ _ORPHAN_GRACE_SECONDS = 86400.0
 _ASSET_DIR_NAMES = frozenset({"Frames", "Input", "Source", "Output", "AlphaHint", "VideoMamaMaskHint"})
 _PASS_NAMES_RE = "input|frames|alpha|fg|matte|comp|processed"
 _VIDEO_CACHE_RE = re.compile(rf"^(.+)_({_PASS_NAMES_RE})_[0-9a-f]{{12}}\.mp4$")
+# A finished MP4 or its in-flight ``.part.mp4``; the group is the encode lock key.
+_VIDEO_KEY_RE = re.compile(rf"^.+_(?:{_PASS_NAMES_RE})_([0-9a-f]{{12}})(?:\.[0-9a-f]{{32}}\.part)?\.mp4$")
 
 
 @dataclass(frozen=True)
@@ -340,7 +344,22 @@ def _usable_base(base_clips_dir: str) -> bool:
     return bool(base_clips_dir) and os.path.isdir(base_clips_dir) and not os.path.islink(base_clips_dir)
 
 
-def _collect_video_entries(base_clips_dir: str) -> list[tuple[str, float, int]]:
+def _encode_lock_held(path: str) -> bool:
+    match = _VIDEO_KEY_RE.match(os.path.basename(path))
+    if not match:
+        return False
+    # locked() is always False without Redis, so probe by acquiring.
+    lock = SharedLock(f"encode:{match.group(1)}")
+    try:
+        if not lock.acquire(blocking=False):
+            return True
+    except LockUnavailable:
+        return True
+    lock.release()
+    return False
+
+
+def _collect_video_entries(base_clips_dir: str, now: float) -> list[tuple[str, float, int]]:
     """Collect (path, mtime, size) for stitched MP4s, refusing any symlinked path component."""
     videos_dir = os.path.join(base_clips_dir, ".cache", "preview_videos")
     items: list[tuple[str, float, int]] = []
@@ -353,6 +372,8 @@ def _collect_video_entries(base_clips_dir: str) -> list[tuple[str, float, int]]:
                     if not entry.name.endswith(".mp4") or not entry.is_file(follow_symlinks=False):
                         continue
                     st = entry.stat(follow_symlinks=False)
+                    if entry.name.endswith(".part.mp4") and now - st.st_mtime < _TMP_MIN_AGE_SECONDS:
+                        continue
                     items.append((entry.path, st.st_mtime, st.st_size))
                 except OSError:
                     logger.debug("Failed to inspect preview video %s", entry.path, exc_info=True)
@@ -370,7 +391,7 @@ def _scan_cache(base_clips_dir: str, now: float) -> _CacheScan:
         thumbs_dir = os.path.join(cache_dir, THUMBS_DIRNAME)
         if not os.path.islink(thumbs_dir) and os.path.isdir(thumbs_dir):
             thumbs.extend(_collect_frame_cache_entries(thumbs_dir, now))
-    return _CacheScan(cache_dirs, known_clips, frames, thumbs, _collect_video_entries(base_clips_dir))
+    return _CacheScan(cache_dirs, known_clips, frames, thumbs, _collect_video_entries(base_clips_dir, now))
 
 
 def _size_fields(
@@ -425,7 +446,7 @@ def clear_preview_cache(
     left: set[str] = set()
     for entries in targets:
         for path, _mtime, size in entries:
-            if should_stop():
+            if should_stop() or (entries is scan.videos and _encode_lock_held(path)):
                 left.add(path)
             elif _remove_file(path):
                 removed += 1
@@ -484,6 +505,8 @@ def sweep_preview_cache(
     scan = _scan_cache(base_clips_dir, ts)
     candidates = list(scan.frames)
     video_paths: set[str] = set()
+    # Kept and counted, but never removed while being encoded.
+    encoding = {path for path, _, _ in scan.videos if _encode_lock_held(path)}
 
     orphan_videos_removed = 0
     bytes_freed = 0
@@ -497,6 +520,7 @@ def sweep_preview_cache(
             match
             and match.group(1) not in scan.known_clips
             and ts - mtime > _ORPHAN_GRACE_SECONDS
+            and path not in encoding
             and not should_stop()
         ):
             if _remove_file(path):
@@ -509,7 +533,7 @@ def sweep_preview_cache(
     expired_removed = 0
     survivors: list[tuple[str, float, int]] = []
     for path, mtime, size in candidates:
-        if ttl_active and ts - mtime > ttl_seconds and not should_stop():
+        if ttl_active and ts - mtime > ttl_seconds and path not in encoding and not should_stop():
             if _remove_file(path):
                 expired_removed += 1
                 bytes_freed += size
@@ -528,6 +552,8 @@ def sweep_preview_cache(
         for path, _mtime, size in survivors:
             if remaining_bytes <= target or should_stop():
                 break
+            if path in encoding:
+                continue
             if _remove_file(path):
                 lru_removed += 1
                 evicted.add(path)

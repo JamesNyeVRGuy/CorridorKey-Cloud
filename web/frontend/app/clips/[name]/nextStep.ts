@@ -44,7 +44,7 @@ function formatUploadBytes(bytes: number): string {
 export const ERROR_FALLBACK_MESSAGE = 'Processing failed. No error details were recorded.';
 
 export function getNextStep(
-	clip: Pick<Clip, 'state' | 'has_outputs' | 'error_message'>,
+	clip: Pick<Clip, 'state' | 'has_outputs' | 'error_message'> & Partial<Pick<Clip, 'frame_count'>>,
 	activeJob: Pick<
 		Job,
 		'status' | 'job_type' | 'current_frame' | 'total_frames' | 'queue_position' | 'phase' | 'phase_current' | 'phase_total' | 'fps'
@@ -99,7 +99,7 @@ export function getNextStep(
 		const msg = clip.error_message?.trim() || ERROR_FALLBACK_MESSAGE;
 		return {
 			kind: 'error',
-			title: 'Processing failed',
+			title: clip.frame_count === 0 ? 'Cannot key this clip' : 'Processing failed',
 			description: `${msg} Delete the clip and upload it again.`,
 			estimateTypes: [],
 		};

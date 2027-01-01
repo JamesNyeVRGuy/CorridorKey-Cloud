@@ -352,7 +352,7 @@ def test_pipeline_jobs_keep_per_clip_ranges(monkeypatch):
     monkeypatch.setattr(jobs_routes, "get_service", lambda: Service())
     monkeypatch.setattr(jobs_routes, "_stamp_job", lambda job, *_args, **_kwargs: job)
     monkeypatch.setattr(jobs_routes, "_job_to_schema", lambda job: job)
-    monkeypatch.setattr(jobs_routes, "estimate_gpu_seconds", lambda *_args: 1.0)
+    monkeypatch.setattr(jobs_routes, "job_price", lambda *_args: 1.0)
     monkeypatch.setattr("web.api.org_isolation.resolve_clips_dir", lambda _request: "/clips")
 
     jobs_routes.submit_pipeline(

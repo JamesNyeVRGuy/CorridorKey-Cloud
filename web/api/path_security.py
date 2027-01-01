@@ -12,6 +12,8 @@ import zipfile
 
 from fastapi import HTTPException
 
+from backend.frame_numbers import FRAME_EXTS
+
 
 def safe_join(base: str, *parts: str) -> str:
     """Join path components and verify the result stays within base.
@@ -39,16 +41,8 @@ _MAX_ZIP_MEMBERS = 50_000  # sane limit for VFX sequences
 _MAX_EXTRACTED_BYTES = 20 * 1024**3  # 20 GB decompressed limit
 
 # Only extract files with these extensions from zips — reject everything else
-_ALLOWED_ZIP_EXTS = frozenset(
+_ALLOWED_ZIP_EXTS = FRAME_EXTS | frozenset(
     {
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".exr",
-        ".tif",
-        ".tiff",
-        ".bmp",
-        ".dpx",  # images
         ".mp4",
         ".mov",
         ".avi",

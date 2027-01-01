@@ -411,13 +411,13 @@ def test_agent_download_failed_progress_report_is_not_a_cancel(monkeypatch, tmp_
     monkeypatch.setattr("web.node.config.TEMP_DIR", str(tmp_path))
 
     base, stats = node._download_job_files(
-        {"id": "job-err", "job_type": "gvm_alpha", "clip_name": "shot", "params": {}}
+        {"id": "job-err", "job_type": "inference", "clip_name": "shot", "params": {}}
     )
     import shutil
 
     shutil.rmtree(base, ignore_errors=True)
 
-    assert stats.bytes_transferred == 1000
+    assert stats.bytes_transferred == 2000
     assert cancel_checks == 0
 
 

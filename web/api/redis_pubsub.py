@@ -5,9 +5,10 @@ Redis channels and relays messages to local WebSocket connections via
 ConnectionManager.
 
 Channels:
-    ck:ws:broadcast  — WS event fan-out across instances
-    ck:ws:cancel     — cross-instance job cancellation
-    ck:ws:close_user — cross-instance disconnect for banned users
+    ck:ws:broadcast   — WS event fan-out across instances
+    ck:ws:cancel      — cross-instance job cancellation
+    ck:ws:close_user  — cross-instance disconnect (ban, password change)
+    ck:ws:refresh_org — cross-instance org membership refresh
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 _subscriber_task: asyncio.Task | None = None
+_close_tasks: set[asyncio.Task] = set()  # held so they are not garbage collected
 
 
 async def _subscribe_loop(instance_id: str) -> None:
@@ -37,7 +39,7 @@ async def _subscribe_loop(instance_id: str) -> None:
         try:
             r = aioredis.from_url(url, decode_responses=True, socket_connect_timeout=5)
             pubsub = r.pubsub()
-            await pubsub.subscribe("ck:ws:broadcast", "ck:ws:cancel", "ck:ws:close_user")
+            await pubsub.subscribe("ck:ws:broadcast", "ck:ws:cancel", "ck:ws:close_user", "ck:ws:refresh_org")
             logger.info("Redis pub/sub subscriber connected")
 
             async for raw_message in pubsub.listen():
@@ -58,6 +60,9 @@ async def _subscribe_loop(instance_id: str) -> None:
 
                 elif channel == "ck:ws:close_user":
                     await _handle_close_user(data)
+
+                elif channel == "ck:ws:refresh_org":
+                    _handle_refresh_org(data)
 
         except asyncio.CancelledError:
             logger.info("Redis pub/sub subscriber shutting down")
@@ -109,7 +114,7 @@ def _handle_cancel(data: dict) -> None:
 
 
 async def _handle_close_user(data: dict) -> None:
-    """Close local WebSockets for a user banned on another replica."""
+    """Close local WebSockets for a ban or password change on another replica."""
     if not isinstance(data, dict):
         return
     user_id = data.get("user_id")
@@ -119,7 +124,22 @@ async def _handle_close_user(data: dict) -> None:
     code = raw_code if isinstance(raw_code, int) else 4003
     from .ws import manager
 
-    await manager.close_user(user_id, code)
+    # Not awaited: a slow client must not delay the subscriber's other messages.
+    task = asyncio.create_task(manager.close_user(user_id, code, str(data.get("keep_session") or "")))
+    _close_tasks.add(task)
+    task.add_done_callback(_close_tasks.discard)
+
+
+def _handle_refresh_org(data: dict) -> None:
+    """Reload cached org_ids for affected users after org delete or restore."""
+    if not isinstance(data, dict):
+        return
+    user_ids = data.get("user_ids")
+    if not isinstance(user_ids, list) or not user_ids:
+        return
+    from .ws import manager
+
+    manager.refresh_org_members_local([str(u) for u in user_ids])
 
 
 async def start_subscriber() -> None:
