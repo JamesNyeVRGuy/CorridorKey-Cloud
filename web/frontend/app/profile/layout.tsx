@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 
 export const metadata: Metadata = {
-	title: 'Profile — CorridorKey',
+	title: 'Settings — CorridorKey',
 };
 
 export default function ProfileLayout({ children }: { children: ReactNode }) {
