@@ -126,7 +126,7 @@ def test_redis_legacy_queued_job_is_claimed_as_inference_and_deduped(fake_redis,
     fake_redis.zadd("ck:queue", {"legacy-q": -100})
 
     # New inference job on same clip is deduplicated against queued legacy job
-    dup = GPUJob(JobType.INFERENCE, "shot-old")
+    dup = GPUJob(JobType.INFERENCE, "shot-old", org_id="org-1")
     assert state.submit(dup) is False
 
     # next_job loads legacy queued job as INFERENCE
@@ -145,7 +145,7 @@ def test_redis_legacy_queued_job_is_claimed_as_inference_and_deduped(fake_redis,
     assert stored["job_type"] == "inference"
 
     # Running upgraded job still dedups against new inference submission
-    assert state.submit(GPUJob(JobType.INFERENCE, "shot-old")) is False
+    assert state.submit(GPUJob(JobType.INFERENCE, "shot-old", org_id="org-1")) is False
 
 
 @pytest.mark.parametrize("legacy_type", ["gvm_alpha", "videomama_alpha"])
@@ -157,7 +157,7 @@ def test_old_queued_job_in_memory_and_old_node_claims_inference(legacy_type):
     assert queue.submit(old_queued) is True
 
     # Deduplicated with inference
-    assert queue.submit(GPUJob(JobType.INFERENCE, "shot-a")) is False
+    assert queue.submit(GPUJob(JobType.INFERENCE, "shot-a", org_id="org-1")) is False
 
     claimed = queue.claim_job("node-new", accepted_types=["inference"], vram_gb=8.0)
     assert claimed is not None and claimed.id == "mem-old"
