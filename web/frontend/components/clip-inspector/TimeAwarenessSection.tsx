@@ -24,7 +24,7 @@ export default function TimeAwarenessSection({
   return (
     <InspectorSection
       value="time"
-      title="Time Awareness"
+      title="Time awareness"
       summary={current.label}
     >
       <FieldRow

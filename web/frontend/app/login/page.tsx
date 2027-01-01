@@ -4,7 +4,10 @@ import { Suspense, useState, type KeyboardEvent } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { AuthError, login } from '@/lib/auth';
-import styles from './page.module.css';
+import { consumeAfterAuthPath } from '@/lib/entry';
+import AuthLayout from '@/components/auth/AuthLayout';
+import { Button } from '@/components/ui/button';
+import styles from '@/components/auth/auth.module.css';
 
 const SUSPENDED = 'This account has been suspended.';
 
@@ -31,7 +34,7 @@ function LoginForm() {
 			if (session.user.tier === 'pending') {
 				router.push(`/pending?email=${encodeURIComponent(email)}`);
 			} else {
-				router.push('/clips');
+				router.push(consumeAfterAuthPath());
 			}
 		} catch (e) {
 			if (e instanceof AuthError && e.code === 'email_not_confirmed') {
@@ -81,67 +84,54 @@ function LoginForm() {
 	return (
 		<>
 			<title>Login — CorridorKey</title>
-			<div className={styles['auth-page']}>
-				<div className={styles['auth-card']}>
-					<img src="/Corridor_Digital_Logo.svg" alt="Corridor Digital" className={styles['auth-logo']} />
-					<div className={styles['logo-row']}>
-						<h1 className={`${styles['auth-title']} mono`}>CORRIDORKEY</h1>
-						<span className={`${styles['beta-badge']} mono`}>BETA</span>
+			<AuthLayout title="Log in">
+				{resetDone && <div className={styles['auth-note']}>Password updated. Please log in.</div>}
+
+				{error && <div className={styles['auth-error']}>{error}</div>}
+
+				<div className={styles['auth-form']}>
+					<label className={styles['auth-field']}>
+						<span className={styles['field-label']}>Email</span>
+						<input
+							type="email"
+							className={styles['auth-input']}
+							value={email}
+							onChange={(e) => setEmail(e.target.value)}
+							placeholder="you@studio.com"
+							onKeyDown={onKeyDown}
+						/>
+					</label>
+					<label className={styles['auth-field']}>
+						<span className={styles['field-label']}>Password</span>
+						<input
+							type="password"
+							className={styles['auth-input']}
+							value={password}
+							onChange={(e) => setPassword(e.target.value)}
+							placeholder="••••••••"
+							onKeyDown={onKeyDown}
+						/>
+					</label>
+					<div className={styles['forgot-row']}>
+						{resetSent ? (
+							<span className={styles.success}>Reset link sent. Check your email.</span>
+						) : (
+							<button className={styles['forgot-btn']} onClick={handleForgotPassword} disabled={resetLoading}>
+								{resetLoading ? 'Sending...' : 'Forgot password?'}
+							</button>
+						)}
 					</div>
-					<p className={styles['auth-subtitle']}>Sign in to your account</p>
-
-					{resetDone && (
-						<div className={`${styles['auth-note']} mono`}>Password updated, please sign in.</div>
-					)}
-
-					{error && <div className={`${styles['auth-error']} mono`}>{error}</div>}
-
-					<div className={styles['auth-form']}>
-						<label className={styles['auth-field']}>
-							<span className={`${styles['field-label']} mono`}>EMAIL</span>
-							<input
-								type="email"
-								value={email}
-								onChange={(e) => setEmail(e.target.value)}
-								placeholder="you@studio.com"
-								onKeyDown={onKeyDown}
-							/>
-						</label>
-						<label className={styles['auth-field']}>
-							<span className={`${styles['field-label']} mono`}>PASSWORD</span>
-							<input
-								type="password"
-								value={password}
-								onChange={(e) => setPassword(e.target.value)}
-								placeholder="••••••••"
-								onKeyDown={onKeyDown}
-							/>
-						</label>
-						<div className={styles['forgot-row']}>
-							{resetSent ? (
-								<span className={`${styles['reset-sent']} mono`}>Reset link sent — check your email</span>
-							) : (
-								<button
-									className={styles['forgot-btn']}
-									onClick={handleForgotPassword}
-									disabled={resetLoading}
-								>
-									{resetLoading ? 'Sending...' : 'Forgot password?'}
-								</button>
-							)}
-						</div>
-						<button className={styles['auth-btn']} onClick={handleLogin} disabled={loading}>
-							{loading ? 'Signing in...' : 'Sign In'}
-						</button>
-					</div>
-
-					<div className={styles['auth-footer']}>
-						<span>
-							Need an account? <Link href="/signup">Sign up</Link>
-						</span>
-					</div>
+					<Button size="xl" onClick={handleLogin} disabled={loading}>
+						{loading ? 'Logging in...' : 'Log in'}
+					</Button>
 				</div>
-			</div>
+
+				<div className={styles['auth-footer']}>
+					<span>
+						New here? <Link href="/signup">Create an account</Link>
+					</span>
+				</div>
+			</AuthLayout>
 		</>
 	);
 }

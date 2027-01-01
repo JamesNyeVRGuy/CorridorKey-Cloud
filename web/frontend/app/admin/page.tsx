@@ -1,153 +1,120 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { useCallback, useEffect, useState } from 'react';
 import { adminFetch } from './adminFetch';
 import { LoadError, LoadingState } from '@/components/AsyncState';
-import styles from './page.module.css';
+import { Card, CardGrid, Row, Rows, Stat, Stats, TierBadge } from '@/components/page';
+import { UsageCharts } from './UsageCharts';
+import { hours, type Usage } from './usage';
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
+/** GET /api/admin/stats */
+interface PlatformStats {
+	users: { total: number; by_tier: Record<string, number> };
+	orgs: { total: number; personal: number; team: number };
+	gpu: { total_contributed_hours: number; total_consumed_hours: number; balance_hours: number };
+	jobs: { running: number; queued: number };
+	nodes: { total: number; online: number; busy: number };
+}
 
 export default function AdminOverviewPage() {
-	const router = useRouter();
-	const [stats, setStats] = useState<any>(null);
-	const [pendingCount, setPendingCount] = useState(0);
-	const [userCount, setUserCount] = useState(0);
-	const [orgCount, setOrgCount] = useState(0);
-	const [loading, setLoading] = useState(true);
+	const [data, setData] = useState<{ stats: PlatformStats; usage: Usage } | null>(null);
 	const [loadError, setLoadError] = useState(false);
-	const [loadAttempt, setLoadAttempt] = useState(0);
+
+	const load = useCallback(async () => {
+		setLoadError(false);
+		try {
+			const [stats, usage] = await Promise.all([
+				adminFetch('/api/admin/stats'),
+				adminFetch('/api/admin/usage?by=month&count=1'),
+			]);
+			setData({ stats, usage });
+		} catch {
+			setLoadError(true);
+		}
+	}, []);
 
 	useEffect(() => {
-		let cancelled = false;
-		setLoading(true);
-		setLoadError(false);
-		(async () => {
-			try {
-				// /api/admin/users is paginated
-				// (CRKY-179) and return {users, total, limit, offset}. We want
-				// the real count, not the size of the first page, so read total.
-				// /api/admin/stats already walks every user server-side for the
-				// by-tier breakdown, so we prefer its numbers when present and
-				// fall back to the paginated total only if stats is missing.
-				const [statsRes, usersRes, pendingRes, orgsRes] = await Promise.all([
-					adminFetch('/api/admin/stats'),
-					adminFetch('/api/admin/users?limit=1'),
-					adminFetch('/api/admin/users/overview'),
-					adminFetch('/api/admin/orgs'),
-				]);
-				if (cancelled) return;
-				setStats(statsRes);
-				setUserCount(statsRes?.users?.total ?? pendingRes?.counts?.total ?? usersRes.total ?? usersRes.users?.length ?? 0);
-				setPendingCount(pendingRes?.counts?.pending ?? 0);
-				setOrgCount(statsRes?.orgs?.total ?? orgsRes.orgs?.length ?? 0);
-			} catch {
-				if (!cancelled) setLoadError(true);
-			} finally {
-				if (!cancelled) setLoading(false);
-			}
-		})();
-		return () => { cancelled = true; };
-	}, [loadAttempt]);
-
-	if (loading) {
-		return <LoadingState label="Loading admin overview" />;
-	}
+		void load();
+	}, [load]);
 
 	if (loadError) {
 		return (
 			<LoadError
 				title="Could not load admin overview"
 				message="The admin API did not respond. Check the connection and try again."
-				onRetry={() => setLoadAttempt((n) => n + 1)}
+				onRetry={load}
 			/>
 		);
 	}
+	if (!data) return <LoadingState label="Loading admin overview" />;
+
+	const { stats, usage } = data;
+	const { this_month: month, last_month: last, monthly_grant: grant } = usage;
+	const pending = stats.users.by_tier.pending ?? 0;
 
 	return (
 		<>
-			{/* Quick stats cards */}
-			<div className={styles['stat-grid']}>
-				<button className={styles['stat-card']} onClick={() => router.push('/admin/users')}>
-					<span className={styles['stat-value']}>{pendingCount}</span>
-					<span className={`${styles['stat-label']} mono`}>PENDING CONFIRMATION</span>
-					{pendingCount > 0 && <span className={styles['stat-alert']}></span>}
-				</button>
-				<button className={styles['stat-card']} onClick={() => router.push('/admin/users')}>
-					<span className={styles['stat-value']}>{userCount}</span>
-					<span className={`${styles['stat-label']} mono`}>TOTAL USERS</span>
-				</button>
-				<div className={styles['stat-card']}>
-					<span className={styles['stat-value']}>{orgCount}</span>
-					<span className={`${styles['stat-label']} mono`}>ORGANIZATIONS</span>
-				</div>
-				<div className={styles['stat-card']}>
-					<span className={styles['stat-value']}>
-						{stats?.nodes?.online ?? 0}
-						<span className={styles['stat-sub']}>/{stats?.nodes?.total ?? 0}</span>
-					</span>
-					<span className={`${styles['stat-label']} mono`}>NODES ONLINE</span>
-				</div>
-				<div className={styles['stat-card']}>
-					<span className={styles['stat-value']}>{stats?.nodes?.gpus ?? 0}</span>
-					<span className={`${styles['stat-label']} mono`}>TOTAL GPUs</span>
-				</div>
-				<button className={styles['stat-card']} onClick={() => router.push('/admin/system')}>
-					<span className={`${styles['stat-value']} mono`} style={{ fontSize: 14 }}>
-						{stats?.queue?.running ?? 0} run / {stats?.queue?.queued ?? 0} queue
-					</span>
-					<span className={`${styles['stat-label']} mono`}>JOB QUEUE</span>
-				</button>
-			</div>
+			<Stats>
+				<Stat
+					label="Granted this month"
+					value={hours(month.granted)}
+					detail={`Last month ${hours(last.granted)}`}
+				/>
+				<Stat
+					label="Used this month"
+					value={hours(month.used)}
+					detail={`Last month ${hours(last.used)}`}
+				/>
+				<Stat
+					label="Jobs running"
+					value={stats.jobs.running}
+					detail={`${stats.jobs.queued} queued`}
+					href="/jobs"
+				/>
+				<Stat
+					label="Nodes online"
+					value={stats.nodes.online}
+					of={`of ${stats.nodes.total}`}
+					detail={`${stats.nodes.busy} busy`}
+					href="/nodes"
+				/>
+				<Stat
+					label="Users"
+					value={stats.users.total}
+					detail={`${usage.series[0].signups} new this month${pending ? `, ${pending} unconfirmed` : ''}`}
+					href="/admin/users"
+				/>
+			</Stats>
 
-			{/* Platform stats breakdown */}
-			{stats && (
-				<div className={styles['section-grid']}>
-					<div className={styles['section-card']}>
-						<h3 className={`${styles['section-title']} mono`}>USERS BY TIER</h3>
-						<div className={styles['tier-list']}>
-							{Object.entries(stats.users?.by_tier ?? {}).map(([tier, count]) => (
-								<div className={styles['tier-row']} key={tier}>
-									<span className={`${styles['tier-badge']} mono`} data-tier={tier}>
-										{tier}
-									</span>
-									<span className={`${styles['tier-count']} mono`}>{String(count)}</span>
-								</div>
+			<UsageCharts />
+
+			<CardGrid columns={3}>
+				<Card title="Monthly credits" hint="Given once a month to every confirmed account that isn't banned.">
+					<Rows>
+						<Row label="Accounts">{grant.accounts.toLocaleString()}</Row>
+						<Row label="Each">{hours(grant.hours_each)}</Row>
+						<Row label="Total per month">{hours(grant.hours_total)}</Row>
+					</Rows>
+				</Card>
+				<Card title="Credits since launch" hint="Free and earned hours together.">
+					<Rows>
+						<Row label="Added">{hours(stats.gpu.total_contributed_hours)}</Row>
+						<Row label="Used">{hours(stats.gpu.total_consumed_hours)}</Row>
+						<Row label="Balance">{hours(stats.gpu.balance_hours)}</Row>
+					</Rows>
+				</Card>
+				<Card title="Accounts" hint={`${stats.orgs.personal} personal and ${stats.orgs.team} team organizations.`}>
+					<Rows>
+						{Object.entries(stats.users.by_tier)
+							.filter(([, n]) => n > 0)
+							.map(([tier, n]) => (
+								<Row key={tier} label={<TierBadge tier={tier} />}>
+									{n}
+								</Row>
 							))}
-						</div>
-					</div>
-					<div className={styles['section-card']}>
-						<h3 className={`${styles['section-title']} mono`}>GPU CREDITS</h3>
-						<div className={styles['credit-stats']}>
-							<div className={styles['credit-row']}>
-								<span className={styles['credit-label']}>Contributed</span>
-								<span className={`${styles['credit-value']} mono`} style={{ color: 'var(--state-complete)' }}>
-									{((stats.credits?.total_contributed ?? 0) / 3600).toFixed(1)}h
-								</span>
-							</div>
-							<div className={styles['credit-row']}>
-								<span className={styles['credit-label']}>Consumed</span>
-								<span className={`${styles['credit-value']} mono`} style={{ color: 'var(--state-error)' }}>
-									{((stats.credits?.total_consumed ?? 0) / 3600).toFixed(1)}h
-								</span>
-							</div>
-						</div>
-					</div>
-					<div className={styles['section-card']}>
-						<h3 className={`${styles['section-title']} mono`}>ORGANIZATIONS</h3>
-						<div className={styles['tier-list']}>
-							<div className={styles['tier-row']}>
-								<span>Personal</span>
-								<span className={`${styles['tier-count']} mono`}>{stats.orgs?.personal ?? 0}</span>
-							</div>
-							<div className={styles['tier-row']}>
-								<span>Team</span>
-								<span className={`${styles['tier-count']} mono`}>{stats.orgs?.team ?? 0}</span>
-							</div>
-						</div>
-					</div>
-				</div>
-			)}
+					</Rows>
+				</Card>
+			</CardGrid>
 		</>
 	);
 }

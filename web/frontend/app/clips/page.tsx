@@ -17,6 +17,7 @@ import { toast } from '@/lib/stores/toasts';
 import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import UploadModal from './UploadModal';
 import { useClipUpload } from './useClipUpload';
+import { stateLabel } from '@/lib/utils';
 import styles from './page.module.css';
 
 const STATES = ['RAW', 'READY', 'COMPLETE', 'ERROR', 'EXTRACTING', 'MASKED'];
@@ -193,7 +194,7 @@ export default function ClipsPage() {
 				},
 			},
 			SEPARATOR,
-			{ label: 'Clear Selection', action: clearSelection },
+			{ label: 'Clear selection', action: clearSelection },
 		]);
 	}
 
@@ -242,7 +243,7 @@ export default function ClipsPage() {
 				},
 			},
 			{
-				label: 'Delete Project',
+				label: 'Delete project',
 				danger: true,
 				action: () => deleteProject(project.name, project.display_name),
 			},
@@ -309,7 +310,7 @@ export default function ClipsPage() {
 				action: () => router.push(`/clips/${encodeURIComponent(clip.name)}`),
 			},
 			{
-				label: 'Run Full Pipeline',
+				label: 'Run full pipeline',
 				disabled: clip.state === 'COMPLETE',
 				action: async () => {
 					await api.jobs.submitPipeline([clip.name]);
@@ -319,7 +320,7 @@ export default function ClipsPage() {
 			SEPARATOR,
 			...(allMoveItems.length > 0 ? [...allMoveItems, SEPARATOR] : []),
 			{
-				label: 'Delete Clip',
+				label: 'Delete clip',
 				danger: true,
 				action: async () => {
 					if (confirm(`Delete clip "${clip.name}"?`)) {
@@ -461,7 +462,7 @@ export default function ClipsPage() {
 				<ClipCard clip={clip} />
 				{withMoveSelect && projects.length > 1 && (
 					<select
-						className={cx(styles['move-select'], 'mono')}
+						className={styles['move-select']}
 						value=""
 						onChange={async (e) => {
 							const target = e.target.value;
@@ -500,15 +501,15 @@ export default function ClipsPage() {
 					<div className={styles['header-left']}>
 						<h1 className={styles['page-title']}>Projects</h1>
 						{!loading && (
-							<span className={cx(styles['header-count'], 'mono')}>
-								{projects.length} projects &middot; {totalClips} clips
+							<span className={styles['header-count']}>
+								{projects.length} {projects.length === 1 ? 'project' : 'projects'} &middot; {totalClips} {totalClips === 1 ? 'clip' : 'clips'}
 							</span>
 						)}
 					</div>
 					<div className={styles['header-actions']}>
 						<button type="button" className={styles['btn-ghost']} onClick={() => setShowCreateForm((v) => !v)} title="New project">
 							<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
-							New Project
+							New project
 						</button>
 						<label className={cx(styles['btn-accent'], uploading && styles.disabled)} data-tour="clips-upload">
 							<svg width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 2v8M3 6l4-4 4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /><path d="M2 11h10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
@@ -550,22 +551,22 @@ export default function ClipsPage() {
 				<div className={styles['filter-bar']}>
 					<input
 						type="text"
-						className={cx(styles['filter-search'], 'mono')}
+						className={styles['filter-search']}
 						placeholder="Search clips or projects..."
 						value={searchQuery}
 						onChange={(e) => setSearchQuery(e.target.value)}
 					/>
 					<div className={styles['state-toggles']}>
-						<button type="button" className={cx(styles['state-btn'], 'mono', stateFilter === 'all' && styles.active)} onClick={() => setStateFilter('all')}>All</button>
+						<button type="button" className={cx(styles['state-btn'], stateFilter === 'all' && styles.active)} onClick={() => setStateFilter('all')}>All</button>
 						{STATES.map((s) => (
 							<button
 								key={s}
 								type="button"
-								className={cx(styles['state-btn'], 'mono', stateFilter === s && styles.active)}
+								className={cx(styles['state-btn'], stateFilter === s && styles.active)}
 								data-state={s}
 								onClick={() => setStateFilter(stateFilter === s ? 'all' : s)}
 							>
-								{s}
+								{stateLabel(s)}
 							</button>
 						))}
 					</div>
@@ -573,7 +574,7 @@ export default function ClipsPage() {
 
 				{hasSelection && (
 					<div className={styles['selection-bar']}>
-						<span className={cx(styles['selection-count'], 'mono')}>
+						<span className={styles['selection-count']}>
 							{selectedClips.size} clip{selectedClips.size !== 1 ? 's' : ''} selected
 						</span>
 						<button type="button" className={styles['btn-ghost-sm']} onClick={(e) => showSelectionContext(e)}>Actions</button>
@@ -582,7 +583,7 @@ export default function ClipsPage() {
 				)}
 
 				{(uploadError || (error && projects.length > 0)) && (
-					<div className={cx(styles['error-banner'], 'mono')} role="alert">
+					<div className={styles['error-banner']} role="alert">
 						{uploadError || error}
 					</div>
 				)}
@@ -590,7 +591,7 @@ export default function ClipsPage() {
 				{uploading && (
 					<div className={styles['upload-bar']}>
 						<div className={styles['upload-bar-fill']} style={{ width: `${uploadProgress}%` }} />
-						<span className={cx(styles['upload-bar-text'], 'mono')}>Uploading {uploadProgress}%</span>
+						<span className={styles['upload-bar-text']}>Uploading {uploadProgress}%</span>
 					</div>
 				)}
 
@@ -614,7 +615,7 @@ export default function ClipsPage() {
 								<p className={styles['empty-text']}>No clips match your filters</p>
 								<button
 									type="button"
-									className={cx(styles['btn-ghost-sm'], 'mono')}
+									className={styles['btn-ghost-sm']}
 									onClick={() => {
 										setSearchQuery('');
 										setStateFilter('all');
@@ -671,11 +672,11 @@ export default function ClipsPage() {
 											<path d="M3 4.5l3 3 3-3" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
 										</svg>
 										<span className={styles['project-name']}>{project.display_name}</span>
-										<span className={cx(styles['project-count'], 'mono')}>
+										<span className={styles['project-count']}>
 											{project.clip_count} clip{project.clip_count !== 1 ? 's' : ''}
 										</span>
 										{project.created && (
-											<span className={cx(styles['project-date'], 'mono')}>{new Date(project.created).toLocaleDateString()}</span>
+											<span className={styles['project-date']}>{new Date(project.created).toLocaleDateString()}</span>
 										)}
 										<button
 											type="button"
@@ -719,7 +720,7 @@ export default function ClipsPage() {
 																<path d="M2 4h5l2 2h5v7H2V4z" stroke="currentColor" strokeWidth="1.2" fill="none" />
 															</svg>
 															<span className={styles['folder-name']}>{folder.display_name}</span>
-															<span className={cx(styles['folder-count'], 'mono')}>{folder.clips.length}</span>
+															<span className={styles['folder-count']}>{folder.clips.length}</span>
 														</div>
 														{!folderCollapsed && (
 															<div className={cx(styles['clip-grid'], styles['folder-clips'])}>
@@ -731,7 +732,7 @@ export default function ClipsPage() {
 											})}
 											{/* Loose clips (no folder) */}
 											{project.clips.length === 0 && (!project.folders || project.folders.length === 0) && (
-												<p className={cx(styles['no-clips'], 'mono')}>Drop clips here or upload new ones</p>
+												<p className={styles['no-clips']}>Drop clips here or upload new ones</p>
 											)}
 											{project.clips.length > 0 && (
 												<div className={styles['clip-grid']}>

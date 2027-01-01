@@ -503,7 +503,7 @@ def test_lost_lock_stops_retention(env, monkeypatch):
 
     monkeypatch.setattr("backend.clip_state.scan_clips_dir", lambda *a, **k: [_Clip(p) for p in clips])
     monkeypatch.setattr(clip_retention, "_get_org_tier", lambda _org: "member")
-    monkeypatch.setattr(clip_retention, "_get_clip_age_days", lambda *a: 999)
+    monkeypatch.setattr(clip_retention, "_get_clip_created_at", lambda *a, **k: 0.0)
 
     run = cache_runs.run_retention(str(base), should_stop=lambda: not (clips[0] / "Output").exists())
 

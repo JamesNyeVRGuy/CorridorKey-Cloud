@@ -63,7 +63,7 @@ export default function KeyboardHelp() {
 		>
 			<div className={styles['kb-panel']} onClick={(e) => e.stopPropagation()}>
 				<div className={styles['kb-header']}>
-					<h2>Keyboard Shortcuts</h2>
+					<h2>Keyboard shortcuts</h2>
 					<button
 						type="button"
 						ref={closeRef}

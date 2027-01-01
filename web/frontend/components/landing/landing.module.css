@@ -1,0 +1,850 @@
+@property --ck-slice-a {
+	syntax: '<percentage>';
+	inherits: true;
+	initial-value: 70%;
+}
+@property --ck-slice-m {
+	syntax: '<percentage>';
+	inherits: true;
+	initial-value: 80%;
+}
+@property --ck-slice-d {
+	syntax: '<percentage>';
+	inherits: true;
+	initial-value: 90%;
+}
+
+.landing {
+	--ck-line: rgba(255, 255, 255, 0.1);
+	background: var(--surface-0);
+	color: var(--text-primary);
+	font-family: var(--font-sans);
+	font-size: 17px;
+	line-height: 1.55;
+	font-weight: 400;
+	-webkit-font-smoothing: antialiased;
+	overflow-x: clip;
+	min-height: 100vh;
+}
+
+:where(.landing) a {
+	color: inherit;
+	text-decoration: none;
+}
+
+.landing p {
+	color: var(--text-secondary);
+	text-wrap: pretty;
+}
+
+.landing h1,
+.landing h2 {
+	text-wrap: balance;
+	line-height: 1;
+	letter-spacing: -0.034em;
+	font-weight: 700;
+}
+
+.landing h1 {
+	font-size: clamp(46px, 6.2vw, 88px);
+}
+
+.landing h2 {
+	font-size: clamp(38px, 5vw, 68px);
+	font-weight: 600;
+}
+
+.wrap {
+	max-width: 1240px;
+	margin: 0 auto;
+	padding-inline: 32px;
+}
+
+.srOnly {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	margin: -1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+	border: 0;
+}
+
+/* Nav */
+.nav {
+	height: 84px;
+	display: flex;
+	align-items: center;
+	gap: 28px;
+	padding: 0 32px;
+	border-bottom: 1px solid var(--ck-line);
+}
+
+.logo {
+	font-size: clamp(30px, 3.1vw, 44px);
+	margin-right: auto;
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+
+.navLink {
+	color: var(--text-secondary);
+	font-size: 15px;
+	white-space: nowrap;
+	transition: color 0.15s ease;
+}
+
+.navLink:hover {
+	color: var(--text-primary);
+}
+
+.navActions {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	flex-shrink: 0;
+}
+
+/* Hero */
+/* The plate is open by default; HeroStage moves the dividers. */
+.stage {
+	--ck-slice-a: 70%;
+	--ck-slice-m: 80%;
+	--ck-slice-d: 90%;
+	--ck-stage-x: 50%;
+	position: relative;
+	/* Leaves room for the headline on the first screen. The artwork is 4:1, so below 25vw it would
+	   lose the top and bottom of the character. */
+	height: max(25vw, min(560px, 100svh - 430px));
+	overflow: hidden;
+	transition:
+		--ck-slice-a 0.5s cubic-bezier(0.22, 1, 0.36, 1),
+		--ck-slice-m 0.5s cubic-bezier(0.22, 1, 0.36, 1),
+		--ck-slice-d 0.5s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Only a source for the canvas. Not display: none, which can stop playback. */
+.stageVideo {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	opacity: 0;
+	pointer-events: none;
+}
+
+.stageLayers {
+	position: absolute;
+	inset: 0;
+}
+
+.stageLayer {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	background-size: cover;
+	background-position: var(--ck-stage-x) 50%;
+}
+
+.stageCanvas {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	visibility: hidden;
+	/* Read by heroRenderer. */
+	object-position: var(--ck-stage-x) 50%;
+}
+
+.stageLayers[data-playing] .stageCanvas {
+	visibility: visible;
+}
+
+/* The canvas draws these itself. */
+.stageLayers[data-playing] .stageLayer,
+.stageLayers[data-playing] .divider {
+	visibility: hidden;
+}
+
+.slicePlate {
+	background-image: url('/landing/hero-plate.webp');
+}
+
+.sliceMatte {
+	background-image: url('/landing/hero-matte.webp');
+	clip-path: polygon(var(--ck-slice-a) 0, 100% 0, 100% 100%, calc(var(--ck-slice-a) - 8%) 100%);
+}
+
+.sliceFg {
+	background-image: url('/landing/hero-fg.webp');
+	clip-path: polygon(var(--ck-slice-m) 0, 100% 0, 100% 100%, calc(var(--ck-slice-m) - 8%) 100%);
+}
+
+.sliceComp {
+	background-image: url('/landing/hero-comp.webp');
+	clip-path: polygon(var(--ck-slice-d) 0, 100% 0, 100% 100%, calc(var(--ck-slice-d) - 8%) 100%);
+}
+
+.divider {
+	position: absolute;
+	inset: 0;
+	background: var(--accent);
+	clip-path: polygon(
+		var(--ck-div) 0,
+		calc(var(--ck-div) + 2px) 0,
+		calc(var(--ck-div) - 8% + 2px) 100%,
+		calc(var(--ck-div) - 8%) 100%
+	);
+}
+
+.divA {
+	--ck-div: var(--ck-slice-a);
+}
+
+.divM {
+	--ck-div: var(--ck-slice-m);
+}
+
+.divD {
+	--ck-div: var(--ck-slice-d);
+}
+
+.passLabel {
+	position: absolute;
+	bottom: 14px;
+	font-weight: 500;
+	font-size: 15px;
+	line-height: 1.4;
+	color: var(--text-primary);
+	background: rgba(0, 0, 0, 0.78);
+	padding: 4px 11px;
+	border-radius: 5px;
+	pointer-events: none;
+	transition: opacity 0.2s;
+}
+
+.lblPlate {
+	left: 1.5%;
+}
+
+.lblMatte {
+	left: calc(var(--ck-slice-a) - 5%);
+}
+
+.lblFg {
+	left: calc(var(--ck-slice-m) - 5%);
+}
+
+.lblComp {
+	left: calc(var(--ck-slice-d) - 5%);
+}
+
+.headlineGrid {
+	display: grid;
+	grid-template-columns: 1.35fr 1fr;
+	gap: 56px;
+	align-items: start;
+	padding-top: 44px;
+	padding-bottom: 120px;
+}
+
+.headlineGrid p {
+	font-size: 19px;
+	margin-bottom: 26px;
+}
+
+.cta {
+	display: flex;
+	gap: 12px;
+	flex-wrap: wrap;
+}
+
+.landing .src {
+	font-size: 15px;
+	margin: 22px 0 0;
+	color: var(--text-tertiary);
+}
+
+.landing .src a,
+.landing .inlineLink {
+	color: var(--text-primary);
+	text-decoration: underline;
+	text-underline-offset: 3px;
+	text-decoration-color: rgba(255, 255, 255, 0.4);
+}
+
+.landing .src a:hover,
+.landing .inlineLink:hover {
+	text-decoration-color: var(--accent);
+}
+
+/* How it works */
+.how {
+	background: var(--surface-1);
+	padding: 112px 0 104px;
+}
+
+.howTop {
+	display: grid;
+	grid-template-columns: 1.2fr 1fr;
+	gap: 56px;
+	align-items: end;
+	margin-bottom: 64px;
+}
+
+.howTop p {
+	font-size: 19px;
+}
+
+.diagram {
+	width: 100%;
+	display: block;
+	overflow: visible;
+}
+
+.diagramDesktop {
+	display: block;
+}
+
+.diagramMobile {
+	display: none;
+}
+
+.deadWire {
+	stroke: #54534a;
+	stroke-dasharray: 5 6;
+}
+
+.diagram div {
+	font-family: var(--font-sans);
+}
+
+.cardBox {
+	height: 100%;
+	background: var(--surface-2);
+	border: 1px solid rgba(255, 255, 255, 0.16);
+	border-radius: 12px;
+	padding: 18px;
+	color: var(--text-primary);
+}
+
+.cardBox > b {
+	display: block;
+	font-size: 17px;
+	font-weight: 600;
+	margin-bottom: 12px;
+}
+
+.film {
+	display: flex;
+	gap: 3px;
+}
+
+.spriteGreen,
+.spriteKeyed {
+	background-size: 1600% 100%;
+	display: block;
+}
+
+.spriteGreen {
+	background-image: url('/landing/frames-green.webp');
+}
+
+.spriteKeyed {
+	background-image: url('/landing/frames-keyed.webp');
+}
+
+.film span {
+	flex: 1;
+	aspect-ratio: 1.6;
+	border-radius: 3px;
+}
+
+.cardBox small {
+	display: block;
+	font-size: 14px;
+	color: var(--text-secondary);
+	margin: 6px 0 15px;
+}
+
+.queueRow {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	padding: 7px 0;
+	border-top: 1px solid var(--ck-line);
+	font-size: 15px;
+}
+
+.queueThumb {
+	width: 45px;
+	height: 28px;
+	border-radius: 3px;
+	flex: none;
+}
+
+.queueRow b {
+	font-weight: 500;
+}
+
+.queueRow em {
+	margin-left: auto;
+	font-style: normal;
+	color: var(--text-tertiary);
+	font-size: 14px;
+}
+
+.gpuCard {
+	height: 100%;
+	background: var(--surface-2);
+	border: 1px solid rgba(255, 255, 255, 0.16);
+	border-radius: 10px;
+	padding: 9px 14px;
+	color: var(--text-primary);
+	position: relative;
+	overflow: hidden;
+}
+
+.gpuHeader {
+	display: flex;
+	justify-content: space-between;
+	gap: 8px;
+	font-size: 15px;
+	white-space: nowrap;
+}
+
+.gpuCard b {
+	font-weight: 600;
+}
+
+.gpuCard em {
+	font-style: normal;
+	color: var(--text-tertiary);
+	font-size: 14px;
+}
+
+.landing .gpuCard p {
+	font-size: 14px;
+	line-height: 1.5;
+	white-space: nowrap;
+}
+
+.progressTrack {
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	height: 4px;
+	background: var(--surface-4);
+}
+
+.progressFill {
+	display: block;
+	height: 100%;
+	background: var(--accent);
+	transform-origin: 0 0;
+	animation: ckProgress linear infinite;
+}
+
+@keyframes ckProgress {
+	from {
+		transform: scaleX(0);
+	}
+	94%, to {
+		transform: scaleX(1);
+	}
+}
+
+.diagram[data-paused] .progressFill {
+	animation-play-state: paused;
+}
+
+.prog7 {
+	animation-duration: 7s;
+	animation-delay: -2s;
+}
+
+.prog5 {
+	animation-duration: 5s;
+	animation-delay: -1s;
+}
+
+.prog8 {
+	animation-duration: 8s;
+	animation-delay: -4s;
+}
+
+.gpuOffline {
+	border-style: dashed;
+	border-color: rgba(255, 255, 255, 0.14);
+	background: #100f0d;
+}
+
+.gpuOffline b {
+	color: var(--text-secondary);
+}
+
+.gpuOffline em,
+.landing .gpuOffline p {
+	color: var(--text-tertiary);
+}
+
+.packet {
+	width: 48px;
+	height: 30px;
+	border-radius: 4px;
+	border: 1.5px solid #000;
+}
+
+.steps {
+	display: grid;
+	grid-template-columns: repeat(4, 1fr);
+	gap: 32px;
+	margin-top: 60px;
+}
+
+.steps h3 {
+	font-size: 20px;
+	font-weight: 600;
+	letter-spacing: -0.01em;
+	margin-bottom: 6px;
+}
+
+.steps p {
+	font-size: 16px;
+}
+
+/* Catch banner */
+.catch {
+	background: var(--accent);
+	color: var(--surface-1);
+	padding: 104px 0;
+}
+
+.catchGrid {
+	display: grid;
+	grid-template-columns: 1.15fr 1fr;
+	gap: 56px;
+	align-items: start;
+}
+
+.landing .catch h2 {
+	font-size: clamp(46px, 6.4vw, 92px);
+	font-weight: 700;
+	color: var(--surface-1);
+}
+
+.landing .catch p {
+	color: #2b2a08;
+	font-size: 20px;
+}
+
+.landing .catch .catchLead {
+	color: var(--surface-1);
+	font-size: 32px;
+	font-weight: 600;
+	letter-spacing: -0.02em;
+	line-height: 1.15;
+	margin: 10px 0 18px;
+}
+
+.catch strong {
+	font-weight: 600;
+	color: var(--surface-1);
+}
+
+/* Farm stats */
+.farm {
+	padding: 116px 0 0;
+	background: var(--surface-0);
+}
+
+.farmIntro {
+	display: grid;
+	grid-template-columns: 1.15fr 1fr;
+	gap: 56px;
+	align-items: end;
+	margin-bottom: 56px;
+}
+
+.farmIntro p {
+	font-size: 19px;
+}
+
+.nums {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	align-items: flex-end;
+	column-gap: clamp(28px, 4vw, 56px);
+	row-gap: 28px;
+	padding-top: 24px;
+	padding-bottom: 120px;
+}
+
+.statItem {
+	min-width: 0;
+	max-width: 100%;
+}
+
+.statValue {
+	display: block;
+	font-size: clamp(42px, 10.6vw, 158px);
+	font-weight: 700;
+	letter-spacing: -0.05em;
+	line-height: 0.95;
+	color: var(--accent);
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.statLabel {
+	display: block;
+	font-size: 22px;
+	color: var(--text-primary);
+	margin-top: 4px;
+}
+
+/* Join CTA */
+.join {
+	position: relative;
+	background: #03260a;
+	overflow: hidden;
+}
+
+.join::before {
+	content: '';
+	position: absolute;
+	inset: 0 -14% 0 34%;
+	background:
+		linear-gradient(90deg, #03260a 0, rgba(3, 38, 10, 0.55) 22%, rgba(3, 38, 10, 0) 44%),
+		url('/landing/green.webp') 50% 42% / cover;
+}
+
+.joinInner {
+	position: relative;
+	padding-top: 128px;
+	padding-bottom: 128px;
+}
+
+.join h2 {
+	font-size: clamp(46px, 6.6vw, 96px);
+	font-weight: 700;
+	max-width: 9.5em;
+	margin-bottom: 24px;
+	color: var(--text-primary);
+}
+
+.landing .join p {
+	color: #dcebd9;
+	font-size: 19px;
+	max-width: 31em;
+	margin-bottom: 32px;
+}
+
+.join small {
+	display: block;
+	margin-top: 22px;
+	font-size: 15px;
+	color: #c3d6c0;
+}
+
+/* Footer */
+.footer {
+	padding: 32px 0;
+	background: var(--surface-0);
+	color: var(--text-tertiary);
+	font-size: 15px;
+}
+
+.footerLinks {
+	display: flex;
+	gap: 26px;
+	flex-wrap: wrap;
+}
+
+.footerLinks a {
+	transition: color 0.15s ease;
+}
+
+.footerLinks a:hover {
+	color: var(--text-primary);
+}
+
+@media (max-width: 1240px) {
+	/* Collapsed sections are too narrow for their labels here. */
+	.stage[data-active='0'] .passLabel:not([data-section='0']),
+	.stage[data-active='1'] .passLabel:not([data-section='1']),
+	.stage[data-active='2'] .passLabel:not([data-section='2']),
+	.stage[data-active='3'] .passLabel:not([data-section='3']) {
+		opacity: 0;
+	}
+}
+
+@media (max-width: 860px) {
+	.nav {
+		padding: 0 16px;
+		height: 60px;
+		gap: 8px;
+	}
+
+	.navLink {
+		display: none;
+	}
+
+	.navActions {
+		gap: 8px;
+	}
+
+	.wrap {
+		padding-inline: 20px;
+	}
+
+	.stage {
+		/* Moves the character towards the open plate. */
+		--ck-stage-x: 55%;
+		height: clamp(220px, 100svh - 440px, 380px);
+	}
+
+	.passLabel {
+		font-size: 13px;
+		padding: 3px 7px;
+		bottom: 10px;
+	}
+
+	.headlineGrid,
+	.howTop,
+	.farmIntro,
+	.catchGrid {
+		grid-template-columns: 1fr;
+		gap: 20px;
+	}
+
+	.headlineGrid {
+		padding-top: 32px;
+		padding-bottom: 76px;
+	}
+
+	.headlineGrid p,
+	.howTop p,
+	.farmIntro p,
+	.landing .join p {
+		font-size: 17px;
+	}
+
+	.how {
+		padding: 76px 0;
+	}
+
+	.howTop {
+		margin-bottom: 38px;
+	}
+
+	.diagramDesktop {
+		display: none;
+	}
+
+	.diagramMobile {
+		display: block;
+		max-width: 430px;
+		margin: 0 auto;
+	}
+
+	.diagramMobile .gpuCard em {
+		display: none;
+	}
+
+	.diagramMobile .gpuOffline p::after {
+		content: 'offline';
+	}
+
+	.steps {
+		grid-template-columns: 1fr;
+		gap: 24px;
+		margin-top: 44px;
+	}
+
+	.catch {
+		padding: 76px 0;
+	}
+
+	.farm {
+		padding-top: 76px;
+	}
+
+	.farmIntro {
+		margin-bottom: 34px;
+	}
+
+	.nums {
+		justify-content: flex-start;
+		column-gap: 36px;
+		row-gap: 20px;
+		padding-top: 20px;
+		padding-bottom: 76px;
+	}
+
+	.statValue {
+		font-size: clamp(38px, 11.5vw, 72px);
+	}
+
+	.statLabel {
+		font-size: 15px;
+		white-space: nowrap;
+	}
+
+	.join::before {
+		inset: 0 0 auto 0;
+		height: 330px;
+		background:
+			linear-gradient(0deg, #03260a 0, rgba(3, 38, 10, 0) 45%),
+			url('/landing/green.webp') 50% 40% / auto 118%;
+	}
+
+	.joinInner {
+		padding-top: 318px;
+		padding-bottom: 64px;
+	}
+}
+
+@media (max-width: 560px) {
+	/* The phone clip is already cropped around the subject; the still images are not. */
+	.stageCanvas {
+		object-position: 50% 50%;
+	}
+
+	.logo {
+		font-size: clamp(22px, 7.3vw, 34px);
+	}
+}
+
+@media (max-width: 360px) {
+	.nav {
+		padding: 0 12px;
+	}
+
+	.wrap {
+		padding-inline: 16px;
+	}
+
+	.statValue {
+		font-size: clamp(34px, 11.2vw, 48px);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.landing * {
+		animation-play-state: paused !important;
+	}
+
+	.stage {
+		transition: none;
+	}
+
+	.progressFill {
+		animation: none !important;
+		transform: scaleX(0.55);
+	}
+}

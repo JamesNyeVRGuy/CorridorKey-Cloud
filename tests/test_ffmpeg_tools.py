@@ -1,5 +1,6 @@
 import shutil
 import subprocess
+import threading
 
 import pytest
 
@@ -139,3 +140,54 @@ def test_alpha_hint_sequence_video_is_lossless_grayscale(tmp_path):
         decoded.append(int(frame[0, 0, 0]))
     cap.release()
     assert decoded == values
+
+
+def _video(path, *filters, rate="30", codec=("-c:v", "libx264")):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg is not installed")
+    source = ["-f", "lavfi", "-i", f"testsrc2=s=160x90:r={rate}:d=4"]
+    subprocess.run([ffmpeg, "-loglevel", "error", *source, *filters, *codec, str(path)], check=True)
+    return str(path)
+
+
+def _frames(folder):
+    return [f.read_bytes() for f in sorted(folder.iterdir())]
+
+
+@pytest.mark.parametrize("variable_rate", [False, True])
+def test_restarted_extraction_matches_an_uninterrupted_one(tmp_path, variable_rate):
+    drop = ("-vf", "select='not(between(n,30,50))'", "-fps_mode", "vfr") if variable_rate else ()
+    video = _video(tmp_path / "v.mp4", *drop)
+    whole, restarted = tmp_path / "whole", tmp_path / "restarted"
+    count = extract_frames(video, str(whole))
+    # What an interrupted run of an older version left behind: 20 frames in place.
+    shutil.copytree(whole, restarted)
+    for frame in sorted(restarted.iterdir())[20:]:
+        frame.unlink()
+    assert extract_frames(video, str(restarted)) == count
+    assert _frames(restarted) == _frames(whole)
+
+
+def test_cancelled_or_failed_extraction_leaves_no_frames(tmp_path):
+    video = _video(tmp_path / "v.mp4")
+    out = tmp_path / "Frames"
+    cancelled = threading.Event()
+    cancelled.set()
+    assert extract_frames(video, str(out), cancel_event=cancelled) == 0
+    with pytest.raises(RuntimeError, match="timed out"):
+        extract_frames(video, str(out), timeout=0)
+    with pytest.raises(RuntimeError, match="failed with code"):
+        extract_frames(str(tmp_path / "missing.mp4"), str(out), total_frames=5)
+    assert not out.exists()
+    assert not (tmp_path / "Frames.partial").exists()
+
+
+def test_frames_appear_only_when_extraction_is_done(tmp_path):
+    video = _video(tmp_path / "v.mp4")
+    out = tmp_path / "Frames"
+    seen = []
+    extract_frames(video, str(out), on_progress=lambda *_: seen.append(out.exists()))
+    assert seen and not any(seen)
+    assert len(list(out.iterdir())) == 120
+    assert not (tmp_path / "Frames.partial").exists()

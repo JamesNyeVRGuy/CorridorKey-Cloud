@@ -1,42 +1,24 @@
-.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
-.card {
-	min-width: 0; display: flex; flex-direction: column; gap: var(--sp-3); font-size: 13px;
-	background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-md);
-	padding: var(--sp-4);
-}
-.wide { grid-column: 1 / -1; }
-.alert { border-color: var(--state-raw); }
-@media (max-width: 900px) {
-	.grid { grid-template-columns: minmax(0, 1fr); }
-}
-
-.card-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--sp-2); }
-.title { font-size: 12px; letter-spacing: 0.1em; color: var(--text-tertiary); font-weight: 600; }
-.subtitle { font-size: 13px; font-weight: 700; }
-.badge {
-	font-size: 12px; padding: 2px 6px; border-radius: 4px; letter-spacing: 0.08em;
-	color: var(--state-raw); border: 1px solid var(--state-raw);
-}
+.subtitle { font-size: 14px; font-weight: 700; }
 .warnings { margin: 0; padding-left: 18px; color: var(--state-raw); }
-.muted { color: var(--text-tertiary); font-size: 12px; }
 .error { color: var(--state-error); overflow-wrap: anywhere; }
 
-.usage { font-size: 18px; font-weight: 700; }
-.bar { display: flex; height: 10px; overflow: hidden; border-radius: 5px; background: var(--surface-3); }
+.usage { font-size: 20px; font-weight: 700; }
+.bar { display: flex; height: 10px; overflow: hidden; border-radius: var(--radius-md); background: var(--surface-3); }
 .seg-previews { background: var(--state-ready); }
 .seg-videos { background: var(--state-masked); }
-.facts { display: flex; flex-direction: column; gap: 4px; margin: 0; }
-.facts > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--sp-2); }
-.facts dt { color: var(--text-secondary); display: flex; align-items: center; gap: 6px; }
-.facts dd { margin: 0; }
-.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: var(--radius-sm); }
 .run { display: flex; flex-direction: column; gap: 4px; }
 
-.buttons { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
 .policy { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--sp-3); }
-.field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 150px; font-size: 12px; }
+.field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 150px; font-size: 13px; color: var(--text-secondary); }
 /* Line the button up with the inputs, below the labels. */
 .policy > button { margin-top: 22px; }
+
+.retention { display: flex; flex-direction: column; gap: var(--sp-3); }
+.tiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: var(--sp-3); margin: 0; padding: 0; border: 0; }
+.tiers legend { padding: 0; margin-bottom: var(--sp-2); font-size: 13px; color: var(--text-secondary); }
+.tier { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--text-secondary); }
+.save { align-self: flex-start; }
 
 .toggle { display: flex; gap: 4px; }
 .chart { display: flex; align-items: flex-end; height: 96px; border-bottom: 1px solid var(--border); }
@@ -50,11 +32,11 @@
 .chart [data-reason="orphan"], .legend [data-reason="orphan"] { background: var(--state-masked); }
 .chart [data-reason="retention_deleted"], .legend [data-reason="retention_deleted"] { background: var(--state-raw); }
 .chart [data-reason="cleared"], .legend [data-reason="cleared"] { background: var(--state-queued); }
-.legend { display: flex; flex-wrap: wrap; gap: var(--sp-3); margin: 0; padding: 0; list-style: none; font-size: 12px; }
+.legend { display: flex; flex-wrap: wrap; gap: var(--sp-3); margin: 0; padding: 0; list-style: none; font-size: 13px; }
 .legend li { display: flex; align-items: center; gap: 6px; }
 
 .table-wrap { max-height: 360px; overflow: auto; }
-.table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .table th, .table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .table th { position: sticky; top: 0; background: var(--surface-2); color: var(--text-tertiary); }
 .table td.error { white-space: normal; min-width: 180px; }

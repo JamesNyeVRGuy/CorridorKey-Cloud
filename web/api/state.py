@@ -72,11 +72,13 @@ class JobState(Protocol):
         engines: list[str] | None = None,
         default_engine: str | None = None,
         vram_gb: float | None = None,
+        claimer_tags: list[str] | None = None,
     ) -> GPUJob | None: ...
     def start_job(self, job: GPUJob) -> None: ...
     def complete_job(self, job: GPUJob) -> None: ...
     def fail_job(self, job: GPUJob, error: str) -> None: ...
     def move_job(self, job_id: str, position: int) -> bool: ...
+    def set_job_priority(self, job_id: str, priority: int) -> bool: ...
     def requeue_job(self, job: GPUJob) -> None: ...
     def mark_cancelled(self, job: GPUJob) -> None: ...
     def cancel_job(self, job: GPUJob) -> None: ...
@@ -229,8 +231,11 @@ class InMemoryJobState:
         engines: list[str] | None = None,
         default_engine: str | None = None,
         vram_gb: float | None = None,
+        claimer_tags: list[str] | None = None,
     ) -> GPUJob | None:
-        return self._queue.claim_job(claimer_id, accepted_types, org_id, exclude_orgs, engines, default_engine, vram_gb)
+        return self._queue.claim_job(
+            claimer_id, accepted_types, org_id, exclude_orgs, engines, default_engine, vram_gb, claimer_tags
+        )
 
     def start_job(self, job: GPUJob) -> None:
         self._queue.start_job(job)
@@ -243,6 +248,9 @@ class InMemoryJobState:
 
     def move_job(self, job_id: str, position: int) -> bool:
         return self._queue.move_job(job_id, position)
+
+    def set_job_priority(self, job_id: str, priority: int) -> bool:
+        return self._queue.set_job_priority(job_id, priority)
 
     def requeue_job(self, job: GPUJob) -> None:
         self._queue.requeue_job(job)

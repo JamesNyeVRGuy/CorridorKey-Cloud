@@ -154,7 +154,7 @@ export default function JobRow({
 			onClick={toggleLog}
 			onKeyDown={onKeyDown}
 		>
-			<div className={`${styles['job-type']} mono`}>
+			<div className={styles['job-type']}>
 				<span
 					className={styles['type-dot']}
 					style={{ background: statusColor, boxShadow: `0 0 6px ${statusColor}` }}
@@ -180,7 +180,7 @@ export default function JobRow({
 							phaseCurrent={job.phase_current}
 							phaseTotal={job.phase_total}
 						/>
-						<div className={`${styles['job-stats']} mono`}>
+						<div className={styles['job-stats']}>
 							{isFirstPass ? (
 								<>
 									<span className={styles['prepass-text']}>
@@ -233,9 +233,9 @@ export default function JobRow({
 						</div>
 					</>
 				) : job.status === 'completed' ? (
-					<div className={`${styles['job-stats']} mono`}>
+					<div className={styles['job-stats']}>
 						<span className={styles['job-status']} style={{ color: statusColor }}>
-							COMPLETED
+							Completed
 						</span>
 						<span className={styles['stat-sep']}>&bull;</span>
 						<span>{job.total_frames} frames</span>
@@ -245,7 +245,7 @@ export default function JobRow({
 						<span>{formatDuration(job.duration_seconds)}</span>
 					</div>
 				) : isQueued && job.queue_position ? (
-					<span className={`${styles['job-status']} mono`} style={{ color: statusColor }} data-tour="jobs-queue">
+					<span className={styles['job-status']} style={{ color: statusColor }} data-tour="jobs-queue">
 						QUEUED #{job.queue_position}
 						{job.estimated_wait_seconds ? (
 							<span className={styles['queue-eta']}>
@@ -254,7 +254,7 @@ export default function JobRow({
 						) : null}
 					</span>
 				) : (
-					<span className={`${styles['job-status']} mono`} style={{ color: statusColor }}>
+					<span className={styles['job-status']} style={{ color: statusColor }}>
 						{job.status.toUpperCase()}
 					</span>
 				)}
@@ -263,13 +263,13 @@ export default function JobRow({
 			<div className={styles['job-actions']}>
 				{job.claimed_by && (
 					<span
-						className={`${styles['job-node']} mono`}
+						className={styles['job-node']}
 						title={`Processed by ${job.claimed_by}`}
 					>
 						{job.claimed_by}
 					</span>
 				)}
-				<span className={`${styles['job-id']} mono`}>{job.id}</span>
+				<span className={styles['job-id']}>{job.id}</span>
 				{isQueued && queueIndex >= 0 && (
 					<>
 						<button
@@ -337,7 +337,7 @@ export default function JobRow({
 			</div>
 
 			{job.error_message && (
-				<div className={`${styles['job-error']} mono`}>
+				<div className={styles['job-error']}>
 					{job.error_message}
 					{isFailed && (
 						<span className={styles['expand-hint']}>

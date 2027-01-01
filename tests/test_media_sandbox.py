@@ -408,7 +408,7 @@ def test_worker_extraction_runs_sandboxed_and_rejects_a_disguised_video(video, t
         asset = SimpleNamespace(asset_type="video", path=source)
         return SimpleNamespace(name="shot", root_path=str(root), input_asset=asset, transition_to=lambda _s: None)
 
-    job = SimpleNamespace(id="job", org_id=None, is_cancelled=False)
+    job = SimpleNamespace(id="job", org_id=None, is_cancelled=False, check_cancelled=lambda: None)
     worker._execute_extraction(job, clip(video, tmp_path / "good"), str(tmp_path))
     assert len(os.listdir(tmp_path / "good" / "Frames")) == 10
 
