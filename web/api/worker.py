@@ -365,6 +365,16 @@ def _find_clip(service: CorridorKeyService, clips_dir: str, clip_name: str):
     return None
 
 
+class _JobCancelEvent:
+    """A job's cancel flag in the form extract_frames() polls."""
+
+    def __init__(self, job: GPUJob):
+        self._job = job
+
+    def is_set(self) -> bool:
+        return self._job.is_cancelled
+
+
 def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
     """Extract frames from a video clip."""
     video_path = None
@@ -382,25 +392,25 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
         raise CorridorKeyError(f"No video file found for clip '{clip.name}'")
     frames_dir = os.path.join(clip.root_path, "Frames")
 
-    cancel_event = threading.Event()
-
     def on_progress(current: int, total: int) -> None:
         job.current_frame = current
         job.total_frames = total
         manager.send_job_progress(job.id, clip.name, current, total, org_id=job.org_id)
-        if job.is_cancelled:
-            cancel_event.set()
 
     # Rejects a mislabelled file or an oversized stream before anything is decoded.
     info = media_sandbox.probe_video(video_path)
+    total_frames = info.get("frame_count", 0)
     count = extract_frames(
         video_path,
         frames_dir,
         input_format=media_sandbox.validate_video(video_path),
-        total_frames=info.get("frame_count", 0),
+        total_frames=total_frames,
         on_progress=on_progress,
-        cancel_event=cancel_event,
+        cancel_event=_JobCancelEvent(job),
+        # An interrupted extraction starts over, so a long clip must fit in one run.
+        timeout=max(600, total_frames / 2),
     )
+    job.check_cancelled()
     logger.info(f"Extracted {count} frames for clip '{clip.name}'")
 
     try:
