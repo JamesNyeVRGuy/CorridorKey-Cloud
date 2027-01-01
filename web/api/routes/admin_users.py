@@ -108,9 +108,10 @@ def _top_users(store, since: float) -> list[dict]:
     cannot be attributed to a user or a time window. Per user and window:
     ``jobs`` is the job count, ``frames`` is total_frames (current_frame for
     unfinished jobs) and ``credits_used`` is GPU-seconds (completed_at -
-    started_at, or now - started_at for running jobs), the same quantity
-    credit tracking records on completion. History is bounded by the queue's
-    history cap, so very old activity may be missing.
+    started_at, or now - started_at for running jobs; jobs without an
+    end time count as 0), the same quantity credit tracking records on
+    completion. History is bounded by the queue's history cap, so very old
+    activity may be missing.
     """
     try:
         from ..deps import get_queue
@@ -129,7 +130,8 @@ def _top_users(store, since: float) -> list[dict]:
         if not uid or not stamp or stamp < since:
             continue
         finished = j.status.value == "completed"
-        end = j.completed_at or now
+        # Cancelled and failed jobs have no end time, so their GPU time is unknown.
+        end = j.completed_at or (now if j.status.value == "running" else 0)
         secs = max(0.0, end - j.started_at) if j.started_at else 0.0
         a = agg.setdefault(uid, {"jobs": 0, "frames": 0, "credits_used": 0.0})
         a["jobs"] += 1

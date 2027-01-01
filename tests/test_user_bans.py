@@ -442,6 +442,7 @@ class TestOverview:
                 _Job("old", now - 500, now - 400, 10),
                 _Job("old", now - 300, now - 200, 5),
                 _Job("new", now - 100, now - 90, 3),
+                _Job("new", now - 5000, 0, 0, "cancelled"),  # no end time, must not count as still running
                 _Job("old", now - 90 * 86400, now - 90 * 86400 + 5, 99),  # outside window
                 _Job("ghost", now - 100, now - 50, 1),  # unknown user
             ],
@@ -478,6 +479,7 @@ class TestOverview:
         assert [t["user"]["user_id"] for t in body["top_users"]] == ["old", "new"]
         assert body["top_users"][0]["jobs"] == 2 and body["top_users"][0]["frames"] == 15
         assert body["top_users"][0]["credits_used"] == 200.0
+        assert body["top_users"][1]["credits_used"] == 10.0
         assert [u["user_id"] for u in body["new_accounts"]] == ["bad", "new", "pend"]
         assert seen["ids"] == {"old", "new", "pend"}  # banned excluded
         assert body["flagged"] == [
