@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 
 from fastapi import HTTPException, Request
 
@@ -21,6 +22,36 @@ from .auth import AUTH_ENABLED, get_current_user
 from .orgs import get_org_store
 
 logger = logging.getLogger(__name__)
+
+_ORG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
+def org_clips_dir(base_clips_dir: str, org_id: str) -> str:
+    """Return the exact direct-child folder for *org_id* under *base_clips_dir*.
+
+    Refuses empty or unsafe ids, symlinked base or org directories, and any
+    resolved path that is not a direct child of the resolved base directory.
+    """
+    if not base_clips_dir or not isinstance(org_id, str) or not org_id:
+        raise ValueError("Invalid base directory or org id")
+    if (
+        org_id in (".", "..")
+        or os.sep in org_id
+        or (os.altsep and os.altsep in org_id)
+        or not _ORG_ID_RE.fullmatch(org_id)
+    ):
+        raise ValueError(f"Unsafe org id: {org_id!r}")
+    if os.path.islink(base_clips_dir):
+        raise ValueError("Base clips directory must not be a symlink")
+    real_base = os.path.realpath(base_clips_dir)
+    candidate = os.path.join(real_base, org_id)
+    if os.path.islink(candidate):
+        raise ValueError(f"Refusing symlinked org directory: {org_id!r}")
+    real_candidate = os.path.realpath(candidate)
+    if os.path.dirname(real_candidate) != real_base or os.path.basename(real_candidate) != org_id:
+        raise ValueError(f"Resolved path escapes base directory for org {org_id!r}")
+    return real_candidate
+
 
 # Base clips dir — set at startup from app.py
 _base_clips_dir: str = ""
@@ -51,13 +82,22 @@ def _active_org_for(request: Request, user, org_id: str | None, create_personal:
     if not org_id:
         org_id = request.query_params.get("org", "").strip() or None
 
-    if org_id and not user.is_admin and not store.is_member(org_id, user.user_id):
-        logger.warning(
-            "User %s sent X-Org-Id=%s but is not a member; falling back to personal org",
-            user.user_id,
-            org_id,
-        )
-        org_id = None
+    if org_id:
+        if user.is_admin:
+            if store.get_org(org_id) is None:
+                logger.warning(
+                    "Admin %s sent X-Org-Id=%s but org does not exist; falling back to personal org",
+                    user.user_id,
+                    org_id,
+                )
+                org_id = None
+        elif not store.is_member(org_id, user.user_id):
+            logger.warning(
+                "User %s sent X-Org-Id=%s but is not a member; falling back to personal org",
+                user.user_id,
+                org_id,
+            )
+            org_id = None
     if org_id:
         return org_id
 
@@ -87,7 +127,7 @@ def resolve_clips_dir(request: Request, org_id: str | None = None) -> str:
         return _base_clips_dir
 
     org_id = _active_org_for(request, user, org_id, create_personal=True)
-    org_dir = os.path.join(_base_clips_dir, org_id)
+    org_dir = org_clips_dir(_base_clips_dir, org_id)
     os.makedirs(org_dir, exist_ok=True)
     return org_dir
 
@@ -100,7 +140,7 @@ def resolve_node_clips_dir(node_org_id: str | None) -> str:
     """
     if not AUTH_ENABLED or not _base_clips_dir or not node_org_id:
         return _base_clips_dir
-    org_dir = os.path.join(_base_clips_dir, node_org_id)
+    org_dir = org_clips_dir(_base_clips_dir, node_org_id)
     os.makedirs(org_dir, exist_ok=True)
     return org_dir
 

@@ -165,6 +165,10 @@ class NodeTokenStore:
                     f"""UPDATE ck.node_tokens
                         SET last_used_at = %s
                         WHERE token = %s AND revoked = FALSE
+                          AND EXISTS (
+                              SELECT 1 FROM ck.orgs o
+                              WHERE o.org_id = ck.node_tokens.org_id AND o.deleted_at IS NULL
+                          )
                         RETURNING {_SELECT_COLS}""",
                     (time.time(), token),
                 )
@@ -175,6 +179,10 @@ class NodeTokenStore:
         tokens = self._load()
         data = tokens.get(token)
         if not data or data.get("revoked"):
+            return None
+        from .orgs import get_org_store
+
+        if get_org_store().get_org(data.get("org_id", "")) is None:
             return None
         data["last_used_at"] = time.time()
         self._save(tokens)
@@ -210,13 +218,22 @@ class NodeTokenStore:
             if conn is not None:
                 cur = conn.cursor()
                 cur.execute(
-                    f"SELECT {_SELECT_COLS} FROM ck.node_tokens WHERE org_id = %s",
+                    f"""SELECT {_SELECT_COLS} FROM ck.node_tokens
+                        WHERE org_id = %s
+                          AND EXISTS (
+                              SELECT 1 FROM ck.orgs o
+                              WHERE o.org_id = ck.node_tokens.org_id AND o.deleted_at IS NULL
+                          )""",
                     (org_id,),
                 )
                 rows = cur.fetchall()
                 cur.close()
                 return [_row_to_token(r) for r in rows]
 
+        from .orgs import get_org_store
+
+        if get_org_store().get_org(org_id) is None:
+            return []
         tokens = self._load()
         return [NodeToken(**self._clean(v)) for v in tokens.values() if v.get("org_id") == org_id]
 
