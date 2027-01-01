@@ -11,10 +11,12 @@ import fakeredis
 import numpy as np
 import pytest
 
+from backend.clip_state import scan_clips_dir
 from backend.job_queue import GPUJob, JobStatus, JobType
 from tests.test_node_token_authz import TOKEN_A, TOKEN_B, _h, env  # noqa: F401 - env is a fixture
 from web.api import media_ops, reaper
 from web.api import result_verification as rv
+from web.api.credit_guard import job_price
 from web.api.media_validate import Limits
 from web.api.nodes import NodeInfo
 from web.api.redis_state import RedisJobState
@@ -56,11 +58,12 @@ def farm(env, queue, monkeypatch):  # noqa: F811
     monkeypatch.setattr("web.api.org_prefs.get_orgs_disallowing_shared_nodes", set)
     monkeypatch.setattr("web.api.routes.admin.is_maintenance_active", lambda: False)
     monkeypatch.setattr(nodes_routes, "get_queue", lambda: queue)
+    monkeypatch.setattr(nodes_routes, "get_service", lambda: SimpleNamespace(scan_clips=scan_clips_dir))
     monkeypatch.setattr(rv, "VERIFY_PERCENT", 100)
     monkeypatch.setenv("CK_MEDIA_SANDBOX", "off")
     consumed, contributed, events, records = [], [], [], {}
-    monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda org, _s: consumed.append(org))
-    monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda org, _s: contributed.append(org))
+    monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda org, s: consumed.append((org, s)))
+    monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda org, s: contributed.append((org, s)))
     monkeypatch.setattr("web.api.node_reputation.record_job_completed", lambda *_a, **_k: None)
     for name in ("send_job_status", "send_job_progress", "send_upload_progress", "send_job_warning"):
         monkeypatch.setattr(nodes_routes.manager, name, lambda job_id, *_a, **_k: events.append(job_id))
@@ -69,6 +72,8 @@ def farm(env, queue, monkeypatch):  # noqa: F811
 
     past = time.time() - 100
     frames = env.root / "org-a" / "shotA" / "Frames"
+    for i in range(12):
+        (frames / f"{i:05d}.png").write_bytes(b"frame")
     for path in (*frames.iterdir(), frames):
         os.utime(path, (past, past))
     return SimpleNamespace(
@@ -104,7 +109,9 @@ def _render(farm, node, token, job, value, frames=12, status="completed"):
 
 
 def _first_render(farm):
-    original = GPUJob(JobType.INFERENCE, "shotA", org_id="org-a", params={"frame_range": [0, 11]})
+    params = {"frame_range": [0, 11], "output_config": {"comp_enabled": False}}
+    original = GPUJob(JobType.INFERENCE, "shotA", org_id="org-a", params=params)
+    original.billable_frames = 12
     assert farm.queue.submit(original)
     job = _claim(farm, "node-b", TOKEN_B)
     assert job["id"] == original.id
@@ -128,8 +135,10 @@ def test_second_render_is_compared_without_touching_outputs(farm, second_value, 
     assert ok is passed
     assert details["original_node"] == "node-b" and details["verifying_node"] == "node-c"
     assert details["compared"] == rv.VERIFY_FRAMES
-    # The org isn't billed or notified, the second node is paid, the outputs are the first node's.
-    assert farm.consumed == ["org-a"] and farm.contributed == ["org-b", "org-c"]
+    # The org isn't billed or notified, the second node earns the same price, the outputs are the first node's.
+    price = job_price("inference", 12)
+    assert price > 0
+    assert farm.consumed == [("org-a", price)] and farm.contributed == [("org-b", price), ("org-c", price)]
     assert farm.events == []
     outputs = sorted((farm.clip / "Output" / "Processed").iterdir())
     assert len(outputs) == 12 and all(p.read_bytes() == _exr(0.5) for p in outputs)
@@ -164,10 +173,19 @@ def test_changed_inputs_failed_and_incomplete_renders_are_inconclusive(farm):
         _render(farm, "node-c", TOKEN_C, _claim(farm, "node-c", TOKEN_C), 0.5, frames, status)
         assert farm.records[first["id"]][0] is None
         assert not (farm.clip / ".verify").exists()
+    # Only the check that uploaded its frames was paid.
+    assert [org for org, _s in farm.contributed if org == "org-c"] == ["org-c"]
+
+
+def test_another_org_of_the_same_owner_is_not_checked(farm, monkeypatch):
+    monkeypatch.setattr("web.api.credit_guard.is_own_gpu", lambda *_a: True)
+    _first_render(farm)
+    assert farm.queue.queue_snapshot == [] and farm.records == {}
 
 
 def test_trusted_nodes_and_zero_percent_are_not_checked(farm, monkeypatch):
-    farm.queue.submit(GPUJob(JobType.INFERENCE, "shotA", org_id="org-a"))
+    params = {"output_config": {"comp_enabled": False}}
+    farm.queue.submit(GPUJob(JobType.INFERENCE, "shotA", org_id="org-a", params=params))
     _render(farm, "node-a", TOKEN_A, _claim(farm, "node-a", TOKEN_A), 0.5)
     monkeypatch.setattr(rv, "VERIFY_PERCENT", 0)
     _first_render(farm)

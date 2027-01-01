@@ -129,9 +129,11 @@ _TABLE_COPIES: dict[str, str] = {
         VALUES ('default', %s::jsonb)
         ON CONFLICT (id) DO NOTHING""",
     "gpu_credits": """
-        INSERT INTO ck.gpu_credits (org_id, contributed_seconds, consumed_seconds)
+        INSERT INTO ck.gpu_credits (org_id, contributed_seconds, consumed_seconds, free_seconds, granted_seconds)
         SELECT key, COALESCE((value->>'contributed_seconds')::float8, 0),
-               COALESCE((value->>'consumed_seconds')::float8, 0)
+               COALESCE((value->>'consumed_seconds')::float8, 0),
+               COALESCE((value->>'free_seconds')::float8, 0),
+               COALESCE((value->>'granted_seconds')::float8, 0)
         FROM jsonb_each(%s::jsonb)
         ON CONFLICT (org_id) DO NOTHING""",
     # Imported after gpu_credits, so the free part of each balance can be marked.
@@ -145,7 +147,10 @@ _TABLE_COPIES: dict[str, str] = {
             RETURNING org_id, grant_type, period, seconds),
         marked AS (
             UPDATE ck.gpu_credits c
-            SET free_seconds = LEAST(c.contributed_seconds, c.free_seconds + a.seconds)
+            SET contributed_seconds = c.contributed_seconds
+                    + LEAST(a.seconds, GREATEST(0, c.contributed_seconds - c.free_seconds)) * (__RATIO__ - 1),
+                free_seconds = c.free_seconds
+                    + LEAST(a.seconds, GREATEST(0, c.contributed_seconds - c.free_seconds)) * __RATIO__
             FROM (SELECT org_id, SUM(seconds) AS seconds FROM added GROUP BY org_id) a
             WHERE a.org_id = c.org_id),
         dated AS (
@@ -180,11 +185,44 @@ _ORPHAN_COUNT = """SELECT count(*) FROM jsonb_array_elements(%s::jsonb) AS m
     WHERE NOT EXISTS (SELECT 1 FROM ck.orgs o WHERE o.org_id = m->>'org_id')"""
 
 
+# Format detection: pre-019 JSON exports never wrote "granted_seconds" or
+# "free_seconds" into gpu_credits rows. If any row already carries either key,
+# treat the export as post-019 (new format) and do not multiply free credits.
+_import_credit_is_legacy = True
+
+
+def _detect_credit_format(credits_blob: object) -> bool:
+    if not isinstance(credits_blob, dict):
+        return True
+    for row in credits_blob.values():
+        if isinstance(row, dict) and ("granted_seconds" in row or "free_seconds" in row):
+            return False
+    return True
+
+
+def _credit_import_ratio() -> float:
+    import math
+
+    if not _import_credit_is_legacy:
+        return 1.0
+    raw = os.environ.get("CK_CREDIT_RATIO", "2.0").strip()
+    try:
+        value = float(raw) if raw else 2.0
+    except ValueError:
+        value = 2.0
+    if not math.isfinite(value) or value <= 0:
+        return 1.0
+    return value
+
+
 def _copy_into_table(key: str, value: object) -> bool:
     """Merge a blob into its table. Returns True if rows were inserted.
 
     The single statement is atomic: a constraint violation inserts nothing.
     """
+    global _import_credit_is_legacy
+    if key == "gpu_credits":
+        _import_credit_is_legacy = _detect_credit_format(value)
     with get_pg_conn() as conn:
         if conn is None:  # in-memory test storage has no tables
             return False
@@ -194,7 +232,12 @@ def _copy_into_table(key: str, value: object) -> bool:
         if key == "org_members":
             cur.execute(_ORPHAN_COUNT, (payload,))
             (orphaned,) = cur.fetchone()
-        cur.execute(_TABLE_COPIES[key], (payload,))
+        if key == "credit_grants":
+            ratio = _credit_import_ratio()
+            sql = _TABLE_COPIES[key].replace("__RATIO__", str(ratio))
+            cur.execute(sql, (payload,))
+        else:
+            cur.execute(_TABLE_COPIES[key], (payload,))
         inserted = cur.rowcount
         cur.close()
     if key == "clip_retention_policy":

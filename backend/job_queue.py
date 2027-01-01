@@ -50,6 +50,10 @@ VERIFY_NOT_BY = "_verify_not_by"
 
 _WAITING_ENGINE_PREFIX = "Waiting for a node with "
 
+# Job param: the org ids whose nodes may run the job. Set when an org is out of credits: on the GPUs of
+# its owner the job is free, so nobody else may run it.
+OWN_NODES_ONLY = "_own_nodes_only"
+
 LOCAL_CLAIMER = "local"
 LOCAL_CLAIMER_PREFIX = "local:"
 
@@ -94,6 +98,7 @@ class GPUJob:
     shard_index: int = 0  # which shard this is (0-based)
     shard_total: int = 1  # total number of shards
     min_vram_gb: float = 0.0  # minimum GPU VRAM required to run this job (0 = any)
+    billable_frames: int | None = None  # server-set frame count (None = legacy, 0 = zero); never modified by nodes
 
     # Progress tracking
     current_frame: int = 0
@@ -136,6 +141,7 @@ class GPUJob:
             "shard_index": self.shard_index,
             "shard_total": self.shard_total,
             "min_vram_gb": self.min_vram_gb,
+            "billable_frames": self.billable_frames,
             "current_frame": self.current_frame,
             "total_frames": self.total_frames,
             "phase": self.phase,
@@ -166,6 +172,8 @@ class GPUJob:
         job.shard_index = d.get("shard_index", 0)
         job.shard_total = d.get("shard_total", 1)
         job.min_vram_gb = float(d.get("min_vram_gb", 0) or 0)
+        raw_billable = d.get("billable_frames")
+        job.billable_frames = None if raw_billable is None else max(0, int(raw_billable))
         job.current_frame = d.get("current_frame", 0)
         job.total_frames = d.get("total_frames", 0)
         job.phase = d.get("phase", "")
@@ -300,6 +308,7 @@ class GPUJobQueue:
         default_engine: str | None = None,
         vram_gb: float | None = None,
         claimer_tags: list[str] | None = None,
+        claimer_org: str | None = None,
     ) -> GPUJob | None:
         """Atomically pop the next job and mark it as running.
 
@@ -311,6 +320,7 @@ class GPUJobQueue:
             vram_gb: Total VRAM (GB) of the claiming GPU. None or <= 0 disables VRAM filtering.
             claimer_tags: Who the claimer is (node, owner, org). Verification jobs
                 skip claimers sharing a tag with the node being checked.
+            claimer_org: Org the claiming node belongs to. Jobs marked OWN_NODES_ONLY list who may claim them.
 
         Returns:
             The claimed job, or None if no claimable job is available.
@@ -343,6 +353,13 @@ class GPUJobQueue:
                 # Skip jobs from orgs that opted out of shared nodes
                 if exclude_orgs and job.org_id and job.org_id in exclude_orgs:
                     continue
+                # Skip jobs their org can't pay for, unless this is the org's own node
+                if (
+                    job.params.get(OWN_NODES_ONLY)
+                    and job.job_type not in _LOCAL_ONLY
+                    and claimer_org not in job.params[OWN_NODES_ONLY]
+                ):
+                    continue
                 # Skip jobs that need more VRAM than this GPU has
                 if vram_gb is not None and vram_gb > 0 and not vram_meets_requirement(vram_gb, job.min_vram_gb):
                     continue
@@ -369,31 +386,35 @@ class GPUJobQueue:
                 self._running_jobs.append(job)
             logger.info(f"Job started [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
-    def complete_job(self, job: GPUJob) -> None:
-        """Mark a job as successfully completed."""
+    def complete_job(self, job: GPUJob) -> bool:
+        """Mark a running job as successfully completed. Returns False if not running."""
         with self._lock:
+            if job.status != JobStatus.RUNNING or job not in self._running_jobs:
+                return False
             job.status = JobStatus.COMPLETED
             job.completed_at = time.time()
-            if job in self._running_jobs:
-                self._running_jobs.remove(job)
+            self._running_jobs.remove(job)
             self._add_to_history(job)
             logger.info(f"Job completed [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
         # Emit AFTER lock release (Codex: no deadlock risk)
         if self.on_completion:
             self.on_completion(job.clip_name)
+        return True
 
-    def fail_job(self, job: GPUJob, error: str) -> None:
-        """Mark a job as failed."""
+    def fail_job(self, job: GPUJob, error: str) -> bool:
+        """Mark a running job as failed. Returns False if not running."""
         with self._lock:
+            if job.status != JobStatus.RUNNING or job not in self._running_jobs:
+                return False
             job.status = JobStatus.FAILED
             job.error_message = error
-            if job in self._running_jobs:
-                self._running_jobs.remove(job)
+            self._running_jobs.remove(job)
             self._add_to_history(job)
             logger.error(f"Job failed [{job.id}]: {job.job_type.value} for '{job.clip_name}': {error}")
         # Emit AFTER lock release
         if self.on_error:
             self.on_error(job.clip_name, error)
+        return True
 
     def move_job(self, job_id: str, position: int) -> bool:
         """Move a queued job to a specific position (0 = front). Returns False if not found."""
@@ -435,14 +456,16 @@ class GPUJobQueue:
             self._queue.insert(front, job)
             logger.info(f"Job requeued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
-    def mark_cancelled(self, job: GPUJob) -> None:
-        """Mark a running job as cancelled AND remove from running list."""
+    def mark_cancelled(self, job: GPUJob) -> bool:
+        """Mark a running job as cancelled AND remove from running list. Returns False if not running."""
         with self._lock:
+            if job.status != JobStatus.RUNNING or job not in self._running_jobs:
+                return False
             job.status = JobStatus.CANCELLED
-            if job in self._running_jobs:
-                self._running_jobs.remove(job)
+            self._running_jobs.remove(job)
             self._add_to_history(job)
             logger.info(f"Job cancelled [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
+            return True
 
     def cancel_job(self, job: GPUJob) -> None:
         """Request cancellation of a specific job."""
@@ -591,6 +614,7 @@ class GPUJobQueue:
                     org_id=old.org_id,
                     submitted_by=old.submitted_by,
                     min_vram_gb=old.min_vram_gb,
+                    billable_frames=old.billable_frames,
                 )
                 new_jobs.append(job)
         # Submit outside lock

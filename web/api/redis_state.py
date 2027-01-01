@@ -57,6 +57,7 @@ local exclude_orgs_json = ARGV[6]
 local vram_gb = tonumber(ARGV[7])
 local vram_tolerance = tonumber(ARGV[8]) or 0
 local claimer_tags = cjson.decode(ARGV[9])
+local claimer_org = ARGV[10] or ""
 
 local accepted_types = {}
 if accepted_types_json ~= "" then
@@ -108,6 +109,12 @@ for _, job_id in ipairs(job_ids) do
             skip = true
         end
         if not skip and org_id ~= "" and not is_null(job.org_id) and job.org_id ~= org_id then
+            skip = true
+        end
+        -- OWN_NODES_ONLY: the org can't pay for this job, so only its owner's nodes may run it
+        if not skip and type(job.params) == "table" and type(job.params["_own_nodes_only"]) == "table"
+            and not contains(local_only, job.job_type)
+            and not contains(job.params["_own_nodes_only"], claimer_org) then
             skip = true
         end
         if not skip and vram_gb ~= nil and vram_gb > 0 then
@@ -533,6 +540,7 @@ class RedisJobState:
         default_engine: str | None = None,
         vram_gb: float | None = None,
         claimer_tags: list[str] | None = None,
+        claimer_org: str | None = None,
     ) -> GPUJob | None:
         job_id = run_script(
             "claim_job",
@@ -548,6 +556,7 @@ class RedisJobState:
                 "" if vram_gb is None else str(vram_gb),
                 str(VRAM_TOLERANCE_GB),
                 json.dumps(claimer_tags or []),
+                claimer_org or "",
             ],
         )
         if job_id is None:
@@ -661,6 +670,7 @@ class RedisJobState:
 
     def requeue_job(self, job: GPUJob) -> None:
         r = get_redis()
+        previous = GPUJob.from_dict(job.to_dict())
         job.status = JobStatus.QUEUED
         job.claimed_by = None
         job.current_frame = 0
@@ -675,6 +685,12 @@ class RedisJobState:
         pipe.set(_job_key(job.id), _save_job(job))
         pipe.delete(_cancel_key(job.id))
         pipe.execute()
+        try:
+            from .routes.nodes import clear_uploaded_frames
+
+            clear_uploaded_frames(previous)
+        except Exception:
+            logger.debug("Failed to clear uploaded frame tracking on requeue", exc_info=True)
         self._progress_counters.pop(job.id, None)
         logger.info(f"Job requeued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
@@ -932,6 +948,7 @@ return 0
                 org_id=old.org_id,
                 submitted_by=old.submitted_by,
                 min_vram_gb=old.min_vram_gb,
+                billable_frames=old.billable_frames,
             )
             if self.submit(job):
                 submitted.append(job)

@@ -1,6 +1,7 @@
 """GPU credit tracking — contributed vs consumed per org (CRKY-6).
 
-Tracks GPU-seconds contributed by nodes and consumed by jobs per org.
+Tracks GPU credits (expressed in GPU-seconds at fixed per-frame rates, not
+wall-clock time) contributed by nodes and consumed by jobs per org.
 Used by the credit enforcement system (CRKY-37) to ensure fair
 resource sharing.
 
@@ -22,42 +23,57 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Starter credits granted to new orgs on user approval (GPU-seconds).
-# Default 3600 = 1 hour. Set to 0 to disable.
-STARTER_CREDITS = float(os.environ.get("CK_STARTER_CREDITS", "3600").strip())
+# Starter credits granted to new orgs on user approval (GPU-seconds, 1:1).
+# Default 7200 = 2 hours. Set to 0 to disable.
+STARTER_CREDITS = float(os.environ.get("CK_STARTER_CREDITS", "7200").strip())
 
 # Monthly recurring credits granted once per calendar month to every
-# confirmed, unbanned account (in its personal org). Default 3600 = 1 hour per month. Set to 0 to disable
-# the recurring grant daemon entirely. Enabled by default (CRKY-185).
-MONTHLY_CREDITS = float(os.environ.get("CK_MONTHLY_CREDITS", "3600").strip())
+# confirmed, unbanned account (in its personal org, 1:1). Default 7200 = 2 hours per month.
+# Set to 0 to disable the recurring grant daemon entirely. Enabled by default (CRKY-185).
+MONTHLY_CREDITS = float(os.environ.get("CK_MONTHLY_CREDITS", "7200").strip())
 
 
-# Kinds of credits the site gives away for free.
+# Kinds of credits the site gives away for free (shared 1:1 across an owner's orgs).
 FREE_KINDS = ("monthly", "starter")
 
 
 @dataclass
 class OrgCredits:
-    """Credit balance for an org."""
+    """Credit balance for an org.
+
+    ``contributed_seconds`` is the sum of earned (node), granted (admin, 1:1,
+    own org), and free (monthly/starter, 1:1, shared by the owner's orgs).
+    Only earned seconds receive the CK_CREDIT_RATIO multiplier.
+    """
 
     org_id: str
     contributed_seconds: float = 0.0
     consumed_seconds: float = 0.0
-    # The part of contributed_seconds the site gave away. Shared by all orgs of one owner.
+    # The part of contributed_seconds the site gave away (monthly/starter). Shared 1:1 by all orgs of one owner.
     free_seconds: float = 0.0
+    # The part of contributed_seconds granted by an admin. Own org only, 1:1.
+    granted_seconds: float = 0.0
 
     @property
     def free(self) -> float:
-        return min(self.free_seconds, self.contributed_seconds)
+        return min(self.free_seconds, max(0.0, self.contributed_seconds))
+
+    @property
+    def granted(self) -> float:
+        return min(self.granted_seconds, max(0.0, self.contributed_seconds - self.free))
 
     @property
     def earned(self) -> float:
-        """Seconds only this org can use: from its nodes, or granted to it by an admin."""
-        return self.contributed_seconds - self.free
+        """Seconds earned by this org's nodes (eligible for CK_CREDIT_RATIO)."""
+        return max(0.0, self.contributed_seconds - self.free - self.granted)
+
+    def own_allowance(self, ratio: float) -> float:
+        """Hours only this org can use: earned * ratio + granted."""
+        return self.earned * ratio + self.granted
 
     def beyond_earned(self, ratio: float, extra: float = 0.0) -> float:
-        """Use that the org's own earned seconds don't cover, so it counts against the owner's free ones."""
-        return max(0.0, self.consumed_seconds + extra - self.earned * ratio)
+        """Use not covered by this org's own allowance (earned * ratio + granted), counting against shared free."""
+        return max(0.0, self.consumed_seconds + extra - self.own_allowance(ratio))
 
     @property
     def balance(self) -> float:
@@ -76,6 +92,7 @@ class OrgCredits:
             "org_id": self.org_id,
             "contributed_seconds": round(self.contributed_seconds, 1),
             "consumed_seconds": round(self.consumed_seconds, 1),
+            "granted_seconds": round(self.granted_seconds, 1),
             "balance_seconds": round(self.balance, 1),
             "contributed_hours": round(self.contributed_seconds / 3600, 2),
             "consumed_hours": round(self.consumed_seconds / 3600, 2),
@@ -83,16 +100,34 @@ class OrgCredits:
         }
 
 
-_CREDIT_COLS = "org_id, contributed_seconds, consumed_seconds, free_seconds"
+_CREDIT_COLS = "org_id, contributed_seconds, consumed_seconds, free_seconds, granted_seconds"
 
 
 def _from_blob(org_id: str, data: dict) -> OrgCredits:
+    # The JSON fallback store is dev/test-only; missing granted_seconds defaults to 0.
     return OrgCredits(
         org_id=org_id,
         contributed_seconds=data.get("contributed_seconds", 0.0),
         consumed_seconds=data.get("consumed_seconds", 0.0),
         free_seconds=data.get("free_seconds", 0.0),
+        granted_seconds=data.get("granted_seconds", 0.0),
     )
+
+
+def _revoke_amounts(credits: OrgCredits, revoke: float, ratio: float) -> tuple[float, float]:
+    """Return (contributed_delta, granted_delta) removing *revoke* seconds of own allowance.
+
+    Draws from granted (1:1) first, then earned (at *ratio*), floored at 0 own
+    allowance. Never reduces free_seconds.
+    """
+    if revoke <= 0:
+        return 0.0, 0.0
+    take_granted = min(revoke, credits.granted)
+    remaining = revoke - take_granted
+    if remaining <= 0:
+        return -take_granted, -take_granted
+    take_earned = min(remaining / ratio, credits.earned) if ratio > 0 else min(remaining, credits.earned)
+    return -(take_granted + take_earned), -take_granted
 
 
 def get_credits_for(org_ids: list[str]) -> list[OrgCredits]:
@@ -117,45 +152,68 @@ def get_org_credits(org_id: str) -> OrgCredits:
     return get_credits_for([org_id])[0]
 
 
-def _change(org_id: str, kind: str, contributed: float = 0.0, consumed: float = 0.0) -> None:
-    """Change a balance and record it in the daily totals, in one transaction."""
-    from .database import get_pg_conn, get_storage
-    from .usage_log import RECORD_SQL, record_blob
+def _change_with_cursor(
+    cur,
+    org_id: str,
+    kind: str,
+    credit_ratio: float,
+    contributed: float = 0.0,
+    consumed: float = 0.0,
+) -> None:
+    """Apply a balance change and daily usage row on an open transaction cursor."""
+    from .usage_log import RECORD_SQL
 
     free = contributed if kind in FREE_KINDS else 0.0
+    granted = contributed if (kind == "admin" and contributed > 0) else 0.0
+    if contributed < 0:
+        cur.execute(
+            f"SELECT {_CREDIT_COLS} FROM ck.gpu_credits WHERE org_id = %s FOR UPDATE",
+            (org_id,),
+        )
+        row = cur.fetchone()
+        current = OrgCredits(*row) if row else OrgCredits(org_id=org_id)
+        contributed, granted = _revoke_amounts(current, -contributed, credit_ratio)
+    cur.execute(
+        """INSERT INTO ck.gpu_credits
+               (org_id, contributed_seconds, consumed_seconds, free_seconds, granted_seconds, updated_at)
+           VALUES (%s, %s, %s, %s, %s, NOW())
+           ON CONFLICT (org_id) DO UPDATE
+           SET contributed_seconds = ck.gpu_credits.contributed_seconds + EXCLUDED.contributed_seconds,
+               consumed_seconds = ck.gpu_credits.consumed_seconds + EXCLUDED.consumed_seconds,
+               free_seconds = ck.gpu_credits.free_seconds + EXCLUDED.free_seconds,
+               granted_seconds = ck.gpu_credits.granted_seconds + EXCLUDED.granted_seconds,
+               updated_at = NOW()""",
+        (org_id, contributed, consumed, free, granted),
+    )
+    cur.execute(RECORD_SQL, (kind, org_id, contributed + consumed))
+
+
+def _change(org_id: str, kind: str, contributed: float = 0.0, consumed: float = 0.0) -> None:
+    """Change a balance and record it in the daily totals, in one transaction."""
+    from .credit_guard import CREDIT_RATIO
+    from .database import get_pg_conn, get_storage
+    from .usage_log import record_blob
+
+    free = contributed if kind in FREE_KINDS else 0.0
+    granted = contributed if (kind == "admin" and contributed > 0) else 0.0
     with get_pg_conn() as conn:
         if conn is not None:
             conn.autocommit = False
             with conn.cursor() as cur:
-                if contributed < 0:
-                    cur.execute(
-                        "SELECT contributed_seconds FROM ck.gpu_credits WHERE org_id = %s FOR UPDATE", (org_id,)
-                    )
-                    row = cur.fetchone()
-                    contributed = max(contributed, -(row[0] if row else 0.0))
-                cur.execute(
-                    """INSERT INTO ck.gpu_credits
-                           (org_id, contributed_seconds, consumed_seconds, free_seconds, updated_at)
-                       VALUES (%s, %s, %s, %s, NOW())
-                       ON CONFLICT (org_id) DO UPDATE
-                       SET contributed_seconds = ck.gpu_credits.contributed_seconds + EXCLUDED.contributed_seconds,
-                           consumed_seconds = ck.gpu_credits.consumed_seconds + EXCLUDED.consumed_seconds,
-                           free_seconds = ck.gpu_credits.free_seconds + EXCLUDED.free_seconds,
-                           updated_at = NOW()""",
-                    (org_id, contributed, consumed, free),
-                )
-                cur.execute(RECORD_SQL, (kind, org_id, contributed + consumed))
+                _change_with_cursor(cur, org_id, kind, CREDIT_RATIO, contributed=contributed, consumed=consumed)
             conn.commit()
             return
 
     storage = get_storage()
     credits = storage.get_setting("gpu_credits", {})
     c = _from_blob(org_id, credits.get(org_id, {}))
-    contributed = max(contributed, -c.contributed_seconds)
+    if contributed < 0:
+        contributed, granted = _revoke_amounts(c, -contributed, CREDIT_RATIO)
     credits[org_id] = {
         "contributed_seconds": c.contributed_seconds + contributed,
         "consumed_seconds": c.consumed_seconds + consumed,
         "free_seconds": c.free_seconds + free,
+        "granted_seconds": c.granted_seconds + granted,
     }
     storage.set_setting("gpu_credits", credits)
     record_blob(storage, kind, org_id, contributed + consumed)
@@ -227,6 +285,7 @@ def _settle_in_storage(storage, org_id: str, owner_org_id: str, ratio: float) ->
         "contributed_seconds": c.contributed_seconds + gone.free,
         "consumed_seconds": c.consumed_seconds + gone.beyond_earned(ratio),
         "free_seconds": c.free_seconds + gone.free,
+        "granted_seconds": c.granted_seconds,
     }
     storage.set_setting("gpu_credits", credits)
     return True
@@ -279,22 +338,24 @@ def grant_monthly_credits(org_id: str, period: str, seconds: float) -> bool:
     if seconds <= 0 or not org_id or not period:
         return False
 
+    from .credit_guard import CREDIT_RATIO
     from .database import get_pg_conn
 
     with get_pg_conn() as conn:
         if conn is not None:
-            cur = conn.cursor()
-            cur.execute(
-                """INSERT INTO ck.credit_grants (org_id, grant_type, period, seconds)
-                   VALUES (%s, 'monthly', %s, %s)
-                   ON CONFLICT (org_id, grant_type, period) DO NOTHING
-                   RETURNING org_id""",
-                (org_id, period, seconds),
-            )
-            won = cur.fetchone() is not None
-            cur.close()
-            if won:
-                add_contributed(org_id, seconds, kind="monthly")
+            conn.autocommit = False
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO ck.credit_grants (org_id, grant_type, period, seconds)
+                       VALUES (%s, 'monthly', %s, %s)
+                       ON CONFLICT (org_id, grant_type, period) DO NOTHING
+                       RETURNING org_id""",
+                    (org_id, period, seconds),
+                )
+                won = cur.fetchone() is not None
+                if won:
+                    _change_with_cursor(cur, org_id, "monthly", CREDIT_RATIO, contributed=seconds)
+            conn.commit()
             return won
 
     # Dev/test fallback: the JSON path is single-process anyway, so a

@@ -76,11 +76,15 @@ class TestJobRoutes:
         r = client.post("/api/jobs/pipeline", json={"clip_names": ["a"], "engine": "nope"})
         assert r.status_code == 422
 
-    def test_legacy_engine_is_accepted_but_not_routed(self, client, monkeypatch):
+    def test_legacy_engine_is_accepted_but_not_routed(self, client, monkeypatch, tmp_path):
+        from types import SimpleNamespace
+
         submitted = []
 
         class Q:
             history_snapshot = []
+            queue_snapshot = []
+            running_jobs = []
 
             def submit(self, job):
                 submitted.append(job)
@@ -88,11 +92,18 @@ class TestJobRoutes:
 
         class Svc:
             def scan_clips(self, _d):
-                return []
+                return [
+                    SimpleNamespace(
+                        name=name,
+                        root_path=str(tmp_path / name),
+                        input_asset=SimpleNamespace(frame_count=10, asset_type="sequence", get_frame_files=lambda: []),
+                    )
+                    for name in ("a", "b")
+                ]
 
         monkeypatch.setattr(jobs_routes, "get_queue", lambda: Q())
         monkeypatch.setattr(jobs_routes, "get_service", lambda: Svc())
-        monkeypatch.setattr(jobs_routes, "estimate_gpu_seconds", lambda *_: 0)
+        monkeypatch.setattr(jobs_routes, "job_price", lambda *_: 0)
         r = client.post("/api/jobs/inference", json={"clip_names": ["a"], "engine": "v1"})
         assert r.status_code == 200, r.text
         assert "engine" not in submitted[-1].params["inference_params"]

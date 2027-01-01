@@ -140,36 +140,6 @@ def _add_cors(app: FastAPI) -> None:
     )
 
 
-def _track_consumed_credits(queue) -> None:
-    """Track GPU-seconds consumed by the most recently completed job (CRKY-6)."""
-    import time as _t
-
-    try:
-        history = queue.history_snapshot
-        if not history:
-            return
-        # Most recent completed job
-        job = history[-1]
-        if job.status.value != "completed":
-            logger.info(f"Credit tracking: job {job.id} status={job.status.value}, skipping")
-            return
-        if not job.org_id:
-            logger.info(f"Credit tracking: job {job.id} has no org_id, skipping")
-            return
-        if not job.started_at:
-            logger.info(f"Credit tracking: job {job.id} has no started_at, skipping")
-            return
-        elapsed = _t.time() - job.started_at
-        if elapsed <= 0:
-            return
-        from .gpu_credits import add_consumed
-
-        add_consumed(job.org_id, elapsed)
-        logger.info(f"Credit tracking: {elapsed:.1f}s consumed by org {job.org_id} (job {job.id})")
-    except Exception as e:
-        logger.debug(f"Credit tracking failed: {e}")
-
-
 def _save_history_snapshot(queue) -> None:
     """Serialize and persist the job history."""
     history = queue.history_snapshot
@@ -184,6 +154,7 @@ def _save_history_snapshot(queue) -> None:
                 "claimed_by": j.claimed_by,
                 "current_frame": j.current_frame,
                 "total_frames": j.total_frames,
+                "billable_frames": j.billable_frames,
                 "started_at": j.started_at,
                 "completed_at": j.completed_at,
                 "submitted_by": j.submitted_by,
@@ -306,6 +277,8 @@ async def lifespan(app: FastAPI):
             job.claimed_by = jd.get("claimed_by")
             job.current_frame = jd.get("current_frame", 0)
             job.total_frames = jd.get("total_frames", 0)
+            raw_billable = jd.get("billable_frames")
+            job.billable_frames = None if raw_billable is None else max(0, int(raw_billable))
             job.started_at = jd.get("started_at", 0)
             job.completed_at = jd.get("completed_at", 0)
             job.submitted_by = jd.get("submitted_by")
@@ -315,10 +288,13 @@ async def lifespan(app: FastAPI):
         queue.restore_history(restored)
         logger.info(f"Restored {len(saved_history)} jobs from history")
 
-    # Save history, track credits, and fire webhooks on job completion
+    # Save history and fire webhooks on job completion. Charging happens where
+    # the finished job object is known (worker.py / routes/nodes.py / reaper.py).
     def _persist_history(_clip_name: str) -> None:
-        _save_history_snapshot(queue)
-        _track_consumed_credits(queue)
+        try:
+            _save_history_snapshot(queue)
+        except Exception:
+            logger.warning("Failed to save job history snapshot", exc_info=True)
         # Fire webhook (CRKY-31)
         try:
             history = queue.history_snapshot
@@ -341,7 +317,10 @@ async def lifespan(app: FastAPI):
             pass
 
     def _persist_history_err(_clip_name: str, _error: str) -> None:
-        _save_history_snapshot(queue)
+        try:
+            _save_history_snapshot(queue)
+        except Exception:
+            logger.warning("Failed to save job history snapshot", exc_info=True)
         # Fire webhook for failure (CRKY-31)
         try:
             history = queue.history_snapshot

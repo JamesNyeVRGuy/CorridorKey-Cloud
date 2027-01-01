@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
+import re
 import tarfile
+import threading
+from typing import NamedTuple
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -49,6 +53,331 @@ _OUTPUT_DIRS = {
     "processed": "Output/Processed",
     "alpha": "AlphaHint",
 }
+_OUTPUT_FRAME_EXTS = frozenset({".png", ".exr", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"})
+_UPLOAD_TRACK_TTL = 7 * 86400
+_SHARED_FALLBACK_SKEW_SECONDS = 300.0
+_uploaded_frames_local: dict[tuple[str, str], dict[str, set[str]]] = {}
+_shared_snapshots_local: dict[tuple[str, str], dict[str, dict[str, list[int]]]] = {}
+_claim_info_local: dict[tuple[str, str], dict] = {}
+_uploaded_frames_lock = threading.Lock()
+
+
+def _claim_token(job: GPUJob) -> str:
+    return f"{job.claimed_by or ''}:{job.started_at}"
+
+
+def _is_frame_filename(name: str) -> bool:
+    return os.path.splitext(os.path.basename(name))[1].lower() in _OUTPUT_FRAME_EXTS
+
+
+def _enabled_output_passes(job: GPUJob) -> list[str]:
+    # In v2 every GPU job type (inference, gvm_alpha, videomama_alpha) writes
+    # the standard output_config passes, never AlphaHint.
+    out_cfg = (job.params or {}).get("output_config") or {}
+    passes = [
+        name
+        for name, enabled in (
+            ("fg", out_cfg.get("fg_enabled", False)),
+            ("matte", out_cfg.get("matte_enabled", False)),
+            ("comp", out_cfg.get("comp_enabled", True)),
+            ("processed", out_cfg.get("processed_enabled", True)),
+        )
+        if enabled
+    ]
+    return passes or ["comp", "processed"]
+
+
+def _upload_key(job_id: str, token: str, pass_name: str) -> str:
+    return f"ck:job:{job_id}:out:{token}:{pass_name}"
+
+
+def _snapshot_key(job_id: str, token: str) -> str:
+    return f"ck:job:{job_id}:snap:{token}"
+
+
+def _transfer_key(job_id: str, token: str) -> str:
+    return f"ck:job:{job_id}:xfer:{token}"
+
+
+class ClaimInfo(NamedTuple):
+    mode: str  # "shared" or "http"
+    frames: set[int] | None
+    node_org: str | None
+    own_gpu: bool
+
+
+def _record_claim_info(job: GPUJob, use_shared: bool, expected_indices: set[int] | None, node: NodeInfo) -> None:
+    """Remember what was decided when the job was claimed: transfer, frames that count, and whose GPU it is.
+
+    The clip can change while the job runs (an extraction may turn a video into
+    a growing frame folder), and the node can be removed or registered again by
+    another account, so the result must not be judged by their later state.
+    """
+    from ..credit_guard import is_own_gpu
+
+    try:
+        own_gpu = is_own_gpu(job, node)
+    except Exception:
+        logger.exception("Could not compare the owners of job %s and its node", job.id)
+        own_gpu = False
+    runs: list[list[int]] | None = None
+    if expected_indices is not None:
+        runs = []
+        for index in sorted(expected_indices):
+            if runs and index == runs[-1][1] + 1:
+                runs[-1][1] = index
+            else:
+                runs.append([index, index])
+    info = {
+        "mode": "shared" if use_shared else "http",
+        "frames": runs,
+        "node_org": node.org_id,
+        "own_gpu": own_gpu,
+    }
+    token = _claim_token(job)
+    from .. import distributed
+
+    client = distributed.shared_client()
+    if client is not None:
+        client.set(_transfer_key(job.id, token), json.dumps(info), ex=_UPLOAD_TRACK_TTL)
+        return
+    with _uploaded_frames_lock:
+        _claim_info_local[(job.id, token)] = info
+
+
+def _get_claim_info(job: GPUJob) -> ClaimInfo | None:
+    """Return what was stored when the job was claimed, or None (local jobs, and claims from before an upgrade)."""
+    token = _claim_token(job)
+    from .. import distributed
+
+    client = distributed.shared_client()
+    if client is not None:
+        raw = client.get(_transfer_key(job.id, token))
+        info = json.loads(raw) if raw else None
+    else:
+        with _uploaded_frames_lock:
+            info = _claim_info_local.get((job.id, token))
+    if info is None:
+        return None
+    runs = info["frames"]
+    frames = None if runs is None else {i for first, last in runs for i in range(first, last + 1)}
+    return ClaimInfo(info["mode"], frames, info["node_org"], info["own_gpu"])
+
+
+def _take_output_snapshot(clip, passes: list[str]) -> dict[str, dict[str, list[int]]]:
+    """Capture {pass_name: {filename: [mtime_ns, size]}} for existing output files."""
+    snapshot: dict[str, dict[str, list[int]]] = {}
+    if not clip:
+        return snapshot
+    for p in passes:
+        subdir = _OUTPUT_DIRS.get(p)
+        if not subdir:
+            continue
+        target = os.path.join(clip.root_path, subdir)
+        if not os.path.isdir(target):
+            snapshot[p] = {}
+            continue
+        entries: dict[str, list[int]] = {}
+        for entry in os.listdir(target):
+            if not _is_frame_filename(entry):
+                continue
+            fpath = os.path.join(target, entry)
+            try:
+                st = os.stat(fpath)
+            except OSError:
+                continue
+            if os.path.isfile(fpath) and st.st_size > 0:
+                entries[entry] = [st.st_mtime_ns, st.st_size]
+        snapshot[p] = entries
+    return snapshot
+
+
+def _record_output_snapshot(job: GPUJob, clip, passes: list[str]) -> None:
+    snapshot = _take_output_snapshot(clip, passes)
+    token = _claim_token(job)
+    from .. import distributed
+
+    client = distributed.shared_client()
+    if client is not None:
+        client.set(_snapshot_key(job.id, token), json.dumps(snapshot), ex=_UPLOAD_TRACK_TTL)
+        return
+    with _uploaded_frames_lock:
+        _shared_snapshots_local[(job.id, token)] = snapshot
+
+
+def _load_output_snapshot(job: GPUJob) -> dict[str, dict[str, list[int]]] | None:
+    token = _claim_token(job)
+    from .. import distributed
+
+    client = distributed.shared_client()
+    if client is not None:
+        raw = client.get(_snapshot_key(job.id, token))
+        if raw is None:
+            return None
+        try:
+            return json.loads(raw)
+        except Exception:
+            return None
+    with _uploaded_frames_lock:
+        return _shared_snapshots_local.get((job.id, token))
+
+
+def _expected_frame_indices(job: GPUJob, clip) -> set[int] | None:
+    """Valid integer output frame indices for *job*, or None if names cannot be mapped with certainty."""
+    input_asset = getattr(clip, "input_asset", None) if clip is not None else None
+    if input_asset is None:
+        return None
+    fr = (job.params or {}).get("frame_range")
+    if isinstance(fr, (list, tuple)) and len(fr) == 2:
+        try:
+            start, end = int(fr[0]), int(fr[1])
+            if start < 0 or end < start:
+                return None
+        except (TypeError, ValueError):
+            return None
+    else:
+        start, end = 0, None
+
+    if input_asset.asset_type == "video":
+        count = int(input_asset.frame_count or 0)
+        if count <= 0:
+            return None
+        stop = min(end + 1, count) if end is not None else count
+        return set(range(start, max(start, stop)))
+
+    get_files = getattr(input_asset, "get_frame_files", None)
+    frame_files = get_files() if callable(get_files) else []
+    if not frame_files:
+        return None
+    if end is not None:
+        frame_files = frame_files[start : end + 1]
+    indices: set[int] = set()
+    for name in frame_files:
+        stem = os.path.splitext(os.path.basename(name))[0]
+        match = re.search(r"(\d+)$", stem)
+        if not match:
+            # Odd-named input sequence: fall back to capping by count instead of refusing honest work.
+            return None
+        indices.add(int(match.group(1)))
+    return indices or None
+
+
+def _matches_expected_frame(filename: str, expected_indices: set[int] | None) -> bool:
+    if expected_indices is None:
+        return True
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    if not stem.isdigit():
+        return False
+    return int(stem) in expected_indices
+
+
+def _record_uploaded_frames(job: GPUJob, pass_name: str, filenames: list[str]) -> None:
+    frames = [os.path.basename(f) for f in filenames if _is_frame_filename(f)]
+    if not frames:
+        return
+    token = _claim_token(job)
+    from .. import distributed
+
+    client = distributed.shared_client()
+    if client is not None:
+        key = _upload_key(job.id, token, pass_name)
+        pipe = client.pipeline()
+        pipe.sadd(key, *frames)
+        pipe.expire(key, _UPLOAD_TRACK_TTL)
+        pipe.execute()
+        return
+    with _uploaded_frames_lock:
+        by_pass = _uploaded_frames_local.setdefault((job.id, token), {})
+        by_pass.setdefault(pass_name, set()).update(frames)
+
+
+def _count_uploaded_frames(job: GPUJob, passes: list[str], expected_indices: set[int] | None = None) -> int:
+    if not passes:
+        return 0
+    token = _claim_token(job)
+    from .. import distributed
+
+    client = distributed.shared_client()
+    if client is not None:
+        if expected_indices is None:
+            return min(int(client.scard(_upload_key(job.id, token, p)) or 0) for p in passes)
+        return min(
+            sum(
+                1
+                for name in client.smembers(_upload_key(job.id, token, p))
+                if _matches_expected_frame(name, expected_indices)
+            )
+            for p in passes
+        )
+    with _uploaded_frames_lock:
+        by_pass = _uploaded_frames_local.get((job.id, token), {})
+        return min(
+            sum(1 for name in by_pass.get(p, ()) if _matches_expected_frame(name, expected_indices)) for p in passes
+        )
+
+
+def clear_uploaded_frames(job: GPUJob) -> None:
+    """Clear recorded upload frame counts, snapshot, and transfer mode for this claim."""
+    token = _claim_token(job)
+    from .. import distributed
+
+    client = distributed.shared_client()
+    if client is not None:
+        keys = [
+            *(_upload_key(job.id, token, p) for p in _OUTPUT_DIRS),
+            _snapshot_key(job.id, token),
+            _transfer_key(job.id, token),
+        ]
+        try:
+            client.delete(*keys)
+        except Exception:
+            logger.debug("Failed to clear uploaded frame tracking for job %s", job.id, exc_info=True)
+        return
+    with _uploaded_frames_lock:
+        _uploaded_frames_local.pop((job.id, token), None)
+        _shared_snapshots_local.pop((job.id, token), None)
+        _claim_info_local.pop((job.id, token), None)
+
+
+def _count_disk_frames(
+    job: GPUJob,
+    clip,
+    passes: list[str],
+    expected_indices: set[int] | None = None,
+) -> int:
+    if not clip or not passes:
+        return 0
+    snapshot = _load_output_snapshot(job)
+    fallback_cutoff = (job.started_at - _SHARED_FALLBACK_SKEW_SECONDS) if job.started_at > 0 else 0.0
+    counts: list[int] = []
+    for p in passes:
+        subdir = _OUTPUT_DIRS.get(p)
+        if not subdir:
+            counts.append(0)
+            continue
+        target = os.path.join(clip.root_path, subdir)
+        if not os.path.isdir(target):
+            counts.append(0)
+            continue
+        prev = snapshot.get(p, {}) if snapshot is not None else None
+        count = 0
+        for entry in os.listdir(target):
+            if not _is_frame_filename(entry) or not _matches_expected_frame(entry, expected_indices):
+                continue
+            fpath = os.path.join(target, entry)
+            try:
+                st = os.stat(fpath)
+            except OSError:
+                continue
+            if not os.path.isfile(fpath) or st.st_size <= 0:
+                continue
+            if prev is not None:
+                if prev.get(entry) != [st.st_mtime_ns, st.st_size]:
+                    count += 1
+            elif st.st_mtime > fallback_cutoff:
+                count += 1
+        counts.append(count)
+    return min(counts) if counts else 0
 
 
 def _check_node_auth(request: Request) -> None:
@@ -272,7 +601,7 @@ def _claimed_job_clip(node_id: str, clip_name: str, job_id: str | None):
     job = _running_job(node_id, job_id, not_found)
     if job.clip_name != clip_name:
         raise not_found
-    return _clip_for_job(job, not_found)
+    return job, _clip_for_job(job, not_found)
 
 
 def _job_keyed_clip(node_id: str, job_id: str):
@@ -730,6 +1059,8 @@ async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Q
         from ..org_prefs import get_orgs_disallowing_shared_nodes
 
         exclude_orgs.update(get_orgs_disallowing_shared_nodes())
+        # Opting out is about other people's nodes, not the org's own.
+        exclude_orgs.discard(node.org_id)
 
     claim_org = node.org_id if node.visibility != "shared" else None
     owner_id = node.owner_user_id or _get_node_owner_id(request, node_id)
@@ -744,14 +1075,10 @@ async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Q
         exclude_orgs=exclude_orgs or None,
         vram_gb=node_vram_for_gpu(node, gpu_index),
         claimer_tags=verification.claimer_tags(node_id, owner_id, node.org_id),
+        claimer_org=node.org_id or None,
     )
     if job is None:
         return {"job": None}
-
-    # Assign the job to this node
-    get_node_state().set_busy(node_id, job.id)
-    if not verification.is_verification(job):
-        manager.send_job_status(job.id, JobStatus.RUNNING.value, org_id=job.org_id, clip_name=job.clip_name)
 
     # Build job payload with file info
     clip = None
@@ -762,6 +1089,8 @@ async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Q
         logger.info("Cancelling claimed job %s: org %s is deleted or missing", job.id, job.org_id)
         queue.cancel_job(job)
         queue.mark_cancelled(job)
+        if verification.is_verification(job):
+            verification.abandon(job, "the organization was deleted")
         return {"job": None}
     clips = service.scan_clips(job_clips_dir)
     for c in clips:
@@ -769,12 +1098,31 @@ async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Q
             clip = c
             break
 
+    from ..worker import verify_clip_frame_count
+
+    mismatch = verify_clip_frame_count(job, clip)
+    if mismatch:
+        if queue.fail_job(job, mismatch) is not False:
+            manager.send_job_status(
+                job.id, JobStatus.FAILED.value, error=mismatch, org_id=job.org_id, clip_name=job.clip_name
+            )
+        get_node_state().set_idle(node_id)
+        return {"job": None}
+
+    # Assign the job to this node
+    get_node_state().set_busy(node_id, job.id)
+    if not verification.is_verification(job):
+        manager.send_job_status(job.id, JobStatus.RUNNING.value, org_id=job.org_id, clip_name=job.clip_name)
+
     # Shared storage skips file transfer, but only for nodes allowed to see the path.
     # A check always uploads, so it can't touch the outputs it is compared with.
     use_shared = node.shared_storage is not None and not verification.is_verification(job)
     if use_shared and not _may_use_shared_storage(node, owner_id, job):
         use_shared = False
         logger.info("Node %s: job %s uses file transfer, shared storage is not allowed for it", node_id, job.id)
+    _record_claim_info(job, use_shared, _expected_frame_indices(job, clip), node)
+    if use_shared and clip is not None:
+        _record_output_snapshot(job, clip, _enabled_output_passes(job))
 
     payload = {
         "id": job.id,
@@ -839,6 +1187,9 @@ def report_job_progress(
                 job.total_frames = total
             if phase is not None:
                 job.phase = phase
+            elif current > 0 and job.phase in ("", "downloading", "first_pass"):
+                # Multi-GPU nodes and GVM/VideoMaMa omit phase once frames arrive.
+                job.phase = "keying"
             if phase_current is not None:
                 job.phase_current = phase_current
             if phase_total is not None:
@@ -934,36 +1285,92 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
     node = get_node_state().get_node(node_id)
     elapsed = time.time() - job.started_at if job.started_at else 0
 
-    if req.status not in ("completed", "cancelled") and queue.is_cancel_requested(job):
+    # Read cancel request before finishing, because Redis finish clears the cancel key.
+    cancel_requested = queue.is_cancel_requested(job) if hasattr(queue, "is_cancel_requested") else job.is_cancelled
+    error_detail = _restore_clip_name(req.error_message or "Unknown error", job)
+    effective_status = req.status
+    if effective_status == "cancelled" and not cancel_requested:
+        effective_status = "failed"
+        error_detail = "Node reported cancelled without a cancel request"
+    elif effective_status not in ("completed", "cancelled") and cancel_requested:
         # Older nodes report a job they stopped on request as failed.
-        req.status = "cancelled"
+        effective_status = "cancelled"
 
     if verification.is_verification(job):
         return _finish_verification(node_id, node, job, req, elapsed, background)
 
-    if req.status == "completed" or req.status == "cancelled":
-        finished = queue.complete_job(job) if req.status == "completed" else queue.mark_cancelled(job)
+    def _lookup_clip():
+        service = get_service()
+        if service is None:
+            return None
+        try:
+            clips_dir = _node_clips_dir(node_id, org_id=job.org_id)
+        except ValueError:
+            return None  # the org was deleted while the job ran
+        clips = service.scan_clips(clips_dir)
+        return next((c for c in clips if c.name == job.clip_name), None)
+
+    clip = None
+    clip_frame_count: int | None = None
+    max_frames: int | None = None
+    if effective_status == "completed":
+        from ..credit_guard import _effective_billable_frames, charge_job, job_price
+
+        claim_info = _get_claim_info(job)
+        if claim_info is not None:
+            use_shared = claim_info.mode == "shared"
+        else:
+            owner_id = (
+                (node.owner_user_id or (_get_node_owner_id(request, node_id) if request is not None else None))
+                if node
+                else None
+            )
+            use_shared = bool(node and node.shared_storage is not None and _may_use_shared_storage(node, owner_id, job))
+        clip = _lookup_clip()
+        input_asset = getattr(clip, "input_asset", None) if clip else None
+        if input_asset:
+            clip_frame_count = int(input_asset.frame_count or 0)
+        billable = _effective_billable_frames(job, clip_frame_count=clip_frame_count)
+        if job_price(job.job_type.value, 1) > 0 and billable > 0:
+            passes = _enabled_output_passes(job)
+            expected_indices = claim_info.frames if claim_info is not None else _expected_frame_indices(job, clip)
+            received = (
+                _count_disk_frames(job, clip, passes, expected_indices)
+                if use_shared
+                else _count_uploaded_frames(job, passes, expected_indices)
+            )
+            received = min(received, billable)
+            if received <= 0:
+                effective_status = "failed"
+                error_detail = "Node reported completion but no output frames were received"
+            else:
+                max_frames = received
+
+    if effective_status in ("completed", "cancelled"):
+        finished = queue.complete_job(job) if effective_status == "completed" else queue.mark_cancelled(job)
         if finished is False:
             return _ignore_lost_claim(node_id, job)
-        status_val = JobStatus.COMPLETED.value if req.status == "completed" else JobStatus.CANCELLED.value
+        status_val = JobStatus.COMPLETED.value if effective_status == "completed" else JobStatus.CANCELLED.value
         manager.send_job_status(job.id, status_val, org_id=oid, clip_name=job.clip_name)
 
-        # Credit/charge GPU time for completed AND cancelled (user got partial output).
-        # Failed jobs are not charged — system fault, no usable output.
-        if elapsed > 0:
-            if job.org_id:
-                from ..gpu_credits import add_consumed
+        from ..credit_guard import charge_job
 
-                add_consumed(job.org_id, elapsed)
-                logger.info(f"Credit: {elapsed:.1f}s consumed by org {job.org_id} ({req.status})")
-            if node and node.org_id:
-                if not job.org_id or job.org_id == node.org_id or node.visibility == "shared":
-                    from ..gpu_credits import add_contributed
+        if effective_status == "cancelled" and job.billable_frames is None:
+            clip = _lookup_clip()
+            input_asset = getattr(clip, "input_asset", None) if clip else None
+            if input_asset:
+                clip_frame_count = int(input_asset.frame_count or 0)
+        charge_job(
+            job,
+            status=effective_status,
+            node=node,
+            node_id=node_id,
+            clip_frame_count=clip_frame_count,
+            max_frames=max_frames,
+        )
+        clear_uploaded_frames(job)
 
-                    add_contributed(node.org_id, elapsed)
-                    logger.info(f"Credit: +{elapsed:.1f}s by node {node_id} -> org {node.org_id}")
-
-        if req.status == "completed":
+        if effective_status == "completed":
             from ..node_reputation import record_job_completed
 
             record_job_completed(
@@ -975,9 +1382,9 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
             )
     else:
         # Failed — no credit charge (system fault)
-        error_detail = _restore_clip_name(req.error_message or "Unknown error", job)
         if queue.fail_job(job, error_detail) is False:
             return _ignore_lost_claim(node_id, job)
+        clear_uploaded_frames(job)
         manager.send_job_status(
             job.id, JobStatus.FAILED.value, error="Remote processing error", org_id=oid, clip_name=job.clip_name
         )
@@ -993,7 +1400,7 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
     # Trigger pipeline chaining if applicable
     from ..worker import _chain_next_pipeline_step
 
-    if req.status == "completed":
+    if effective_status == "completed":
         service = get_service()
         try:
             result_clips_dir = _node_clips_dir(node_id, org_id=job.org_id)
@@ -1003,8 +1410,15 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
             _chain_next_pipeline_step(job, queue, result_clips_dir, service)
 
         owner_id = _get_node_owner_id(request, node_id)
-        # Nodes that may use shared storage are the org's own or a platform admin's: trusted.
-        if node and verification.eligible(job) and not _may_use_shared_storage(node, owner_id, job):
+        from ..credit_guard import is_own_gpu
+
+        # Trusted: nodes of the same owner, and those that may use shared storage (a platform admin's).
+        if (
+            node
+            and verification.eligible(job)
+            and not is_own_gpu(job, node)
+            and not _may_use_shared_storage(node, owner_id, job)
+        ):
             background.add_task(_start_verification, job, node_id, owner_id, node.org_id)
 
     return {"status": "ok"}
@@ -1030,15 +1444,22 @@ def _finish_verification(node_id, node, job, req: JobResultRequest, elapsed: flo
     if finished is False:
         return _ignore_lost_claim(node_id, job)
     if req.status == "completed":
-        if elapsed > 0 and node and node.org_id:
+        claim = _get_claim_info(job)
+        frames = _count_uploaded_frames(job, _enabled_output_passes(job), claim.frames if claim else None)
+        if job.billable_frames is not None:
+            frames = min(frames, job.billable_frames)
+        # Same rule as charge_job: nothing for your own jobs, or if the node changed org since the claim.
+        if claim and not claim.own_gpu and node and node.org_id and node.org_id == claim.node_org and frames > 0:
+            from ..credit_guard import job_price
             from ..gpu_credits import add_contributed
 
-            add_contributed(node.org_id, elapsed)
+            add_contributed(node.org_id, job_price(verification.public_job_type(job), frames))
         from ..node_reputation import record_job_completed
 
         record_job_completed(
             node_id, job.total_frames, elapsed, download_mbps=req.download_mbps, upload_mbps=req.upload_mbps
         )
+    clear_uploaded_frames(job)
     get_node_state().set_idle(node_id)
     background.add_task(verification.finish, job, node_id, req.status == "completed")
     return {"status": "ok"}
@@ -1156,8 +1577,8 @@ def _upload_root(job, clip) -> str:
     return verification.result_dir(job) if verification.is_verification(job) else clip.root_path
 
 
-async def _receive_bundle(node_id: str, root: str, subdir: str, request: Request) -> tuple[int, int]:
-    """Extract an uploaded tar into *root*'s output dir. Returns (file_count, bytes_received)."""
+async def _receive_bundle(node_id: str, root: str, subdir: str, request: Request) -> tuple[int, int, list[str]]:
+    """Extract an uploaded tar into *root*'s output dir. Returns (file_count, bytes_received, filenames)."""
     target_dir = os.path.join(root, subdir)
     os.makedirs(target_dir, exist_ok=True)
 
@@ -1167,6 +1588,7 @@ async def _receive_bundle(node_id: str, root: str, subdir: str, request: Request
     _MAX_TAR_MEMBER = 500 * 1024 * 1024  # 500MB per extracted file
 
     count = 0
+    saved_names: list[str] = []
     is_gzip = request.headers.get("Content-Encoding", "").strip().lower() == "gzip"
     try:
         with _tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024) as tmp:
@@ -1198,19 +1620,23 @@ async def _receive_bundle(node_id: str, root: str, subdir: str, request: Request
                         if member.size > _MAX_TAR_MEMBER:
                             logger.warning(f"Skipping oversized tar member: {member.name} ({member.size} bytes)")
                             continue
-                        dest = safe_join(target_dir, os.path.basename(member.name))
+                        fname = os.path.basename(member.name)
+                        dest = safe_join(target_dir, fname)
                         extracted = tar.extractfile(member)
                         if extracted:
+                            data = extracted.read()
                             with open(dest, "wb") as f:
-                                f.write(extracted.read())
-                            count += 1
+                                f.write(data)
+                            if data:
+                                count += 1
+                                saved_names.append(fname)
     except HTTPException:
         raise
     except Exception as e:
         logger.warning(f"Invalid tar upload from node {node_id}: {e}")
         raise HTTPException(status_code=400, detail="Invalid tar stream") from e
 
-    return count, total_bytes
+    return count, total_bytes, saved_names
 
 
 async def _receive_file(root: str, subdir: str, filename: str, file: UploadFile) -> int:
@@ -1293,7 +1719,9 @@ async def upload_job_bundle(node_id: str, job_id: str, pass_name: str, request: 
     _check_node_identity(request, node_id)
     subdir = _output_subdir(pass_name)
     job, clip = _job_keyed_clip(node_id, job_id)
-    count, total_bytes = await _receive_bundle(node_id, _upload_root(job, clip), subdir, request)
+    count, total_bytes, saved_names = await _receive_bundle(node_id, _upload_root(job, clip), subdir, request)
+    if saved_names:
+        _record_uploaded_frames(job, pass_name, saved_names)
     if count > 0:
         _send_upload_progress(job_id, job.clip_name, pass_name, total_bytes, count)
     return {"status": "ok", "count": count}
@@ -1306,6 +1734,8 @@ async def upload_job_file(node_id: str, job_id: str, pass_name: str, filename: s
     subdir = _output_subdir(pass_name)
     job, clip = _job_keyed_clip(node_id, job_id)
     total_bytes = await _receive_file(_upload_root(job, clip), subdir, filename, file)
+    if total_bytes > 0:
+        _record_uploaded_frames(job, pass_name, [filename])
     _send_upload_progress(job_id, job.clip_name, pass_name, total_bytes, 1)
     return {"status": "ok"}
 
@@ -1318,7 +1748,7 @@ def list_clip_files(node_id: str, clip_name: str, pass_name: str, request: Reque
     """List files available for download for a specific clip pass."""
     _check_node_identity(request, node_id)
     dirs = _pass_dirs(pass_name)
-    clip = _claimed_job_clip(node_id, clip_name, job_id)
+    _job, clip = _claimed_job_clip(node_id, clip_name, job_id)
     return _list_response(clip, dirs, opaque=False)
 
 
@@ -1335,7 +1765,7 @@ def download_clip_bundle(
     """Download multiple files as a tar stream. Much faster than one-per-file."""
     _check_node_identity(request, node_id)
     dirs = _pass_dirs(pass_name)
-    clip = _claimed_job_clip(node_id, clip_name, job_id)
+    _job, clip = _claimed_job_clip(node_id, clip_name, job_id)
     return _bundle_response(clip, pass_name, dirs, start, end, opaque=False)
 
 
@@ -1346,7 +1776,7 @@ def download_clip_file(
     """Download a single file from a clip pass. Used by nodes without shared storage."""
     _check_node_identity(request, node_id)
     dirs = _pass_dirs(pass_name)
-    clip = _claimed_job_clip(node_id, clip_name, job_id)
+    _job, clip = _claimed_job_clip(node_id, clip_name, job_id)
 
     for d in dirs:
         fpath = safe_join(clip.root_path, d, filename)
@@ -1363,9 +1793,10 @@ async def upload_result_bundle(
     """Upload multiple result files as a tar stream. Much faster than one-per-file."""
     _check_node_identity(request, node_id)
     subdir = _output_subdir(pass_name)
-    clip = _claimed_job_clip(node_id, clip_name, job_id)
-    root = _upload_root(get_queue().find_job_by_id(job_id), clip)
-    count, total_bytes = await _receive_bundle(node_id, root, subdir, request)
+    job, clip = _claimed_job_clip(node_id, clip_name, job_id)
+    count, total_bytes, saved_names = await _receive_bundle(node_id, _upload_root(job, clip), subdir, request)
+    if saved_names:
+        _record_uploaded_frames(job, pass_name, saved_names)
     if job_id and count > 0:
         _send_upload_progress(job_id, clip_name, pass_name, total_bytes, count)
     return {"status": "ok", "count": count}
@@ -1384,9 +1815,10 @@ async def upload_result_file(
     """Upload a result file from a node. Used by nodes without shared storage."""
     _check_node_identity(request, node_id)
     subdir = _output_subdir(pass_name)
-    clip = _claimed_job_clip(node_id, clip_name, job_id)
-    root = _upload_root(get_queue().find_job_by_id(job_id), clip)
-    total_bytes = await _receive_file(root, subdir, filename, file)
+    job, clip = _claimed_job_clip(node_id, clip_name, job_id)
+    total_bytes = await _receive_file(_upload_root(job, clip), subdir, filename, file)
+    if total_bytes > 0:
+        _record_uploaded_frames(job, pass_name, [filename])
     if job_id:
         _send_upload_progress(job_id, clip_name, pass_name, total_bytes, 1)
     return {"status": "ok"}

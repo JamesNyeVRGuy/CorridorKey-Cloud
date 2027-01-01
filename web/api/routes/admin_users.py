@@ -100,20 +100,20 @@ def unban_user(user_id: str, request: Request):
 
 
 def _top_users(store, since: float) -> list[dict]:
-    """Rank users by GPU time over the window.
+    """Rank users by credits used over the window.
 
     Usage source: the job queue history (completed/failed/cancelled jobs plus
     running ones), because jobs carry ``submitted_by`` and timestamps.
     ck.gpu_credits and the credits ledger are per org and cumulative, so they
     cannot be attributed to a user or a time window. Per user and window:
     ``jobs`` is the job count, ``frames`` is total_frames (current_frame for
-    unfinished jobs) and ``credits_used`` is GPU-seconds (completed_at -
-    started_at, or now - started_at for running jobs; jobs without an
-    end time count as 0), the same quantity credit tracking records on
-    completion. History is bounded by the queue's history cap, so very old
+    unfinished jobs) and ``credits_used`` is the fixed per-frame GPU-second
+    price (partial frames for cancelled jobs; 0 for failed and still-running
+    jobs). History is bounded by the queue's history cap, so very old
     activity may be missing.
     """
     try:
+        from ..credit_guard import job_price_for_job
         from ..deps import get_queue
 
         queue = get_queue()
@@ -122,17 +122,15 @@ def _top_users(store, since: float) -> list[dict]:
         logger.warning("overview: job usage unavailable", exc_info=True)
         return []
 
-    now = time.time()
     agg: dict[str, dict] = {}
     for j in jobs:
         uid = j.submitted_by
         stamp = j.completed_at or j.started_at
         if not uid or not stamp or stamp < since:
             continue
-        finished = j.status.value == "completed"
-        # Cancelled and failed jobs have no end time, so their GPU time is unknown.
-        end = j.completed_at or (now if j.status.value == "running" else 0)
-        secs = max(0.0, end - j.started_at) if j.started_at else 0.0
+        status = j.status.value
+        finished = status == "completed"
+        secs = job_price_for_job(j, status=status) if status in ("completed", "cancelled") else 0.0
         a = agg.setdefault(uid, {"jobs": 0, "frames": 0, "credits_used": 0.0})
         a["jobs"] += 1
         a["frames"] += int(j.total_frames if finished else j.current_frame) or 0

@@ -133,7 +133,7 @@ class TestSharedFreeHours:
     def test_monthly_hours_work_in_every_org_but_only_once(self, store):
         home = store.ensure_personal_org("u1", "a@example.test")
         team = store.create_org("Team", "u1")
-        add_contributed(home.org_id, HOUR, kind="monthly")
+        add_contributed(home.org_id, 2 * HOUR, kind="monthly")
         assert self._allowed(team, 2 * HOUR)
         assert credit_guard.get_budget(team.org_id).available() == 2 * HOUR
         add_consumed(team.org_id, 1.5 * HOUR)
@@ -154,7 +154,8 @@ class TestSharedFreeHours:
         team = store.create_org("Team", "u1")
         add_consumed(home.org_id, HOUR)
         add_contributed(team.org_id, HOUR, kind="admin")
-        assert self._allowed(team, 2 * HOUR)
+        assert self._allowed(team, HOUR)
+        assert not self._allowed(team, HOUR + 60)
         assert not self._allowed(home, 60)
 
     def test_deleting_an_org_does_not_reset_use(self, store, tmp_path):
@@ -180,7 +181,7 @@ class TestSharedFreeHours:
 
     def test_single_org_keeps_its_old_limit(self, store):
         home = store.ensure_personal_org("u1", "a@example.test")
-        add_contributed(home.org_id, HOUR, kind="starter")
+        add_contributed(home.org_id, 2 * HOUR, kind="starter")
         add_contributed(home.org_id, HOUR)
         add_consumed(home.org_id, 3 * HOUR)
         assert self._allowed(home, HOUR)
@@ -257,12 +258,12 @@ class TestAdminCreditsAndActivity:
         assert granted["org_id"] == home.org_id
         assert granted["contributed_hours"] == 2.0
         assert granted["consumed_hours"] == 2.0
-        assert granted["available_seconds"] == 2 * HOUR * credit_guard.CREDIT_RATIO - 2 * HOUR
+        assert granted["available_seconds"] == 0.0
 
         before = admin.get_user_activity("u1")["credits"]
         home_before = next(c["available_seconds"] for c in before if c["org_id"] == home.org_id)
         more = admin.grant_credits(admin.GrantCreditsRequest(org_id=home.org_id, hours=1.5), req)
-        assert more["available_seconds"] == round(home_before + 1.5 * HOUR * credit_guard.CREDIT_RATIO, 1)
+        assert more["available_seconds"] == round(home_before + 1.5 * HOUR, 1)
 
         bulk = admin.grant_credits_bulk(
             admin.BulkGrantCreditsRequest(org_ids=[home.org_id, team.org_id, "missing"], hours=1.0),
@@ -270,10 +271,8 @@ class TestAdminCreditsAndActivity:
         )
         assert bulk["granted"] == 2 and bulk["failed"] == 1
         by_id = {r["org_id"]: r for r in bulk["results"]}
-        assert by_id[home.org_id]["balance"]["available_seconds"] == round(
-            more["available_seconds"] + HOUR * credit_guard.CREDIT_RATIO, 1
-        )
-        assert by_id[team.org_id]["balance"]["available_seconds"] == HOUR * credit_guard.CREDIT_RATIO
+        assert by_id[home.org_id]["balance"]["available_seconds"] == round(more["available_seconds"] + HOUR, 1)
+        assert by_id[team.org_id]["balance"]["available_seconds"] == HOUR
         assert by_id["missing"]["ok"] is False
 
 
@@ -377,7 +376,11 @@ def test_migration_marks_and_dates_earlier_grants(backend, postgres_dsn):  # noq
                    ('o1', 'monthly', '2026-12', '2026-12-01T05:00Z', 3600);
             UPDATE ck.alembic_version SET version_num = '016'""")
     assert run_migrations()
-    assert get_org_credits("o1").free_seconds == 7200 and get_org_credits("o2").free_seconds == 0
+    # Migration 017 marks 7200 free_seconds; migration 019 doubles free_seconds
+    # (and its share of contributed_seconds) so available hours stay unchanged.
+    assert get_org_credits("o1").free_seconds == 14400
+    assert get_org_credits("o1").contributed_seconds == 16200
+    assert get_org_credits("o2").free_seconds == 0
     assert _rows("SELECT day::text, kind, seconds FROM ck.usage_daily ORDER BY day") == [
         ("2026-11-01", "monthly", 3600),
         ("2026-12-01", "monthly", 3600),
