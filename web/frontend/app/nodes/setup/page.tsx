@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import styles from './page.module.css';
 import ConfirmDialog from '@/components/ConfirmDialog';
+import { authFetch } from '@/lib/api';
 
 type GpuVendor = 'nvidia' | 'amd';
 
@@ -81,11 +82,8 @@ sudo usermod -aG video,render $USER
 # Log out and back in, then verify:
 rocminfo | head`;
 
-async function authFetch(path: string, opts?: RequestInit) {
-	const token = localStorage.getItem('ck:auth_token');
-	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-	if (token) headers['Authorization'] = `Bearer ${token}`;
-	return fetch(path, { ...opts, headers }).then((r) => r.json());
+async function fetchJson(path: string) {
+	return authFetch(path, { headers: { 'Content-Type': 'application/json' } }).then((r) => r.json());
 }
 
 function copyToClipboard(text: string) {
@@ -120,9 +118,9 @@ export default function NodeSetupPage() {
 		(async () => {
 			try {
 				const [setup, orgsRes, tokensRes] = await Promise.all([
-					authFetch('/api/farm/setup'),
-					authFetch('/api/orgs'),
-					authFetch('/api/farm/tokens'),
+					fetchJson('/api/farm/setup'),
+					fetchJson('/api/orgs'),
+					fetchJson('/api/farm/tokens'),
 				]);
 				setSetupInfo(setup);
 				const orgs: { org_id: string; name: string }[] = orgsRes?.orgs ?? [];
@@ -140,9 +138,9 @@ export default function NodeSetupPage() {
 		setTokenGenerating(true);
 		setGeneratedToken('');
 		try {
-			const res = await fetch('/api/farm/tokens', {
+			const res = await authFetch('/api/farm/tokens', {
 				method: 'POST',
-				headers: { Authorization: `Bearer ${localStorage.getItem('ck:auth_token')}`, 'Content-Type': 'application/json' },
+				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ org_id: selectedOrgId, label: tokenLabel.trim() }),
 			});
 			const data = await res.json();
@@ -150,7 +148,7 @@ export default function NodeSetupPage() {
 				setGeneratedToken(data.token);
 				setGeneratedTokenLabel(tokenLabel.trim());
 				setTokenLabel('');
-				const tokensRes = await authFetch('/api/farm/tokens');
+				const tokensRes = await fetchJson('/api/farm/tokens');
 				setNodeTokens(tokensRes?.tokens ?? []);
 				setStep(3);
 			}
@@ -164,9 +162,8 @@ export default function NodeSetupPage() {
 	async function revokeToken() {
 		if (!revokingToken) return;
 		const prefix = revokingToken.token_preview.replace(/\.+$/, '');
-		const response = await fetch(`/api/farm/tokens/${encodeURIComponent(prefix)}`, {
+		const response = await authFetch(`/api/farm/tokens/${encodeURIComponent(prefix)}`, {
 			method: 'DELETE',
-			headers: { Authorization: `Bearer ${localStorage.getItem('ck:auth_token')}` },
 		});
 		if (!response.ok) throw new Error(`Token revocation failed (${response.status})`);
 		setNodeTokens((prev) => prev.map((t) => (t.token_preview === revokingToken.token_preview ? { ...t, revoked: true } : t)));

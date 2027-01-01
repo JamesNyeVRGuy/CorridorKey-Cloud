@@ -19,7 +19,7 @@ import { refreshCredits, useCredits } from '@/lib/stores/credits';
 import { formatCreditsLeft } from '@/lib/credits';
 import { canShowOrgsNav } from '@/lib/orgAccess';
 import { toast } from '@/lib/stores/toasts';
-import { logout, getStoredUser, initAuth, syncMediaCookie } from '@/lib/auth';
+import { logout, getStoredUser, hasSession, initAuth, syncMediaCookie } from '@/lib/auth';
 import GuidedTour from '@/components/GuidedTour';
 import VramMeter from '@/components/VramMeter';
 import Wordmark from '@/components/Wordmark';
@@ -44,10 +44,6 @@ const publicPaths = [
 	'/terms',
 	'/privacy',
 ];
-
-function hasToken(): boolean {
-	return typeof window !== 'undefined' && !!window.localStorage.getItem('ck:auth_token');
-}
 
 // No cx/clsx helper exists in this codebase (see ContextMenu.tsx) — module-local
 // conditional className joiner, same idiom.
@@ -170,7 +166,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		setMounted(true);
 	}, []);
 
-	const tokenPresent = mounted && hasToken();
+	const tokenPresent = mounted && hasSession();
 	const user = mounted ? getStoredUser() : null;
 
 	const isPublicPage =
@@ -334,7 +330,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	useEffect(() => {
 		const isPublic =
 			pathname === '/' || publicPaths.some((p) => pathname.startsWith(p));
-		if (!isPublic && hasToken() && authChecked && !storesInitialized.current) {
+		if (!isPublic && hasSession() && authChecked && !storesInitialized.current) {
 			initAppStores();
 		}
 	}, [pathname, authChecked, initAppStores]);
@@ -343,7 +339,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 		let cancelled = false;
 
 		const currentPath = window.location.pathname;
-		const token = !!window.localStorage.getItem('ck:auth_token');
+		const token = hasSession();
 		const isPublic =
 			currentPath === '/' || publicPaths.some((p) => currentPath.startsWith(p));
 
