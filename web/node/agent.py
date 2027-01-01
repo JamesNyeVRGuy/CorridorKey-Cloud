@@ -532,7 +532,10 @@ class NodeAgent:
                 if dl_stats.mbps > 0:
                     logger.info(f"Download complete: {dl_stats.mbps:.1f} MB/s")
                 if job_data.get("params", {}).get("frame_range"):
-                    job_data = {**job_data, "params": {**job_data["params"], "_frame_range_subset": True}}
+                    extra = {"_frame_range_subset": True}
+                    if job_data.get("frame_numbering"):
+                        extra["_frame_numbering"] = job_data["frame_numbering"]
+                    job_data = {**job_data, "params": {**job_data["params"], **extra}}
 
             if len(self._gpu_indices) == 1:
                 self._run_single_gpu(job_data, clips_dir)
