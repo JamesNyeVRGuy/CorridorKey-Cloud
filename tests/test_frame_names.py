@@ -286,6 +286,7 @@ def test_agent_forwards_frame_numbering_for_downloaded_subset(monkeypatch):
     agent = agent_module.NodeAgent.__new__(agent_module.NodeAgent)
     agent.file_transfer = SimpleNamespace(set_job_id=lambda *_args, **_kwargs: None)
     agent._gpu_indices = [0]
+    agent._job_runs = {}
     captured: dict = {}
     monkeypatch.setattr(agent, "_download_job_files", lambda _job: ("/tmp/clip", TransferStats()))
     monkeypatch.setattr(agent, "_run_single_gpu", lambda job, _root: captured.update(job))
@@ -382,6 +383,7 @@ def test_end_to_end_node_range_with_outside_collision(tmp_path: Path, monkeypatc
     agent.main_url = "http://testserver"
     agent.tray = None
     agent._gpu_indices = [0]
+    agent._job_runs = {}
 
     job_data = client.get("/api/nodes/node-1/next-job").json()["job"]
     assert job_data["frame_numbering"] == "position"
