@@ -33,7 +33,9 @@ export async function refreshCredits(): Promise<void> {
 		const res = await fetch(`/api/orgs/${orgId}/credits`, { headers });
 		if (seq !== requestSeq) return;
 		if (!res.ok) {
-			useCredits.setState({ availableSeconds: null, orgId });
+			if (useCredits.getState().orgId !== orgId) {
+				useCredits.setState({ availableSeconds: null, orgId });
+			}
 			return;
 		}
 		const credits = (await res.json()) as { available_seconds: number | null };
@@ -43,6 +45,8 @@ export async function refreshCredits(): Promise<void> {
 			orgId,
 		});
 	} catch {
-		if (seq === requestSeq) useCredits.setState({ availableSeconds: null, orgId });
+		if (seq === requestSeq && useCredits.getState().orgId !== orgId) {
+			useCredits.setState({ availableSeconds: null, orgId });
+		}
 	}
 }

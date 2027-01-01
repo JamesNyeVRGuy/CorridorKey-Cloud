@@ -7,3 +7,10 @@ export function formatCreditsLeft(seconds: number | null): string | null {
 	}
 	return `${(clamped / 3600).toFixed(1)}h left`;
 }
+
+/** Format the confirmation message after granting or removing GPU hours. */
+export function formatGrantResult(hours: number, availableSeconds: number | null): string {
+	const leftText = formatCreditsLeft(availableSeconds) ?? 'No limit';
+	const action = hours < 0 ? `${Math.abs(hours)}h removed` : `+${hours}h granted`;
+	return `${action}. ${leftText}.`;
+}
