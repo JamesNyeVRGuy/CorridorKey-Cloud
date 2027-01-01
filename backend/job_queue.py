@@ -450,15 +450,11 @@ class GPUJobQueue:
             self._queue.clear()
             logger.info("All jobs cancelled")
 
-    def report_progress(self, clip_name: str, current: int, total: int, org_id: str | None = None) -> None:
-        """Report progress for a job by clip name (and optional org_id; '' targets orgless)."""
+    def report_progress(self, clip_name: str, current: int, total: int) -> None:
+        """Report progress for a job by clip name. Called by processing code."""
         with self._lock:
             for job in self._running_jobs:
-                if (
-                    job.clip_name == clip_name
-                    and job.status == JobStatus.RUNNING
-                    and (org_id is None or _org_key(job.org_id) == org_id)
-                ):
+                if job.clip_name == clip_name and job.status == JobStatus.RUNNING:
                     job.current_frame = current
                     job.total_frames = total
                     job.last_progress_at = time.time()

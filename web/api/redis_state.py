@@ -709,18 +709,14 @@ class RedisJobState:
         self._trim_history()
         logger.info("All jobs cancelled")
 
-    def report_progress(self, clip_name: str, current: int, total: int, org_id: str | None = None) -> None:
+    def report_progress(self, clip_name: str, current: int, total: int) -> None:
         r = get_redis()
         running_ids = r.smembers("ck:jobs:running")
         for jid in running_ids:
             data = r.get(_job_key(jid))
             if data:
                 job_data = json.loads(data)
-                if (
-                    job_data.get("clip_name") == clip_name
-                    and job_data.get("status") == "running"
-                    and (org_id is None or (job_data.get("org_id") or "") == org_id)
-                ):
+                if job_data.get("clip_name") == clip_name and job_data.get("status") == "running":
                     # Debounce: only write to Redis every N frames
                     count = self._progress_counters.get(jid, 0) + 1
                     self._progress_counters[jid] = count

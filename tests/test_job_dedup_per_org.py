@@ -216,40 +216,6 @@ class TestPreviewReprocessPerOrg:
         assert redis_queue.find_job_by_id("legacy-prev").status == JobStatus.CANCELLED
 
 
-class TestReportProgressPerOrg:
-    def test_report_progress_updates_matching_org_only(self, queue):
-        job_a = _make_job("shot_010", org_id="org-a")
-        job_b = _make_job("shot_010", org_id="org-b")
-        assert queue.submit(job_a) is True
-        assert queue.submit(job_b) is True
-        claimed_a = queue.claim_job("node-a", org_id="org-a")
-        claimed_b = queue.claim_job("node-b", org_id="org-b")
-        assert claimed_a is not None and claimed_b is not None
-
-        queue.report_progress("shot_010", 10, 10, org_id="org-b")
-
-        refreshed_a = queue.find_job_by_id(job_a.id)
-        refreshed_b = queue.find_job_by_id(job_b.id)
-        assert refreshed_a.current_frame == 0 and refreshed_a.total_frames == 0
-        assert refreshed_b.current_frame == 10 and refreshed_b.total_frames == 10
-
-    def test_report_progress_empty_org_updates_orgless_only(self, queue):
-        job_a = _make_job("shot_010", org_id="org-a")
-        job_none = _make_job("shot_010", org_id=None)
-        assert queue.submit(job_a) is True
-        assert queue.submit(job_none) is True
-        # Start org-a first so it sits ahead of orgless in the running list.
-        queue.start_job(job_a)
-        queue.start_job(job_none)
-
-        queue.report_progress("shot_010", 5, 5, org_id="")
-
-        refreshed_a = queue.find_job_by_id(job_a.id)
-        refreshed_none = queue.find_job_by_id(job_none.id)
-        assert refreshed_a.current_frame == 0 and refreshed_a.total_frames == 0
-        assert refreshed_none.current_frame == 5 and refreshed_none.total_frames == 5
-
-
 class TestInferenceRoutePerOrg:
     def test_two_orgs_submit_same_clip_no_409(self, queue, tmp_path, monkeypatch):
         import web.api.org_isolation as iso_mod
