@@ -448,7 +448,26 @@ def retry_shard_group(group_id: str, request: Request):
     """Re-submit failed shards from a group. Only the submitter or platform admin."""
     queue = get_queue()
     _check_shard_group_ownership(queue, group_id, request)
-    check_credit_balance(request)
+    all_jobs = list(queue.queue_snapshot) + queue.running_jobs + list(queue.history_snapshot)
+    group_org_ids = {j.org_id for j in all_jobs if j.shard_group == group_id and j.org_id}
+    if group_org_ids:
+        from ..auth import AUTH_ENABLED
+        from ..credit_guard import check_credit_balance_by_org
+        from ..orgs import get_org_store
+
+        org_store = get_org_store()
+        for gid in group_org_ids:
+            if org_store.get_org(gid) is None:
+                raise HTTPException(status_code=404, detail="Organization not found")
+        user = get_current_user(request)
+        if AUTH_ENABLED and (not user or not user.is_admin):
+            for gid in group_org_ids:
+                try:
+                    check_credit_balance_by_org(gid)
+                except ValueError as e:
+                    raise HTTPException(status_code=402, detail=str(e)) from None
+    else:
+        check_credit_balance(request)
     new_jobs = queue.retry_failed_shards(group_id)
     return {
         "status": "retried",

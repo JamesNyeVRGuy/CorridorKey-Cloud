@@ -253,8 +253,11 @@ class PostgresBackend(StorageBackend):
                                 name TEXT NOT NULL DEFAULT '',
                                 owner_id TEXT NOT NULL,
                                 personal BOOLEAN NOT NULL DEFAULT FALSE,
-                                created_at DOUBLE PRECISION NOT NULL DEFAULT 0);
+                                created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+                                deleted_at DOUBLE PRECISION);
                             CREATE INDEX IF NOT EXISTS idx_ck_orgs_owner ON ck.orgs (owner_id);
+                            CREATE INDEX IF NOT EXISTS idx_ck_orgs_deleted_at
+                                ON ck.orgs (deleted_at) WHERE deleted_at IS NOT NULL;
                             CREATE UNIQUE INDEX IF NOT EXISTS orgs_one_personal_per_owner
                                 ON ck.orgs (owner_id) WHERE personal = TRUE;
                             CREATE TABLE IF NOT EXISTS ck.org_members (

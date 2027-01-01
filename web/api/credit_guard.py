@@ -114,8 +114,12 @@ class Budget:
 
 def get_budget(org_id: str) -> Budget:
     store = get_org_store()
-    org = store.get_org(org_id)
-    others = [o.org_id for o in store.list_owned_orgs(org.owner_id) if o.org_id != org_id] if org else []
+    org = store.get_org(org_id, include_deleted=True)
+    others = (
+        [o.org_id for o in store.list_owned_orgs(org.owner_id, include_deleted=True) if o.org_id != org_id]
+        if org
+        else []
+    )
     credits = get_credits_for([org_id, *others])
     return Budget(org=credits[0], others=credits[1:])
 

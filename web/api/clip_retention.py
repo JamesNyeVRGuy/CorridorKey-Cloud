@@ -15,9 +15,12 @@ Delete modes:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import secrets
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -156,15 +159,17 @@ def _get_clip_age_days(clip_root: str, project_dir: str | None) -> float:
     return (time.time() - created_at) / 86400
 
 
-def _get_org_tier(org_id: str) -> str:
-    """Get the retention tier for an org (based on owner's tier)."""
+def _get_org_tier(org_id: str) -> str | None:
+    """Get the retention tier for an org (based on owner's tier), or None if soft-deleted."""
     try:
         from .orgs import get_org_store
         from .users import get_user_store
 
-        org = get_org_store().get_org(org_id)
+        org = get_org_store().get_org(org_id, include_deleted=True)
         if org is None:
             return "member"
+        if org.deleted_at is not None:
+            return None
         user = get_user_store().get_user(org.owner_id)
         return user.tier if user else "member"
     except Exception:
@@ -418,6 +423,11 @@ def cleanup_once(
         if not os.path.isdir(org_dir) or org_id.startswith("."):
             continue
 
+        # Check live status per org right before touching .cas or clips.
+        tier = _get_org_tier(org_id)
+        if tier is None:
+            continue
+
         cas_dir = os.path.join(org_dir, ".cas")
         if os.path.isdir(cas_dir):
             freed, removed = _sweep_cas_dir(cas_dir, org_id)
@@ -426,6 +436,8 @@ def cleanup_once(
             cas_removed += removed
 
         tier = _get_org_tier(org_id)
+        if tier is None:
+            continue
         rule = retention_policy_for_tier(tier, policy)
         if rule is None:
             continue  # unlimited retention
@@ -582,6 +594,341 @@ def is_cleanup_running() -> bool:
     return bool(r.exists(_LOCK_KEY))
 
 
+def _dir_size(path: str) -> int:
+    total = 0
+    for dp, _, fns in os.walk(path):
+        for f in fns:
+            try:
+                total += os.lstat(os.path.join(dp, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+class _MissingClipsRoot(Exception):
+    """Raised when an org folder is missing and the clips root looks unmounted/wrong."""
+
+
+CLIPS_ROOT_MARKER_FILE = ".ck-clips-root"
+CLIPS_ROOT_ID_SETTING = "clips_root_id"
+
+
+def _read_clips_root_marker(base_clips_dir: str) -> str | None:
+    """Read the marker id from ``<base_clips_dir>/.ck-clips-root``, or None if missing/invalid."""
+    if not base_clips_dir or not os.path.isdir(base_clips_dir):
+        return None
+    marker_path = os.path.join(os.path.realpath(base_clips_dir), CLIPS_ROOT_MARKER_FILE)
+    if os.path.islink(marker_path) or not os.path.isfile(marker_path):
+        return None
+    try:
+        with open(marker_path, encoding="utf-8") as f:
+            value = f.read().strip()
+        return value or None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _write_clips_root_marker_exclusive(base_clips_dir: str, root_id: str) -> bool:
+    """Atomically create ``.ck-clips-root`` without ever overwriting an existing file."""
+    real_base = os.path.realpath(base_clips_dir)
+    marker_path = os.path.join(real_base, CLIPS_ROOT_MARKER_FILE)
+    fd, tmp_path = tempfile.mkstemp(dir=real_base, prefix=".ck-clips-root.", suffix=".tmp")
+    try:
+        try:
+            os.write(fd, f"{root_id}\n".encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp_path, marker_path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError:
+            try:
+                out_fd = os.open(marker_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                return False
+            try:
+                os.write(out_fd, f"{root_id}\n".encode())
+                os.fsync(out_fd)
+            finally:
+                os.close(out_fd)
+            return True
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def ensure_clips_root_id(base_clips_dir: str) -> str | None:
+    """Create the clips root id in DB settings and ``.ck-clips-root`` together when DB has none yet.
+
+    Multi-replica safe: ``add_setting`` decides the winner in Postgres, and a
+    missing or mismatched marker is never repaired automatically once the DB
+    already stores an id.
+    """
+    from .database import get_storage
+
+    if not base_clips_dir or not os.path.isdir(base_clips_dir):
+        return None
+    storage = get_storage()
+    candidate = secrets.token_hex(16)
+    won = storage.add_setting(CLIPS_ROOT_ID_SETTING, candidate)
+    saved = storage.get_setting(CLIPS_ROOT_ID_SETTING)
+    if won and saved:
+        created = _write_clips_root_marker_exclusive(base_clips_dir, str(saved))
+        if not created:
+            logger.warning(
+                "Saved new %s in database settings, but %s already exists in %s; not overwriting it",
+                CLIPS_ROOT_ID_SETTING,
+                CLIPS_ROOT_MARKER_FILE,
+                base_clips_dir,
+            )
+    return str(saved) if saved else None
+
+
+def _check_clips_root_marker(base_clips_dir: str) -> tuple[bool, str | None]:
+    """Verify ``.ck-clips-root`` matches the database ``clips_root_id`` setting."""
+    from .database import get_storage
+
+    saved = get_storage().get_setting(CLIPS_ROOT_ID_SETTING)
+    if not saved or not isinstance(saved, str):
+        return (
+            False,
+            f"No {CLIPS_ROOT_ID_SETTING} is saved in database settings; "
+            f"start the API with the real clips root mounted to create {CLIPS_ROOT_MARKER_FILE}",
+        )
+    file_id = _read_clips_root_marker(base_clips_dir)
+    if file_id is None:
+        return (
+            False,
+            f"Marker file {CLIPS_ROOT_MARKER_FILE} is missing in {base_clips_dir}; "
+            f"restore the file with the saved id or remove {CLIPS_ROOT_ID_SETTING} from settings "
+            "so a new one is made",
+        )
+    if not secrets.compare_digest(file_id, saved.strip()):
+        return (
+            False,
+            f"Marker file {CLIPS_ROOT_MARKER_FILE} in {base_clips_dir} does not match "
+            f"{CLIPS_ROOT_ID_SETTING} in database settings; mount the right clips root or remove "
+            f"{CLIPS_ROOT_ID_SETTING} from settings so a new one is made",
+        )
+    return True, None
+
+
+def _org_has_active_jobs(org_id: str) -> bool:
+    """True if *org_id* still has any job with status queued or running."""
+    from backend.job_queue import JobStatus
+
+    from .deps import get_queue
+
+    queue = get_queue()
+    return any(
+        j.org_id == org_id and j.status in (JobStatus.QUEUED, JobStatus.RUNNING)
+        for j in list(queue.queue_snapshot) + list(queue.running_jobs)
+    )
+
+
+def enforce_deleted_org_stops(*, should_stop: Callable[[], bool] = never_stop) -> None:
+    """Cancel jobs and unregister nodes for every soft-deleted org."""
+    from .deps import get_node_state, get_queue
+    from .orgs import get_org_store
+    from .ws import manager
+
+    store = get_org_store()
+    queue = get_queue()
+    node_state = get_node_state()
+    deleted_ids = {o.org_id for o in store.list_deleted_orgs()}
+    if not deleted_ids or should_stop():
+        return
+
+    def _still_deleted(org_id: str) -> bool:
+        org = store.get_org(org_id, include_deleted=True)
+        return org is not None and org.deleted_at is not None
+
+    try:
+        jobs = list(queue.queue_snapshot) + list(queue.running_jobs)
+    except Exception:
+        logger.exception("Failed to list jobs for deleted org cleanup")
+        jobs = []
+    for job in jobs:
+        if should_stop():
+            return
+        if job.org_id in deleted_ids and _still_deleted(job.org_id):
+            try:
+                queue.cancel_job(job)
+            except Exception:
+                logger.exception("Failed to cancel job %s for deleted org %s", job.id, job.org_id)
+
+    try:
+        nodes = list(node_state.list_nodes())
+    except Exception:
+        logger.exception("Failed to list nodes for deleted org cleanup")
+        nodes = []
+    for node in nodes:
+        if should_stop():
+            return
+        if node.org_id in deleted_ids and _still_deleted(node.org_id):
+            try:
+                node_state.unregister(node.node_id)
+                manager.send_node_offline(node.node_id, org_id=node.org_id)
+            except Exception:
+                logger.exception("Failed to unregister node %s for deleted org %s", node.node_id, node.org_id)
+
+
+def _remove_org_download_cache(base_clips_dir: str, org_dir: str) -> int:
+    """Delete the org's temp ZIP download directory under .cache/preview_videos/downloads/, if safe."""
+    real_base = os.path.realpath(base_clips_dir)
+    cache_dir = os.path.join(real_base, ".cache")
+    videos_dir = os.path.join(cache_dir, "preview_videos")
+    downloads_dir = os.path.join(videos_dir, "downloads")
+    for p in (cache_dir, videos_dir, downloads_dir):
+        if os.path.islink(p):
+            logger.warning("Refusing symlinked cache path during org purge: %s", p)
+            return 0
+    if not os.path.isdir(downloads_dir):
+        return 0
+    # Matches web/api/routes/preview.py: hashlib.sha256(os.path.realpath(clips_dir).encode()).hexdigest()[:16]
+    org_key = hashlib.sha256(os.path.realpath(org_dir).encode()).hexdigest()[:16]
+    org_dl_dir = os.path.join(downloads_dir, org_key)
+    if os.path.islink(org_dl_dir):
+        logger.warning("Refusing symlinked download cache dir during org purge: %s", org_dl_dir)
+        return 0
+    real_dl = os.path.realpath(downloads_dir)
+    real_target = os.path.realpath(org_dl_dir)
+    if os.path.dirname(real_target) != real_dl or os.path.basename(real_target) != org_key:
+        logger.warning("Refusing download cache path outside downloads root: %s", org_dl_dir)
+        return 0
+    if not os.path.isdir(real_target):
+        return 0
+    freed = _dir_size(real_target)
+    shutil.rmtree(real_target)
+    return freed
+
+
+def _delete_org_files(base_clips_dir: str, org_id: str) -> int:
+    """Delete the exact per-org directory and its org-keyed download cache."""
+    from .org_isolation import org_clips_dir_strict
+
+    org_dir = org_clips_dir_strict(base_clips_dir, org_id)
+    freed = 0
+    if os.path.islink(org_dir):
+        raise ValueError(f"Refusing symlinked org directory: {org_id!r}")
+    if os.path.isdir(org_dir):
+        freed += _dir_size(org_dir)
+        shutil.rmtree(org_dir)
+    freed += _remove_org_download_cache(base_clips_dir, org_dir)
+    return freed
+
+
+def purge_deleted_orgs(
+    base_clips_dir: str,
+    *,
+    now: float | None = None,
+    should_stop: Callable[[], bool] = never_stop,
+) -> list[str]:
+    """Purge team orgs deleted longer than CK_ORG_DELETE_GRACE_DAYS ago.
+
+    Runs independently of clip retention policy. Only touches rows present in
+    ``ck.orgs`` with ``deleted_at`` past the cutoff; unknown folders on disk are
+    never inspected or removed.
+    """
+    from .audit import audit_log
+    from .credit_guard import CREDIT_RATIO
+    from .org_isolation import org_clips_dir_strict
+    from .orgs import get_org_delete_grace_days, get_org_store
+    from .storage_quota import invalidate_usage_cache
+
+    current_time = time.time() if now is None else now
+    grace_days = get_org_delete_grace_days()
+    cutoff = current_time - grace_days * 86400
+    store = get_org_store()
+    purged: list[str] = []
+    marker_warned = False
+
+    def _warn_marker_once(reason: str) -> None:
+        nonlocal marker_warned
+        if not marker_warned:
+            logger.warning("Skipping purge of deleted org(s) with missing folder: %s", reason)
+            marker_warned = True
+
+    for candidate in store.list_deleted_orgs(deleted_before=cutoff):
+        if should_stop():
+            break
+        if candidate.personal:
+            logger.warning("Skipping purge of personal org %s", candidate.org_id)
+            continue
+        try:
+            org_dir = org_clips_dir_strict(base_clips_dir, candidate.org_id)
+        except ValueError as exc:
+            logger.warning("Refusing purge of org %s: %s", candidate.org_id, exc)
+            continue
+        if _org_has_active_jobs(candidate.org_id):
+            logger.info("Skipping purge of org %s: queued or running jobs remain", candidate.org_id)
+            continue
+        if not os.path.isdir(org_dir):
+            ok, reason = _check_clips_root_marker(base_clips_dir)
+            if not ok:
+                _warn_marker_once(reason or "clips root marker check failed")
+                continue
+
+        bytes_freed = 0
+
+        def _cleanup(org) -> None:
+            nonlocal bytes_freed
+            if not base_clips_dir:
+                raise _MissingClipsRoot("empty clips root")
+            target = org_clips_dir_strict(base_clips_dir, org.org_id)
+            if not os.path.isdir(target):
+                ok, reason = _check_clips_root_marker(base_clips_dir)
+                if not ok:
+                    raise _MissingClipsRoot(reason or "clips root marker check failed")
+            bytes_freed = _delete_org_files(base_clips_dir, org.org_id)
+
+        try:
+            org, settled = store.try_purge_org(
+                candidate.org_id,
+                cutoff,
+                before_delete=_cleanup,
+                credit_ratio=CREDIT_RATIO,
+            )
+        except _MissingClipsRoot as exc:
+            _warn_marker_once(str(exc))
+            continue
+        except Exception:
+            logger.exception("Failed to purge deleted org %s", candidate.org_id)
+            continue
+
+        if org is None:
+            continue
+        invalidate_usage_cache(org.org_id)
+        purged.append(org.org_id)
+        audit_log(
+            "org.purged",
+            actor="system",
+            target_type="org",
+            target_id=org.org_id,
+            details={
+                "name": org.name,
+                "owner_id": org.owner_id,
+                "deleted_at": org.deleted_at,
+                "bytes_freed": bytes_freed,
+                "credits_settled": settled,
+                "grace_days": grace_days,
+            },
+        )
+        logger.info(
+            "Purged deleted org %s (freed=%.1fMB, credits_settled=%s)",
+            org.org_id,
+            bytes_freed / 1e6,
+            settled,
+        )
+
+    return purged
+
+
 def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
     """Background thread: run cleanup on interval."""
     from .cache_runs import run_retention, run_sweep
@@ -606,6 +953,10 @@ def cleanup_loop(base_clips_dir: str, stop_event: threading.Event) -> None:
             run_retention(base_clips_dir, should_stop=lease.lost)
             if not lease.lost():
                 run_sweep(base_clips_dir, should_stop=lease.lost)
+            if not lease.lost():
+                enforce_deleted_org_stops(should_stop=lease.lost)
+            if not lease.lost():
+                purge_deleted_orgs(base_clips_dir, should_stop=lease.lost)
         except Exception:
             logger.exception("Clip cleanup error")
         finally:

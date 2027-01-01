@@ -145,8 +145,13 @@ def _reject_node_takeover(request: Request, node_id: str) -> None:
     if node_token is None:
         return  # legacy shared secret / no-auth mode: operator-controlled
     from ..node_tokens import get_node_token_store
+    from ..orgs import get_org_store
 
-    if any(t.node_id == node_id and t.token != node_token and not t.revoked for t in get_node_token_store().list_all()):
+    deleted_orgs = {o.org_id for o in get_org_store().list_deleted_orgs()}
+    if any(
+        t.node_id == node_id and t.token != node_token and not t.revoked and t.org_id not in deleted_orgs
+        for t in get_node_token_store().list_all()
+    ):
         raise HTTPException(
             status_code=403,
             detail="This node id is registered with another token. Revoke that token first.",
@@ -250,7 +255,11 @@ def _running_job(node_id: str, job_id: str | None, not_found: HTTPException):
 
 def _clip_for_job(job, not_found: HTTPException):
     """Return the job's clip. The clips dir comes from the job's own org, never from caller input."""
-    clips = get_service().scan_clips(resolve_node_clips_dir(job.org_id))
+    try:
+        clips_dir = resolve_node_clips_dir(job.org_id)
+    except ValueError:
+        raise not_found from None
+    clips = get_service().scan_clips(clips_dir)
     clip = next((c for c in clips if c.name == job.clip_name), None)
     if not clip:
         raise not_found
@@ -747,7 +756,14 @@ async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Q
     # Build job payload with file info
     clip = None
     service = get_service()
-    clips = service.scan_clips(_node_clips_dir(node_id, org_id=job.org_id))
+    try:
+        job_clips_dir = _node_clips_dir(node_id, org_id=job.org_id)
+    except ValueError:
+        logger.info("Cancelling claimed job %s: org %s is deleted or missing", job.id, job.org_id)
+        queue.cancel_job(job)
+        queue.mark_cancelled(job)
+        return {"job": None}
+    clips = service.scan_clips(job_clips_dir)
     for c in clips:
         if c.name == job.clip_name:
             clip = c
@@ -979,7 +995,12 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
 
     if req.status == "completed":
         service = get_service()
-        _chain_next_pipeline_step(job, queue, _node_clips_dir(node_id, org_id=job.org_id), service)
+        try:
+            result_clips_dir = _node_clips_dir(node_id, org_id=job.org_id)
+        except ValueError:
+            logger.info("Pipeline chain skipped for '%s': org %s is deleted or missing", job.clip_name, job.org_id)
+        else:
+            _chain_next_pipeline_step(job, queue, result_clips_dir, service)
 
         owner_id = _get_node_owner_id(request, node_id)
         # Nodes that may use shared storage are the org's own or a platform admin's: trusted.

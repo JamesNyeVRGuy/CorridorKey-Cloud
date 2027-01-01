@@ -687,14 +687,42 @@ class RedisJobState:
     def cancel_job(self, job: GPUJob) -> None:
         r = get_redis()
         if job.status == JobStatus.QUEUED:
-            pipe = r.pipeline()
-            pipe.zrem("ck:queue", job.id)
-            job.status = JobStatus.CANCELLED
-            pipe.zadd("ck:jobs:history", {job.id: time.time()})
-            pipe.set(_job_key(job.id), _save_job(job))
-            pipe.execute()
-            self._trim_history()
-            logger.info(f"Job removed from queue [{job.id}]")
+            cancelled = GPUJob.from_dict(job.to_dict())
+            cancelled.status = JobStatus.CANCELLED
+            res = r.eval(
+                """
+if redis.call('ZREM', KEYS[1], ARGV[1]) == 1 then
+    redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
+    redis.call('SET', KEYS[3], ARGV[3])
+    return 1
+end
+if redis.call('SISMEMBER', KEYS[4], ARGV[1]) == 1 then
+    redis.call('SET', KEYS[5], '1')
+    return 2
+end
+return 0
+""",
+                5,
+                "ck:queue",
+                "ck:jobs:history",
+                _job_key(job.id),
+                "ck:jobs:running",
+                _cancel_key(job.id),
+                job.id,
+                str(time.time()),
+                _save_job(cancelled),
+            )
+            if res == 1:
+                job.status = JobStatus.CANCELLED
+                self._trim_history()
+                logger.info(f"Job removed from queue [{job.id}]")
+            elif res == 2:
+                job.request_cancel()
+                try:
+                    r.publish("ck:ws:cancel", json.dumps({"job_id": job.id}))
+                except Exception:
+                    logger.debug("Failed to publish cancel event", exc_info=True)
+                logger.info(f"Job cancel requested after claim [{job.id}]")
         elif job.status == JobStatus.RUNNING:
             # Set cancel flag — worker or node will pick it up
             r.set(_cancel_key(job.id), "1")

@@ -23,9 +23,11 @@ the Postgres path does not need it.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,6 +36,29 @@ logger = logging.getLogger(__name__)
 
 class OrgLimitReached(Exception):
     """The owner already has as many team orgs as allowed."""
+
+
+class OrgNotFound(Exception):
+    """The org does not exist."""
+
+
+class OrgNotDeleted(Exception):
+    """The org is not in the deleted state."""
+
+
+class OrgRestoreExpired(Exception):
+    """The org's restore window has passed."""
+
+
+def get_org_delete_grace_days() -> int:
+    """Days a deleted team org stays restorable before purge (default 7, minimum 1)."""
+    raw = os.environ.get("CK_ORG_DELETE_GRACE_DAYS", "7").strip()
+    try:
+        days = int(raw)
+    except ValueError:
+        logger.warning("Invalid CK_ORG_DELETE_GRACE_DAYS=%r; using default 7", raw)
+        days = 7
+    return max(1, days)
 
 
 @dataclass
@@ -45,15 +70,19 @@ class Org:
     owner_id: str
     personal: bool = False  # True for auto-created personal orgs
     created_at: float = 0.0
+    deleted_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "org_id": self.org_id,
             "name": self.name,
             "owner_id": self.owner_id,
             "personal": self.personal,
             "created_at": self.created_at,
         }
+        if self.deleted_at is not None:
+            data["deleted_at"] = self.deleted_at
+        return data
 
 
 @dataclass
@@ -81,6 +110,19 @@ def _row_to_org(row: tuple) -> Org:
         owner_id=row[2],
         personal=bool(row[3]),
         created_at=float(row[4] or 0),
+        deleted_at=float(row[5]) if row[5] is not None else None,
+    )
+
+
+def _dict_to_org(data: dict[str, Any]) -> Org:
+    raw_deleted = data.get("deleted_at")
+    return Org(
+        org_id=data["org_id"],
+        name=data["name"],
+        owner_id=data["owner_id"],
+        personal=bool(data.get("personal", False)),
+        created_at=float(data.get("created_at") or 0),
+        deleted_at=float(raw_deleted) if raw_deleted is not None else None,
     )
 
 
@@ -93,7 +135,7 @@ def _row_to_member(row: tuple) -> OrgMember:
     )
 
 
-_ORG_COLS = "org_id, name, owner_id, personal, created_at"
+_ORG_COLS = "org_id, name, owner_id, personal, created_at, deleted_at"
 _MEMBER_COLS = "org_id, user_id, role, joined_at"
 
 
@@ -139,7 +181,7 @@ class OrgStore:
                 cur = conn.cursor()
                 cur.execute(
                     f"""INSERT INTO ck.orgs ({_ORG_COLS})
-                        VALUES (%s, %s, %s, %s, %s)""",
+                        VALUES (%s, %s, %s, %s, %s, NULL)""",
                     (org_id, name, owner_id, personal, now),
                 )
                 cur.execute(
@@ -171,11 +213,14 @@ class OrgStore:
                 conn.autocommit = False
                 with conn.cursor() as cur:
                     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"ck:team-orgs:{owner_id}",))
-                    cur.execute("SELECT COUNT(*) FROM ck.orgs WHERE owner_id = %s AND NOT personal", (owner_id,))
+                    cur.execute(
+                        "SELECT COUNT(*) FROM ck.orgs WHERE owner_id = %s AND NOT personal AND deleted_at IS NULL",
+                        (owner_id,),
+                    )
                     if limit is not None and cur.fetchone()[0] >= limit:
                         raise OrgLimitReached
                     cur.execute(
-                        f"INSERT INTO ck.orgs ({_ORG_COLS}) VALUES (%s, %s, %s, FALSE, %s)",
+                        f"INSERT INTO ck.orgs ({_ORG_COLS}) VALUES (%s, %s, %s, FALSE, %s, NULL)",
                         (org.org_id, name, owner_id, org.created_at),
                     )
                     cur.execute(
@@ -190,37 +235,93 @@ class OrgStore:
                 raise OrgLimitReached
             return self.create_org(name, owner_id)
 
-    def list_owned_orgs(self, owner_id: str) -> list[Org]:
+    def list_owned_orgs(self, owner_id: str, *, include_deleted: bool = False) -> list[Org]:
         """List the orgs a user owns, oldest first."""
         from .database import get_pg_conn
 
         with get_pg_conn() as conn:
             if conn is not None:
                 with conn.cursor() as cur:
+                    if include_deleted:
+                        cur.execute(
+                            f"SELECT {_ORG_COLS} FROM ck.orgs WHERE owner_id = %s ORDER BY created_at, org_id",
+                            (owner_id,),
+                        )
+                    else:
+                        cur.execute(
+                            f"SELECT {_ORG_COLS} FROM ck.orgs "
+                            "WHERE owner_id = %s AND deleted_at IS NULL ORDER BY created_at, org_id",
+                            (owner_id,),
+                        )
+                    return [_row_to_org(r) for r in cur.fetchall()]
+
+        owned = [
+            _dict_to_org(v)
+            for v in self._load_orgs_blob().values()
+            if v["owner_id"] == owner_id and (include_deleted or v.get("deleted_at") is None)
+        ]
+        return sorted(owned, key=lambda o: (o.created_at, o.org_id))
+
+    def list_deleted_orgs(self, owner_id: str | None = None, deleted_before: float | None = None) -> list[Org]:
+        """List soft-deleted orgs, oldest deletion first."""
+        from .database import get_pg_conn
+
+        with get_pg_conn() as conn:
+            if conn is not None:
+                clauses = ["deleted_at IS NOT NULL"]
+                params: list[Any] = []
+                if owner_id is not None:
+                    clauses.append("owner_id = %s")
+                    params.append(owner_id)
+                if deleted_before is not None:
+                    clauses.append("deleted_at <= %s")
+                    params.append(deleted_before)
+                where = " AND ".join(clauses)
+                with conn.cursor() as cur:
                     cur.execute(
-                        f"SELECT {_ORG_COLS} FROM ck.orgs WHERE owner_id = %s ORDER BY created_at, org_id", (owner_id,)
+                        f"SELECT {_ORG_COLS} FROM ck.orgs WHERE {where} ORDER BY deleted_at, org_id",
+                        tuple(params),
                     )
                     return [_row_to_org(r) for r in cur.fetchall()]
 
-        owned = [Org(**v) for v in self._load_orgs_blob().values() if v["owner_id"] == owner_id]
-        return sorted(owned, key=lambda o: (o.created_at, o.org_id))
+        orgs = []
+        for v in self._load_orgs_blob().values():
+            deleted_at = v.get("deleted_at")
+            if deleted_at is None:
+                continue
+            if owner_id is not None and v.get("owner_id") != owner_id:
+                continue
+            if deleted_before is not None and float(deleted_at) > deleted_before:
+                continue
+            orgs.append(_dict_to_org(v))
+        return sorted(orgs, key=lambda o: (o.deleted_at or 0, o.org_id))
 
-    def get_org(self, org_id: str) -> Org | None:
+    def get_org(self, org_id: str, *, include_deleted: bool = False) -> Org | None:
         from .database import get_pg_conn
 
         with get_pg_conn() as conn:
             if conn is not None:
                 cur = conn.cursor()
-                cur.execute(
-                    f"SELECT {_ORG_COLS} FROM ck.orgs WHERE org_id = %s",
-                    (org_id,),
-                )
+                if include_deleted:
+                    cur.execute(
+                        f"SELECT {_ORG_COLS} FROM ck.orgs WHERE org_id = %s",
+                        (org_id,),
+                    )
+                else:
+                    cur.execute(
+                        f"SELECT {_ORG_COLS} FROM ck.orgs WHERE org_id = %s AND deleted_at IS NULL",
+                        (org_id,),
+                    )
                 row = cur.fetchone()
                 cur.close()
                 return _row_to_org(row) if row else None
 
         data = self._load_orgs_blob().get(org_id)
-        return Org(**data) if data else None
+        if not data:
+            return None
+        if not include_deleted and data.get("deleted_at") is not None:
+            return None
+        return _dict_to_org(data)
 
     def rename_org(self, org_id: str, name: str) -> Org | None:
         """Rename an org."""
@@ -230,7 +331,7 @@ class OrgStore:
             if conn is not None:
                 cur = conn.cursor()
                 cur.execute(
-                    f"""UPDATE ck.orgs SET name = %s WHERE org_id = %s
+                    f"""UPDATE ck.orgs SET name = %s WHERE org_id = %s AND deleted_at IS NULL
                         RETURNING {_ORG_COLS}""",
                     (name, org_id),
                 )
@@ -239,24 +340,29 @@ class OrgStore:
                 return _row_to_org(row) if row else None
 
         orgs = self._load_orgs_blob()
-        if org_id not in orgs:
+        if org_id not in orgs or orgs[org_id].get("deleted_at") is not None:
             return None
         orgs[org_id]["name"] = name
         self._save_orgs_blob(orgs)
-        return Org(**orgs[org_id])
+        return _dict_to_org(orgs[org_id])
 
-    def list_orgs(self) -> list[Org]:
+    def list_orgs(self, *, include_deleted: bool = False) -> list[Org]:
         from .database import get_pg_conn
 
         with get_pg_conn() as conn:
             if conn is not None:
                 cur = conn.cursor()
-                cur.execute(f"SELECT {_ORG_COLS} FROM ck.orgs")
+                if include_deleted:
+                    cur.execute(f"SELECT {_ORG_COLS} FROM ck.orgs")
+                else:
+                    cur.execute(f"SELECT {_ORG_COLS} FROM ck.orgs WHERE deleted_at IS NULL")
                 rows = cur.fetchall()
                 cur.close()
                 return [_row_to_org(r) for r in rows]
 
-        return [Org(**v) for v in self._load_orgs_blob().values()]
+        return [
+            _dict_to_org(v) for v in self._load_orgs_blob().values() if include_deleted or v.get("deleted_at") is None
+        ]
 
     def list_user_orgs(self, user_id: str) -> list[Org]:
         """List all orgs a user belongs to."""
@@ -267,7 +373,8 @@ class OrgStore:
                 cur = conn.cursor()
                 cur.execute(
                     f"""SELECT {_ORG_COLS} FROM ck.orgs
-                        WHERE org_id IN (SELECT org_id FROM ck.org_members WHERE user_id = %s)""",
+                        WHERE deleted_at IS NULL
+                          AND org_id IN (SELECT org_id FROM ck.org_members WHERE user_id = %s)""",
                     (user_id,),
                 )
                 rows = cur.fetchall()
@@ -277,7 +384,7 @@ class OrgStore:
         members = self._load_members_blob()
         org_ids = {m["org_id"] for m in members if m["user_id"] == user_id}
         orgs = self._load_orgs_blob()
-        return [Org(**orgs[oid]) for oid in org_ids if oid in orgs]
+        return [_dict_to_org(orgs[oid]) for oid in org_ids if oid in orgs and orgs[oid].get("deleted_at") is None]
 
     def _list_personal_orgs_pg(self, user_id: str) -> list[Org]:
         from .database import get_pg_conn
@@ -287,7 +394,7 @@ class OrgStore:
                 cur = conn.cursor()
                 cur.execute(
                     f"""SELECT {_ORG_COLS} FROM ck.orgs
-                        WHERE owner_id = %s AND personal = TRUE
+                        WHERE owner_id = %s AND personal = TRUE AND deleted_at IS NULL
                         ORDER BY created_at ASC, org_id ASC""",
                     (user_id,),
                 )
@@ -346,7 +453,7 @@ class OrgStore:
                 now = time.time()
                 cur.execute(
                     f"""INSERT INTO ck.orgs ({_ORG_COLS})
-                        VALUES (%s, %s, %s, TRUE, %s)
+                        VALUES (%s, %s, %s, TRUE, %s, NULL)
                         ON CONFLICT (owner_id) WHERE personal = TRUE DO NOTHING
                         RETURNING {_ORG_COLS}""",
                     (org_id, workspace_name, user_id, now),
@@ -388,7 +495,7 @@ class OrgStore:
                     for member in self.list_members(extra.org_id):
                         if member.user_id != user_id:
                             self.add_member(canonical.org_id, member.user_id, role=member.role)
-                    self.delete_org(extra.org_id)
+                    self.purge_org(extra.org_id)
                 return canonical
             return self.create_org(name=workspace_name, owner_id=user_id, personal=True)
 
@@ -436,13 +543,18 @@ class OrgStore:
             if conn is not None:
                 cur = conn.cursor()
                 cur.execute(
-                    "DELETE FROM ck.org_members WHERE org_id = %s AND user_id = %s",
+                    """DELETE FROM ck.org_members m
+                       WHERE m.org_id = %s AND m.user_id = %s
+                         AND EXISTS (SELECT 1 FROM ck.orgs o WHERE o.org_id = m.org_id AND o.deleted_at IS NULL)""",
                     (org_id, user_id),
                 )
                 removed = cur.rowcount > 0
                 cur.close()
                 return removed
 
+        orgs = self._load_orgs_blob()
+        if org_id not in orgs or orgs[org_id].get("deleted_at") is not None:
+            return False
         members = self._load_members_blob()
         new_members = [m for m in members if not (m["user_id"] == user_id and m["org_id"] == org_id)]
         if len(new_members) == len(members):
@@ -450,21 +562,34 @@ class OrgStore:
         self._save_members_blob(new_members)
         return True
 
-    def list_members(self, org_id: str) -> list[OrgMember]:
+    def list_members(self, org_id: str, *, include_deleted: bool = False) -> list[OrgMember]:
         """List all members of an org."""
         from .database import get_pg_conn
 
         with get_pg_conn() as conn:
             if conn is not None:
                 cur = conn.cursor()
-                cur.execute(
-                    f"SELECT {_MEMBER_COLS} FROM ck.org_members WHERE org_id = %s",
-                    (org_id,),
-                )
+                if include_deleted:
+                    cur.execute(
+                        f"SELECT {_MEMBER_COLS} FROM ck.org_members WHERE org_id = %s",
+                        (org_id,),
+                    )
+                else:
+                    cur.execute(
+                        """SELECT m.org_id, m.user_id, m.role, m.joined_at
+                            FROM ck.org_members m
+                            JOIN ck.orgs o ON o.org_id = m.org_id
+                            WHERE m.org_id = %s AND o.deleted_at IS NULL""",
+                        (org_id,),
+                    )
                 rows = cur.fetchall()
                 cur.close()
                 return [_row_to_member(r) for r in rows]
 
+        if not include_deleted:
+            orgs = self._load_orgs_blob()
+            if org_id not in orgs or orgs[org_id].get("deleted_at") is not None:
+                return []
         members = self._load_members_blob()
         return [OrgMember(**m) for m in members if m["org_id"] == org_id]
 
@@ -476,14 +601,19 @@ class OrgStore:
             if conn is not None:
                 cur = conn.cursor()
                 cur.execute(
-                    f"""SELECT {_MEMBER_COLS} FROM ck.org_members
-                        WHERE org_id = %s AND user_id = %s""",
+                    """SELECT m.org_id, m.user_id, m.role, m.joined_at
+                       FROM ck.org_members m
+                       JOIN ck.orgs o ON o.org_id = m.org_id
+                       WHERE m.org_id = %s AND m.user_id = %s AND o.deleted_at IS NULL""",
                     (org_id, user_id),
                 )
                 row = cur.fetchone()
                 cur.close()
                 return _row_to_member(row) if row else None
 
+        orgs = self._load_orgs_blob()
+        if org_id not in orgs or orgs[org_id].get("deleted_at") is not None:
+            return None
         members = self._load_members_blob()
         for m in members:
             if m["user_id"] == user_id and m["org_id"] == org_id:
@@ -507,8 +637,9 @@ class OrgStore:
             if conn is not None:
                 cur = conn.cursor()
                 cur.execute(
-                    f"""UPDATE ck.org_members SET role = %s
-                        WHERE org_id = %s AND user_id = %s
+                    f"""UPDATE ck.org_members m SET role = %s
+                        WHERE m.org_id = %s AND m.user_id = %s
+                          AND EXISTS (SELECT 1 FROM ck.orgs o WHERE o.org_id = m.org_id AND o.deleted_at IS NULL)
                         RETURNING {_MEMBER_COLS}""",
                     (role, org_id, user_id),
                 )
@@ -516,6 +647,9 @@ class OrgStore:
                 cur.close()
                 return _row_to_member(row) if row else None
 
+        orgs = self._load_orgs_blob()
+        if org_id not in orgs or orgs[org_id].get("deleted_at") is not None:
+            return None
         members = self._load_members_blob()
         for m in members:
             if m["user_id"] == user_id and m["org_id"] == org_id:
@@ -525,22 +659,176 @@ class OrgStore:
         return None
 
     def delete_org(self, org_id: str) -> bool:
-        """Delete an org and all its memberships.
+        """Soft-delete an org by setting ``deleted_at``.
 
-        Postgres path is a single DELETE; FK ON DELETE CASCADE handles
-        the members. JSON fallback still writes two blobs, which is
-        non-transactional — the same bug CRKY-172 is about — but is
-        only reachable in dev/test setups without Postgres.
+        Members, settings, and node tokens remain in the database so the org
+        can be restored within ``CK_ORG_DELETE_GRACE_DAYS`` days, but normal
+        lookups treat the org as nonexistent.
         """
+        from .database import get_pg_conn
+
+        now = time.time()
+        with get_pg_conn() as conn:
+            if conn is not None:
+                cur = conn.cursor()
+                cur.execute(
+                    "UPDATE ck.orgs SET deleted_at = %s WHERE org_id = %s AND deleted_at IS NULL",
+                    (now, org_id),
+                )
+                removed = cur.rowcount > 0
+                cur.close()
+                return removed
+
+        orgs = self._load_orgs_blob()
+        data = orgs.get(org_id)
+        if not data or data.get("deleted_at") is not None:
+            return False
+        data["deleted_at"] = now
+        self._save_orgs_blob(orgs)
+        return True
+
+    def restore_org(self, org_id: str, limit: int | None, *, grace_days: int | None = None) -> Org:
+        """Restore a soft-deleted org under the same per-owner lock as ``create_team_org``."""
+        from .database import get_pg_conn
+
+        if grace_days is None:
+            grace_days = get_org_delete_grace_days()
+        cutoff = time.time() - grace_days * 86400
+
+        with get_pg_conn() as conn:
+            if conn is not None:
+                conn.autocommit = False
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT owner_id FROM ck.orgs WHERE org_id = %s",
+                            (org_id,),
+                        )
+                        first = cur.fetchone()
+                        if first is None:
+                            conn.rollback()
+                            raise OrgNotFound(org_id)
+                        owner_id = first[0]
+                        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"ck:team-orgs:{owner_id}",))
+                        cur.execute(
+                            f"SELECT {_ORG_COLS} FROM ck.orgs WHERE org_id = %s FOR UPDATE",
+                            (org_id,),
+                        )
+                        row = cur.fetchone()
+                        if row is None:
+                            conn.rollback()
+                            raise OrgNotFound(org_id)
+                        org = _row_to_org(row)
+                        if org.deleted_at is None:
+                            conn.rollback()
+                            raise OrgNotDeleted(org_id)
+                        if org.deleted_at <= cutoff:
+                            conn.rollback()
+                            raise OrgRestoreExpired(org_id)
+                        if not org.personal and limit is not None:
+                            cur.execute(
+                                "SELECT COUNT(*) FROM ck.orgs "
+                                "WHERE owner_id = %s AND NOT personal AND deleted_at IS NULL",
+                                (org.owner_id,),
+                            )
+                            if cur.fetchone()[0] >= limit:
+                                conn.rollback()
+                                raise OrgLimitReached
+                        cur.execute(
+                            f"UPDATE ck.orgs SET deleted_at = NULL WHERE org_id = %s RETURNING {_ORG_COLS}",
+                            (org_id,),
+                        )
+                        restored = _row_to_org(cur.fetchone())
+                        cur.execute(
+                            """UPDATE ck.node_tokens t
+                               SET revoked = TRUE
+                               WHERE t.org_id = %s
+                                 AND t.revoked = FALSE
+                                 AND t.node_id IS NOT NULL
+                                 AND EXISTS (
+                                     SELECT 1 FROM ck.node_tokens t2
+                                     JOIN ck.orgs o2 ON o2.org_id = t2.org_id AND o2.deleted_at IS NULL
+                                     WHERE t2.node_id = t.node_id
+                                       AND t2.token <> t.token
+                                       AND t2.org_id <> t.org_id
+                                       AND t2.revoked = FALSE
+                                 )""",
+                            (org_id,),
+                        )
+                        revoked_tokens = cur.rowcount
+                    conn.commit()
+                    if revoked_tokens:
+                        logger.info(
+                            "Revoked %d token(s) on restore of org %s because their node id was reassigned",
+                            revoked_tokens,
+                            org_id,
+                        )
+                    return restored
+                except BaseException:
+                    conn.rollback()
+                    raise
+
+        with self._team_org_lock:
+            orgs = self._load_orgs_blob()
+            data = orgs.get(org_id)
+            if not data:
+                raise OrgNotFound(org_id)
+            org = _dict_to_org(data)
+            if org.deleted_at is None:
+                raise OrgNotDeleted(org_id)
+            if org.deleted_at <= cutoff:
+                raise OrgRestoreExpired(org_id)
+            if not org.personal and limit is not None:
+                live_teams = sum(
+                    1
+                    for v in orgs.values()
+                    if v.get("owner_id") == org.owner_id and not v.get("personal") and v.get("deleted_at") is None
+                )
+                if live_teams >= limit:
+                    raise OrgLimitReached
+            data.pop("deleted_at", None)
+            self._save_orgs_blob(orgs)
+            tokens = self._storage.get_setting("node_tokens", {})
+            taken_node_ids = {
+                v.get("node_id")
+                for v in tokens.values()
+                if not v.get("revoked")
+                and v.get("node_id")
+                and v.get("org_id") != org_id
+                and v.get("org_id", "") in orgs
+                and orgs[v.get("org_id", "")].get("deleted_at") is None
+            }
+            revoked_tokens = 0
+            for v in tokens.values():
+                if v.get("org_id") == org_id and not v.get("revoked") and v.get("node_id") in taken_node_ids:
+                    v["revoked"] = True
+                    revoked_tokens += 1
+            if revoked_tokens:
+                self._storage.set_setting("node_tokens", tokens)
+                logger.info(
+                    "Revoked %d token(s) on restore of org %s because their node id was reassigned",
+                    revoked_tokens,
+                    org_id,
+                )
+            return _dict_to_org(data)
+
+    def purge_org(self, org_id: str) -> bool:
+        """Hard-delete an org row (cascading memberships) and its node tokens."""
         from .database import get_pg_conn
 
         with get_pg_conn() as conn:
             if conn is not None:
-                cur = conn.cursor()
-                cur.execute("DELETE FROM ck.orgs WHERE org_id = %s", (org_id,))
-                removed = cur.rowcount > 0
-                cur.close()
-                return removed
+                conn.autocommit = False
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM ck.node_tokens WHERE org_id = %s", (org_id,))
+                        cur.execute("DELETE FROM ck.orgs WHERE org_id = %s", (org_id,))
+                        removed = cur.rowcount > 0
+                    conn.commit()
+                    return removed
+                except BaseException:
+                    conn.rollback()
+                    raise
 
         orgs = self._load_orgs_blob()
         if org_id not in orgs:
@@ -549,7 +837,93 @@ class OrgStore:
         self._save_orgs_blob(orgs)
         members = self._load_members_blob()
         self._save_members_blob([m for m in members if m["org_id"] != org_id])
+        tokens = self._storage.get_setting("node_tokens", {})
+        kept_tokens = {k: v for k, v in tokens.items() if v.get("org_id") != org_id}
+        if len(kept_tokens) != len(tokens):
+            self._storage.set_setting("node_tokens", kept_tokens)
         return True
+
+    def try_purge_org(
+        self,
+        org_id: str,
+        cutoff: float,
+        *,
+        before_delete: Callable[[Org], None] | None = None,
+        credit_ratio: float = 2.0,
+    ) -> tuple[Org | None, bool]:
+        """Atomically re-check *deleted_at* <= *cutoff*, clean up files, settle credits, and delete the org.
+
+        Returns ``(purged_org, credits_settled)`` or ``(None, False)`` if the org
+        no longer qualifies (missing, personal, restored, or within the grace window).
+        """
+        from .database import get_pg_conn
+        from .gpu_credits import _settle_in_storage, _settle_with_cursor
+
+        with get_pg_conn() as conn:
+            if conn is not None:
+                conn.autocommit = False
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            f"SELECT {_ORG_COLS} FROM ck.orgs WHERE org_id = %s FOR UPDATE",
+                            (org_id,),
+                        )
+                        row = cur.fetchone()
+                        if row is None:
+                            conn.rollback()
+                            return None, False
+                        org = _row_to_org(row)
+                        if org.personal or org.deleted_at is None or org.deleted_at > cutoff:
+                            conn.rollback()
+                            return None, False
+                        if before_delete is not None:
+                            before_delete(org)
+                        cur.execute(
+                            """SELECT org_id FROM ck.orgs
+                               WHERE owner_id = %s AND personal = TRUE AND deleted_at IS NULL
+                               ORDER BY created_at ASC, org_id ASC LIMIT 1""",
+                            (org.owner_id,),
+                        )
+                        personal_row = cur.fetchone()
+                        settled = False
+                        if personal_row:
+                            settled = _settle_with_cursor(cur, org.org_id, personal_row[0], credit_ratio)
+                        cur.execute("DELETE FROM ck.node_tokens WHERE org_id = %s", (org.org_id,))
+                        cur.execute("DELETE FROM ck.orgs WHERE org_id = %s", (org.org_id,))
+                    conn.commit()
+                    return org, settled
+                except BaseException:
+                    conn.rollback()
+                    raise
+
+        with self._team_org_lock:
+            orgs = self._load_orgs_blob()
+            data = orgs.get(org_id)
+            if not data:
+                return None, False
+            org = _dict_to_org(data)
+            if org.personal or org.deleted_at is None or org.deleted_at > cutoff:
+                return None, False
+            if before_delete is not None:
+                before_delete(org)
+            personals = [
+                _dict_to_org(v)
+                for v in orgs.values()
+                if v.get("owner_id") == org.owner_id and v.get("personal") and v.get("deleted_at") is None
+            ]
+            personals.sort(key=lambda o: (o.created_at, o.org_id))
+            settled = False
+            if personals:
+                settled = _settle_in_storage(self._storage, org.org_id, personals[0].org_id, credit_ratio)
+            tokens = self._storage.get_setting("node_tokens", {})
+            kept_tokens = {k: v for k, v in tokens.items() if v.get("org_id") != org.org_id}
+            if len(kept_tokens) != len(tokens):
+                self._storage.set_setting("node_tokens", kept_tokens)
+            del orgs[org_id]
+            self._save_orgs_blob(orgs)
+            members = self._load_members_blob()
+            self._save_members_blob([m for m in members if m["org_id"] != org_id])
+            return org, settled
 
 
 def heal_missing_personal_orgs() -> int:

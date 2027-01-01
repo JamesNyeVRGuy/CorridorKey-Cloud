@@ -195,40 +195,32 @@ def get_all_credits() -> list[OrgCredits]:
     return [_from_blob(oid, data) for oid, data in get_storage().get_setting("gpu_credits", {}).items()]
 
 
-def settle_deleted_org(org_id: str, owner_org_id: str, ratio: float) -> None:
-    """Move a deleted org's free credits, and the use charged to them, to the owner's personal org.
+def _settle_with_cursor(cur, org_id: str, owner_org_id: str, ratio: float) -> bool:
+    """Move *org_id*'s free credits and excess use to *owner_org_id* using an open transaction cursor."""
+    cur.execute(f"DELETE FROM ck.gpu_credits WHERE org_id = %s RETURNING {_CREDIT_COLS}", (org_id,))
+    row = cur.fetchone()
+    if not row:
+        return False
+    gone = OrgCredits(*row)
+    cur.execute(
+        """INSERT INTO ck.gpu_credits
+               (org_id, contributed_seconds, consumed_seconds, free_seconds, updated_at)
+           VALUES (%s, %s, %s, %s, NOW())
+           ON CONFLICT (org_id) DO UPDATE
+           SET contributed_seconds = ck.gpu_credits.contributed_seconds + EXCLUDED.contributed_seconds,
+               consumed_seconds = ck.gpu_credits.consumed_seconds + EXCLUDED.consumed_seconds,
+               free_seconds = ck.gpu_credits.free_seconds + EXCLUDED.free_seconds,
+               updated_at = NOW()""",
+        (owner_org_id, gone.free, gone.beyond_earned(ratio), gone.free),
+    )
+    return True
 
-    Without this, deleting a team org would hand its owner fresh free hours.
-    Hours the org earned itself, and use covered by them, end with the org.
-    """
-    from .database import get_pg_conn, get_storage
 
-    with get_pg_conn() as conn:
-        if conn is not None:
-            conn.autocommit = False
-            with conn.cursor() as cur:
-                cur.execute(f"DELETE FROM ck.gpu_credits WHERE org_id = %s RETURNING {_CREDIT_COLS}", (org_id,))
-                row = cur.fetchone()
-                if row:
-                    gone = OrgCredits(*row)
-                    cur.execute(
-                        """INSERT INTO ck.gpu_credits
-                               (org_id, contributed_seconds, consumed_seconds, free_seconds, updated_at)
-                           VALUES (%s, %s, %s, %s, NOW())
-                           ON CONFLICT (org_id) DO UPDATE
-                           SET contributed_seconds = ck.gpu_credits.contributed_seconds + EXCLUDED.contributed_seconds,
-                               consumed_seconds = ck.gpu_credits.consumed_seconds + EXCLUDED.consumed_seconds,
-                               free_seconds = ck.gpu_credits.free_seconds + EXCLUDED.free_seconds,
-                               updated_at = NOW()""",
-                        (owner_org_id, gone.free, gone.beyond_earned(ratio), gone.free),
-                    )
-            conn.commit()
-            return
-
-    storage = get_storage()
+def _settle_in_storage(storage, org_id: str, owner_org_id: str, ratio: float) -> bool:
+    """Move *org_id*'s free credits and excess use to *owner_org_id* in the JSON fallback store."""
     credits = storage.get_setting("gpu_credits", {})
     if org_id not in credits:
-        return
+        return False
     gone = _from_blob(org_id, credits.pop(org_id))
     c = _from_blob(owner_org_id, credits.get(owner_org_id, {}))
     credits[owner_org_id] = {
@@ -237,6 +229,27 @@ def settle_deleted_org(org_id: str, owner_org_id: str, ratio: float) -> None:
         "free_seconds": c.free_seconds + gone.free,
     }
     storage.set_setting("gpu_credits", credits)
+    return True
+
+
+def settle_deleted_org(org_id: str, owner_org_id: str, ratio: float) -> bool:
+    """Move a deleted org's free credits, and the use charged to them, to the owner's personal org.
+
+    Without this, deleting a team org would hand its owner fresh free hours.
+    Hours the org earned itself, and use covered by them, end with the org.
+    Safe to repeat: returns True only when a credit row existed and was settled.
+    """
+    from .database import get_pg_conn, get_storage
+
+    with get_pg_conn() as conn:
+        if conn is not None:
+            conn.autocommit = False
+            with conn.cursor() as cur:
+                settled = _settle_with_cursor(cur, org_id, owner_org_id, ratio)
+            conn.commit()
+            return settled
+
+    return _settle_in_storage(get_storage(), org_id, owner_org_id, ratio)
 
 
 # --- Monthly recurring grants (CRKY-185) ---
