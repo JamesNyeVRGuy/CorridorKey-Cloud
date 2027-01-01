@@ -509,3 +509,36 @@ class TestOverview:
         assert set(by_id) == {"orig", "dupe"}  # banned account neither flagged nor related
         for uid, other in (("orig", "dupe"), ("dupe", "orig")):
             assert [(r["code"], r["related_user_ids"]) for r in by_id[uid]] == [("similar_email", [other])]
+
+    def test_flagged_status_filter(self, api):
+        client, store, _ = api
+        now = time.time()
+        _member(store, "orig", "jane.doe@gmail.com", at=now - 20 * 86400)
+        _member(store, "dupe", "janedoe+x@gmail.com", at=now - 3600)
+        _member(store, "both", "j.anedoe@mailinator.com", at=now - 30 * 86400)
+        _member(store, "bannedtwin", "j.a.n.e.doe@gmail.com", at=now - 600)
+        store.ban_user("bannedtwin", "admin-1", "spam")
+        _member(store, "clean", "someone.else@acme.io", at=now - 5 * 86400)
+
+        def ids(query=""):
+            body = client.get(f"/api/admin/users?status=flagged{query}").json()
+            return [u["user_id"] for u in body["users"]], body["total"]
+
+        everyone, total = ids()
+        assert set(everyone) == {"orig", "dupe", "both"} and total == 3
+        assert everyone.index("dupe") < everyone.index("orig")  # same number of reasons: newest first
+        assert ids("&q=janedoe%2Bx") == (["dupe"], 1)
+        assert ids("&page=2&page_size=2") == (everyone[2:], 3)
+        assert "orgs" in client.get("/api/admin/users?status=flagged").json()["users"][0]
+
+    def test_flagged_accounts_with_more_reasons_come_first(self, api, monkeypatch):
+        from web.api.account_flags import Flag
+
+        client, store, _ = api
+        now = time.time()
+        _member(store, "one", "one@acme.io", at=now - 60)
+        _member(store, "two", "two@acme.io", at=now - 9000)
+        flags = {"one": [Flag("a", "x")], "two": [Flag("a", "x"), Flag("b", "y")]}
+        monkeypatch.setattr(admin_users, "flag_accounts", lambda *a, **k: (flags, {}))
+        body = client.get("/api/admin/users?status=flagged").json()
+        assert [u["user_id"] for u in body["users"]] == ["two", "one"]

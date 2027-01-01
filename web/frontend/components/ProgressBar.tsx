@@ -92,7 +92,7 @@ export default function ProgressBar({
 				<div className={fillClasses.join(' ')} style={{ width: `${pct}%` }} />
 			</div>
 			{showLabel && (effectiveTotal > 0 || isFirstPass || isUploading) && (
-				<div className={`${styles['progress-stats']} mono`}>
+				<div className={styles['progress-stats']}>
 					{isFirstPass ? (
 						phaseTotal > 0 ? (
 							<>

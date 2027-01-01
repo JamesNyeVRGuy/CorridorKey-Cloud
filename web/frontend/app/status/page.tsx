@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
+import Wordmark from '@/components/Wordmark';
 import styles from './page.module.css';
 
 interface StatusData {
@@ -153,28 +154,27 @@ export default function StatusPage() {
 				<header className={styles.statusHeader}>
 					<div className={styles.headerLeft}>
 						<Link href="/" className={styles.logoLink}>
-							<span className={styles.logoMark}>CK</span>
-							<span className={styles.logoText}>CORRIDORKEY</span>
+							<Wordmark />
 						</Link>
 						<span className={styles.headerSep}>/</span>
-						<span className={styles.headerTitle}>SYSTEM STATUS</span>
+						<span className={styles.headerTitle}>System status</span>
 					</div>
-					<div className={`${styles.headerRight} mono`}>
+					<div className={styles.headerRight}>
 						{lastFetch > 0 && (
 							<>
 								<span className={`${styles.refreshDot} ${ago > 45 ? styles.stale : ''}`} />
-								<span className={styles.refreshText}>{ago < 5 ? 'LIVE' : `${ago}s ago`}</span>
+								<span className={styles.refreshText}>{ago < 5 ? 'Live' : `${ago}s ago`}</span>
 							</>
 						)}
 					</div>
 				</header>
 
 				{error && !status ? (
-					<div className={`${styles.errorBanner} mono`}>{error}</div>
+					<div className={styles.errorBanner}>{error}</div>
 				) : !status ? (
 					<div className={styles.loadingState}>
 						<div className={styles.loadingPulse} />
-						<span className="mono">CONNECTING...</span>
+						<span>Connecting...</span>
 					</div>
 				) : (
 					<>
@@ -184,7 +184,7 @@ export default function StatusPage() {
 								<div className={styles.beaconCore} />
 							</div>
 							<div className={styles.statusTextBlock}>
-								<h1 className={`${styles.statusLabel} mono`}>{status.status.toUpperCase()}</h1>
+								<h1 className={styles.statusLabel}>{status.status.charAt(0).toUpperCase() + status.status.slice(1)}</h1>
 								<p className={styles.statusSub}>
 									{status.status === 'operational'
 										? 'All systems functioning normally'
@@ -197,7 +197,7 @@ export default function StatusPage() {
 
 						{history.length > 1 && (
 							<section className={styles.timelineSection}>
-								<div className={`${styles.sectionLabel} mono`}>LAST {history.length} SNAPSHOTS</div>
+								<div className={styles.sectionLabel}>Last {history.length} snapshots</div>
 								<div className={styles.timelineBar}>
 									{history.map((snap, i) => (
 										<div
@@ -208,7 +208,7 @@ export default function StatusPage() {
 										/>
 									))}
 								</div>
-								<div className={`${styles.timelineLabels} mono`}>
+								<div className={styles.timelineLabels}>
 									<span>{history.length > 0 ? relativeTime(history[0].timestamp) : ''}</span>
 									<span>now</span>
 								</div>
@@ -216,14 +216,14 @@ export default function StatusPage() {
 						)}
 
 						<section className={styles.componentsSection}>
-							<div className={`${styles.sectionLabel} mono`}>COMPONENTS</div>
+							<div className={styles.sectionLabel}>Components</div>
 							<div className={styles.componentsGrid}>
 								{Object.entries(status.components).map(([name, state]) => (
 									<div className={styles.componentCard} data-state={state} key={name}>
-										<div className={`${styles.compIcon} mono`}>{componentIcon(name)}</div>
+										<div className={styles.compIcon}>{componentIcon(name)}</div>
 										<div className={styles.compInfo}>
 											<span className={styles.compName}>{componentLabel(name)}</span>
-											<span className={`${styles.compState} mono`}>{state.toUpperCase()}</span>
+											<span className={styles.compState}>{state.toUpperCase()}</span>
 										</div>
 										<div className={styles.compDot} data-state={state} />
 									</div>
@@ -232,60 +232,60 @@ export default function StatusPage() {
 						</section>
 
 						<section className={styles.metricsSection}>
-							<div className={`${styles.sectionLabel} mono`}>METRICS</div>
+							<div className={styles.sectionLabel}>Metrics</div>
 							<div className={styles.metricsGrid}>
 								<div className={styles.metricCard}>
-									<div className={`${styles.metricValue} mono`}>
+									<div className={styles.metricValue}>
 										{status.uptime_seconds > 0 ? formatUptime(status.uptime_seconds) : '--'}
 									</div>
 									<div className={styles.metricLabel}>Uptime</div>
-									<div className={`${styles.metricIcon} mono`}>UP</div>
+									<div className={styles.metricIcon}>UP</div>
 								</div>
 								<div className={styles.metricCard}>
-									<div className={`${styles.metricValue} mono`}>
+									<div className={styles.metricValue}>
 										{status.nodes_online}
 										<span className={styles.metricDim}>/{status.nodes_total}</span>
 									</div>
-									<div className={styles.metricLabel}>Nodes Online</div>
+									<div className={styles.metricLabel}>Nodes online</div>
 									{spark('nodes_online', 'var(--state-complete)')}
 								</div>
 								<div className={styles.metricCard}>
-									<div className={`${styles.metricValue} mono`}>{status.queue_depth}</div>
-									<div className={styles.metricLabel}>Queue Depth</div>
+									<div className={styles.metricValue}>{status.queue_depth}</div>
+									<div className={styles.metricLabel}>Queue depth</div>
 									{spark('queue_depth', 'var(--accent)')}
 								</div>
 								<div className={styles.metricCard}>
-									<div className={`${styles.metricValue} mono`}>{status.jobs_running}</div>
-									<div className={styles.metricLabel}>Jobs Running</div>
+									<div className={styles.metricValue}>{status.jobs_running}</div>
+									<div className={styles.metricLabel}>Jobs running</div>
 									{spark('jobs_running', 'var(--secondary)')}
 								</div>
 								<div className={styles.metricCard}>
-									<div className={`${styles.metricValue} mono`}>
+									<div className={styles.metricValue}>
 										{status.avg_job_seconds > 0 ? `${status.avg_job_seconds.toFixed(1)}s` : '--'}
 									</div>
-									<div className={styles.metricLabel}>Avg Job Time (1h)</div>
-									<div className={`${styles.metricIcon} mono`}>AVG</div>
+									<div className={styles.metricLabel}>Avg job time (1h)</div>
+									<div className={styles.metricIcon}>Avg</div>
 								</div>
 							</div>
 						</section>
 
 						<section className={styles.incidentsSection}>
-							<div className={`${styles.sectionLabel} mono`}>RECENT INCIDENTS</div>
+							<div className={styles.sectionLabel}>Recent incidents</div>
 							{status.recent_incidents.length === 0 ? (
-								<div className={`${styles.noIncidents} mono`}>No recent incidents</div>
+								<div className={styles.noIncidents}>No recent incidents</div>
 							) : (
 								<div className={styles.incidentsList}>
 									{status.recent_incidents.map((incident, i) => (
 										<div className={styles.incidentRow} data-type={incident.type} key={i}>
 											<div className={styles.incidentMarker} data-type={incident.type} />
 											<div className={styles.incidentInfo}>
-												<span className={`${styles.incidentType} mono`}>
-													{incident.type === 'recovery' ? 'RESOLVED' : 'DEGRADATION'}
+												<span className={styles.incidentType}>
+													{incident.type === 'recovery' ? 'Resolved' : 'Degradation'}
 												</span>
-												<span className={`${styles.incidentTime} mono`}>{formatTime(incident.timestamp)}</span>
+												<span className={styles.incidentTime}>{formatTime(incident.timestamp)}</span>
 											</div>
 											{!!incident.duration_seconds && (
-												<span className={`${styles.incidentDuration} mono`}>{formatUptime(incident.duration_seconds)}</span>
+												<span className={styles.incidentDuration}>{formatUptime(incident.duration_seconds)}</span>
 											)}
 										</div>
 									))}
@@ -294,21 +294,21 @@ export default function StatusPage() {
 						</section>
 
 						<section className={styles.badgeSection}>
-							<div className={`${styles.sectionLabel} mono`}>STATUS BADGE</div>
+							<div className={styles.sectionLabel}>Status badge</div>
 							<div className={styles.badgePreview}>
 								<img src="/api/status/badge" alt="Status badge" className={styles.badgeImg} />
 							</div>
 							<div className={styles.badgeCode}>
-								<div className={`${styles.codeLabel} mono`}>MARKDOWN</div>
+								<div className={styles.codeLabel}>Markdown</div>
 								<code className="mono">{`![Status](${badgeUrl})`}</code>
 							</div>
 							<div className={styles.badgeCode}>
-								<div className={`${styles.codeLabel} mono`}>HTML</div>
+								<div className={styles.codeLabel}>HTML</div>
 								<code className="mono">{`<img src="${badgeUrl}" alt="CorridorKey Status">`}</code>
 							</div>
 						</section>
 
-						<footer className={`${styles.statusFooter} mono`}>
+						<footer className={styles.statusFooter}>
 							<span>CorridorKey — Neural Green Screen Keyer</span>
 							<span className={styles.footerSep}>&bull;</span>
 							<span>Auto-refreshes every 30s</span>

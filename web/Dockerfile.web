@@ -15,7 +15,11 @@ RUN npm run build
 FROM caddy:2-alpine AS edge
 COPY deploy/Caddyfile /etc/caddy/Caddyfile
 COPY --from=build /app/public /srv/static
-COPY --from=build /app/.next/static /srv/static/_next/static
+COPY --from=build /app/.next/static /srv/static-image/_next/static
+COPY web/edge-entrypoint.sh /usr/local/bin/edge-entrypoint.sh
+RUN chmod +x /usr/local/bin/edge-entrypoint.sh && mkdir -p /srv/static/_next/static
+ENTRYPOINT ["/usr/local/bin/edge-entrypoint.sh"]
+CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["wget", "-qO-", "http://127.0.0.1:2019/config/"]
 

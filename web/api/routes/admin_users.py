@@ -150,6 +150,28 @@ def _top_users(store, since: float) -> list[dict]:
     return out
 
 
+def flagged_accounts(store, now: float | None = None) -> tuple[list[tuple], dict]:
+    """Return ``([(user, flags), ...], coverage)`` for accounts that look suspicious.
+
+    Banned users are neither flagged nor used as related accounts. Results are
+    cached briefly because every account has to be compared.
+    """
+    now = time.time() if now is None else now
+    all_users = store.list_users()
+    candidates = [u for u in all_users if not u.banned]
+    by_id = {u.user_id: u for u in candidates}
+    key = _flag_cache_key(all_users)
+    global _flag_cache
+    cached = _flag_cache
+    if cached is not None and cached[0] == key and now - cached[1] < _FLAG_CACHE_TTL:
+        flagged_map, coverage = cached[2]
+    else:
+        infos = [AccountInfo(u.user_id, u.email, u.name, u.signed_up_at) for u in candidates]
+        flagged_map, coverage = flag_accounts(infos, now=now, with_metadata=True)
+        _flag_cache = (key, now, (flagged_map, coverage))
+    return [(by_id[uid], flags) for uid, flags in flagged_map.items() if flags and uid in by_id], coverage
+
+
 @router.get("/users/overview")
 def users_overview(days: int = Query(30, ge=1, le=365)):
     store = users.get_user_store()
@@ -164,31 +186,16 @@ def users_overview(days: int = Query(30, ge=1, le=365)):
     }
     new_accounts = [u.to_dict() for u in store.list_users(since=week_ago, limit=_NEW_ACCOUNTS)]
 
-    all_users = store.list_users()
-    candidates = [u for u in all_users if not u.banned]
-    by_id = {u.user_id: u for u in candidates}
-    key = _flag_cache_key(all_users)
-    global _flag_cache
-    cached = _flag_cache
-    if cached is not None and cached[0] == key and now - cached[1] < _FLAG_CACHE_TTL:
-        flagged_map, coverage = cached[2]
-    else:
-        infos = [AccountInfo(u.user_id, u.email, u.name, u.signed_up_at) for u in candidates]
-        flagged_map, coverage = flag_accounts(infos, now=now, with_metadata=True)
-        _flag_cache = (key, now, (flagged_map, coverage))
-    flagged = []
-    for uid, flags in flagged_map.items():
-        rec = by_id.get(uid)
-        if rec is None or not flags:
-            continue
-        flagged.append(
-            {
-                "user": rec.to_dict(),
-                "reasons": [
-                    {"code": f.code, "detail": f.detail, "related_user_ids": list(f.related_user_ids)} for f in flags
-                ],
-            }
-        )
+    flagged_users, coverage = flagged_accounts(store, now)
+    flagged = [
+        {
+            "user": rec.to_dict(),
+            "reasons": [
+                {"code": f.code, "detail": f.detail, "related_user_ids": list(f.related_user_ids)} for f in flags
+            ],
+        }
+        for rec, flags in flagged_users
+    ]
 
     return {
         "counts": counts,

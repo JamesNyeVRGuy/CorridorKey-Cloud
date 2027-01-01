@@ -90,8 +90,16 @@ export interface NodeVramSummary {
 	usedPct: number;
 }
 
+export interface PanelViewOffset {
+	offsetX: number;
+	offsetY: number;
+}
+
 export const HEARTBEAT_TIMEOUT_SEC = 60;
 export const IDLE_ORBIT_DELAY_MS = 8000;
+export const PANEL_BREAKPOINT_PX = 768;
+export const PANEL_MAX_WIDTH_PX = 360;
+export const PANEL_RIGHT_MARGIN_PX = 12;
 export const CENTER_RADIUS = 1.65;
 export const RING_BASE_RADIUS = 5.6;
 export const RING_SPACING = 3.2;
@@ -489,6 +497,23 @@ export function getPhaseAnimationState(
 		flowSpeed: 0,
 		progressRatio: null,
 		dimFactor: status === 'paused' ? 0.75 : 1,
+	};
+}
+
+/** View offset that keeps the hub centred in the canvas area left of the detail panel. */
+export function computePanelViewOffset(
+	width: number,
+	height: number,
+	panelOpenFactor: number,
+): PanelViewOffset {
+	void height;
+	if (width <= PANEL_BREAKPOINT_PX || panelOpenFactor <= 0) {
+		return { offsetX: 0, offsetY: 0 };
+	}
+	const panelWidth = Math.min(PANEL_MAX_WIDTH_PX, width - PANEL_RIGHT_MARGIN_PX * 2);
+	return {
+		offsetX: ((panelWidth + PANEL_RIGHT_MARGIN_PX) / 2) * panelOpenFactor,
+		offsetY: 0,
 	};
 }
 

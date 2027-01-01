@@ -135,10 +135,12 @@ def read_image_rgb(path: str | os.PathLike):
         if img.ndim == 3:
             img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         return img
-    img = cv2.imread(path, cv2.IMREAD_COLOR)
+    # IMREAD_ANYDEPTH keeps 16-bit PNGs; without it they are cut to 8 bits.
+    img = cv2.imread(path, cv2.IMREAD_COLOR | cv2.IMREAD_ANYDEPTH)
     if img is None:
         raise FileNotFoundError(path)
-    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    scale = 65535.0 if img.dtype == np.uint16 else 255.0
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / scale
 
 
 def read_hint_image(path: str | os.PathLike) -> np.ndarray:

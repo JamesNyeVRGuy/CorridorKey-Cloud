@@ -14,6 +14,7 @@ from ..auth import get_current_user
 from ..credit_guard import check_credit_balance, estimate_gpu_seconds
 from ..deps import get_node_state, get_queue, get_service
 from ..replica_liveness import is_local_claimer
+from ..result_verification import abandon, is_verification
 from ..schemas import (
     EngineChoice,
     ExtractJobRequest,
@@ -214,6 +215,8 @@ def list_jobs(request: Request):
 
     def _visible(job):
         """Filter jobs by org — admins see all, members see their org's jobs only."""
+        if is_verification(job):
+            return False  # listed under /api/admin/verifications instead
         if not user or user.is_admin:
             return True
         if not job.org_id:
@@ -645,7 +648,10 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
 @router.post("/extract", response_model=list[JobSchema], summary="Submit frame extraction")
 def submit_extract(req: ExtractJobRequest, request: Request):
     """Extract frames from video source files for one or more clips."""
+    from ..org_isolation import resolve_clips_dir
+
     _check_maintenance()
+    resolve_clips_dir(request)  # creates a new user's personal org, which the jobs are stamped with
     queue = get_queue()
     submitted = []
     for clip_name in req.clip_names:
@@ -720,9 +726,8 @@ def set_job_priority(job_id: str, priority: int, request: Request):
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
     _check_job_ownership(job, request)
-    if job.status.value != "queued":
+    if job.status.value != "queued" or not queue.set_job_priority(job_id, priority):
         raise HTTPException(status_code=409, detail="Can only set priority on queued jobs")
-    job.priority = priority
     return {"status": "ok", "job_id": job_id, "priority": priority}
 
 
@@ -749,5 +754,8 @@ def get_job_log(job_id: str, request: Request):
 def cancel_all():
     """Cancel all running and queued jobs. Requires platform_admin."""
     queue = get_queue()
+    checks = [j for j in queue.queue_snapshot if is_verification(j)]
     queue.cancel_all()
+    for check in checks:
+        abandon(check, "cancelled by an admin")
     return {"status": "all_cancelled"}

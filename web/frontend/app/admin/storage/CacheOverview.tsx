@@ -9,6 +9,7 @@ import {
 	type CacheRun,
 	type CacheStats,
 } from '@/lib/previewCache';
+import { Badge, Card, Hint, Row, Rows } from '@/components/page';
 import styles from './page.module.css';
 
 export function formatWhen(ts: number): string {
@@ -26,11 +27,11 @@ export function CacheCard({ stats }: { stats: CacheStats }) {
 				}`;
 
 	return (
-		<section className={`${styles.card}${warning.active ? ` ${styles.alert}` : ''}`} aria-labelledby="cache-heading">
-			<div className={styles['card-header']}>
-				<h2 id="cache-heading" className={`${styles.title} mono`}>PREVIEW CACHE</h2>
-				{warning.active && <span className={`${styles.badge} mono`}>OVERFLOW WARNING</span>}
-			</div>
+		<Card
+			title="Preview cache"
+			tone={warning.active ? 'warning' : undefined}
+			action={warning.active && <Badge tone="orange">Overflow warning</Badge>}
+		>
 			{warning.active && (
 				<ul className={styles.warnings}>
 					{warningMessages(warning).map((message) => (
@@ -46,26 +47,35 @@ export function CacheCard({ stats }: { stats: CacheStats }) {
 				</div>
 			)}
 			{sizes && (
-				<dl className={styles.facts}>
-					<div>
-						<dt><span className={`${styles.swatch} ${styles['seg-previews']}`} aria-hidden />Previews</dt>
-						<dd>{formatBytes(sizes.previews_bytes)} · {sizes.preview_files} files</dd>
-					</div>
-					<div>
-						<dt><span className={`${styles.swatch} ${styles['seg-videos']}`} aria-hidden />MP4s</dt>
-						<dd>{formatBytes(sizes.videos_bytes)} · {sizes.video_files} files</dd>
-					</div>
-					<div>
-						<dt>Thumbnails (not capped)</dt>
-						<dd>{formatBytes(sizes.thumbnails_bytes)} · {sizes.thumbnail_files} files</dd>
-					</div>
-				</dl>
+				<Rows>
+					<Row
+						label={
+							<>
+								<span className={`${styles.swatch} ${styles['seg-previews']}`} aria-hidden /> Previews
+							</>
+						}
+					>
+						{formatBytes(sizes.previews_bytes)} · {sizes.preview_files} files
+					</Row>
+					<Row
+						label={
+							<>
+								<span className={`${styles.swatch} ${styles['seg-videos']}`} aria-hidden /> MP4s
+							</>
+						}
+					>
+						{formatBytes(sizes.videos_bytes)} · {sizes.video_files} files
+					</Row>
+					<Row label="Thumbnails (not capped)">
+						{formatBytes(sizes.thumbnails_bytes)} · {sizes.thumbnail_files} files
+					</Row>
+				</Rows>
 			)}
-			<p className={styles.muted}>
+			<Hint>
 				Expiry: {stats.ttl_days > 0 ? `${stats.ttl_days} days` : 'none'} · Cap: {stats.cap_gb} GB
 				{stats.sizes_measured_at !== null && ` · Measured ${formatWhen(stats.sizes_measured_at)}`}
-			</p>
-		</section>
+			</Hint>
+		</Card>
 	);
 }
 
@@ -87,19 +97,18 @@ function LastRun({ title, run, nextRunAt }: { title: string; run: CacheRun | nul
 					{run.error && <p className={styles.error}>Failed: {run.error}</p>}
 				</>
 			) : (
-				<p className={styles.muted}>No runs recorded.</p>
+				<Hint>No runs recorded.</Hint>
 			)}
-			<p className={styles.muted}>Next scheduled run (estimate): {next}</p>
+			<Hint>Next scheduled run (estimate): {next}</Hint>
 		</div>
 	);
 }
 
 export function LastRuns({ stats }: { stats: CacheStats }) {
 	return (
-		<section className={styles.card} aria-labelledby="runs-heading">
-			<h2 id="runs-heading" className={`${styles.title} mono`}>LAST RUNS</h2>
+		<Card title="Last runs">
 			<LastRun title="Preview sweep" run={stats.last_runs.preview_cache_sweep} nextRunAt={stats.next_run_at} />
 			<LastRun title="Clip retention" run={stats.last_runs.clip_retention} nextRunAt={stats.next_run_at} />
-		</section>
+		</Card>
 	);
 }

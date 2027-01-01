@@ -19,8 +19,8 @@ interface NodeToken {
 const HF_BASE = 'https://huggingface.co/JamesNyeVRGuy/corridorkey-node/resolve/main/latest';
 
 const STEPS = [
-	{ n: 1, label: 'GPU Type' },
-	{ n: 2, label: 'Auth Token' },
+	{ n: 1, label: 'GPU type' },
+	{ n: 2, label: 'Auth token' },
 	{ n: 3, label: 'Docker Compose' },
 	{ n: 4, label: 'Run' },
 ];
@@ -231,12 +231,12 @@ ${common}`;
 
 	return (
 		<div className={styles.page}>
-			<title>Add Node — CorridorKey</title>
+			<title>Add a node — CorridorKey</title>
 			<header className={styles.pageHeader}>
-				<Link href="/nodes" className={`${styles.backLink} mono`}>
+				<Link href="/nodes" className={styles.backLink}>
 					&larr; Back to Fleet
 				</Link>
-				<h1 className={styles.pageTitle}>Add a Node</h1>
+				<h1 className={styles.pageTitle}>Add a node</h1>
 				<p className={styles.pageSubtitle}>Connect a GPU to the community render farm</p>
 			</header>
 
@@ -257,8 +257,8 @@ ${common}`;
 						className={`${styles.step} ${step === s.n ? styles.active : ''} ${step > s.n ? styles.done : ''}`}
 						onClick={() => setStep(s.n)}
 					>
-						<span className={`${styles.stepNum} mono`}>{s.n}</span>
-						<span className={`${styles.stepLabel} mono`}>{s.label}</span>
+						<span className={styles.stepNum}>{s.n}</span>
+						<span className={styles.stepLabel}>{s.label}</span>
 					</button>
 				))}
 			</div>
@@ -273,46 +273,46 @@ ${common}`;
 								onClick={() => setGpuVendor('nvidia')}
 							>
 								<span className={styles.gpuBrand}>NVIDIA</span>
-								<span className={`${styles.gpuDetail} mono`}>RTX 20-series or newer, 4 GB VRAM (6 GB for 4K)</span>
+								<span className={styles.gpuDetail}>RTX 20-series or newer, 4 GB VRAM (6 GB for 4K)</span>
 							</button>
 							<button
 								className={`${styles.gpuOption} ${gpuVendor === 'amd' ? styles.selected : ''}`}
 								onClick={() => setGpuVendor('amd')}
 							>
 								<span className={styles.gpuBrand}>AMD</span>
-								<span className={`${styles.gpuDetail} mono`}>RX 7800 XT+ (ROCm, Windows .exe or Linux Docker)</span>
+								<span className={styles.gpuDetail}>RX 7800 XT+ (ROCm, Windows .exe or Linux Docker)</span>
 							</button>
 						</div>
 
-						<h3 className={`${styles.subsectionTitle} mono`}>STANDALONE BINARY (Windows)</h3>
+						<h3 className={styles.subsectionTitle}>Standalone app (Windows)</h3>
 						<div className={styles.downloadRow}>
 							<a
 								href={`${HF_BASE}/corridorkey-node-${gpuVendor}-setup.exe`}
 								target="_blank"
 								rel="noopener"
-								className={`${styles.downloadBtn} mono`}
+								className={styles.downloadBtn}
 							>
 								<svg width="14" height="14" viewBox="0 0 16 16" fill="none">
 									<path d="M8 1v9M4 7l4 4 4-4M2 13h12" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
 								</svg>
-								{gpuVendor === 'nvidia' ? 'NVIDIA' : 'AMD'} INSTALLER (.exe)
+								{gpuVendor === 'nvidia' ? 'NVIDIA' : 'AMD'} installer (.exe)
 							</a>
 							<a
 								href={`${HF_BASE}/corridorkey-node-${gpuVendor}-win-x64.zip`}
 								target="_blank"
 								rel="noopener"
-								className={`${styles.downloadBtn} ${styles.downloadSecondary} mono`}
+								className={`${styles.downloadBtn} ${styles.downloadSecondary}`}
 							>
 								Portable .zip
 							</a>
 						</div>
-						<p className={`${styles.stepHint} mono`}>
+						<p className={styles.stepHint}>
 							{gpuVendor === 'amd'
 								? 'AMD binary ships with the HIP runtime bundled — no separate ROCm install required. Linux AMD users should use Docker (below).'
 								: 'Linux NVIDIA users should use Docker (below) for easier GPU passthrough.'}
 						</p>
-						<button className={`${styles.btnPrimary} mono`} onClick={() => setStep(2)}>
-							Next: Generate Token &rarr;
+						<button className={styles.btnPrimary} onClick={() => setStep(2)}>
+							Next: Generate token &rarr;
 						</button>
 					</>
 				)}
@@ -322,8 +322,8 @@ ${common}`;
 						<h2 className={styles.stepTitle}>Generate an auth token</h2>
 						<div className={styles.tokenForm}>
 							<label className={styles.field}>
-								<span className={`${styles.fieldLabel} mono`}>ORGANIZATION</span>
-								<select className={`${styles.select} mono`} value={selectedOrgId} onChange={(e) => setSelectedOrgId(e.target.value)}>
+								<span className={styles.fieldLabel}>Organization</span>
+								<select className={styles.select} value={selectedOrgId} onChange={(e) => setSelectedOrgId(e.target.value)}>
 									{userOrgs.map((org) => (
 										<option key={org.org_id} value={org.org_id}>
 											{org.name}
@@ -332,31 +332,31 @@ ${common}`;
 								</select>
 							</label>
 							<label className={styles.field}>
-								<span className={`${styles.fieldLabel} mono`}>NODE LABEL</span>
+								<span className={styles.fieldLabel}>Node label</span>
 								<input
 									type="text"
-									className={`${styles.input} mono`}
+									className={styles.input}
 									value={tokenLabel}
 									onChange={(e) => setTokenLabel(e.target.value)}
 									placeholder="e.g. My RTX 3090"
 								/>
 							</label>
 							<button
-								className={`${styles.btnPrimary} mono`}
+								className={styles.btnPrimary}
 								onClick={generateToken}
 								disabled={tokenGenerating || !tokenLabel.trim()}
 							>
-								{tokenGenerating ? 'Generating...' : 'Generate Token'}
+								{tokenGenerating ? 'Generating...' : 'Generate token'}
 							</button>
 						</div>
 
 						{generatedToken && (
 							<div className={styles.tokenResult}>
-								<span className={`${styles.fieldLabel} mono`}>YOUR TOKEN (copy this — it won&apos;t be shown again)</span>
+								<span className={styles.fieldLabel}>Your token (copy this — it won&apos;t be shown again)</span>
 								<div className={styles.tokenDisplay}>
 									<input type="text" readOnly value={generatedToken} className={`${styles.input} mono ${styles.tokenInput}`} />
-									<button className={`${styles.btnCopy} mono`} onClick={() => copyToClipboard(generatedToken)}>
-										COPY
+									<button className={styles.btnCopy} onClick={() => copyToClipboard(generatedToken)}>
+										Copy
 									</button>
 								</div>
 							</div>
@@ -369,14 +369,14 @@ ${common}`;
 						<h2 className={styles.stepTitle}>Copy the Docker Compose file</h2>
 						<div className={styles.composeWrap}>
 							<div className={styles.composeHeader}>
-								<span className={`${styles.composeLabel} mono`}>docker-compose.yml</span>
-								<button className={`${styles.btnCopy} mono`} onClick={() => copyToClipboard(composeText)}>
-									COPY
+								<span className={styles.composeLabel}>docker-compose.yml</span>
+								<button className={styles.btnCopy} onClick={() => copyToClipboard(composeText)}>
+									Copy
 								</button>
 							</div>
 							<pre className={`${styles.composeCode} mono`}>{composeText}</pre>
 						</div>
-						<button className={`${styles.btnPrimary} mono`} onClick={() => setStep(4)}>
+						<button className={styles.btnPrimary} onClick={() => setStep(4)}>
 							Next: Run &rarr;
 						</button>
 					</>
@@ -387,7 +387,7 @@ ${common}`;
 						<h2 className={styles.stepTitle}>Start the node</h2>
 						<div className={styles.runInstructions}>
 							<div className={styles.runStep}>
-								<span className={`${styles.runNum} mono`}>1</span>
+								<span className={styles.runNum}>1</span>
 								<div>
 									<p>
 										Save the compose file as <code className="mono">docker-compose.yml</code>
@@ -395,14 +395,14 @@ ${common}`;
 								</div>
 							</div>
 							<div className={styles.runStep}>
-								<span className={`${styles.runNum} mono`}>2</span>
+								<span className={styles.runNum}>2</span>
 								<div>
 									<p>Run:</p>
 									<Cmd>docker compose up -d</Cmd>
 								</div>
 							</div>
 							<div className={styles.runStep}>
-								<span className={`${styles.runNum} mono`}>3</span>
+								<span className={styles.runNum}>3</span>
 								<div>
 									<p>
 										The node will appear on the <Link href="/nodes">fleet page</Link> within 30 seconds
@@ -415,7 +415,7 @@ ${common}`;
 						    doesn't come with the GPU runtime pre-configured. */}
 						{gpuVendor === 'nvidia' ? (
 							<details className={styles.distroNotes}>
-								<summary className={`${styles.distroSummary} mono`}>
+								<summary className={styles.distroSummary}>
 									Getting &quot;could not select device driver &apos;nvidia&apos;&quot; or similar?
 								</summary>
 								<div className={styles.distroBody}>
@@ -425,16 +425,16 @@ ${common}`;
 										<code className="mono">docker compose up -d --force-recreate</code>.
 									</p>
 
-									<h4 className={`${styles.distroTitle} mono`}>Ubuntu / Debian</h4>
+									<h4 className={styles.distroTitle}>Ubuntu / Debian</h4>
 									<Cmd>{NVIDIA_UBUNTU}</Cmd>
 
-									<h4 className={`${styles.distroTitle} mono`}>Arch Linux / Manjaro</h4>
+									<h4 className={styles.distroTitle}>Arch Linux / Manjaro</h4>
 									<Cmd>{NVIDIA_ARCH}</Cmd>
 
-									<h4 className={`${styles.distroTitle} mono`}>Fedora / RHEL / CentOS</h4>
+									<h4 className={styles.distroTitle}>Fedora / RHEL / CentOS</h4>
 									<Cmd>{NVIDIA_FEDORA}</Cmd>
 
-									<h4 className={`${styles.distroTitle} mono`}>Verify it works</h4>
+									<h4 className={styles.distroTitle}>Verify it works</h4>
 									<Cmd>docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu22.04 nvidia-smi</Cmd>
 									<p className={styles.distroNote}>
 										If that prints your GPU, the runtime is wired up and the CorridorKey node will work. If it errors, the problem
@@ -444,7 +444,7 @@ ${common}`;
 							</details>
 						) : (
 							<details className={styles.distroNotes}>
-								<summary className={`${styles.distroSummary} mono`}>
+								<summary className={styles.distroSummary}>
 									Getting &quot;permission denied: /dev/kfd&quot; or no GPU detected?
 								</summary>
 								<div className={styles.distroBody}>
@@ -454,16 +454,16 @@ ${common}`;
 										access <code className="mono">/dev/kfd</code> and <code className="mono">/dev/dri</code>.
 									</p>
 
-									<h4 className={`${styles.distroTitle} mono`}>Ubuntu 22.04 / 24.04</h4>
+									<h4 className={styles.distroTitle}>Ubuntu 22.04 / 24.04</h4>
 									<Cmd>{AMD_UBUNTU}</Cmd>
 
-									<h4 className={`${styles.distroTitle} mono`}>Arch Linux / Manjaro</h4>
+									<h4 className={styles.distroTitle}>Arch Linux / Manjaro</h4>
 									<Cmd>{AMD_ARCH}</Cmd>
 
-									<h4 className={`${styles.distroTitle} mono`}>Fedora / RHEL</h4>
+									<h4 className={styles.distroTitle}>Fedora / RHEL</h4>
 									<Cmd>{AMD_FEDORA}</Cmd>
 
-									<h4 className={`${styles.distroTitle} mono`}>Verify it works</h4>
+									<h4 className={styles.distroTitle}>Verify it works</h4>
 									<Cmd>{`docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \\
   rocm/dev-ubuntu-22.04 rocminfo`}</Cmd>
 									<p className={styles.distroNote}>
@@ -481,21 +481,21 @@ ${common}`;
 
 			{(activeTokens.length > 0 || revokedTokens.length > 0) && (
 				<div className={styles.tokenSection}>
-					<h3 className={`${styles.sectionTitle} mono`}>YOUR TOKENS</h3>
+					<h3 className={styles.sectionTitle}>Your tokens</h3>
 					{activeTokens.length > 0 && (
 						<div className={styles.tokenList} data-tour="nodes-tokens">
 							{activeTokens.map((t) => (
 								<div className={styles.tokenRow} key={t.token_preview}>
-									<span className={`${styles.tokenPreview} mono`}>{t.token_preview}</span>
+									<span className={styles.tokenPreview}>{t.token_preview}</span>
 									<span className={styles.tokenName}>{t.label}</span>
-									<span className={`${styles.tokenOrg} mono`}>{orgMap[t.org_id] || 'Unknown'}</span>
+									<span className={styles.tokenOrg}>{orgMap[t.org_id] || 'Unknown'}</span>
 									{t.node_id ? (
-										<span className={`${styles.tokenStatus} ${styles.connected} mono`}>CONNECTED</span>
+										<span className={`${styles.tokenStatus} ${styles.connected}`}>Connected</span>
 									) : (
-										<span className={`${styles.tokenStatus} ${styles.unused} mono`}>UNUSED</span>
+										<span className={`${styles.tokenStatus} ${styles.unused}`}>Unused</span>
 									)}
-										<button type="button" className={`${styles.btnRevoke} mono`} onClick={() => setRevokingToken(t)}>
-										REVOKE
+										<button type="button" className={styles.btnRevoke} onClick={() => setRevokingToken(t)}>
+										Revoke
 									</button>
 								</div>
 							))}
@@ -503,16 +503,16 @@ ${common}`;
 					)}
 					{revokedTokens.length > 0 && (
 						<>
-							<button className={`${styles.revokedToggle} mono`} onClick={() => setShowRevokedTokens(!showRevokedTokens)}>
-								REVOKED ({revokedTokens.length}) {showRevokedTokens ? '▲' : '▼'}
+							<button className={styles.revokedToggle} onClick={() => setShowRevokedTokens(!showRevokedTokens)}>
+								Revoked ({revokedTokens.length}) {showRevokedTokens ? '▲' : '▼'}
 							</button>
 							{showRevokedTokens && (
 								<div className={styles.tokenList}>
 									{revokedTokens.map((t) => (
 										<div className={`${styles.tokenRow} ${styles.revoked}`} key={t.token_preview}>
-											<span className={`${styles.tokenPreview} mono`}>{t.token_preview}</span>
+											<span className={styles.tokenPreview}>{t.token_preview}</span>
 											<span className={styles.tokenName}>{t.label}</span>
-											<span className={`${styles.tokenStatus} ${styles.revokedBadge} mono`}>REVOKED</span>
+											<span className={`${styles.tokenStatus} ${styles.revokedBadge}`}>Revoked</span>
 										</div>
 									))}
 								</div>

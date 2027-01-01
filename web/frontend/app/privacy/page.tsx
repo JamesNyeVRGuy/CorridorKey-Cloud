@@ -13,7 +13,7 @@ export default function PrivacyPage() {
 				← Back
 			</Link>
 			<h1>Privacy Policy</h1>
-			<p className={`${styles.updated} mono`}>Last updated: March 25, 2026</p>
+			<p className={styles.updated}>Last updated: March 25, 2026</p>
 
 			<h2>1. What We Collect</h2>
 			<p>
