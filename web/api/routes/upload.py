@@ -20,7 +20,7 @@ from backend.project import (
 
 from .. import media_sandbox
 from ..deps import get_queue, get_service
-from ..org_isolation import resolve_clips_dir
+from ..org_isolation import resolve_clips_dir, resolve_org_id
 from ..path_security import safe_extract_zip
 from ..routes import clips as _clips_mod
 from ..storage_quota import check_storage_quota, finish_upload
@@ -146,14 +146,7 @@ async def upload_video(
                     user = get_current_user(request)
                     if user:
                         job.submitted_by = user.user_id
-                        active_org = request.headers.get("X-Org-Id", "").strip()
-                        if active_org:
-                            job.org_id = active_org
-                        else:
-                            from ..orgs import get_org_store
-
-                            user_orgs = get_org_store().list_user_orgs(user.user_id)
-                            job.org_id = user_orgs[0].org_id if user_orgs else None
+                        job.org_id = resolve_org_id(request)  # the org the file was just saved in
                     if queue.submit(job):
                         extract_jobs.append(job.id)
                         logger.info(f"Auto-queued extraction job {job.id} for '{clip.name}'")
