@@ -58,7 +58,7 @@ class TestTeamOrgLimit:
             _create(tier)
         assert exc.value.status_code == 403
         if limit == 0:
-            assert exc.value.detail == "Team organizations are for contributors. Contribute a GPU to create one."
+            assert exc.value.detail == "Team organizations are for contributors. Ask an admin if you need one."
         else:
             assert "contribute a GPU" not in exc.value.detail
         listed = org_routes.list_my_orgs(_request(tier=tier))

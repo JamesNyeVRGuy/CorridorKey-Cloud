@@ -499,9 +499,7 @@ def get_user_activity(user_id: str):
             "completed": len([j for j in user_jobs if j.status.value == "completed"]),
             "failed": len([j for j in user_jobs if j.status.value == "failed"]),
             "running": len([j for j in user_jobs if j.status.value == "running"]),
-            "frames": sum(
-                int(j.total_frames if j.status.value == "completed" else j.current_frame) or 0 for j in user_jobs
-            ),
+            "frames": sum(int(j.total_frames if j.status.value == "completed" else j.current_frame) for j in user_jobs),
         },
     }
 

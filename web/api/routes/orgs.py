@@ -76,7 +76,7 @@ def create_org(req: CreateOrgRequest, request: Request):
         org = store.create_team_org(req.name.strip(), user.user_id, limit)
     except OrgLimitReached:
         if limit == 0:
-            detail = "Team organizations are for contributors. Contribute a GPU to create one."
+            detail = "Team organizations are for contributors. Ask an admin if you need one."
         else:
             # Tiers are changed by admins, not automatically on GPU contribution.
             detail = (
