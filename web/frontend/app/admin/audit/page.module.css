@@ -28,14 +28,14 @@
 .audit-total { font-size: 13px; color: var(--text-tertiary); margin-left: auto; }
 
 .audit-list {
-	border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden;
-	background: var(--surface-1);
+	border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden;
+	background: var(--surface-2);
 }
 
 .audit-header {
 	display: grid; grid-template-columns: minmax(130px, 150px) minmax(140px, 1fr) minmax(140px, 1fr) minmax(140px, 1.2fr) minmax(200px, 2fr);
 	gap: var(--sp-2); padding: var(--sp-2) var(--sp-3);
-	background: var(--surface-2); border-bottom: 1px solid var(--border);
+	background: var(--surface-3); border-bottom: 1px solid var(--border);
 	font-size: 13px; color: var(--text-tertiary); font-weight: 600;
 }
 
@@ -45,7 +45,7 @@
 	border-bottom: 1px solid var(--border-subtle); font-size: 13px; color: var(--text-secondary);
 }
 .audit-row:last-child { border-bottom: none; }
-.audit-row:hover { background: var(--surface-2); }
+.audit-row:hover { background: var(--surface-3); }
 
 .col-time { font-size: 13px; color: var(--text-tertiary); }
 .col-actor { font-size: 13px; color: var(--text-primary); overflow-wrap: anywhere; }

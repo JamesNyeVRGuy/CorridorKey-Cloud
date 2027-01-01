@@ -4,7 +4,10 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { getStoredUser, storeTokens, type AuthUser } from '@/lib/auth';
-import styles from './page.module.css';
+import { LoadingState } from '@/components/AsyncState';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Card, CardColumn, CardGrid, Field, Hint, InlineForm, Message, OrgTypeBadge, Page, PageHeader, Row, Rows, TierBadge } from '@/components/page';
 
 interface OrgInfo {
 	org_id: string;
@@ -201,149 +204,117 @@ export default function ProfilePage() {
 	return (
 		<>
 			<title>Profile — CorridorKey</title>
-			<div className={styles['profile-page']}>
+			<Page>
 				{loading ? (
-					<div className={styles.loading}>Loading...</div>
+					<LoadingState label="Loading profile" />
 				) : user ? (
 					<>
-						<div className={styles['profile-header']}>
-							<h1 className={styles['page-title']}>Profile</h1>
-						</div>
+						<PageHeader title="Profile" />
+						<CardGrid>
+							<CardColumn>
+								<Card title="Account">
+									<Rows>
+										<Row label="Email">{user.email}</Row>
+										<Row label="Tier">
+											<TierBadge tier={user.tier} />
+										</Row>
+									</Rows>
+								</Card>
 
-						{/* Account Info */}
-						<div className={styles.section}>
-							<h2 className={styles['section-title']}>Account</h2>
-							<div className={styles['info-grid']}>
-								<div className={styles['info-row']}>
-									<span className={styles['info-label']}>Email</span>
-									<span className={styles['info-value']}>{user.email}</span>
-								</div>
-								<div className={styles['info-row']}>
-									<span className={styles['info-label']}>Tier</span>
-									<span className={styles['tier-badge']} data-tier={user.tier}>
-										{user.tier}
-									</span>
-								</div>
-							</div>
-						</div>
+								<Card title="Display name" hint="Shown in place of your email across the site.">
+									{nameError && <Message>{nameError}</Message>}
+									{nameSuccess && <Message tone="good">{nameSuccess}</Message>}
+									<InlineForm onSubmit={() => void saveName()}>
+										<Input
+											type="text"
+											aria-label="Display name"
+											value={editName}
+											onChange={(e) => setEditName(e.target.value)}
+											placeholder="Your display name"
+											maxLength={100}
+										/>
+										<Button type="submit" disabled={savingName}>
+											{savingName ? 'Saving…' : 'Save'}
+										</Button>
+									</InlineForm>
+								</Card>
 
-						{/* Display Name */}
-						<div className={styles.section}>
-							<h2 className={styles['section-title']}>Display name</h2>
-							<div className={styles['name-form']}>
-								{nameError && <div className={styles['form-error']}>{nameError}</div>}
-								{nameSuccess && <div className={styles['form-success']}>{nameSuccess}</div>}
-								<div className={styles['name-row']}>
-									<input
-										type="text"
-										className={styles['name-input']}
-										value={editName}
-										onChange={(e) => setEditName(e.target.value)}
-										placeholder="Your display name"
-										maxLength={100}
-									/>
-									<button
-										className={`${styles.btn} ${styles['btn-primary']}`}
-										onClick={saveName}
-										disabled={savingName}
-									>
-										{savingName ? '...' : 'Save'}
-									</button>
-								</div>
-								<p className={styles['name-hint']}>
-									This name is shown in place of your email across the platform.
-								</p>
-							</div>
-						</div>
-
-						{/* Change Password */}
-						<div className={styles.section}>
-							<h2 className={styles['section-title']}>Change password</h2>
-							<div className={styles['password-form']}>
-								{passwordError && <div className={styles['form-error']}>{passwordError}</div>}
-								{passwordSuccess && <div className={styles['form-success']}>{passwordSuccess}</div>}
-								{passwordWarning && <div className={styles['form-error']} role="alert">{passwordWarning}</div>}
-								<label className={styles['form-field']}>
-									<span className={styles['field-label']}>Current password</span>
-									<input
-										type="password"
-										autoComplete="current-password"
-										value={currentPassword}
-										onChange={(e) => setCurrentPassword(e.target.value)}
-										placeholder="••••••••"
-									/>
-								</label>
-								<label className={styles['form-field']}>
-									<span className={styles['field-label']}>New password</span>
-									<input
-										type="password"
-										autoComplete="new-password"
-										value={newPassword}
-										onChange={(e) => setNewPassword(e.target.value)}
-										placeholder="••••••••"
-									/>
-								</label>
-								<label className={styles['form-field']}>
-									<span className={styles['field-label']}>Confirm password</span>
-									<input
-										type="password"
-										autoComplete="new-password"
-										value={confirmPassword}
-										onChange={(e) => setConfirmPassword(e.target.value)}
-										placeholder="••••••••"
-									/>
-								</label>
-								<button
-									className={`${styles.btn} ${styles['btn-primary']}`}
-									onClick={changePassword}
-									disabled={changingPassword}
-								>
-									{changingPassword ? 'Changing...' : 'Change password'}
-								</button>
-							</div>
-						</div>
-
-						{/* Organizations */}
-						<div className={styles.section}>
-							<h2 className={styles['section-title']}>
-								Organizations <span className={styles.count}>{orgs.length}</span>
-							</h2>
-							{orgs.length === 0 ? (
-								<p className={styles['empty-text']}>No organization memberships.</p>
-							) : (
-								<div className={styles['org-list']}>
-									{orgs.map((org) => (
-										<Link
-											key={org.org_id}
-											href="/orgs"
-											className={styles['org-card']}
-											onClick={() => localStorage.setItem('ck:selected_org', org.org_id)}
-										>
-											<div className={styles['org-info']}>
-												<span className={styles['org-name']}>{org.name}</span>
-												{org.personal ? (
-													<span className={`${styles['org-type']} ${styles.personal}`}>Personal</span>
-												) : (
-													<span className={`${styles['org-type']} ${styles.team}`}>Team</span>
-												)}
-											</div>
-											{!org.personal && org.owner_id !== user.id && (
-												<button
-													className={`${styles.btn} ${styles['btn-subtle']}`}
-													onClick={() => leaveOrg(org.org_id)}
-													disabled={leavingOrg === org.org_id}
+								<Card title="Organizations">
+									{orgs.length === 0 ? (
+										<Hint>You are not in any organization.</Hint>
+									) : (
+										<Rows>
+											{orgs.map((org) => (
+												<Row
+													key={org.org_id}
+													label={
+														<Link href={`/orgs/${org.org_id}`} className="font-semibold hover:underline">
+															{org.name}
+														</Link>
+													}
 												>
-													Leave
-												</button>
-											)}
-										</Link>
-									))}
-								</div>
-							)}
-						</div>
+													<OrgTypeBadge personal={org.personal} />
+													{!org.personal && org.owner_id !== user.id && (
+														<Button
+															variant="outline"
+															size="sm"
+															onClick={() => void leaveOrg(org.org_id)}
+															disabled={leavingOrg === org.org_id}
+														>
+															Leave
+														</Button>
+													)}
+												</Row>
+											))}
+										</Rows>
+									)}
+								</Card>
+							</CardColumn>
+
+							<Card title="Change password">
+								{passwordError && <Message>{passwordError}</Message>}
+								{passwordSuccess && <Message tone="good">{passwordSuccess}</Message>}
+								{passwordWarning && <Message>{passwordWarning}</Message>}
+								<form
+									className="flex flex-col gap-4"
+									onSubmit={(e) => {
+										e.preventDefault();
+										void changePassword();
+									}}
+								>
+									<Field label="Current password">
+										<Input
+											type="password"
+											autoComplete="current-password"
+											value={currentPassword}
+											onChange={(e) => setCurrentPassword(e.target.value)}
+										/>
+									</Field>
+									<Field label="New password">
+										<Input
+											type="password"
+											autoComplete="new-password"
+											value={newPassword}
+											onChange={(e) => setNewPassword(e.target.value)}
+										/>
+									</Field>
+									<Field label="Confirm password">
+										<Input
+											type="password"
+											autoComplete="new-password"
+											value={confirmPassword}
+											onChange={(e) => setConfirmPassword(e.target.value)}
+										/>
+									</Field>
+									<Button type="submit" className="self-start" disabled={changingPassword}>
+										{changingPassword ? 'Changing…' : 'Change password'}
+									</Button>
+								</form>
+							</Card>
+						</CardGrid>
 					</>
 				) : null}
-			</div>
+			</Page>
 		</>
 	);
 }

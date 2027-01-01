@@ -1,12 +1,33 @@
 'use client';
 
-import Link from 'next/link';
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { LoadError, LoadingState } from '@/components/AsyncState';
 import { getStoredUser } from '@/lib/auth';
 import { loadUserOrgs } from '@/lib/stores/orgs';
-import styles from './page.module.css';
+import { toast } from '@/lib/stores/toasts';
+import ConfirmDialog from '@/components/ConfirmDialog';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import {
+	Badge,
+	Card,
+	CardGrid,
+	Hint,
+	InlineForm,
+	Message,
+	OrgTypeBadge,
+	Page,
+	PageHeader,
+	RoleBadge,
+	Row,
+	Rows,
+	Select,
+	Stat,
+	Stats,
+	ToggleRow,
+} from '@/components/page';
+import RemoveButton from './RemoveButton';
 
 interface Org {
 	org_id: string;
@@ -46,6 +67,12 @@ interface Webhook {
 	format: string;
 }
 
+const WEBHOOK_EVENTS = [
+	{ value: 'job_completed', label: 'Job finished' },
+	{ value: 'job_failed', label: 'Job failed' },
+];
+const FORMATS: Record<string, string> = { json: 'JSON', discord: 'Discord', slack: 'Slack' };
+
 const subscribeNoop = () => () => {};
 const getUserIdSnapshot = () => getStoredUser()?.id ?? '';
 const getUserIdServerSnapshot = () => '';
@@ -80,6 +107,7 @@ export default function OrgDetailPage() {
 	const [addEmail, setAddEmail] = useState('');
 	const [addRole, setAddRole] = useState('member');
 	const [addError, setAddError] = useState('');
+	const [confirmDelete, setConfirmDelete] = useState(false);
 	const [newCidr, setNewCidr] = useState('');
 	const [newWebhookUrl, setNewWebhookUrl] = useState('');
 	const [newWebhookEvents, setNewWebhookEvents] = useState<Set<string>>(
@@ -201,9 +229,8 @@ export default function OrgDetailPage() {
 	};
 
 	const testWebhook = async (hookId: string) => {
-		try {
-			await authFetch(`/api/orgs/${orgId}/webhooks/${hookId}/test`, { method: 'POST' });
-		} catch {}
+		await authFetch(`/api/orgs/${orgId}/webhooks/${hookId}/test`, { method: 'POST' });
+		toast.success('Test event sent');
 	};
 
 	const toggleWebhookEvent = (event: string) => {
@@ -214,10 +241,14 @@ export default function OrgDetailPage() {
 	};
 
 	const deleteOrg = async () => {
-		if (!confirm(`Delete "${org?.name}" and all data? This cannot be undone.`)) return;
 		await authFetch(`/api/orgs/${orgId}`, { method: 'DELETE' });
 		void loadUserOrgs();
 		router.push('/orgs');
+	};
+
+	/** Runs a change and reports a failure instead of losing it. */
+	const attempt = (action: () => Promise<void>) => {
+		action().catch((e) => toast.error(e instanceof Error ? e.message : 'Something went wrong'));
 	};
 
 	const isOwner = org?.owner_id === userId;
@@ -239,306 +270,234 @@ export default function OrgDetailPage() {
 	}, [loadAll]);
 
 	return (
-		<div className={styles.page}>
+		<Page>
 			{loading ? (
 				<LoadingState label="Loading organization" />
 			) : error ? (
 				<LoadError title="Could not load organization" message={error} onRetry={retryLoad} />
 			) : org ? (
 				<>
-					<div className={styles['page-header']}>
-						<Link href="/orgs" className={styles['back-link']}>
-							← Organizations
-						</Link>
-						<div className={styles['title-row']}>
-							<h1 className={styles['page-title']}>{org.name}</h1>
-							{org.personal ? (
-								<span className={`${styles.badge} ${styles.personal}`}>Personal</span>
-							) : (
-								<span className={`${styles.badge} ${styles.team}`}>Team</span>
-							)}
-						</div>
-					</div>
+					<PageHeader
+						title={org.name}
+						badge={<OrgTypeBadge personal={org.personal} />}
+						back={{ href: '/orgs', label: 'Organizations' }}
+					/>
 
-					<div className={styles['stats-grid']}>
+					<Stats>
 						{credits && (
-							<div className={styles['stat-card']}>
-								<span className={styles['stat-label']}>Credit balance</span>
-								<span
-									className={`${styles['stat-value']} ${
-										credits.balance_seconds >= 0 ? styles.positive : styles.negative
-									}`}
-								>
-									{(credits.balance_seconds / 3600).toFixed(1)}h
-								</span>
-								<span className={styles['stat-detail']}>
-									{credits.contributed_hours}h in · {credits.consumed_hours}h out
-								</span>
-							</div>
+							<Stat
+								label="Credit balance"
+								value={`${(credits.balance_seconds / 3600).toFixed(1)}h`}
+								tone={credits.balance_seconds >= 0 ? 'good' : 'bad'}
+								detail={`${credits.contributed_hours}h in · ${credits.consumed_hours}h out`}
+							/>
 						)}
 						{storage && (
-							<div className={styles['stat-card']}>
-								<span className={styles['stat-label']}>Storage</span>
-								<div className={styles['storage-bar']}>
-									<div
-										className={styles['storage-fill']}
-										style={{ width: `${Math.min(100, storage.percent_used)}%` }}
-									/>
-								</div>
-								<span className={styles['stat-detail']}>
-									{storage.used_gb} / {storage.quota_gb} GB ({storage.percent_used}%)
-								</span>
-							</div>
-						)}
-						<div className={styles['stat-card']}>
-							<span className={styles['stat-label']}>Members</span>
-							<span className={styles['stat-value']}>{members.length}</span>
-						</div>
-					</div>
-
-					<section className={styles['section-card']}>
-						<h2 className={styles['section-title']}>Members</h2>
-						<div className={styles['member-list']}>
-							{members.map((m) => (
-								<div key={m.user_id} className={styles['member-row']}>
-									<span className={styles['member-email']}>
-										{m.email || m.user_id.substring(0, 16) + '...'}
-									</span>
-									<span className={styles['role-badge']} data-role={m.role}>
-										{m.role}
-									</span>
-									{isOwner && m.role !== 'owner' && (
-										<>
-											<select
-												className={styles['select-sm']}
-												value={m.role}
-												onChange={(e) => void changeRole(m.user_id, e.target.value)}
-											>
-												<option value="member">member</option>
-												<option value="admin">admin</option>
-											</select>
-											<button
-												type="button"
-												className={styles['btn-icon']}
-												title="Remove"
-												onClick={() => void removeMember(m.user_id)}
-											>
-												<svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-													<path
-														d="M3 3l8 8M11 3l-8 8"
-														stroke="currentColor"
-														strokeWidth="1.5"
-													/>
-												</svg>
-											</button>
-										</>
-									)}
-								</div>
-							))}
-						</div>
-						{isOwner && (
-							<>
-								{addError && <div className={styles['form-error']}>{addError}</div>}
-								<div className={styles['form-row']}>
-									<input
-										type="email"
-										className={styles.input}
-										value={addEmail}
-										onChange={(e) => setAddEmail(e.target.value)}
-										placeholder="user@email.com"
-									/>
-									<select
-										className={styles['select-sm']}
-										value={addRole}
-										onChange={(e) => setAddRole(e.target.value)}
-									>
-										<option value="member">member</option>
-										<option value="admin">admin</option>
-									</select>
-									<button
-										type="button"
-										className={styles['btn-primary']}
-										onClick={() => void addMember()}
-									>
-										Add
-									</button>
-								</div>
-							</>
-						)}
-					</section>
-
-					<section className={styles['section-card']}>
-						<h2 className={styles['section-title']}>Preferences</h2>
-						<label className={styles['toggle-row']}>
-							<input
-								type="checkbox"
-								checked={preferences.allow_shared_nodes}
-								onChange={(e) => {
-									const next = {
-										...preferences,
-										allow_shared_nodes: e.target.checked,
-									};
-									setPreferences(next);
-									void savePreferences(next);
-								}}
-								className={styles.toggle}
+							<Stat
+								label="Storage"
+								value={`${storage.used_gb} GB`}
+								detail={`of ${storage.quota_gb} GB`}
+								percent={storage.percent_used}
 							/>
-							<div className={styles['toggle-info']}>
-								<span>Allow shared community nodes</span>
-								<span className={styles['toggle-hint']}>
-									When disabled, only your org's private nodes process jobs.
-								</span>
-							</div>
-						</label>
-					</section>
+						)}
+						<Stat label="Members" value={members.length} />
+					</Stats>
 
-					{isOwner && (
-						<section className={styles['section-card']}>
-							<h2 className={styles['section-title']}>Webhooks</h2>
-							{webhooks.length > 0 ? (
-								<div className={styles['webhook-list']}>
-									{webhooks.map((hook) => (
-										<div key={hook.id} className={styles['webhook-row']}>
-											<span className={`${styles['webhook-url']} mono`}>{hook.url}</span>
-											<span className={styles['webhook-events']}>
-												{hook.events.join(', ')}
-											</span>
-											<span className={styles['webhook-format']}>
-												{hook.format ?? 'json'}
-											</span>
-											<button
-												type="button"
-												className={styles['btn-test']}
-												title="Send test event"
-												onClick={() => void testWebhook(hook.id)}
-											>
-												Test
-											</button>
-											<button
-												type="button"
-												className={styles['btn-icon']}
-												title="Delete"
-												onClick={() => void deleteWebhook(hook.id)}
-											>
-												<svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-													<path
-														d="M3 3l8 8M11 3l-8 8"
-														stroke="currentColor"
-														strokeWidth="1.5"
-													/>
-												</svg>
-											</button>
-										</div>
-									))}
-								</div>
-							) : (
-								<p className={styles['section-hint']}>No webhooks configured.</p>
-							)}
-							<div className={styles['webhook-form']}>
-								<input
-									type="url"
-									className={styles.input}
-									value={newWebhookUrl}
-									onChange={(e) => setNewWebhookUrl(e.target.value)}
-									placeholder="https://hooks.example.com/..."
-								/>
-								<div className={styles['webhook-options']}>
-									<div className={styles['event-toggles']}>
-										{(['job_completed', 'job_failed'] as const).map((ev) => (
-											<label key={ev} className={styles['event-toggle']}>
-												<input
-													type="checkbox"
-													checked={newWebhookEvents.has(ev)}
-													onChange={() => toggleWebhookEvent(ev)}
+					<CardGrid>
+						<Card title="Members">
+							<Rows>
+								{members.map((m) => (
+									<Row key={m.user_id} label={m.email || `${m.user_id.substring(0, 16)}...`}>
+										{isOwner && m.role !== 'owner' ? (
+											<>
+												<Select
+													aria-label={`Role of ${m.email || m.user_id}`}
+													value={m.role}
+													onChange={(e) => attempt(() => changeRole(m.user_id, e.target.value))}
+												>
+													<option value="member">Member</option>
+													<option value="admin">Admin</option>
+												</Select>
+												<RemoveButton
+													label={`Remove ${m.email || m.user_id}`}
+													onClick={() => attempt(() => removeMember(m.user_id))}
 												/>
-												{ev}
-											</label>
+											</>
+										) : (
+											<RoleBadge role={m.role} />
+										)}
+									</Row>
+								))}
+							</Rows>
+							{isOwner && (
+								<>
+									{addError && <Message>{addError}</Message>}
+									<InlineForm onSubmit={() => void addMember()}>
+										<Input
+											type="email"
+											aria-label="Email of the new member"
+											value={addEmail}
+											onChange={(e) => setAddEmail(e.target.value)}
+											placeholder="name@studio.com"
+										/>
+										<Select
+											aria-label="Role of the new member"
+											value={addRole}
+											onChange={(e) => setAddRole(e.target.value)}
+										>
+											<option value="member">Member</option>
+											<option value="admin">Admin</option>
+										</Select>
+										<Button type="submit" disabled={!addEmail.trim()}>
+											Add
+										</Button>
+									</InlineForm>
+								</>
+							)}
+						</Card>
+
+						<Card title="Processing">
+							<Rows>
+								<ToggleRow
+									label="Allow shared community nodes"
+									hint="When off, only this organization's own nodes process its jobs."
+									checked={preferences.allow_shared_nodes}
+									onChange={(checked) => {
+										const previous = preferences;
+										const next = { ...preferences, allow_shared_nodes: checked };
+										setPreferences(next);
+										attempt(async () => {
+											try {
+												await savePreferences(next);
+											} catch (e) {
+												setPreferences(previous);
+												throw e;
+											}
+										});
+									}}
+								/>
+							</Rows>
+						</Card>
+
+						{isOwner && (
+							<Card title="Webhooks" hint="Tell another service when a job finishes or fails.">
+								{webhooks.length > 0 && (
+									<Rows>
+										{webhooks.map((hook) => (
+											<Row
+												key={hook.id}
+												label={<span className="mono">{hook.url}</span>}
+												hint={hook.events
+													.map((ev) => WEBHOOK_EVENTS.find((w) => w.value === ev)?.label ?? ev)
+													.join(', ')}
+											>
+												<Badge>{FORMATS[hook.format ?? 'json'] ?? hook.format}</Badge>
+												<Button variant="outline" size="sm" onClick={() => attempt(() => testWebhook(hook.id))}>
+													Test
+												</Button>
+												<RemoveButton
+													label={`Delete webhook ${hook.url}`}
+													onClick={() => attempt(() => deleteWebhook(hook.id))}
+												/>
+											</Row>
 										))}
-									</div>
-									<select
-										className={styles['select-sm']}
+									</Rows>
+								)}
+								<Rows>
+									{WEBHOOK_EVENTS.map((ev) => (
+										<ToggleRow
+											key={ev.value}
+											label={ev.label}
+											checked={newWebhookEvents.has(ev.value)}
+											onChange={() => toggleWebhookEvent(ev.value)}
+										/>
+									))}
+								</Rows>
+								<InlineForm onSubmit={() => attempt(addWebhook)}>
+									<Input
+										type="url"
+										aria-label="Webhook address"
+										value={newWebhookUrl}
+										onChange={(e) => setNewWebhookUrl(e.target.value)}
+										placeholder="https://hooks.example.com/..."
+									/>
+									<Select
+										aria-label="Webhook format"
 										value={newWebhookFormat}
 										onChange={(e) => setNewWebhookFormat(e.target.value)}
 									>
-										<option value="json">JSON</option>
-										<option value="discord">Discord</option>
-										<option value="slack">Slack</option>
-									</select>
-								</div>
-								<button
-									type="button"
-									className={styles['btn-primary']}
-									onClick={() => void addWebhook()}
-									disabled={!newWebhookUrl.trim()}
-								>
-									Add webhook
-								</button>
-							</div>
-						</section>
-					)}
+										{Object.entries(FORMATS).map(([value, label]) => (
+											<option key={value} value={value}>
+												{label}
+											</option>
+										))}
+									</Select>
+									<Button type="submit" disabled={!newWebhookUrl.trim() || newWebhookEvents.size === 0}>
+										Add
+									</Button>
+								</InlineForm>
+							</Card>
+						)}
 
-					{isOwner && (
-						<section className={styles['section-card']}>
-							<h2 className={styles['section-title']}>IP allowlist</h2>
-							{ipAllowlist.length === 0 ? (
-								<p className={styles['section-hint']}>
-									No restrictions — all IPs allowed.
-								</p>
-							) : (
-								<div className={styles['cidr-list']}>
-									{ipAllowlist.map((cidr) => (
-										<div key={cidr} className={styles['cidr-row']}>
-											<span>{cidr}</span>
-											<button
-												type="button"
-												className={styles['btn-icon']}
-												title="Remove"
-												onClick={() => void removeCidr(cidr)}
-											>
-												<svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-													<path
-														d="M3 3l8 8M11 3l-8 8"
-														stroke="currentColor"
-														strokeWidth="1.5"
-													/>
-												</svg>
-											</button>
-										</div>
-									))}
-								</div>
-							)}
-							<div className={styles['form-row']}>
-								<input
-									type="text"
-									className={styles.input}
-									value={newCidr}
-									onChange={(e) => setNewCidr(e.target.value)}
-									placeholder="192.168.1.0/24"
-								/>
-								<button
-									type="button"
-									className={styles['btn-primary']}
-									onClick={() => void addCidr()}
-								>
-									Add
-								</button>
-							</div>
-						</section>
-					)}
+						{isOwner && (
+							<Card title="IP allowlist" hint="Only these addresses can use this organization. Leave it empty to allow all.">
+								{ipAllowlist.length > 0 ? (
+									<Rows>
+										{ipAllowlist.map((cidr) => (
+											<Row key={cidr} label={<span className="mono">{cidr}</span>}>
+												<RemoveButton label={`Remove ${cidr}`} onClick={() => attempt(() => removeCidr(cidr))} />
+											</Row>
+										))}
+									</Rows>
+								) : (
+									<Hint>All addresses are allowed.</Hint>
+								)}
+								<InlineForm onSubmit={() => attempt(addCidr)}>
+									<Input
+										type="text"
+										aria-label="Address or range"
+										value={newCidr}
+										onChange={(e) => setNewCidr(e.target.value)}
+										placeholder="192.168.1.0/24"
+									/>
+									<Button type="submit" disabled={!newCidr.trim()}>
+										Add
+									</Button>
+								</InlineForm>
+							</Card>
+						)}
 
-					{isOwner && !org.personal && (
-						<section className={`${styles['section-card']} ${styles.danger}`}>
-							<button
-								type="button"
-								className={styles['btn-danger']}
-								onClick={() => void deleteOrg()}
-							>
-								Delete organization
-							</button>
-						</section>
+						{isOwner && !org.personal && (
+							<Card
+								title="Delete organization"
+								hint="Removes the organization and all its data. This cannot be undone."
+								tone="danger"
+								wide
+								action={
+									<Button variant="destructive" onClick={() => setConfirmDelete(true)}>
+										Delete
+									</Button>
+								}
+							/>
+						)}
+					</CardGrid>
+
+					{confirmDelete && (
+						<ConfirmDialog
+							role="alertdialog"
+							title={`Delete ${org.name}?`}
+							body="The organization and all its data will be removed. This cannot be undone."
+							confirmLabel="Delete organization"
+							danger
+							onCancel={() => setConfirmDelete(false)}
+							onConfirm={() => {
+								setConfirmDelete(false);
+								attempt(deleteOrg);
+							}}
+						/>
 					)}
 				</>
 			) : null}
-		</div>
+		</Page>
 	);
 }

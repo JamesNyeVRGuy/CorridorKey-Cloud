@@ -4,7 +4,10 @@ import { useEffect, useState } from 'react';
 import { adminFetch } from '../adminFetch';
 import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import { LoadError, LoadingState } from '@/components/AsyncState';
-import styles from './page.module.css';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { toast } from '@/lib/stores/toasts';
+import { Actions, Badge, Card, CardGrid, Field, Fields, Select } from '@/components/page';
 
 type BannerLevel = 'info' | 'warning' | 'critical';
 
@@ -47,6 +50,14 @@ export default function AdminSystemPage() {
 		})();
 		return () => { cancelled = true; };
 	}, [loadAttempt]);
+
+	/** Runs a change and says whether it worked. */
+	function attempt(action: () => Promise<void>, done: string) {
+		action().then(
+			() => toast.success(done),
+			(e) => toast.error(`Could not save: ${e instanceof Error ? e.message : String(e)}`),
+		);
+	}
 
 	async function putBanner(message: string, expiry: string) {
 		await adminFetch('/api/admin/banner', {
@@ -101,103 +112,61 @@ export default function AdminSystemPage() {
 	return (
 		<>
 			<title>System — Admin — CorridorKey</title>
-			<div className={styles['system-grid']}>
-				{/* Banner */}
-				<div className={styles['system-card']}>
-					<h3 className={styles['card-title']}>Site banner</h3>
-					<div className={styles.form}>
-						<label className={styles.field}>
-							<span className={styles['field-label']}>Message</span>
-							<input
-								type="text"
-								value={bannerMessage}
-								onChange={(e) => setBannerMessage(e.target.value)}
-								placeholder="e.g. Scheduled maintenance tonight 10pm EST"
-								className={styles.input}
-							/>
-						</label>
-						<div className={styles['field-row']}>
-							<label className={styles.field}>
-								<span className={styles['field-label']}>Level</span>
-								<select
-									value={bannerLevel}
-									onChange={(e) => setBannerLevel(e.target.value as BannerLevel)}
-									className={styles.select}
-								>
-									<option value="info">Info (blue)</option>
-									<option value="warning">Warning (yellow)</option>
-									<option value="critical">Critical (red)</option>
-								</select>
-							</label>
-							<label className={styles.field}>
-								<span className={styles['field-label']}>Expires at</span>
-								<input
-									type="datetime-local"
-									value={bannerExpiry}
-									onChange={(e) => setBannerExpiry(e.target.value)}
-									className={styles.input}
-								/>
-							</label>
-						</div>
-						<div className={styles.actions}>
-							<button className={styles['btn-primary']} onClick={saveBanner}>
-								Set banner
-							</button>
-							<button className={styles['btn-secondary']} onClick={clearBanner}>
-								Clear
-							</button>
-						</div>
-					</div>
-				</div>
+			<CardGrid>
+				<Card title="Site banner" hint="Shown at the top of every page.">
+					<Field label="Message">
+						<Input
+							type="text"
+							value={bannerMessage}
+							onChange={(e) => setBannerMessage(e.target.value)}
+							placeholder="e.g. Scheduled maintenance tonight 10pm EST"
+						/>
+					</Field>
+					<Fields>
+						<Field label="Level">
+							<Select value={bannerLevel} onChange={(e) => setBannerLevel(e.target.value as BannerLevel)}>
+								<option value="info">Info (blue)</option>
+								<option value="warning">Warning (yellow)</option>
+								<option value="critical">Critical (red)</option>
+							</Select>
+						</Field>
+						<Field label="Expires at">
+							<Input type="datetime-local" value={bannerExpiry} onChange={(e) => setBannerExpiry(e.target.value)} />
+						</Field>
+					</Fields>
+					<Actions>
+						<Button onClick={() => attempt(saveBanner, 'Banner saved')}>Set banner</Button>
+						<Button variant="outline" onClick={() => attempt(clearBanner, 'Banner cleared')}>
+							Clear
+						</Button>
+					</Actions>
+				</Card>
 
-				{/* Maintenance */}
-				<div className={`${styles['system-card']}${maintenanceActive ? ` ${styles['card-active']}` : ''}`}>
-					<div className={styles['card-header']}>
-						<h3 className={styles['card-title']}>Maintenance mode</h3>
-						{maintenanceActive && <span className={styles['active-badge']}>Active</span>}
-					</div>
-					<div className={styles.form}>
-						<label className={styles.field}>
-							<span className={styles['field-label']}>Reason</span>
-							<input
-								type="text"
-								value={maintenanceReason}
-								onChange={(e) => setMaintenanceReason(e.target.value)}
-								placeholder="e.g. Server upgrade"
-								className={styles.input}
-							/>
-						</label>
-						<div className={styles['field-row']}>
-							<label className={styles.field}>
-								<span className={styles['field-label']}>Starts at</span>
-								<input
-									type="datetime-local"
-									value={maintenanceStart}
-									onChange={(e) => setMaintenanceStart(e.target.value)}
-									className={styles.input}
-								/>
-							</label>
-							<label className={styles.field}>
-								<span className={styles['field-label']}>Ends at</span>
-								<input
-									type="datetime-local"
-									value={maintenanceEnd}
-									onChange={(e) => setMaintenanceEnd(e.target.value)}
-									className={styles.input}
-								/>
-							</label>
-						</div>
-						<div className={styles.actions}>
-							<button className={styles['btn-primary']} onClick={() => putMaintenance(true)}>
-								Enable
-							</button>
-							<button className={styles['btn-danger']} onClick={() => putMaintenance(false)}>
-								Disable
-							</button>
-						</div>
-					</div>
-				</div>
-			</div>
+				<Card title="Maintenance mode" action={maintenanceActive && <Badge tone="red">Active</Badge>}>
+					<Field label="Reason">
+						<Input
+							type="text"
+							value={maintenanceReason}
+							onChange={(e) => setMaintenanceReason(e.target.value)}
+							placeholder="e.g. Server upgrade"
+						/>
+					</Field>
+					<Fields>
+						<Field label="Starts at">
+							<Input type="datetime-local" value={maintenanceStart} onChange={(e) => setMaintenanceStart(e.target.value)} />
+						</Field>
+						<Field label="Ends at">
+							<Input type="datetime-local" value={maintenanceEnd} onChange={(e) => setMaintenanceEnd(e.target.value)} />
+						</Field>
+					</Fields>
+					<Actions>
+						<Button onClick={() => attempt(() => putMaintenance(true), 'Maintenance mode saved')}>Enable</Button>
+						<Button variant="destructive" onClick={() => attempt(() => putMaintenance(false), 'Maintenance mode off')}>
+							Disable
+						</Button>
+					</Actions>
+				</Card>
+			</CardGrid>
 		</>
 	);
 }

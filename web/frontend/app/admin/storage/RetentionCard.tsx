@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { LoadError, LoadingState } from '@/components/AsyncState';
+import { Card, Field, Fields, Select, tierLabel } from '@/components/page';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { toast } from '@/lib/stores/toasts';
@@ -14,14 +15,6 @@ interface Policy {
 	/** Days as typed, so a field can be empty while editing. */
 	days: Record<string, string>;
 }
-
-const TIER_LABELS: Record<string, string> = {
-	pending: 'Pending',
-	member: 'Member',
-	contributor: 'Contributor',
-	org_admin: 'Org admin',
-	platform_admin: 'Platform admin',
-};
 
 const isWholeNumber = (v: string) => /^-?\d+$/.test(v.trim());
 
@@ -80,8 +73,7 @@ export function RetentionCard() {
 	}
 
 	return (
-		<section className={styles.card} aria-labelledby="retention-heading">
-			<h2 id="retention-heading" className={styles.title}>Clip retention</h2>
+		<Card title="Clip retention" hint="How long users' clips are kept before they are deleted.">
 			{loadError ? (
 				<LoadError
 					title="Could not load clip retention"
@@ -92,35 +84,25 @@ export function RetentionCard() {
 				<LoadingState label="Loading clip retention" rows={2} />
 			) : (
 				<form className={styles.retention} onSubmit={save} noValidate>
-					<div className={styles.policy}>
-						<label className={styles.field}>
-							Status
-							<select
-								className={styles.select}
-								value={String(policy.enabled)}
-								onChange={(e) => edit({ enabled: e.target.value === 'true' })}
-							>
+					<Fields>
+						<Field label="Status">
+							<Select value={String(policy.enabled)} onChange={(e) => edit({ enabled: e.target.value === 'true' })}>
 								<option value="true">Enabled</option>
 								<option value="false">Disabled</option>
-							</select>
-						</label>
-						<label className={styles.field}>
-							What to delete
-							<select
-								className={styles.select}
-								value={policy.delete_mode}
-								onChange={(e) => edit({ delete_mode: e.target.value })}
-							>
+							</Select>
+						</Field>
+						<Field label="What to delete">
+							<Select value={policy.delete_mode} onChange={(e) => edit({ delete_mode: e.target.value })}>
 								<option value="outputs_only">Outputs only (keep source)</option>
 								<option value="full">The whole clip</option>
-							</select>
-						</label>
-					</div>
+							</Select>
+						</Field>
+					</Fields>
 					<fieldset className={styles.tiers}>
 						<legend>Days to keep clips, by tier (-1 = forever)</legend>
 						{Object.entries(policy.days).map(([tier, days]) => (
 							<label className={styles.tier} key={tier}>
-								{TIER_LABELS[tier] ?? tier}
+								{tierLabel(tier)}
 								<Input
 									type="number"
 									min={-1}
@@ -137,6 +119,6 @@ export function RetentionCard() {
 					</Button>
 				</form>
 			)}
-		</section>
+		</Card>
 	);
 }

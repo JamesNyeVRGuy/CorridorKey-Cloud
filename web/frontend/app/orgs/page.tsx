@@ -1,11 +1,12 @@
 'use client';
 
-import Link from 'next/link';
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { LoadError, LoadingState } from '@/components/AsyncState';
 import { getStoredUser } from '@/lib/auth';
 import { loadUserOrgs } from '@/lib/stores/orgs';
-import styles from './page.module.css';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Badge, Card, CardGrid, InlineForm, Message, Meter, OrgTypeBadge, Page, PageHeader, Row, Rows } from '@/components/page';
 
 interface OrgInfo {
 	org_id: string;
@@ -121,103 +122,58 @@ export default function OrgsPage() {
 	}, [loadOrgs]);
 
 	return (
-		<div className={styles.page}>
-			<div className={styles['page-header']}>
-				<h1 className={styles['page-title']}>Organizations</h1>
-			</div>
-
-			<div className={styles['create-bar']}>
-				<input
-					type="text"
-					className={styles.input}
-					value={newOrgName}
-					onChange={(e) => setNewOrgName(e.target.value)}
-					placeholder="New organization name..."
-				/>
-				<button
-					type="button"
-					className={styles['btn-primary']}
-					onClick={() => void createOrg()}
-					disabled={creating || !newOrgName.trim()}
-				>
-					{creating ? 'Creating...' : '+ Create'}
-				</button>
-				{createError && (
-					<span className={styles['error-text']}>{createError}</span>
-				)}
-			</div>
+		<Page>
+			<PageHeader title="Organizations" />
 
 			{loading ? (
 				<LoadingState label="Loading organizations" />
 			) : error ? (
 				<LoadError title="Could not load organizations" message={error} onRetry={loadOrgs} />
-			) : orgs.length === 0 ? (
-				<div className={styles['empty-state']}>
-					<p className={styles['empty-text']}>No organizations yet</p>
-					<p className={styles['empty-hint']}>Create one above to get started.</p>
-				</div>
 			) : (
-				<div className={styles['org-grid']}>
+				<CardGrid columns={3}>
 					{orgs.map((org) => {
 						const credits = orgCredits.get(org.org_id);
 						const storage = orgStorage.get(org.org_id);
-						const memberCount = orgMembers.get(org.org_id) ?? 0;
-						const hrs = credits ? credits.balance_seconds / 3600 : 0;
 						return (
-							<Link
+							<Card
 								key={org.org_id}
+								title={org.name}
 								href={`/orgs/${org.org_id}`}
-								className={styles['org-card']}
-							>
-								<div className={styles['card-top']}>
-									<span className={styles['org-name']}>{org.name}</span>
-									<div className={styles['card-badges']}>
-										{org.personal ? (
-											<span className={`${styles.badge} ${styles.personal}`}>
-												Personal
-											</span>
-										) : (
-											<span className={`${styles.badge} ${styles.team}`}>
-												Team
-											</span>
-										)}
-										{isOwner(org) && (
-											<span className={`${styles.badge} ${styles.owner}`}>
-												Owner
-											</span>
-										)}
-									</div>
-								</div>
-								<div className={styles['card-stats']}>
-									<span className={styles['card-stat']}>
-										{memberCount} member{memberCount !== 1 ? 's' : ''}
+								action={
+									<span className="flex shrink-0 gap-1">
+										<OrgTypeBadge personal={org.personal} />
+										{isOwner(org) && !org.personal && <Badge>Owner</Badge>}
 									</span>
-									{credits && (
-										<span
-											className={`${styles['card-stat']} ${hrs >= 0 ? styles.positive : styles.negative}`}
-										>
-											{hrs >= 0 ? '+' : ''}{hrs.toFixed(1)}h credits
-										</span>
-									)}
-								</div>
-								{storage && (
-									<div className={styles['card-storage']}>
-										<div className={styles['storage-bar']}>
-											<div
-												className={styles['storage-fill']}
-												style={{ width: `${Math.min(100, storage.percent_used)}%` }}
-											/>
-										</div>
-										<span className={styles['storage-text']}>
-											{storage.used_gb} / {storage.quota_gb} GB
-										</span>
-									</div>
-								)}
-							</Link>
+								}
+							>
+								<Rows>
+									<Row label="Members">{orgMembers.get(org.org_id) ?? '—'}</Row>
+									<Row label="Credit balance">
+										{credits ? `${(credits.balance_seconds / 3600).toFixed(1)}h` : '—'}
+									</Row>
+									<Row label="Storage">{storage ? `${storage.used_gb} of ${storage.quota_gb} GB` : '—'}</Row>
+								</Rows>
+								{storage && <Meter percent={storage.percent_used} />}
+							</Card>
 						);
 					})}
-				</div>
+					<Card title="New organization" hint="Share clips, storage and GPU credits with your team.">
+						{createError && <Message>{createError}</Message>}
+						<InlineForm onSubmit={() => void createOrg()}>
+							<Input
+								type="text"
+								aria-label="Name of the new organization"
+								value={newOrgName}
+								onChange={(e) => setNewOrgName(e.target.value)}
+								placeholder="Studio name"
+							/>
+							<Button type="submit" disabled={creating || !newOrgName.trim()}>
+								{creating ? 'Creating…' : 'Create'}
+							</Button>
+						</InlineForm>
+					</Card>
+				</CardGrid>
 			)}
-		</div>
+		</Page>
 	);
 }

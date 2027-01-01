@@ -10,6 +10,7 @@ import UserOverview from './UserOverview';
 import BanDialog from './BanDialog';
 import FlagReasons from './FlagReasons';
 import { displayName, timeAgo, type Overview, type UserRecord } from './types';
+import { Tabs, TierBadge, tierLabel } from '@/components/page';
 import styles from './page.module.css';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -355,7 +356,7 @@ export default function AdminUsersPage() {
 				method: 'POST',
 				body: JSON.stringify({ tier }),
 			});
-			setStatusMessage(`Updated tier for ${displayName(u)} to ${tier}.`);
+			setStatusMessage(`Updated tier for ${displayName(u)} to ${tierLabel(tier)}.`);
 			await refreshAll();
 		} catch (e) {
 			setActionError(e instanceof Error ? e.message : String(e));
@@ -582,26 +583,16 @@ export default function AdminUsersPage() {
 				</div>
 			</div>
 
-			<div className={styles['status-tabs']} role="tablist" ref={listRef}>
-				{STATUS_TABS.map((t) => {
-					const count = getTabCount(t.value);
-					return (
-						<button
-							key={t.value}
-							type="button"
-							role="tab"
-							aria-selected={status === t.value}
-							className={`${styles['status-tab']}${status === t.value ? ` ${styles.active}` : ''}`}
-							onClick={() => {
-								setStatus(t.value);
-								onFiltersChanged({ status: t.value });
-							}}
-						>
-							<span>{t.label}</span>
-							{count !== null && <span className={styles['tab-count']}>{count}</span>}
-						</button>
-					);
-				})}
+			<div ref={listRef}>
+				<Tabs
+					label="Filter users"
+					tabs={STATUS_TABS.map((t) => ({ ...t, count: getTabCount(t.value) }))}
+					value={status}
+					onChange={(value) => {
+						setStatus(value);
+						onFiltersChanged({ status: value });
+					}}
+				/>
 			</div>
 
 			{/* Filter bar */}
@@ -811,9 +802,7 @@ export default function AdminUsersPage() {
 										</div>
 
 										<div className={styles['cell-tier']} role="cell">
-											<span className={styles['tier-badge']} data-tier={u.tier}>
-												{u.tier}
-											</span>
+											<TierBadge tier={u.tier} />
 										</div>
 
 										<div className={styles['cell-status']} role="cell">

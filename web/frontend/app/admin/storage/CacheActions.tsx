@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import ConfirmDialog from '@/components/ConfirmDialog';
+import { Actions, Card } from '@/components/page';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { api, ApiError } from '@/lib/api';
@@ -115,9 +116,8 @@ export function CacheActions({ stats, onChanged }: Props) {
 	const freed = confirmMode ? clearableBytes(stats.sizes, confirmMode) : null;
 
 	return (
-		<section className={styles.card} aria-labelledby="actions-heading">
-			<h2 id="actions-heading" className={styles.title}>Actions</h2>
-			<div className={styles.buttons}>
+		<Card title="Clean up">
+			<Actions>
 				<Button disabled={disabled} onClick={() => start('sweep_now')}>Run sweep now</Button>
 				<Button variant="outline" disabled={disabled} onClick={() => setConfirmMode('clear_previews')}>
 					Clear previews (keep thumbnails)
@@ -125,7 +125,7 @@ export function CacheActions({ stats, onChanged }: Props) {
 				<Button variant="destructive" disabled={disabled} onClick={() => setConfirmMode('clear_all')}>
 					Clear everything
 				</Button>
-			</div>
+			</Actions>
 			<div ref={statusRef} tabIndex={-1} role="status">
 				{busy && <p>A cleanup run is in progress…</p>}
 				{result && (
@@ -159,7 +159,7 @@ export function CacheActions({ stats, onChanged }: Props) {
 					}}
 				/>
 			)}
-		</section>
+		</Card>
 	);
 }
 
