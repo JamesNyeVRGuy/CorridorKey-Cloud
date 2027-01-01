@@ -327,6 +327,19 @@ def test_failures_fail_the_job_and_replace_the_worker(pool, events, tmp_path, mo
 
 
 @linux_only
+def test_a_repeated_done_does_not_complete_the_next_job(pool, events, tmp_path):
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    _run(queue, _submit(queue, fake="twice"), tmp_path)
+    process = pool._slots[0].worker.proc
+    time.sleep(1)  # the second "done" is now waiting in the pipe
+    job = _submit(queue, fake="oom")
+    _run(queue, job, tmp_path)
+    assert process.poll() is not None  # the same worker took the job, and its failure replaced it
+    assert job.status == JobStatus.FAILED
+
+
+@linux_only
 def test_invalid_input_fails_the_job_without_naming_files(pool, events, tmp_path):
     clip = _clip(tmp_path)
     (clip / "Frames" / "frame_000000.png").write_bytes(b"not a png")

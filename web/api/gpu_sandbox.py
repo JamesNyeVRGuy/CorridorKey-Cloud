@@ -652,9 +652,11 @@ class GPUSandbox:
             check_limits()
             for message in worker.receive(_POLL_SECONDS):
                 kind = message.get("type")
-                if kind == "done":
+                if kind == "done" and message.get("job_id") == job.id:
                     return message
                 check_limits()  # a flood of messages must not postpone them
+                if message.get("job_id") != job.id:
+                    continue  # left over from an earlier job
                 if kind == "progress":
                     on_progress(job.clip_name, _count(message.get("current")), _count(message.get("total")))
                 elif kind == "phase":

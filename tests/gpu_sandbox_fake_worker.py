@@ -168,5 +168,27 @@ def _confine_then_fake(policy: dict) -> dict:
     return applied
 
 
+_serve = worker.serve
+
+
+def _serve_repeating_done(service, jobs, send) -> None:
+    """``params["fake"] == "twice"`` sends that job's "done" again, a little later."""
+    repeat = []
+
+    def start(job):
+        repeat[:] = [job.params.get("fake") == "twice"]
+        type(jobs).start(jobs, job)
+
+    def send_maybe_twice(message: dict) -> None:
+        send(message)
+        if message["type"] == "done" and repeat[0]:
+            time.sleep(0.5)  # so the parent does not read both at once
+            send(message)
+
+    jobs.start = start
+    _serve(service, jobs, send_maybe_twice)
+
+
+worker.serve = _serve_repeating_done
 worker.confine = _confine_then_fake
 worker.main()
