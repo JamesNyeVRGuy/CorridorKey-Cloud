@@ -410,7 +410,26 @@ Do these in order:
 - Database backups and WAL archives from before the upgrade still contain raw tokens, as do any `corridorkey_server_state.json.imported*` files. Delete them when you no longer need them, or revoke and reissue the tokens.
 - A database first set up before node tokens had their own table may still hold old raw tokens on disk in `ck.settings`. Run `VACUUM FULL ck.settings;` once after the update to remove them. It locks that table for a moment.
 
-**New-address alerts.** The server records the address each token was last used from. A change writes a `node_token.ip_changed` audit entry (at most one per hour per token) and shows a warning on the token in **Nodes → Add Node**. Nodes on dynamic addresses will trigger it occasionally. The address is only the node's real one when the API can see client addresses (the mTLS edge listener, or nodes connecting directly); behind any other proxy it is the proxy's address and copied tokens are not detected.
+### Node token lifetime
+
+A node token works until someone revokes or re-rolls it. It does not expire, and a node whose container or volumes were deleted can register again with the same token.
+
+- **Revoke** stops the token at once.
+- **Re-roll** stops the token at once and shows a new one with the same label and organization. Set it as `CK_AUTH_TOKEN` on the node and restart it. With the same `CK_NODE_NAME` the node keeps its name, schedule and visibility. The new token also works for a renamed node.
+
+People can do this for the tokens they created, as long as they belong to the organization. Organization admins can do it for all tokens of their organization, platform admins for all tokens. Both write an audit entry (`node_token.revoked`, `node_token.rerolled`).
+
+### New-address alerts
+
+The server remembers the last 20 addresses each token was used from (IPv6 by /64 network). When a token is used from an address it has not seen before, its owner gets an alert on the site and an email. The token keeps working.
+
+- The first address of a token never alerts, and neither does an address that is already known. Migration 022 starts with the last address of each token.
+- At most one email per token per day. It goes to the person who created the token, or to the organization's owner if that person has left. Without SMTP there is only the alert on the site. The link in the email uses `CK_SITE_URL` (or `SITE_URL`).
+- The alert also says when the old and the new address are both in use, which usually means two machines share the token.
+- Each new address writes a `node_token.ip_changed` audit entry, at most one per hour per token.
+- Addresses are shown to the token's creator and to platform admins, not to other organization admins.
+
+The address is only the node's real one when the API can see client addresses (the mTLS edge listener, or nodes connecting directly). Behind any other proxy it is the proxy's address, and copied tokens are not detected.
 
 ## Upgrading from the `server.js` layout
 

@@ -212,22 +212,23 @@ def test_old_address_change_is_no_longer_recent():
     assert record.to_safe_dict()["ip_changed_recently"] is False
 
 
-def test_address_alerts_are_limited_to_one_an_hour(store, audit, monkeypatch):
+def test_address_audit_is_limited_to_one_an_hour(store, audit, monkeypatch):
     now = [1_800_000_000.0]
     monkeypatch.setattr(node_tokens, "time", SimpleNamespace(time=lambda: now[0]))
     token = store.generate("org-a", "box", "user-a").token
-    addresses = ["198.51.100.1", "203.0.113.9"]
 
-    for i in range(20):
-        record = store.validate(token, client_ip=addresses[i % 2])
+    for i in range(10):
+        record = store.validate(token, client_ip=f"198.51.100.{i}")
     assert len(audit) == 1
-    assert record.last_ip == addresses[1] and record.last_ip_changed_at == now[0]
+    assert record.last_ip == "198.51.100.9" and record.last_ip_changed_at == now[0]
 
     now[0] += 3599
-    store.validate(token, client_ip=addresses[0])
+    store.validate(token, client_ip="203.0.113.1")
     assert len(audit) == 1
     now[0] += 1
-    assert store.validate(token, client_ip=addresses[1]).last_ip == addresses[1]
+    store.validate(token, client_ip="198.51.100.1")  # known by now
+    assert len(audit) == 1
+    store.validate(token, client_ip="203.0.113.2")
     assert len(audit) == 2
 
 

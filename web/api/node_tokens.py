@@ -17,11 +17,13 @@ JSON storage backend (non-atomic, dev/test only).
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import secrets
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,8 @@ logger = logging.getLogger(__name__)
 PREVIEW_LENGTH = 8
 IP_CHANGE_WARNING_SECONDS = 7 * 24 * 3600
 IP_ALERT_INTERVAL_SECONDS = 3600
+ALERT_EMAIL_INTERVAL_SECONDS = 24 * 3600
+MAX_KNOWN_IPS = 20
 
 # The JSON fallback has no row locks.
 _json_lock = threading.Lock()
@@ -37,6 +41,19 @@ _json_lock = threading.Lock()
 def hash_token(token: str) -> str:
     """The stored form of a node token."""
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def address_key(ip: str) -> str:
+    """What counts as one address: an exact IPv4 address or an IPv6 /64."""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if address.version == 6:
+        if address.ipv4_mapped:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.ip_network((int(address), 64), strict=False))
+    return str(address)
 
 
 @dataclass
@@ -55,7 +72,10 @@ class NodeToken:
     last_ip: str | None = None  # client address of the last successful use
     last_ip_changed_at: float = 0.0  # 0 until the token is used from a second address
     token: str = ""  # raw token; only set on the record returned by generate()
-    ip_reported_at: float = 0.0  # last new-address alert
+    ip_reported_at: float = 0.0  # last new-address audit entry
+    known_ips: dict[str, float] = field(default_factory=dict)  # address_key -> last use
+    alert: dict[str, Any] | None = None  # open alert: key, ip, previous_ip, at, both_active
+    alert_emailed_at: float = 0.0
 
     def _storage_dict(self) -> dict[str, Any]:
         """Dict for storage. Never includes the raw token."""
@@ -76,6 +96,12 @@ class NodeToken:
     def to_dict(self) -> dict[str, Any]:
         """Creation response: the only place the raw token is returned."""
         return {"token": self.token, **self._public_dict()}
+
+    def alert_dict(self) -> dict[str, Any] | None:
+        """The open alert for the token's owner. A revoked token has none."""
+        if self.revoked or not self.alert:
+            return None
+        return {name: self.alert[name] for name in ("ip", "previous_ip", "at", "both_active")}
 
     def to_safe_dict(self, *, include_ips: bool = False) -> dict[str, Any]:
         """Dict for listing. Node IPs are for platform admins only."""
@@ -101,13 +127,16 @@ _COLUMNS = (
     "last_ip",
     "last_ip_changed_at",
     "ip_reported_at",
+    "known_ips",
+    "alert",
+    "alert_emailed_at",
 )
 _SELECT_COLS = ", ".join(_COLUMNS)
 
 
 def _row_to_token(row: tuple) -> NodeToken:
     data = dict(zip(_COLUMNS, row, strict=True))
-    for name in ("created_at", "last_used_at", "last_ip_changed_at", "ip_reported_at"):
+    for name in ("created_at", "last_used_at", "last_ip_changed_at", "ip_reported_at", "alert_emailed_at"):
         data[name] = float(data[name] or 0)
     data["revoked"] = bool(data["revoked"])
     data["token_preview"] = data["token_preview"] or ""
@@ -115,7 +144,6 @@ def _row_to_token(row: tuple) -> NodeToken:
 
 
 def _report_ip_change(record: NodeToken, old_ip: str) -> None:
-    """A token seen from a new address may have been copied to another machine."""
     from .audit import audit_log
 
     logger.warning(
@@ -134,6 +162,123 @@ def _report_ip_change(record: NodeToken, old_ip: str) -> None:
         },
         ip_address=record.last_ip or "",
     )
+
+
+def _alert_recipient(record: NodeToken) -> str:
+    """Email of the token's creator, or of the organization's owner once the creator has left."""
+    from .orgs import get_org_store
+    from .users import get_user_store
+
+    orgs, users = get_org_store(), get_user_store()
+    org = orgs.get_org(record.org_id)
+    if org is None:
+        return ""
+    if record.created_by and (record.created_by == org.owner_id or orgs.is_member(org.org_id, record.created_by)):
+        creator = users.get_user(record.created_by)
+        if creator and creator.email:
+            return creator.email
+    owner = users.get_user(org.owner_id)
+    return owner.email if owner else ""
+
+
+def _email_new_address(record: NodeToken, old_ip: str, at: float) -> None:
+    """Runs on its own thread: nothing here may reach the node request."""
+    try:
+        from .deps import get_node_state
+        from .email import send_node_address_email
+
+        to = _alert_recipient(record)
+        if not to:
+            return
+        node = get_node_state().get_node(record.node_id) if record.node_id else None
+        send_node_address_email(
+            to,
+            label=record.label,
+            node_name=node.name if node and node.org_id == record.org_id else "",
+            ip=record.last_ip or "",
+            previous_ip=old_ip,
+            at=datetime.fromtimestamp(at, UTC),
+        )
+    except Exception:
+        logger.warning("Could not send the new-address mail for node token %s...", record.token_preview, exc_info=True)
+
+
+def _start_new_address_email(record: NodeToken, old_ip: str, at: float) -> None:
+    from .email import is_smtp_configured
+
+    if is_smtp_configured():
+        threading.Thread(
+            target=_email_new_address, args=(record, old_ip, at), daemon=True, name="node-address-mail"
+        ).start()
+
+
+def _track_address(data: dict, ip: str, now: float) -> bool:
+    """JSON fallback for the address part of validate(). Returns True for a never-seen address."""
+    key, old_ip, alert = address_key(ip), data.get("last_ip"), data.get("alert")
+    known = data.get("known_ips") or ({address_key(old_ip): data.get("last_used_at", 0.0)} if old_ip else {})
+    is_new = bool(old_ip) and old_ip != ip and key not in known
+    if is_new:
+        data["alert"] = {
+            "key": key,
+            "ip": ip,
+            "previous_ip": old_ip,
+            "at": now,
+            "both_active": bool(alert and alert["both_active"]),
+        }
+    elif alert and key in known and key != alert["key"]:
+        data["alert"] = {**alert, "both_active": True}
+    known[key] = now
+    data["known_ips"] = dict(sorted(known.items(), key=lambda item: item[1], reverse=True)[:MAX_KNOWN_IPS])
+    if old_ip and old_ip != ip:
+        data["last_ip_changed_at"] = now
+    data["last_ip"] = ip
+    return is_new
+
+
+# One statement, so a concurrent revoke() cannot be overwritten and every
+# decision about the address is made under the row lock.
+_VALIDATE_SQL = f"""
+    UPDATE ck.node_tokens t
+    SET last_used_at = %(now)s,
+        last_ip = COALESCE(%(ip)s, t.last_ip),
+        last_ip_changed_at = CASE WHEN old.last_ip <> %(ip)s THEN %(now)s ELSE t.last_ip_changed_at END,
+        ip_reported_at = CASE WHEN old.audit_due THEN %(now)s ELSE t.ip_reported_at END,
+        alert_emailed_at = CASE WHEN old.email_due THEN %(now)s ELSE t.alert_emailed_at END,
+        known_ips = CASE
+            WHEN %(key)s::text IS NULL THEN t.known_ips
+            WHEN old.is_known THEN t.known_ips || jsonb_build_object(%(key)s::text, %(now)s::float8)
+            ELSE (
+                SELECT jsonb_object_agg(k, v) FROM (
+                    SELECT k, v
+                    FROM jsonb_each(t.known_ips || jsonb_build_object(%(key)s::text, %(now)s::float8)) AS e(k, v)
+                    ORDER BY v::text::float8 DESC LIMIT %(max_known)s
+                ) newest
+            )
+        END,
+        alert = CASE
+            WHEN old.is_new THEN jsonb_build_object(
+                'key', %(key)s::text, 'ip', %(ip)s::text, 'previous_ip', old.last_ip, 'at', %(now)s::float8,
+                'both_active', COALESCE((t.alert ->> 'both_active')::boolean, FALSE)
+            )
+            WHEN old.is_known AND t.alert ->> 'key' <> %(key)s THEN t.alert || '{{"both_active": true}}'
+            ELSE t.alert
+        END
+    FROM (
+        SELECT *, is_new AND ip_reported_at <= %(audit_before)s AS audit_due,
+               is_new AND alert_emailed_at <= %(email_before)s AS email_due
+        FROM (
+            SELECT *, COALESCE(NOT is_known AND last_ip <> %(ip)s, FALSE) AS is_new
+            FROM (
+                SELECT token_hash, last_ip, ip_reported_at, alert_emailed_at,
+                       COALESCE(known_ips ? %(key)s::text, FALSE) AS is_known
+                FROM ck.node_tokens WHERE token_hash = %(hash)s FOR UPDATE
+            ) locked
+        ) compared
+    ) old
+    WHERE t.token_hash = old.token_hash AND t.revoked = FALSE
+      AND EXISTS (SELECT 1 FROM ck.orgs o WHERE o.org_id = t.org_id AND o.deleted_at IS NULL)
+    RETURNING {", ".join(f"t.{c}" for c in _COLUMNS)}, old.last_ip, old.audit_due, old.email_due
+"""
 
 
 class NodeTokenStore:
@@ -158,14 +303,10 @@ class NodeTokenStore:
         """Strip non-dataclass fields from stored data."""
         return {k: v for k, v in data.items() if k in NodeToken.__dataclass_fields__}
 
-    # -- Public API ------------------------------------------------------------
-
-    def generate(self, org_id: str, label: str, created_by: str) -> NodeToken:
-        """Generate a new node token for an org."""
-        from .database import get_pg_conn
-
+    @staticmethod
+    def _new_record(org_id: str, label: str, created_by: str) -> NodeToken:
         token = secrets.token_urlsafe(32)
-        record = NodeToken(
+        return NodeToken(
             token=token,
             token_hash=hash_token(token),
             token_preview=token[:PREVIEW_LENGTH],
@@ -174,6 +315,14 @@ class NodeTokenStore:
             created_by=created_by,
             created_at=time.time(),
         )
+
+    # -- Public API ------------------------------------------------------------
+
+    def generate(self, org_id: str, label: str, created_by: str) -> NodeToken:
+        """Generate a new node token for an org."""
+        from .database import get_pg_conn
+
+        record = self._new_record(org_id, label, created_by)
 
         with get_pg_conn() as conn:
             if conn is not None:
@@ -201,52 +350,42 @@ class NodeTokenStore:
         revoked between fetch and update, no row is updated and the
         caller sees the token as invalid.
 
-        The same statement records ``client_ip``. The row is locked while the
-        previous address and last alert are read, so a change of address is
-        reported at most once an hour per token, even with concurrent requests
-        or several API replicas.
+        The same statement records ``client_ip``. An address this token has not
+        used before opens an alert for the owner; the token keeps working. The
+        row is locked while that is decided, so the audit entry (one an hour)
+        and the mail (one a day) hold across requests and API replicas.
         """
         from .database import get_pg_conn
 
         if not token:
             return None
         token_hash = hash_token(token)
+        client_ip = client_ip or None
         now = time.time()
-        due = now - IP_ALERT_INTERVAL_SECONDS
+        audit_before = now - IP_ALERT_INTERVAL_SECONDS
+        email_before = now - ALERT_EMAIL_INTERVAL_SECONDS
 
         with get_pg_conn() as conn:
             if conn is not None:
                 cur = conn.cursor()
-                returning = ", ".join(f"t.{c}" for c in _COLUMNS)
                 cur.execute(
-                    f"""UPDATE ck.node_tokens t
-                        SET last_used_at = %(now)s,
-                            last_ip = COALESCE(%(ip)s, t.last_ip),
-                            last_ip_changed_at = CASE
-                                WHEN old.last_ip <> %(ip)s THEN %(now)s
-                                ELSE t.last_ip_changed_at
-                            END,
-                            ip_reported_at = CASE
-                                WHEN old.last_ip <> %(ip)s AND old.ip_reported_at <= %(due)s THEN %(now)s
-                                ELSE t.ip_reported_at
-                            END
-                        FROM (
-                            SELECT token_hash, last_ip, ip_reported_at FROM ck.node_tokens
-                            WHERE token_hash = %(hash)s FOR UPDATE
-                        ) old
-                        WHERE t.token_hash = old.token_hash AND t.revoked = FALSE
-                          AND EXISTS (
-                              SELECT 1 FROM ck.orgs o
-                              WHERE o.org_id = t.org_id AND o.deleted_at IS NULL
-                          )
-                        RETURNING {returning}, old.last_ip, old.ip_reported_at""",
-                    {"now": now, "due": due, "ip": client_ip, "hash": token_hash},
+                    _VALIDATE_SQL,
+                    {
+                        "now": now,
+                        "ip": client_ip,
+                        "key": address_key(client_ip) if client_ip else None,
+                        "hash": token_hash,
+                        "audit_before": audit_before,
+                        "email_before": email_before,
+                        "max_known": MAX_KNOWN_IPS,
+                    },
                 )
                 row = cur.fetchone()
                 cur.close()
                 if not row:
                     return None
-                record, old_ip, reported_at = _row_to_token(row[:-2]), row[-2], row[-1]
+                record = _row_to_token(row[:-3])
+                old_ip, audit_due, email_due = row[-3:]
             else:
                 with _json_lock:
                     tokens = self._load()
@@ -258,20 +397,25 @@ class NodeTokenStore:
                     if get_org_store().get_org(data.get("org_id", "")) is None:
                         return None
                     old_ip = data.get("last_ip")
-                    reported_at = data.get("ip_reported_at", 0.0)
+                    is_new = bool(client_ip) and _track_address(data, client_ip, now)
+                    audit_due = is_new and data.get("ip_reported_at", 0.0) <= audit_before
+                    email_due = is_new and data.get("alert_emailed_at", 0.0) <= email_before
+                    if audit_due:
+                        data["ip_reported_at"] = now
+                    if email_due:
+                        data["alert_emailed_at"] = now
                     data["last_used_at"] = now
-                    if client_ip:
-                        data["last_ip"] = client_ip
-                        if old_ip and old_ip != client_ip:
-                            data["last_ip_changed_at"] = now
-                            if reported_at <= due:
-                                data["ip_reported_at"] = now
                     self._save(tokens)
                     record = NodeToken(**self._clean(data))
 
         # Outside the block above so the audit write does not hold a second connection.
-        if client_ip and old_ip and old_ip != client_ip and reported_at <= due:
-            _report_ip_change(record, old_ip)
+        try:
+            if audit_due:
+                _report_ip_change(record, old_ip)
+            if email_due:
+                _start_new_address_email(record, old_ip, now)
+        except Exception:
+            logger.warning("Could not report a new address for node token %s...", record.token_preview, exc_info=True)
         return record
 
     def mark_used_by_node(self, token_hash: str, node_id: str) -> None:
@@ -337,6 +481,96 @@ class NodeTokenStore:
 
         tokens = self._load()
         return [NodeToken(**self._clean(v)) for v in tokens.values()]
+
+    def list_for_creator(self, user_id: str, *, open_alerts_only: bool = False) -> list[NodeToken]:
+        """Tokens a user created, newest first. The caller checks they still belong to the org."""
+        from .database import get_pg_conn
+
+        if not user_id:
+            return []
+        with get_pg_conn() as conn:
+            if conn is not None:
+                only = "AND alert IS NOT NULL AND revoked = FALSE" if open_alerts_only else ""
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""SELECT {_SELECT_COLS} FROM ck.node_tokens
+                            WHERE created_by = %s {only} ORDER BY created_at DESC, token_hash""",
+                        (user_id,),
+                    )
+                    return [_row_to_token(r) for r in cur.fetchall()]
+
+        tokens = [NodeToken(**self._clean(v)) for v in self._load().values() if v.get("created_by") == user_id]
+        if open_alerts_only:
+            tokens = [t for t in tokens if t.alert and not t.revoked]
+        return sorted(tokens, key=lambda t: t.created_at, reverse=True)
+
+    def reroll(self, token_hash: str) -> NodeToken | None:
+        """Revoke a live token and issue its replacement in one step.
+
+        The replacement is not bound to a node. Returns None if the token is
+        gone, already revoked (also by a concurrent re-roll) or in a deleted org.
+        """
+        from .database import get_pg_conn
+
+        with get_pg_conn() as conn:
+            if conn is not None:
+                record = self._new_record("", "", "")
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """WITH old AS (
+                               UPDATE ck.node_tokens t SET revoked = TRUE
+                               WHERE t.token_hash = %s AND t.revoked = FALSE
+                                 AND EXISTS (
+                                     SELECT 1 FROM ck.orgs o WHERE o.org_id = t.org_id AND o.deleted_at IS NULL
+                                 )
+                               RETURNING t.org_id, t.label, t.created_by
+                           )
+                           INSERT INTO ck.node_tokens
+                               (token_hash, token_preview, org_id, label, created_by, created_at)
+                           SELECT %s, %s, org_id, label, created_by, %s FROM old
+                           RETURNING org_id, label, created_by""",
+                        (token_hash, record.token_hash, record.token_preview, record.created_at),
+                    )
+                    row = cur.fetchone()
+                if row is None:
+                    return None
+                record.org_id, record.label, record.created_by = row
+                return record
+
+        from .orgs import get_org_store
+
+        with _json_lock:
+            tokens = self._load()
+            old = tokens.get(token_hash)
+            if not old or old.get("revoked") or get_org_store().get_org(old.get("org_id", "")) is None:
+                return None
+            old["revoked"] = True
+            record = self._new_record(old["org_id"], old["label"], old["created_by"])
+            tokens[record.token_hash] = record._storage_dict()
+            self._save(tokens)
+            return record
+
+    def dismiss_alert(self, token_hash: str) -> bool:
+        """Close the open alert, if any. Returns False if the token is gone or revoked."""
+        from .database import get_pg_conn
+
+        with get_pg_conn() as conn:
+            if conn is not None:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE ck.node_tokens SET alert = NULL WHERE token_hash = %s AND revoked = FALSE",
+                        (token_hash,),
+                    )
+                    return cur.rowcount > 0
+
+        with _json_lock:
+            tokens = self._load()
+            data = tokens.get(token_hash)
+            if not data or data.get("revoked"):
+                return False
+            data["alert"] = None
+            self._save(tokens)
+            return True
 
     def revoke(self, token_hash: str) -> bool:
         """Revoke a token. Returns True if found."""
