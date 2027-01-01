@@ -629,7 +629,10 @@ def submit_pipeline(req: PipelineJobRequest, request: Request):
 @router.post("/extract", response_model=list[JobSchema], summary="Submit frame extraction")
 def submit_extract(req: ExtractJobRequest, request: Request):
     """Extract frames from video source files for one or more clips."""
+    from ..org_isolation import resolve_clips_dir
+
     _check_maintenance()
+    resolve_clips_dir(request)  # creates a new user's personal org, which the jobs are stamped with
     queue = get_queue()
     submitted = []
     for clip_name in req.clip_names:
