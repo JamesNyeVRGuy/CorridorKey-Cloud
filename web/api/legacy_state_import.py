@@ -23,6 +23,7 @@ import glob
 import json
 import logging
 import os
+import re
 import time
 import uuid
 
@@ -132,12 +133,26 @@ _TABLE_COPIES: dict[str, str] = {
                COALESCE((value->>'consumed_seconds')::float8, 0)
         FROM jsonb_each(%s::jsonb)
         ON CONFLICT (org_id) DO NOTHING""",
+    # Imported after gpu_credits, so the free part of each balance can be marked.
     "credit_grants": """
-        INSERT INTO ck.credit_grants (org_id, grant_type, period, seconds)
-        SELECT value->>'org_id', value->>'grant_type', value->>'period',
-               COALESCE((value->>'seconds')::float8, 0)
-        FROM jsonb_each(%s::jsonb)
-        ON CONFLICT (org_id, grant_type, period) DO NOTHING""",
+        WITH added AS (
+            INSERT INTO ck.credit_grants (org_id, grant_type, period, seconds)
+            SELECT value->>'org_id', value->>'grant_type', value->>'period',
+                   COALESCE((value->>'seconds')::float8, 0)
+            FROM jsonb_each(%s::jsonb)
+            ON CONFLICT (org_id, grant_type, period) DO NOTHING
+            RETURNING org_id, grant_type, period, seconds),
+        marked AS (
+            UPDATE ck.gpu_credits c
+            SET free_seconds = LEAST(c.contributed_seconds, c.free_seconds + a.seconds)
+            FROM (SELECT org_id, SUM(seconds) AS seconds FROM added GROUP BY org_id) a
+            WHERE a.org_id = c.org_id),
+        dated AS (
+            INSERT INTO ck.usage_daily (day, kind, org_id, seconds, events)
+            SELECT to_date(period, 'YYYY-MM'), 'monthly', org_id, seconds, 1
+            FROM added WHERE grant_type = 'monthly' AND period ~ '^\\d{4}-\\d{2}$'
+            ON CONFLICT (day, kind, org_id) DO NOTHING)
+        SELECT 1 FROM added""",
 }
 
 
@@ -187,7 +202,7 @@ def _copy_into_table(key: str, value: object) -> bool:
         total = sum(len(cidrs) for cidrs in value.values())
     else:
         total = len(value)
-    _log_counts(key, _TABLE_COPIES[key].split()[2], total, inserted, orphaned)
+    _log_counts(key, re.search(r"INSERT INTO (\S+)", _TABLE_COPIES[key]).group(1), total, inserted, orphaned)
     return inserted > 0
 
 

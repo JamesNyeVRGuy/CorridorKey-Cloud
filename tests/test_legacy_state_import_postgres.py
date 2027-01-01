@@ -54,6 +54,23 @@ def _run_import(tmp_path, backend, state, *, age: float = -60) -> list[str]:
     return import_legacy_state(str(tmp_path), backend)
 
 
+def test_imported_grants_are_marked_free_and_dated(tmp_path, backend):
+    grant = {"org_id": "o1", "grant_type": "monthly", "period": "2026-11", "seconds": 3600}
+    _run_import(
+        tmp_path,
+        backend,
+        {
+            "gpu_credits": {"o1": {"contributed_seconds": 9000, "consumed_seconds": 5}},
+            "credit_grants": {"o1:monthly:2026-11": grant, "x": {**grant, "org_id": "o2"}},
+        },
+    )
+    assert _rows("SELECT org_id, free_seconds FROM ck.gpu_credits") == [("o1", 3600)]
+    assert _rows("SELECT day::text, org_id FROM ck.usage_daily ORDER BY org_id") == [
+        ("2026-11-01", "o1"),
+        ("2026-11-01", "o2"),
+    ]
+
+
 def test_every_table_copy_runs(tmp_path, backend):
     state = {
         "users": {"u1": {"email": "a@example.test", "tier": "member", "banned_at": 5}},

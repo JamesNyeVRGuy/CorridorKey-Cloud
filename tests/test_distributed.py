@@ -249,10 +249,10 @@ class TestRoutesAcrossReplicas:
         from web.api import storage_quota
 
         user = SimpleNamespace(user_id="u1", is_admin=False)
-        orgs = SimpleNamespace(list_user_orgs=lambda _: [SimpleNamespace(org_id="o1")])
         monkeypatch.setattr(storage_quota, "AUTH_ENABLED", True)
         monkeypatch.setattr(storage_quota, "get_current_user", lambda _: user)
-        monkeypatch.setattr(storage_quota, "get_org_store", lambda: orgs)
+        monkeypatch.setattr(storage_quota, "resolve_org_id", lambda _: "o1")
+        monkeypatch.setattr(storage_quota, "get_quota_orgs", lambda _: ["o1"])
         monkeypatch.setattr(storage_quota, "get_org_disk_usage", lambda _: 0)
         monkeypatch.setattr(storage_quota, "get_org_quota", lambda _: 100)
 

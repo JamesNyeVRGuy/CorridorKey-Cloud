@@ -7,7 +7,8 @@ tier management (approve/reject), and user deletion.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -182,7 +183,7 @@ def set_user_tier(user_id: str, req: SetTierRequest, request: Request):
         from ..gpu_credits import STARTER_CREDITS, add_contributed
 
         if STARTER_CREDITS > 0:
-            add_contributed(personal_org.org_id, STARTER_CREDITS)
+            add_contributed(personal_org.org_id, STARTER_CREDITS, kind="starter")
         _confirm_gotrue_email(user_id, user.email, [])
 
     audit_from_request(
@@ -251,7 +252,7 @@ def grant_credits(req: GrantCreditsRequest, request: Request):
         raise HTTPException(status_code=404, detail="Org not found")
 
     seconds = req.hours * 3600
-    add_contributed(req.org_id, seconds)
+    add_contributed(req.org_id, seconds, kind="admin")
 
     action = "credits.granted" if req.hours > 0 else "credits.revoked"
     audit_from_request(
@@ -308,7 +309,7 @@ def grant_credits_bulk(req: BulkGrantCreditsRequest, request: Request):
             continue
 
         try:
-            add_contributed(org_id, seconds)
+            add_contributed(org_id, seconds, kind="admin")
             credits = get_org_credits(org_id).to_dict()
             results.append({"org_id": org_id, "ok": True, "balance": credits})
             granted += 1
@@ -409,6 +410,35 @@ def get_platform_stats():
             "total": len(nodes),
             "online": len([n for n in nodes if n.status != "offline"]),
             "busy": len([n for n in nodes if n.status == "busy"]),
+        },
+    }
+
+
+@router.get("/usage")
+def get_usage(by: Literal["day", "month"] = "day", count: int = Query(30, ge=1, le=366)):
+    """GPU hours granted, earned and used per UTC day or month, plus signups. Platform admin only."""
+    from .. import gpu_credits, usage_log
+
+    series = usage_log.usage_series(by, count)
+    signups = Counter(
+        datetime.fromtimestamp(u.signed_up_at, timezone.utc).strftime("%Y-%m-%d" if by == "day" else "%Y-%m-01")
+        for u in get_user_store().list_users()
+        if u.signed_up_at
+    )
+    for bucket in series:
+        bucket["signups"] = signups[bucket["start"]]
+
+    last_month, this_month = usage_log.usage_series("month", 2)
+    eligible, _ = gpu_credits.monthly_grant_orgs()
+    per_account = max(0.0, gpu_credits.MONTHLY_CREDITS) / 3600
+    return {
+        "series": series,
+        "this_month": this_month,
+        "last_month": last_month,
+        "monthly_grant": {
+            "accounts": len(eligible),
+            "hours_each": round(per_account, 2),
+            "hours_total": round(len(eligible) * per_account, 2),
         },
     }
 

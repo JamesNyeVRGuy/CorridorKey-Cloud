@@ -270,6 +270,15 @@ def prometheus_metrics(request: Request):
     except Exception:
         pass
 
+    try:
+        from .usage_log import totals
+
+        lines.append(_header("corridorkey_gpu_hours_total", "GPU hours granted, earned, used and lost, by kind"))
+        for kind, seconds in totals().items():
+            lines.append(_l("corridorkey_gpu_hours_total", round(seconds / 3600, 2), f'kind="{kind}"'))
+    except Exception:
+        pass
+
     # ── Storage ─────────────────────────────────────────────────
     try:
         from .orgs import get_org_store as _get_org_store

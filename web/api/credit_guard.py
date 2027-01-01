@@ -11,17 +11,24 @@ Settings:
 - CK_CREDIT_GRACE: free GPU-seconds before enforcement kicks in
   (default 3600 = 1 hour). Allows new orgs to submit jobs before
   they've set up nodes.
+
+Hours an org earns with its nodes, or gets from an admin, are its own. Free
+hours (the grace period, starter and monthly credits) belong to the owner's
+account and are shared by every org that account owns, so more orgs don't
+mean more free hours.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+from dataclasses import dataclass
 
 from fastapi import HTTPException, Request
 
 from .auth import AUTH_ENABLED, get_current_user
-from .gpu_credits import get_org_credits
+from .gpu_credits import OrgCredits, get_credits_for
+from .org_isolation import resolve_org_id
 from .orgs import get_org_store
 
 logger = logging.getLogger(__name__)
@@ -76,6 +83,43 @@ def estimate_gpu_seconds(job_type: str, frame_count: int) -> float:
     return _DEFAULT_SPF.get(job_type, 1.0) * frame_count
 
 
+@dataclass
+class Budget:
+    """What one org may use, given every org its owner has."""
+
+    org: OrgCredits
+    others: list[OrgCredits]
+
+    def _free_left(self, extra: float = 0.0) -> float:
+        """Free seconds left for the owner after this org uses *extra* more. Negative when overspent."""
+        granted = (self.org.free + sum(o.free for o in self.others)) * CREDIT_RATIO
+        spent = self.org.beyond_earned(CREDIT_RATIO, extra) + sum(o.beyond_earned(CREDIT_RATIO) for o in self.others)
+        return granted - spent
+
+    def _grace_left(self) -> float:
+        return CREDIT_GRACE - self.org.consumed_seconds - sum(o.consumed_seconds for o in self.others)
+
+    def allows(self, seconds: float) -> bool:
+        if self.org.consumed_seconds + seconds <= self.org.earned * CREDIT_RATIO:
+            return True
+        return self._free_left(seconds) >= 0 or self._grace_left() >= seconds
+
+    def available(self) -> float | None:
+        """Seconds the org can still use, or None when enforcement is off."""
+        if CREDIT_RATIO <= 0:
+            return None
+        own = max(0.0, self.org.earned * CREDIT_RATIO - self.org.consumed_seconds)
+        return max(own + max(0.0, self._free_left()), self._grace_left())
+
+
+def get_budget(org_id: str) -> Budget:
+    store = get_org_store()
+    org = store.get_org(org_id)
+    others = [o.org_id for o in store.list_owned_orgs(org.owner_id) if o.org_id != org_id] if org else []
+    credits = get_credits_for([org_id, *others])
+    return Budget(org=credits[0], others=credits[1:])
+
+
 def check_credit_balance(request: Request, estimated_seconds: float = 0) -> None:
     """Check if the user's org has sufficient GPU credits.
 
@@ -99,47 +143,28 @@ def check_credit_balance(request: Request, estimated_seconds: float = 0) -> None
     if user.is_admin:
         return
 
-    # Use active org from header, fall back to first org
-    active_org = request.headers.get("X-Org-Id", "").strip()
-    org_store = get_org_store()
-    if active_org and (user.is_admin or org_store.is_member(active_org, user.user_id)):
-        org_id = active_org
-    else:
-        user_orgs = org_store.list_user_orgs(user.user_id)
-        if not user_orgs:
-            return
-        org_id = user_orgs[0].org_id
-
-    credits = get_org_credits(org_id)
-
-    # Project the estimated cost into the balance
-    projected_consumed = credits.consumed_seconds + estimated_seconds
-
-    # Grace period: allow free usage up to CREDIT_GRACE seconds
-    if projected_consumed <= CREDIT_GRACE:
+    # The org the job will be charged to
+    org_id = resolve_org_id(request)
+    if not org_id:
         return
 
-    # If org has never contributed, block after grace
-    if credits.contributed_seconds <= 0:
+    budget = get_budget(org_id)
+    if budget.allows(estimated_seconds):
+        return
+
+    credits = budget.org
+    if credits.contributed_seconds <= 0 and not any(o.free for o in budget.others):
         raise HTTPException(
             status_code=402,
             detail=f"Your organization has used {credits.consumed_seconds / 3600:.1f} GPU-hours "
             f"but hasn't contributed any compute. Add a node to earn credits.",
         )
-
-    # Check projected ratio
-    projected_ratio = projected_consumed / credits.contributed_seconds
-    if projected_ratio > CREDIT_RATIO:
-        remaining = (credits.contributed_seconds * CREDIT_RATIO) - credits.consumed_seconds
-        remaining_min = max(0, remaining / 60)
-        raise HTTPException(
-            status_code=402,
-            detail=f"This job would exceed your GPU credit limit. "
-            f"Remaining budget: ~{remaining_min:.0f} GPU-minutes "
-            f"(consumed {credits.consumed_seconds / 3600:.1f}h of "
-            f"{credits.contributed_seconds * CREDIT_RATIO / 3600:.1f}h allowed). "
-            f"Add more nodes to earn credits.",
-        )
+    raise HTTPException(
+        status_code=402,
+        detail=f"This job would exceed your GPU credit limit. "
+        f"Remaining budget: ~{budget.available() / 60:.0f} GPU-minutes. "
+        f"Free hours are shared by all organizations with the same owner. Add more nodes to earn credits.",
+    )
 
 
 def check_credit_balance_by_org(org_id: str, estimated_seconds: float = 0) -> None:
@@ -150,15 +175,6 @@ def check_credit_balance_by_org(org_id: str, estimated_seconds: float = 0) -> No
     if CREDIT_RATIO <= 0:
         return
 
-    credits = get_org_credits(org_id)
-    projected_consumed = credits.consumed_seconds + estimated_seconds
-
-    if projected_consumed <= CREDIT_GRACE:
-        return
-
-    if credits.contributed_seconds <= 0:
-        raise ValueError(f"Org {org_id} has no contributed GPU time")
-
-    projected_ratio = projected_consumed / credits.contributed_seconds
-    if projected_ratio > CREDIT_RATIO:
-        raise ValueError(f"Org {org_id} would exceed credit ratio ({projected_ratio:.1f}x > {CREDIT_RATIO:.1f}x)")
+    budget = get_budget(org_id)
+    if not budget.allows(estimated_seconds):
+        raise ValueError(f"Org {org_id} has {budget.available() / 60:.0f} GPU-minutes left")

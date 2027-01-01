@@ -537,6 +537,9 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         client_msg = _friendly_error(e)
         if queue.fail_job(job, error_msg) is False:  # full detail in server-side history
             return
+        from .usage_log import record_failed_job
+
+        record_failed_job(job.org_id, time.time() - job.started_at if job.started_at else 0)
         manager.send_job_status(
             job.id, JobStatus.FAILED.value, error=client_msg, org_id=job.org_id, clip_name=job.clip_name
         )

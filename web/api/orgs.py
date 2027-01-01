@@ -32,6 +32,10 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+class OrgLimitReached(Exception):
+    """The owner already has as many team orgs as allowed."""
+
+
 @dataclass
 class Org:
     """Organization record."""
@@ -104,6 +108,7 @@ class OrgStore:
         # partial unique index to enforce one-personal-org-per-owner, so
         # it does not need application-level locking.
         self._personal_org_lock = threading.Lock()
+        self._team_org_lock = threading.Lock()
 
     # -- JSON fallback helpers -------------------------------------------------
 
@@ -151,6 +156,54 @@ class OrgStore:
         self._save_orgs_blob(orgs)
         self.add_member(org_id, owner_id, role="owner")
         return org
+
+    def create_team_org(self, name: str, owner_id: str, limit: int | None) -> Org:
+        """Create a team org unless *owner_id* already owns *limit* of them (None = no limit).
+
+        Counting and creating happen under one lock per owner, so parallel
+        requests can't get past the limit.
+        """
+        from .database import get_pg_conn
+
+        with get_pg_conn() as conn:
+            if conn is not None:
+                org = Org(uuid.uuid4().hex[:12], name, owner_id, False, time.time())
+                conn.autocommit = False
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"ck:team-orgs:{owner_id}",))
+                    cur.execute("SELECT COUNT(*) FROM ck.orgs WHERE owner_id = %s AND NOT personal", (owner_id,))
+                    if limit is not None and cur.fetchone()[0] >= limit:
+                        raise OrgLimitReached
+                    cur.execute(
+                        f"INSERT INTO ck.orgs ({_ORG_COLS}) VALUES (%s, %s, %s, FALSE, %s)",
+                        (org.org_id, name, owner_id, org.created_at),
+                    )
+                    cur.execute(
+                        f"INSERT INTO ck.org_members ({_MEMBER_COLS}) VALUES (%s, %s, 'owner', %s)",
+                        (org.org_id, owner_id, org.created_at),
+                    )
+                conn.commit()
+                return org
+
+        with self._team_org_lock:
+            if limit is not None and sum(not o.personal for o in self.list_owned_orgs(owner_id)) >= limit:
+                raise OrgLimitReached
+            return self.create_org(name, owner_id)
+
+    def list_owned_orgs(self, owner_id: str) -> list[Org]:
+        """List the orgs a user owns, oldest first."""
+        from .database import get_pg_conn
+
+        with get_pg_conn() as conn:
+            if conn is not None:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT {_ORG_COLS} FROM ck.orgs WHERE owner_id = %s ORDER BY created_at, org_id", (owner_id,)
+                    )
+                    return [_row_to_org(r) for r in cur.fetchall()]
+
+        owned = [Org(**v) for v in self._load_orgs_blob().values() if v["owner_id"] == owner_id]
+        return sorted(owned, key=lambda o: (o.created_at, o.org_id))
 
     def get_org(self, org_id: str) -> Org | None:
         from .database import get_pg_conn
