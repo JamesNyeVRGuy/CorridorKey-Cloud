@@ -191,30 +191,14 @@ def send_password_reset_email(to: str, link: str) -> bool:
 
 
 def send_node_address_email(
-    to: str,
-    *,
-    label: str,
-    token_preview: str,
-    addresses: list[str],
-    more: int,
-    previous_ip: str,
-    at: datetime,
-    is_creator: bool,
+    to: str, *, label: str, addresses: list[str], more: int, previous_ip: str, at: datetime
 ) -> bool:
-    """Tell people that a node token was used from a new address. *at* is in UTC.
+    """Tell a node token's creator that it was used from a new address. *at* is in UTC.
 
-    Text chosen by someone else stays out: the node's name, set by whoever holds
-    the token, and for other recipients than the creator also the label.
+    The node's own name stays out: whoever holds the token chooses it.
     """
     label = " ".join(label.split())[:80]
-    if is_creator:
-        token = f'Your node token "{label}"' if label else "One of your node tokens"
-        action, button, path = "re-roll or revoke the token", "Open my nodes", "/nodes#my-nodes"
-        outro = "The token keeps working until you re-roll or revoke it."
-    else:
-        token = f"The node token {token_preview} of your organization"
-        action, button, path = "revoke the token under Nodes, Add node", "Open node tokens", "/nodes/setup"
-        outro = "You get this because the person who created the token has left. It keeps working until you revoke it."
+    token = f'Your node token "{label}"' if label else "One of your node tokens"
     new = f"New address: {addresses[0]}." if len(addresses) == 1 else f"New addresses: {', '.join(addresses)}"
     if len(addresses) > 1:
         new += f" and {more} more." if more else "."
@@ -223,10 +207,10 @@ def send_node_address_email(
         f"{token} was used from a new address on {at:%Y-%m-%d} at {at:%H:%M} UTC. {new} "
         f"Previous address: {previous_ip}. "
         "If you moved this node or your internet address changed, you can ignore this. "
-        f"If not, {action}.",
-        button,
-        f"{site_url()}{path}",
-        outro,
+        "If not, re-roll or revoke the token.",
+        "Open my nodes",
+        f"{site_url()}/nodes#my-nodes",
+        "The token keeps working until you re-roll or revoke it.",
     )
     return send_email(to, "A CorridorKey node was used from a new address", html, text)
 

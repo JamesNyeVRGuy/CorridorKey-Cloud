@@ -25,6 +25,7 @@ from ..orgs import (
 from ..tier_guard import require_authenticated, require_member
 from ..tier_limits import MAX_TEAM_ORGS
 from ..users import get_user_store
+from .nodes_mgmt import remove_nodes_of_user
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/orgs", tags=["orgs"])
@@ -306,7 +307,11 @@ def add_member(org_id: str, req: AddMemberRequest, request: Request):
 
 @router.delete("/{org_id}/members/{member_user_id}", dependencies=[Depends(require_authenticated)])
 def remove_member(org_id: str, member_user_id: str, request: Request):
-    """Remove a user from an org. Org admin/owner, platform admin, or self."""
+    """Remove a user from an org. Org admin/owner, platform admin, or self.
+
+    Also revokes the node tokens the user created for this org and removes their
+    nodes from it. A job running on such a node goes back to the queue.
+    """
     user = _get_user(request)
     store = get_org_store()
     org = store.get_org(org_id)
@@ -317,8 +322,13 @@ def remove_member(org_id: str, member_user_id: str, request: Request):
     is_self = member_user_id == user.user_id
     if not is_self and not user.is_admin and not store.is_org_admin(org_id, user.user_id):
         raise HTTPException(status_code=403, detail="Not authorized to remove this member")
-    if not store.remove_member(org_id, member_user_id):
+    if not store.is_member(org_id, member_user_id):
         raise HTTPException(status_code=404, detail="User is not a member of this org")
+    # Before the membership ends, so that the user is still listed if this fails
+    # and can be removed again. And after, for a token created in between.
+    remove_nodes_of_user(member_user_id, request, org_id=org_id)
+    store.remove_member(org_id, member_user_id)
+    remove_nodes_of_user(member_user_id, request, org_id=org_id)
     return {"status": "removed"}
 
 

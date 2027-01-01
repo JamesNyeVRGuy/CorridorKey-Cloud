@@ -396,10 +396,14 @@ def set_node_visibility(node_id: str, req: SetVisibilityRequest, request: Reques
 def unregister_node(node_id: str, request: Request):
     """Remove a node — requires org admin."""
     node = _require_node_access(request, node_id, manage=True)
-    oid = node.org_id
-    get_node_state().unregister(node_id, dismiss=True)
-    manager.send_node_offline(node_id, org_id=oid)
+    _remove_node(node)
     return {"status": "unregistered"}
+
+
+def _remove_node(node: NodeInfo) -> None:
+    """The reaper puts the node's running jobs back in the queue."""
+    get_node_state().unregister(node.node_id, dismiss=True)
+    manager.send_node_offline(node.node_id, org_id=node.org_id)
 
 
 # --- Node Tokens (per-node auth) ---
@@ -524,14 +528,29 @@ def _audit_token(action: str, request: Request, user: UserContext, token: NodeTo
     )
 
 
+def _revoke(token: NodeToken, request: Request, user: UserContext) -> None:
+    get_node_token_store().revoke(token.token_hash)
+    if not token.revoked:
+        _audit_token("node_token.revoked", request, user, token)
+
+
+def remove_nodes_of_user(user_id: str, request: Request, *, org_id: str | None = None) -> None:
+    """Revoke a user's node tokens and remove their nodes, in one org or in all. Safe to repeat."""
+    # Tokens first, so that a node cannot register again.
+    for token in get_node_token_store().list_for_creator(user_id):
+        if not token.revoked and org_id in (None, token.org_id):
+            _revoke(token, request, _signed_in_user(request))
+    for node in list(get_node_state().list_nodes()):
+        if node.owner_user_id == user_id and org_id in (None, node.org_id):
+            _remove_node(node)
+
+
 @router.delete("/tokens/{token_preview}")
 def revoke_node_token(token_preview: str, request: Request):
     """Revoke a node token by its preview (first 8 chars). For its creator and org admins."""
     user = _signed_in_user(request)
     target = _find_token(token_preview, lambda t: _can_revoke_token(user, t))
-    get_node_token_store().revoke(target.token_hash)
-    if not target.revoked:
-        _audit_token("node_token.revoked", request, user, target)
+    _revoke(target, request, user)
     return {"status": "revoked"}
 
 

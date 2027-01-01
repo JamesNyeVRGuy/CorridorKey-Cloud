@@ -25,12 +25,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from .rate_limit import _SlidingWindow
-
-if TYPE_CHECKING:
-    from .users import UserRecord
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +36,7 @@ IP_CHANGE_WARNING_SECONDS = 7 * 24 * 3600
 IP_ALERT_INTERVAL_SECONDS = 3600
 ALERT_EMAIL_INTERVAL_SECONDS = 24 * 3600
 ALERT_EMAIL_RETRY_SECONDS = 3600  # after a mail failed or was refused by the recipient's daily limit
-MAX_ALERT_EMAILS_PER_RECIPIENT = 5  # per day, for own tokens and for those of people who left
+MAX_ALERT_EMAILS_PER_RECIPIENT = 5  # per day
 MAX_KNOWN_IPS = 20
 MAX_ALERT_ADDRESSES = 20  # unconfirmed addresses an open alert remembers
 MAX_LISTED_ADDRESSES = 5  # of those, how many the owner is shown
@@ -191,20 +188,15 @@ def _report_ip_change(record: NodeToken, old_ip: str) -> None:
     )
 
 
-def _alert_recipient(record: NodeToken) -> UserRecord | None:
-    """The token's creator, or the organization's owner once the creator has left."""
+def _creator_email(record: NodeToken) -> str:
+    """Empty if the token's creator is gone or no longer in its organization."""
     from .orgs import get_org_store
     from .users import get_user_store
 
-    orgs, users = get_org_store(), get_user_store()
-    org = orgs.get_org(record.org_id)
-    if org is None:
-        return None
-    if record.created_by and (record.created_by == org.owner_id or orgs.is_member(org.org_id, record.created_by)):
-        creator = users.get_user(record.created_by)
-        if creator and creator.email:
-            return creator
-    return users.get_user(org.owner_id)
+    if not get_org_store().is_member(record.org_id, record.created_by):
+        return ""
+    creator = get_user_store().get_user(record.created_by)
+    return creator.email if creator else ""
 
 
 # One thread sends all mails, so they use at most one database connection.
@@ -267,27 +259,21 @@ def _email_new_address(record: NodeToken) -> bool:
     """Returns False if the mail was not sent and should be tried again later."""
     from .email import send_node_address_email
 
-    recipient, alert = _alert_recipient(record), record.alert_dict()
-    if recipient is None or not recipient.email or alert is None:
+    to, alert = _creator_email(record), record.alert_dict()
+    if not to or alert is None:
         return False
-    is_creator = recipient.user_id == record.created_by
-    # Counted separately, so tokens of people who left cannot use up the mails about one's own.
     allowed, _ = _recipient_limit.check_and_record(
-        f"{recipient.user_id}:{'own' if is_creator else 'org'}",
-        MAX_ALERT_EMAILS_PER_RECIPIENT,
-        ALERT_EMAIL_INTERVAL_SECONDS,
+        record.created_by, MAX_ALERT_EMAILS_PER_RECIPIENT, ALERT_EMAIL_INTERVAL_SECONDS
     )
     if not allowed:
         return False
     return send_node_address_email(
-        recipient.email,
+        to,
         label=record.label,
-        token_preview=record.token_preview,
         addresses=[a["ip"] for a in alert["addresses"]],
         more=alert["more"],
         previous_ip=alert["previous_ip"],
         at=datetime.fromtimestamp(alert["at"], UTC),
-        is_creator=is_creator,
     )
 
 

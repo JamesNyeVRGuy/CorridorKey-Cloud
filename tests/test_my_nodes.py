@@ -15,6 +15,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from backend.job_queue import GPUJob, JobStatus, JobType
 from tests.test_legacy_state_import_postgres import backend  # noqa: F401  (fixture)
 from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import database, node_tokens, rate_limit
@@ -22,9 +23,12 @@ from web.api import email as email_mod
 from web.api import orgs as orgs_mod
 from web.api.auth import UserContext
 from web.api.migrate import run_migrations
+from web.api.reaper import _reap_once
+from web.api.routes import admin as admin_routes
 from web.api.routes import nodes as nodes_routes
 from web.api.routes import nodes_mgmt
-from web.api.state import InMemoryNodeState
+from web.api.routes import orgs as org_routes
+from web.api.state import InMemoryJobState, InMemoryNodeState
 from web.api.users import UserStore
 
 HOME, MOVED, THIRD, THIEF = "198.51.100.1", "203.0.113.9", "192.0.2.7", "203.0.113.66"
@@ -334,63 +338,114 @@ def test_rerolled_token_works_for_a_renamed_node(env):
     assert env.register(token, "renamed").status_code == 200
 
 
-def test_colleague_replaces_the_token_of_a_node(env):
-    """The documented way for an admin: revoke, create an own token, register the same node."""
-    old = env.new()
+def test_node_of_a_colleague_must_be_removed_before_its_name_is_reused(env):
+    old, new = env.new(), env.new("orgadmin")
     env.register(old.token, "rig")
-    headers = {"X-Test-User": "owner"}
-    assert env.client.put("/api/farm/rig/visibility", json={"visibility": "shared"}, headers=headers).status_code == 200
-    new = env.new("orgadmin")
-    assert env.register(new.token, "rig").status_code == 403  # the old token still works
-
-    assert env.call("DELETE", f"/tokens/{old.token_preview}", "orgadmin").status_code == 200
-    other = env.new("outsider", org_id=env.orgs.create_org("Other", "outsider").org_id)
-    assert env.register(other.token, "rig").status_code == 403
-    assert env.nodes.get_node("rig").owner_user_id == "creator"
-
-    assert env.register(new.token, "rig").status_code == 200
-    node = env.nodes.get_node("rig")
-    assert node.owner_user_id == "orgadmin" and node.visibility == "shared"
-    (entry,) = env.call("GET", "/my-nodes", "creator").json()["nodes"]
-    assert entry["node_name"] is None and entry["node_status"] == "offline"
-
-
-@pytest.mark.parametrize("how", ["reroll", "revoke"])
-@pytest.mark.parametrize("actor", ["former", "demoted", "member", "outsider", "platform"])
-def test_spare_token_cannot_take_over_a_node(env, how, actor):
-    """Between a revoke and the next registration, no live token protects the node id."""
-    org_id = env.org.org_id
-    if actor == "demoted":
-        env.orgs.add_member(org_id, "demoted", role="admin")
-    if actor == "outsider":
-        org_id = env.orgs.create_org("Other", "outsider").org_id
-    spare = env.new(actor, org_id=org_id)
-    if actor == "former":
-        env.orgs.remove_member(org_id, "former")
-    elif actor == "demoted":
-        env.orgs.update_member_role(org_id, "demoted", "member")
-
-    old = env.new()
-    env.register(old.token, "rig")
-    if how == "reroll":
-        token = env.call("POST", f"/tokens/{old.token_preview}/reroll", "creator").json()["token"]
-    else:
-        env.call("DELETE", f"/tokens/{old.token_preview}", "creator")
-        token = env.new().token
-    assert env.register(spare.token, "rig").status_code == 403
-    assert env.nodes.get_node("rig").owner_user_id == "creator"
-    assert env.register(token, "rig").status_code == 200
-
-
-def test_node_of_someone_who_left_must_be_removed_first(env):
-    old = env.new()
-    env.register(old.token, "rig")
-    env.orgs.remove_member(env.org.org_id, "creator")
-    env.call("DELETE", f"/tokens/{old.token_preview}", "orgadmin")
-    new = env.new("orgadmin")
     assert env.register(new.token, "rig").status_code == 403
-    assert env.client.delete("/api/farm/rig", headers={"X-Test-User": "orgadmin"}).status_code == 200
+    env.call("DELETE", f"/tokens/{old.token_preview}", "orgadmin")
+    assert env.register(new.token, "rig").status_code == 403
+    assert env.nodes.get_node("rig").owner_user_id == "creator"
+
+    assert env.call("DELETE", "/rig", "orgadmin").status_code == 200
     assert env.register(new.token, "rig").status_code == 200
+
+
+# --- Leaving an organization --------------------------------------------------------------
+
+
+@pytest.fixture
+def leaving(env, monkeypatch):
+    """creator has a node with a running job in Studio and a node in Other; member has one in Studio."""
+    queue = InMemoryJobState()
+    monkeypatch.setattr("web.api.deps.get_queue", lambda: queue)
+    monkeypatch.setattr(admin_routes, "get_user_store", lambda: env.users)
+    env.client.app.include_router(org_routes.router)
+    env.client.app.include_router(admin_routes.router)
+    other = env.orgs.create_org("Other", "outsider")
+    env.orgs.add_member(other.org_id, "creator")
+    tokens = {
+        "rig": env.new(),
+        "rig-other": env.new(org_id=other.org_id),
+        "rig-member": env.new("member"),
+    }
+    for name, record in tokens.items():
+        assert env.register(record.token, name).status_code == 200
+    tokens["spare"] = env.new()
+    job = GPUJob(JobType.INFERENCE, "shot", org_id=env.org.org_id)
+    queue.submit(job)
+    assert queue.claim_job("rig") is job and job.status == JobStatus.RUNNING
+
+    def delete(path, user):
+        return env.client.delete(path, headers={"X-Test-User": user})
+
+    member_path = f"/api/orgs/{env.org.org_id}/members/creator"
+    return SimpleNamespace(tokens=tokens, queue=queue, job=job, delete=delete, member_path=member_path)
+
+
+def _live_tokens(env, leaving):
+    return {name for name, record in leaving.tokens.items() if _valid(env, record)}
+
+
+def _live_nodes(env):
+    return {n.node_id for n in env.nodes.list_nodes()}
+
+
+@pytest.mark.parametrize("by", ["creator", "orgadmin", "platform"])
+def test_leaving_takes_tokens_and_nodes_along(env, leaving, by):
+    assert leaving.delete(leaving.member_path, by).json() == {"status": "removed"}
+
+    assert env.register(leaving.tokens["rig"].token, "rig").status_code == 401
+    assert _live_tokens(env, leaving) == {"rig-other", "rig-member"}
+    assert _live_nodes(env) == {"rig-other", "rig-member"}
+    assert [kw["target_id"] for a, kw in env.audits if a == "node_token.revoked"].count(
+        leaving.tokens["rig"].token_preview
+    ) == 1
+
+    _reap_once(leaving.queue, env.nodes)
+    assert leaving.job.status == JobStatus.QUEUED and leaving.job.claimed_by is None
+    assert leaving.delete(leaving.member_path, "orgadmin").status_code == 404
+
+
+def test_role_change_and_refused_removal_change_nothing(env, leaving):
+    assert leaving.delete(leaving.member_path, "member").status_code == 403
+    response = env.client.patch(f"{leaving.member_path}/role", json={"role": "admin"}, headers={"X-Test-User": "owner"})
+    assert response.status_code == 200
+    assert _live_tokens(env, leaving) == set(leaving.tokens)
+    assert _live_nodes(env) == {"rig", "rig-other", "rig-member"}
+
+
+@pytest.mark.parametrize("step", ["revoke", "unregister"])
+def test_failed_removal_can_be_repeated(env, leaving, monkeypatch, step):
+    def fail(*_a, **_k):
+        raise RuntimeError("broken")
+
+    with monkeypatch.context() as broken, pytest.raises(RuntimeError):
+        broken.setattr(env.tokens if step == "revoke" else env.nodes, step, fail)
+        leaving.delete(leaving.member_path, "orgadmin")
+    assert env.orgs.is_member(env.org.org_id, "creator")  # still listed, so the button is still there
+
+    assert leaving.delete(leaving.member_path, "orgadmin").status_code == 200
+    assert not env.orgs.is_member(env.org.org_id, "creator")
+    assert _live_tokens(env, leaving) == _live_nodes(env) == {"rig-other", "rig-member"}
+
+
+def test_token_created_while_being_removed_is_revoked(env, leaving, monkeypatch):
+    real, late = env.orgs.remove_member, []
+
+    def remove_member(org_id, user_id):
+        late.append(env.new())
+        return real(org_id, user_id)
+
+    monkeypatch.setattr(env.orgs, "remove_member", remove_member)
+    assert leaving.delete(leaving.member_path, "orgadmin").status_code == 200
+    assert not _valid(env, late[0])
+
+
+def test_deleting_a_user_takes_all_their_tokens_and_nodes_along(env, leaving):
+    assert leaving.delete("/api/admin/users/nobody", "platform").status_code == 404
+    assert leaving.delete("/api/admin/users/creator", "platform").status_code == 200
+    assert env.users.get_user("creator") is None
+    assert _live_tokens(env, leaving) == _live_nodes(env) == {"rig-member"}
 
 
 def test_simultaneous_rerolls_have_one_winner(env):
@@ -749,12 +804,10 @@ def test_dismissed_alert_is_not_mailed_later(env):
 
 
 def test_five_mails_a_day_per_recipient(env, monkeypatch):
-    """An ex-member with many tokens must not fill the owner's mailbox."""
-    records = [env.new("former") for _ in range(8)]
-    env.orgs.remove_member(env.org.org_id, "former")
+    records = [env.new() for _ in range(8)]
     lookups = []
-    real = node_tokens._alert_recipient
-    monkeypatch.setattr(node_tokens, "_alert_recipient", lambda r: lookups.append(1) or real(r))
+    real = node_tokens._creator_email
+    monkeypatch.setattr(node_tokens, "_creator_email", lambda r: lookups.append(1) or real(r))
     for record in records:
         _use(env, record, HOME, MOVED)
     assert len(env.sent()) == 5 and len(lookups) == 8
@@ -772,16 +825,6 @@ def test_five_mails_a_day_per_recipient(env, monkeypatch):
     for record in records:
         _use(env, record, MOVED)
     assert len(env.sent()) == 8
-
-
-def test_tokens_of_people_who_left_do_not_use_up_the_owners_own_mails(env):
-    records = [env.new("former") for _ in range(8)]
-    env.orgs.remove_member(env.org.org_id, "former")
-    for record in records:
-        _use(env, record, HOME, MOVED)
-    assert len(env.sent()) == 5
-    _use(env, env.new("owner", label="own rig"), HOME, THIEF)
-    assert len(env.sent()) == 6 and "own rig" in env.sent()[-1][3]
 
 
 @pytest.mark.parametrize("broken", ["mail server", "limiter", "lookup"])
@@ -802,7 +845,7 @@ def test_failed_mail_is_tried_again_once_an_hour(env, monkeypatch, broken):
         elif broken == "limiter":
             broken_part.setattr(node_tokens._recipient_limit, "check_and_record", fail)
         else:
-            broken_part.setattr(node_tokens, "_alert_recipient", fail)
+            broken_part.setattr(node_tokens, "_creator_email", fail)
         for _ in range(3):
             _use(env, record, MOVED)
             env.sent()
@@ -821,7 +864,7 @@ def test_mail_thread_survives_when_deferring_fails(env, monkeypatch):
         raise RuntimeError("broken")
 
     with monkeypatch.context() as broken_part:
-        broken_part.setattr(node_tokens, "_alert_recipient", fail)
+        broken_part.setattr(node_tokens, "_creator_email", fail)
         broken_part.setattr(env.tokens, "defer_alert_email", fail)
         _use(env, env.new(), HOME, MOVED)
         env.sent()
@@ -860,21 +903,15 @@ def test_full_mail_queue_delays_mails_and_logs_once(env, monkeypatch, caplog):
 
 
 @pytest.mark.parametrize("gone", ["left", "deleted"])
-def test_mail_goes_to_the_org_owner_once_the_creator_is_gone(env, gone):
-    record = env.new(label="Log in at https://evil.example")
+def test_no_mail_about_an_old_token_of_someone_who_is_gone(env, gone):
+    """Only possible if they left before leaving revoked the tokens."""
+    record = env.new()
     if gone == "left":
         env.orgs.remove_member(env.org.org_id, "creator")
     else:
         env.users.delete_user("creator")
     _use(env, record, HOME, MOVED)
-    ((to, _subject, html, text),) = env.sent()
-    assert to == "owner@example.test"
-    for part in (html, text):
-        assert "If not, revoke the token under Nodes, Add node." in part
-        assert "https://farm.example.test/nodes/setup" in part
-        assert f"The node token {record.token_preview} of your organization" in part
-        assert "evil" not in part and record.token[:9] not in part
-        assert "re-roll" not in part and "#my-nodes" not in part
+    assert env.sent() == []
 
 
 def test_mail_content(env):
@@ -904,7 +941,7 @@ def test_mail_trouble_does_not_affect_the_node(env, monkeypatch, broken):
     if broken == "queue":
         monkeypatch.setattr(node_tokens, "_queue_mail", fail)
     elif broken == "lookup":
-        monkeypatch.setattr(node_tokens, "_alert_recipient", fail)
+        monkeypatch.setattr(node_tokens, "_creator_email", fail)
     else:
         monkeypatch.setattr(email_mod, "send_email", REAL_SEND_EMAIL)
         monkeypatch.setattr(smtplib, "SMTP", fail)

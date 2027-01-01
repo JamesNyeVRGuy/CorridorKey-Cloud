@@ -512,16 +512,9 @@ def _reject_node_takeover(request: Request, node_id: str) -> None:
         return
     token_org = getattr(request.state, "node_org_id", None)
     token_owner = getattr(request.state, "node_token_owner_id", None)
-    other_org = existing.org_id and existing.org_id != token_org
-    other_owner = existing.owner_user_id and token_owner and existing.owner_user_id != token_owner
-    if other_owner and existing.org_id and not other_org:
-        # An admin may replace the (now revoked) token of a colleague's node. The role is
-        # checked now: tokens outlive the membership of the person who created them.
-        orgs = get_org_store()
-        other_owner = not (
-            orgs.is_org_admin(existing.org_id, token_owner) and orgs.is_member(existing.org_id, existing.owner_user_id)
-        )
-    if other_org or other_owner:
+    if (existing.org_id and existing.org_id != token_org) or (
+        existing.owner_user_id and token_owner and existing.owner_user_id != token_owner
+    ):
         raise HTTPException(status_code=403, detail="This node id belongs to another owner")
     if not existing.org_id and not existing.owner_user_id and existing.is_alive:
         # An online node on the legacy shared secret; it can move to a token once offline.
