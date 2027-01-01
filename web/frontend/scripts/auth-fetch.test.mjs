@@ -126,3 +126,13 @@ test('only lib/auth.ts reads the stored token', () => {
 			.filter((file) => readFileSync(new URL(file, root), 'utf8').includes('ck:auth_token')));
 	assert.deepEqual(found, ['lib/auth.ts']);
 });
+
+test('requests that expire together share one refresh', async () => {
+	const results = await Promise.all(['/api/a', '/api/b', '/api/c'].map((path) => authFetch(path)));
+	assert.deepEqual(results.map((res) => res.status), [200, 200, 200]);
+	assert.equal(calls.filter((call) => call.url === '/api/auth/refresh').length, 1);
+	// A later expiry refreshes again.
+	storage.setItem('ck:auth_token', 'stale');
+	assert.equal((await authFetch('/api/a')).status, 200);
+	assert.equal(calls.filter((call) => call.url === '/api/auth/refresh').length, 2);
+});
