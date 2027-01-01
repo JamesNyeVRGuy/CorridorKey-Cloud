@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { Suspense, useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import InferenceForm from '@/components/InferenceForm';
 import { authFetch } from '@/lib/api';
 import { getActiveOrgId, getStoredUser } from '@/lib/auth';
@@ -12,7 +12,8 @@ import {
 	useDefaultParams,
 } from '@/lib/stores/settings';
 import { Button } from '@/components/ui/button';
-import { Card, CardColumn, CardGrid, Page, PageHeader, Row, Rows, Tabs, TierBadge, ToggleRow } from '@/components/page';
+import { Card, CardColumn, CardGrid, Page, PageHeader, Row, Rows, Tabs, ToggleRow } from '@/components/page';
+import AccountSettings from './AccountSettings';
 
 type Tab = 'processing' | 'account';
 
@@ -26,12 +27,12 @@ const SHORTCUTS = [
 	['1-5', 'Switch output pass'],
 ];
 
-export default function SettingsPage() {
+function Settings() {
 	const router = useRouter();
+	const activeTab: Tab = useSearchParams().get('tab') === 'account' ? 'account' : 'processing';
 	// Persisted stores and the stored user are only readable on the client;
 	// render nothing until hydration is done to avoid a mismatch.
 	const mounted = useSyncExternalStore(subscribeNoop, () => true, () => false);
-	const [activeTab, setActiveTab] = useState<Tab>('processing');
 	const [allowSharedNodes, setAllowSharedNodes] = useState(true);
 	const [activeOrgId, setActiveOrgId] = useState('');
 
@@ -73,11 +74,7 @@ export default function SettingsPage() {
 
 	if (!mounted) return null;
 
-	const user = getStoredUser();
-	const isAdmin = user?.tier === 'platform_admin';
-	const userName = user?.name || '';
-	const userEmail = user?.email || '';
-	const userTier = user?.tier || '';
+	const isAdmin = getStoredUser()?.tier === 'platform_admin';
 
 	return (
 		<Page>
@@ -98,7 +95,7 @@ export default function SettingsPage() {
 					{ value: 'account', label: 'Account' },
 				]}
 				value={activeTab}
-				onChange={setActiveTab}
+				onChange={(tab) => router.replace(tab === 'account' ? '/settings?tab=account' : '/settings', { scroll: false })}
 			/>
 
 			{activeTab === 'processing' ? (
@@ -135,6 +132,15 @@ export default function SettingsPage() {
 								</Row>
 							</Rows>
 						</Card>
+						<Card title="Keyboard shortcuts">
+							<Rows>
+								{SHORTCUTS.map(([key, action]) => (
+									<Row key={key} label={action}>
+										<kbd className="rounded-[5px] border border-(--border) bg-(--surface-4) px-2 py-0.5 font-sans text-[13px]">{key}</kbd>
+									</Row>
+								))}
+							</Rows>
+						</Card>
 					</CardColumn>
 					<Card title="Default parameters" hint="New jobs start with these. You can change them on each clip.">
 						<InferenceForm
@@ -147,34 +153,16 @@ export default function SettingsPage() {
 					</Card>
 				</CardGrid>
 			) : (
-				<CardGrid>
-					<Card
-						title="Profile"
-						action={
-							<Button asChild variant="outline">
-								<Link href="/profile">Edit profile</Link>
-							</Button>
-						}
-					>
-						<Rows>
-							<Row label="Name">{userName || '—'}</Row>
-							<Row label="Email">{userEmail || '—'}</Row>
-							<Row label="Tier">
-								<TierBadge tier={userTier} />
-							</Row>
-						</Rows>
-					</Card>
-					<Card title="Keyboard shortcuts">
-						<Rows>
-							{SHORTCUTS.map(([key, action]) => (
-								<Row key={key} label={action}>
-									<kbd className="rounded-[5px] border border-(--border) bg-(--surface-4) px-2 py-0.5 font-sans text-[13px]">{key}</kbd>
-								</Row>
-							))}
-						</Rows>
-					</Card>
-				</CardGrid>
+				<AccountSettings />
 			)}
 		</Page>
+	);
+}
+
+export default function SettingsPage() {
+	return (
+		<Suspense>
+			<Settings />
+		</Suspense>
 	);
 }
