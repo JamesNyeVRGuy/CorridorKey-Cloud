@@ -173,6 +173,7 @@ class TestSharedFreeHours:
         again = store.get_org(_create("contributor")["org_id"])
         assert not self._allowed(again, 60)
         # Once purged, excess use moves to the owner's personal org.
+        (tmp_path / home.org_id).mkdir()
         deleted = store.get_org(team["org_id"], include_deleted=True)
         clip_retention.purge_deleted_orgs(str(tmp_path), now=deleted.deleted_at + 8 * 86400)
         assert get_org_credits(home.org_id).consumed_seconds == HOUR

@@ -31,7 +31,11 @@ def api(store, monkeypatch):
     events = []
     monkeypatch.setattr(audit, "audit_from_request", lambda action, request, **k: events.append((action, k)))
     monkeypatch.setattr(admin_routes, "get_current_user", lambda request: SimpleNamespace(user_id="admin-1"))
-    monkeypatch.setattr(admin_routes, "get_org_store", lambda: SimpleNamespace(list_user_orgs=lambda uid: []))
+    monkeypatch.setattr(
+        admin_routes,
+        "get_org_store",
+        lambda: SimpleNamespace(list_user_orgs=lambda uid: [], list_deleted_orgs=lambda owner_id=None: []),
+    )
     app = FastAPI()
     app.include_router(admin_users.router)
     app.include_router(admin_routes.router)

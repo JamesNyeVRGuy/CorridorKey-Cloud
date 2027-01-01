@@ -261,9 +261,11 @@ def prometheus_metrics(request: Request):
                 _header("corridorkey_credits_balance_hours", "GPU credit balance in hours (contributed - consumed)")
             )
             for c in all_credits:
-                org = org_store.get_org(c.org_id)
+                org = org_store.get_org(c.org_id, include_deleted=True)
                 name = org.name if org else c.org_id[:8]
                 ol = f'org="{name}",org_id="{c.org_id}"'
+                if org and org.deleted_at is not None:
+                    ol += ',deleted="true"'
                 lines.append(_l("corridorkey_credits_contributed_hours", round(c.contributed_seconds / 3600, 2), ol))
                 lines.append(_l("corridorkey_credits_consumed_hours", round(c.consumed_seconds / 3600, 2), ol))
                 lines.append(_l("corridorkey_credits_balance_hours", round(c.balance / 3600, 2), ol))

@@ -346,9 +346,11 @@ def list_all_credits():
     credits = get_all_credits()
     result = []
     for c in credits:
-        org = org_store.get_org(c.org_id)
+        org = org_store.get_org(c.org_id, include_deleted=True)
         data = c.to_dict()
         data["org_name"] = org.name if org else ""
+        if org and org.deleted_at is not None:
+            data["deleted"] = True
         result.append(data)
     return {"credits": result}
 
@@ -454,40 +456,44 @@ def get_user_activity(user_id: str):
 
     org_store = get_org_store()
     user_orgs = org_store.list_user_orgs(user_id)
+    deleted_owned = org_store.list_deleted_orgs(owner_id=user_id)
+    activity_orgs = list(user_orgs) + deleted_owned
 
     from .. import credit_guard
     from ..deps import get_queue
 
-    # Aggregate credits across all user's orgs
+    # Aggregate credits across all user's orgs (including soft-deleted ones they own)
     total_contributed = 0.0
     total_consumed = 0.0
     org_credits = []
-    for org in user_orgs:
+    for org in activity_orgs:
         budget = credit_guard.get_budget(org.org_id)
         credits = budget.org
         total_contributed += credits.contributed_seconds
         total_consumed += credits.consumed_seconds
-        org_credits.append(
-            {
-                **credits.to_dict(),
-                "org_name": org.name,
-                "personal": org.personal,
-                "available_seconds": credit_guard.available_seconds(budget),
-            }
-        )
+        entry = {
+            **credits.to_dict(),
+            "org_name": org.name,
+            "personal": org.personal,
+            "available_seconds": credit_guard.available_seconds(budget),
+        }
+        if org.deleted_at is not None:
+            entry["deleted"] = True
+        org_credits.append(entry)
 
     # Count user's jobs
     queue = get_queue()
     all_jobs = queue.running_jobs + list(queue.queue_snapshot) + list(queue.history_snapshot)
     user_jobs = [j for j in all_jobs if j.submitted_by == user_id]
 
+    org_entries = [
+        {"org_id": o.org_id, "name": o.name, "role": "owner" if o.owner_id == user_id else "member"} for o in user_orgs
+    ] + [{"org_id": o.org_id, "name": o.name, "role": "owner", "deleted": True} for o in deleted_owned]
+
     return {
         "user": user.to_dict(),
         "legacy_approval": user_store.get_legacy_approval(user_id),
-        "orgs": [
-            {"org_id": o.org_id, "name": o.name, "role": "owner" if o.owner_id == user_id else "member"}
-            for o in user_orgs
-        ],
+        "orgs": org_entries,
         "credits": org_credits,
         "credit_ratio": credit_guard.CREDIT_RATIO,
         "totals": {

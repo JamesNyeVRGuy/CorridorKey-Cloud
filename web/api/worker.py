@@ -423,6 +423,12 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
     """If this was a pipeline job, submit the next step."""
     if not job.params.get("pipeline"):
         return
+    if job.org_id:
+        from .orgs import get_org_store
+
+        if get_org_store().get_org(job.org_id) is None:
+            logger.info("Pipeline chain skipped for '%s': org %s is deleted or missing", job.clip_name, job.org_id)
+            return
 
     # Re-scan the clip to get its current state after this step completed
     clip = _find_clip(service, clips_dir, job.clip_name)
@@ -557,14 +563,14 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
 
     # Use org-scoped clips dir if the job has an org_id
     job_clips_dir = clips_dir
-    if job.org_id:
-        from .org_isolation import resolve_node_clips_dir
-
-        scoped = resolve_node_clips_dir(job.org_id)
-        if scoped:
-            job_clips_dir = scoped
 
     try:
+        if job.org_id:
+            from .org_isolation import resolve_node_clips_dir
+
+            scoped = resolve_node_clips_dir(job.org_id)
+            if scoped:
+                job_clips_dir = scoped
         clip_frames: int | None = None
         if job.job_type == JobType.VIDEO_EXTRACT:
             clip = _find_clip(service, job_clips_dir, job.clip_name)

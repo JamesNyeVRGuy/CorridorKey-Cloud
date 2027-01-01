@@ -83,6 +83,31 @@ def _unregister_org_nodes(org_id: str) -> int:
     return removed
 
 
+def _stop_org_work(org_id: str) -> int:
+    """Cancel jobs and unregister nodes for a deleted org without failing the caller."""
+    cancelled = 0
+    try:
+        cancelled = _cancel_org_jobs(org_id)
+    except Exception:
+        logger.exception("Failed to cancel jobs for deleted org %s; cleanup will retry", org_id)
+    try:
+        _unregister_org_nodes(org_id)
+    except Exception:
+        logger.exception("Failed to unregister nodes for deleted org %s; cleanup will retry", org_id)
+    return cancelled
+
+
+def _refresh_member_sockets(store, org_id: str) -> None:
+    try:
+        from ..ws import manager
+
+        member_ids = [m.user_id for m in store.list_members(org_id, include_deleted=True)]
+        if member_ids:
+            manager.refresh_org_members_sync(member_ids)
+    except Exception:
+        logger.debug("Failed to refresh member sockets for org %s", org_id, exc_info=True)
+
+
 def _limit_reached_detail(limit: int) -> str:
     if limit == 0:
         return "Team organizations are for contributors. Ask an admin if you need one."
@@ -96,12 +121,13 @@ def _limit_reached_detail(limit: int) -> str:
 @router.get("", dependencies=[Depends(require_authenticated)])
 def list_my_orgs(request: Request):
     """List orgs the current user belongs to."""
+    grace_days = get_org_delete_grace_days()
     if not AUTH_ENABLED:
-        return {"orgs": [], "deleted_orgs": []}
+        return {"orgs": [], "deleted_orgs": [], "org_delete_grace_days": grace_days}
     user = _get_user(request)
     store = get_org_store()
     orgs = store.list_user_orgs(user.user_id)
-    grace_seconds = get_org_delete_grace_days() * 86400
+    grace_seconds = grace_days * 86400
     deleted = [
         {
             "org_id": o.org_id,
@@ -115,6 +141,7 @@ def list_my_orgs(request: Request):
     return {
         "orgs": [o.to_dict() for o in orgs],
         "deleted_orgs": deleted,
+        "org_delete_grace_days": grace_days,
         "team_orgs_owned": sum(o.owner_id == user.user_id and not o.personal for o in orgs),
         "team_orgs_limit": MAX_TEAM_ORGS.get(user.tier, 0),
     }
@@ -152,19 +179,22 @@ def get_org(org_id: str, request: Request):
 
 @router.delete("/{org_id}", dependencies=[Depends(require_authenticated)])
 def delete_org(org_id: str, request: Request):
-    """Soft-delete an org. Must be the org owner or platform admin."""
+    """Soft-delete an org. Repeating DELETE on a deleted org re-runs job cancellation."""
     user = _get_user(request)
     store = get_org_store()
-    org = store.get_org(org_id)
+    org = store.get_org(org_id, include_deleted=True)
     if not org:
         raise HTTPException(status_code=404, detail="Org not found")
     if org.personal:
         raise HTTPException(status_code=400, detail="Cannot delete personal org")
     if not user.is_admin and org.owner_id != user.user_id:
         raise HTTPException(status_code=403, detail="Only the org owner can delete this org")
+    if org.deleted_at is not None:
+        _stop_org_work(org_id)
+        return {"status": "deleted"}
     if store.delete_org(org_id):
-        cancelled_jobs = _cancel_org_jobs(org_id)
-        _unregister_org_nodes(org_id)
+        cancelled_jobs = _stop_org_work(org_id)
+        _refresh_member_sockets(store, org_id)
         from ..audit import audit_from_request
 
         audit_from_request(
@@ -212,6 +242,7 @@ def restore_org(org_id: str, request: Request):
     except OrgRestoreExpired:
         raise HTTPException(status_code=410, detail="This organization can no longer be restored") from None
 
+    _refresh_member_sockets(store, org_id)
     from ..audit import audit_from_request
 
     audit_from_request(

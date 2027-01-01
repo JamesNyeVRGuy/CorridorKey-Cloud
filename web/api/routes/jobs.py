@@ -13,6 +13,7 @@ from backend.job_queue import GPUJob, JobType
 from ..auth import get_current_user
 from ..credit_guard import (
     check_credit_balance,
+    check_credit_balance_by_org,
     estimate_wall_clock_seconds,
     job_price,
     job_price_for_job,
@@ -487,10 +488,27 @@ def retry_shard_group(group_id: str, request: Request):
     """Re-submit failed shards from a group. Only the submitter or platform admin."""
     queue = get_queue()
     _check_shard_group_ownership(queue, group_id, request)
-    with _submit_lock(request):
+    all_jobs = list(queue.queue_snapshot) + queue.running_jobs + list(queue.history_snapshot)
+    group_org_id = next((j.org_id for j in all_jobs if j.shard_group == group_id and j.org_id), None)
+    if group_org_id:
+        from ..orgs import get_org_store
+
+        if get_org_store().get_org(group_org_id) is None:
+            raise HTTPException(status_code=404, detail="Organization not found")
+    with owner_credit_lock(group_org_id) if group_org_id else _submit_lock(request):
         failed_shards = [j for j in queue.history_snapshot if j.shard_group == group_id and j.status.value == "failed"]
         retry_price = sum(job_price_for_job(j, status="queued") for j in failed_shards)
-        check_credit_balance(request, estimated_seconds=retry_price)
+        if group_org_id:
+            from ..auth import AUTH_ENABLED
+
+            user = get_current_user(request)
+            if AUTH_ENABLED and (not user or not user.is_admin):
+                try:
+                    check_credit_balance_by_org(group_org_id, retry_price)
+                except ValueError as e:
+                    raise HTTPException(status_code=402, detail=str(e)) from None
+        else:
+            check_credit_balance(request, estimated_seconds=retry_price)
         new_jobs = queue.retry_failed_shards(group_id)
     return {
         "status": "retried",

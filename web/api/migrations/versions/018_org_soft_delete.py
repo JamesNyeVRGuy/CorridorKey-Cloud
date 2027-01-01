@@ -7,6 +7,9 @@ Create Date: 2026-12-31
 Deleted team orgs keep their row (with ``deleted_at`` set) for
 ``CK_ORG_DELETE_GRACE_DAYS`` days so they can be restored before their clips
 are removed and their credits are settled.
+
+Stop all old API replicas before upgrading so no running replica ignores
+``deleted_at`` or hard-deletes rows.
 """
 
 from alembic import op

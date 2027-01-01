@@ -267,7 +267,7 @@ class Budget:
 
 def get_budget(org_id: str) -> Budget:
     store = get_org_store()
-    org = store.get_org(org_id)
+    org = store.get_org(org_id, include_deleted=True)
     others = (
         [o.org_id for o in store.list_owned_orgs(org.owner_id, include_deleted=True) if o.org_id != org_id]
         if org
