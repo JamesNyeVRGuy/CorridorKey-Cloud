@@ -14,10 +14,7 @@ export default function LandingNav({ onStartKeying, onSectionLink }: LandingNavP
 	return (
 		<nav className={styles.nav} aria-label="Landing">
 			<Link href="/" className={styles.logo}>
-				<img src="/Corridor_Digital_Logo.svg" alt="" />
-				<span>
-					CorridorKey <i className={styles.logoCloud}>Cloud</i>
-				</span>
+				CorridorKey <i className={styles.logoCloud}>Cloud</i>
 			</Link>
 			<a
 				href="#how-it-works"

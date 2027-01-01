@@ -144,7 +144,11 @@ export default function Home() {
 		<div className={styles.landing}>
 			<LandingNav onStartKeying={startKeying} onSectionLink={scrollToSection} />
 			<main>
-				<LandingHero onStartKeying={startKeying} onJoinFarm={joinFarm} />
+				<LandingHero
+					reducedMotion={reducedMotion}
+					onStartKeying={startKeying}
+					onJoinFarm={joinFarm}
+				/>
 				<LandingDiagram reducedMotion={reducedMotion} />
 				<LandingFarm stats={stats} />
 				<LandingJoin onJoinFarm={joinFarm} onStartKeying={startKeying} />

@@ -7,14 +7,15 @@ import HeroStage from './HeroStage';
 import styles from './landing.module.css';
 
 interface LandingHeroProps {
+	reducedMotion: boolean;
 	onStartKeying: (e: MouseEvent<HTMLAnchorElement>) => void;
 	onJoinFarm: (e: MouseEvent<HTMLAnchorElement>) => void;
 }
 
-export default function LandingHero({ onStartKeying, onJoinFarm }: LandingHeroProps) {
+export default function LandingHero({ reducedMotion, onStartKeying, onJoinFarm }: LandingHeroProps) {
 	return (
 		<header>
-			<HeroStage />
+			<HeroStage reducedMotion={reducedMotion} />
 
 			<div className={`${styles.wrap} ${styles.headlineGrid}`}>
 				<h1>
