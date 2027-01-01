@@ -205,7 +205,10 @@ resp = requests.post(f"{BASE}/api/jobs/inference", headers=HEADERS, json={
     "clip_names": ["my_clip"],
     "params": {"despill_strength": 0.8}
 })
-jobs = resp.json()
+result = resp.json()
+jobs = result["queued"]
+# Clips over a GPU hour, frame or job limit: [{"clip_name": ..., "reason": ...}]
+left_out = result["left_out"]
 
 # Check job status
 status = requests.get(f"{BASE}/api/jobs", headers=HEADERS).json()
