@@ -98,6 +98,12 @@ def test_uploads_ignore_hidden_files_and_sidecars(uploads):
     assert result["frame_count"] == 1
 
 
+def test_zip_made_by_macos_from_a_folder(uploads):
+    names = ["seq/0001.png", "seq/0002.png", "__MACOSX/seq/._0001.png", "__MACOSX/._seq.png"]
+    result = asyncio.run(upload_routes.upload_frames(_file("f.zip", _zip(names)), None))
+    assert result["frame_count"] == 2
+
+
 def test_mixed_folder_counts_the_same_everywhere(tmp_path):
     frames = tmp_path / "Frames"
     frames.mkdir()

@@ -55,6 +55,10 @@ def _is_frame(filename: str) -> bool:
     return is_image_file(filename) and not is_sidecar_file(filename)
 
 
+def _folders(path: str) -> list[str]:
+    return [d for d in os.listdir(path) if os.path.isdir(os.path.join(path, d)) and not is_sidecar_file(d)]
+
+
 def _refuse_unsupported_frames(names: list[str]) -> None:
     """Reject the whole ZIP, before extraction drops the files without notice."""
     bad = unsupported_images(names)
@@ -215,7 +219,7 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
             # Find image files — may be at root or in a single subdirectory
             image_files = [f for f in os.listdir(extract_dir) if _is_frame(f)]
             if not image_files:
-                subdirs = [d for d in os.listdir(extract_dir) if os.path.isdir(os.path.join(extract_dir, d))]
+                subdirs = _folders(extract_dir)
                 if len(subdirs) == 1:
                     subdir_path = os.path.join(extract_dir, subdirs[0])
                     image_files = [f for f in os.listdir(subdir_path) if _is_frame(f)]
@@ -442,7 +446,7 @@ async def upload_videomama_mask(clip_name: str, file: UploadFile, request: Reque
 
             image_files = [f for f in os.listdir(extract_dir) if _is_frame(f)]
             if not image_files:
-                subdirs = [d for d in os.listdir(extract_dir) if os.path.isdir(os.path.join(extract_dir, d))]
+                subdirs = _folders(extract_dir)
                 if len(subdirs) == 1:
                     extract_dir = os.path.join(extract_dir, subdirs[0])
                     image_files = [f for f in os.listdir(extract_dir) if _is_frame(f)]
