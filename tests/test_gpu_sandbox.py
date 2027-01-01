@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +27,7 @@ from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.service import CorridorKeyService
 from web.api import auth, gpu_sandbox, gpu_sandbox_worker, media_confine, org_isolation, worker
 from web.api.media_validate import InvalidMedia
+from web.api.routes import system
 from web.api.state import InMemoryJobState
 
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="sandbox needs Linux")
@@ -54,7 +58,15 @@ _SECRETS = (
 
 @pytest.fixture(autouse=True)
 def _environment(monkeypatch, tmp_path):
-    for name in ("CK_LOCAL_GPU_SANDBOX", "CK_MEDIA_SANDBOX", "CK_WEIGHTS_DIR", "CK_VMS_DIR"):
+    for name in (
+        "CK_LOCAL_GPU_SANDBOX",
+        "CK_LOCAL_GPU_SCOPE",
+        "CK_LOCAL_GPU_MEMORY_MB",
+        "CK_LOCAL_GPU_SECONDS_PER_FRAME",
+        "CK_MEDIA_SANDBOX",
+        "CK_WEIGHTS_DIR",
+        "CK_VMS_DIR",
+    ):
         monkeypatch.delenv(name, raising=False)
     for name in _SECRETS:
         monkeypatch.setenv(name, f"secret-{name}")
@@ -69,6 +81,11 @@ def _clip(clips_dir: Path, name: str = "shot") -> Path:
     frames.mkdir(parents=True)
     assert cv2.imwrite(str(frames / "frame_000000.png"), np.zeros((16, 24, 3), np.uint8))
     return clips_dir / name
+
+
+def _sign_in_on(monkeypatch, base: Path) -> None:
+    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+    monkeypatch.setattr(org_isolation, "_base_clips_dir", str(base))
 
 
 @pytest.fixture
@@ -152,6 +169,7 @@ def test_policy_reaches_only_the_scope_and_runtime(tmp_path):
 def test_confinement_is_applied_with_the_policy(monkeypatch):
     calls = {}
     monkeypatch.setattr(gpu_sandbox_worker.resource, "setrlimit", lambda *a: None)
+    monkeypatch.setattr(gpu_sandbox_worker, "prefer_oom_kill", lambda: None)
     monkeypatch.setattr(media_confine, "restrict_filesystem", lambda **kw: calls.update(fs=kw) or True)
     monkeypatch.setattr(media_confine, "block_syscalls", lambda **kw: calls.update(syscalls=kw))
     policy = {"read": ["/r"], "write": ["/w"], "execute": ["/x"], "links": ["/s"]}
@@ -160,11 +178,17 @@ def test_confinement_is_applied_with_the_policy(monkeypatch):
     assert calls["syscalls"] == {"allow_exec": True, "allow_processes": True, "allow_unix_sockets": True}
 
 
-def test_scope_is_the_organization_folder(monkeypatch, tmp_path):
-    monkeypatch.setattr(auth, "AUTH_ENABLED", True)
-    monkeypatch.setattr(org_isolation, "_base_clips_dir", str(tmp_path))
+@pytest.mark.parametrize(
+    ("setting", "per_org"),
+    [(None, False), ("", False), ("clip", False), ("organization", False), ("org", True), (" ORG ", True)],
+)
+def test_scope_is_the_clip_unless_set_to_org(monkeypatch, tmp_path, setting, per_org):
+    _sign_in_on(monkeypatch, tmp_path)
+    if setting is not None:
+        monkeypatch.setenv("CK_LOCAL_GPU_SCOPE", setting)
     clip = _clip(tmp_path / "org-a")
-    assert gpu_sandbox.job_scope(str(clip), str(tmp_path / "org-a")) == os.path.realpath(tmp_path / "org-a")
+    expected = tmp_path / "org-a" if per_org else clip
+    assert gpu_sandbox.job_scope(str(clip), str(tmp_path / "org-a")) == os.path.realpath(expected)
     # No organization: the base directory would expose every tenant.
     assert gpu_sandbox.job_scope(str(clip), str(tmp_path)) == os.path.realpath(clip)
     with pytest.raises(CorridorKeyError):
@@ -244,6 +268,85 @@ def test_callbacks_fire_and_the_worker_is_reused_within_a_scope(pool, events, tm
 
 
 @linux_only
+@pytest.mark.parametrize("setting", ["clip", "org"])
+def test_with_sign_in_on_the_worker_is_reused_for_the_same_clip(pool, events, monkeypatch, tmp_path, setting):
+    _sign_in_on(monkeypatch, tmp_path)
+    monkeypatch.setenv("CK_LOCAL_GPU_SCOPE", setting)
+    org = tmp_path / "org-a"
+    _clip(org, "one"), _clip(org, "two")
+    queue = InMemoryJobState()
+
+    def run(name: str) -> int:
+        job = _submit(queue, name)
+        _run(queue, job, org)
+        assert job.status == JobStatus.COMPLETED, job.error_message
+        return _worker_pid(org / name)
+
+    pid = run("one")
+    assert run("one") == pid
+    other = run("two")
+    assert (other == pid) == (setting == "org")
+    assert _alive(pid) == (setting == "org")
+
+
+@linux_only
+@needs_landlock
+@pytest.mark.parametrize(("setting", "outcome"), [("clip", "PermissionError"), ("org", "allowed")])
+def test_another_clip_of_the_organization_is_out_of_reach(pool, events, monkeypatch, tmp_path, setting, outcome):
+    _sign_in_on(monkeypatch, tmp_path)
+    monkeypatch.setenv("CK_LOCAL_GPU_SCOPE", setting)
+    org = tmp_path / "org-a"
+    clip = _clip(org)
+    sibling = _clip(org, "other") / "Frames" / "frame_000000.png"
+    nowhere = str(tmp_path / "nowhere")
+    targets = dict.fromkeys(("other_org", "app_secret", "outside", "unix_socket"), nowhere)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="probe", targets={**targets, "sibling": str(sibling)})
+    _run(queue, job, org)
+    assert job.status == JobStatus.COMPLETED, job.error_message
+    seen = json.loads((clip / "probe.json").read_text())
+    assert (seen["read_sibling"], seen["write_sibling"], seen["write_clip"]) == (outcome, outcome, "allowed")
+
+
+@linux_only
+def test_a_recreated_clip_gets_a_new_worker(pool, events, monkeypatch, tmp_path, caplog):
+    _sign_in_on(monkeypatch, tmp_path)
+    org = tmp_path / "org-a"
+    clip = _clip(org)
+    queue = InMemoryJobState()
+    with caplog.at_level("INFO", logger="web.api.gpu_sandbox"):
+        _run(queue, _submit(queue), org)
+        first = _worker_pid(clip)
+        shutil.rmtree(clip)
+        _clip(org)
+        job = _submit(queue)
+        _run(queue, job, org)
+    assert job.status == JobStatus.COMPLETED, job.error_message
+    assert _worker_pid(clip) != first
+    logged = [r.getMessage() for r in caplog.records if r.name == "web.api.gpu_sandbox"]
+    assert any(line.startswith("Started a GPU worker; ready in ") for line in logged)
+    assert any(line.startswith("Replaced the GPU worker (the folder was recreated); ready in ") for line in logged)
+    assert not any("shot" in line or "org-a" in line for line in logged)
+
+
+@linux_only
+def test_closing_a_worker_ends_every_process_it_started(pool, events, tmp_path):
+    clip = _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="leave_child")
+    _run(queue, job, tmp_path)
+    assert job.status == JobStatus.COMPLETED, job.error_message
+    child = int((clip / "child.pid").read_text())
+    assert _alive(child)
+    gpu_sandbox.unload()
+    try:
+        _wait_for(lambda: not _alive(child), 5)
+    finally:
+        if _alive(child):
+            os.kill(child, signal.SIGKILL)
+
+
+@linux_only
 @needs_landlock
 def test_a_running_worker_holds_no_secrets_and_cannot_reach_out(pool, events, tmp_path, tmp_path_factory):
     clip = _clip(tmp_path / "org-a")
@@ -316,6 +419,19 @@ def test_failures_fail_the_job_and_replace_the_worker(pool, events, tmp_path, mo
 
 
 @linux_only
+def test_a_repeated_done_does_not_complete_the_next_job(pool, events, tmp_path):
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    _run(queue, _submit(queue, fake="twice"), tmp_path)
+    process = pool._slots[0].worker.proc
+    time.sleep(1)  # the second "done" is now waiting in the pipe
+    job = _submit(queue, fake="oom")
+    _run(queue, job, tmp_path)
+    assert process.poll() is not None  # the same worker took the job, and its failure replaced it
+    assert job.status == JobStatus.FAILED
+
+
+@linux_only
 def test_invalid_input_fails_the_job_without_naming_files(pool, events, tmp_path):
     clip = _clip(tmp_path)
     (clip / "Frames" / "frame_000000.png").write_bytes(b"not a png")
@@ -337,6 +453,409 @@ def test_unload_stops_the_idle_worker(pool, events, tmp_path):
     gpu_sandbox.unload()
     assert process.poll() is not None
     assert pool._slots[0].worker is None
+
+
+# --- Worker logs ---
+
+
+def _worker_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "web.api.gpu_sandbox.worker"]
+
+
+@linux_only
+def test_worker_output_reaches_the_api_log_and_never_stalls_the_job(pool, events, tmp_path, caplog):
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="noisy")
+    with caplog.at_level("INFO"):
+        thread = _start(queue, job, tmp_path)
+        thread.join(timeout=60)
+        assert not thread.is_alive()
+        gpu_sandbox.unload()
+    assert job.status == JobStatus.COMPLETED, job.error_message
+    lines = _worker_lines(caplog)
+    assert "[gpu-worker 0] hello from the worker" in lines
+    assert len(lines) < 1000  # 100000 were written
+    assert any("suppressed" in line for line in lines)
+
+
+def _forwarded(caplog, data: bytes) -> list[str]:
+    read, write = os.pipe()
+    thread = threading.Thread(target=gpu_sandbox._forward_log, args=(os.fdopen(read, "rb", 0), "0"))
+    with caplog.at_level("INFO"):
+        thread.start()
+        with os.fdopen(write, "wb") as stream:
+            stream.write(data)
+        thread.join(timeout=10)
+    return [line.removeprefix("[gpu-worker 0] ") for line in _worker_lines(caplog)]
+
+
+def test_worker_log_lines_are_cleaned(caplog):
+    data = (
+        b"\x1b[31mred\x1b[0m \x1b]0;title\x07a\tb\x00\x08\xe2\x80\xa8c\r\n"
+        b" 10%|#\r 99%|##\r100%|###\n"
+        b"\n" + b"y" * 100_000 + b"\n" + b"bad \xff\nlast"
+    )
+    assert _forwarded(caplog, data) == ["red a bc", "100%|###", "y" * 2000, "bad \ufffd", "last"]
+
+
+def test_worker_log_lines_are_limited_per_second(caplog, monkeypatch):
+    monkeypatch.setattr(gpu_sandbox.time, "monotonic", lambda: 100.0)
+    lines = _forwarded(caplog, b"x\n" * 60)
+    assert lines == ["x"] * 50 + ["suppressed 10 log lines"]
+
+
+# --- VRAM without nvidia-smi ---
+
+
+@linux_only
+def test_vram_comes_from_the_worker_when_nvidia_smi_is_missing(pool, events, tmp_path, monkeypatch):
+    service = MagicMock()
+    service.get_vram_info.return_value = {}
+    monkeypatch.setattr(system, "get_service", lambda: service)
+    monkeypatch.setattr(system, "_nvidia_smi_vram", lambda: None)
+    assert not system.get_vram().available
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    _run(queue, _submit(queue), tmp_path)
+    info = system.get_vram()
+    assert (info.available, info.total, info.free, info.name) == (True, 8.0, 6.0, "fake")
+    gpu_sandbox.unload()
+    assert not system.get_vram().available
+
+
+def test_impossible_vram_values_are_dropped():
+    info = gpu_sandbox._vram({"total": float("nan"), "free": float("inf"), "reserved": 10**400, "allocated": -1})
+    assert info == {"name": ""}
+
+
+# --- Time, cancel and memory limits ---
+
+
+def _start(queue: InMemoryJobState, job: GPUJob, clips_dir: Path) -> threading.Thread:
+    thread = threading.Thread(target=_run, args=(queue, job, clips_dir), daemon=True)
+    thread.start()
+    return thread
+
+
+def _wait_for(condition, seconds: float = 60) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def _held_pids(clip: Path) -> list[int]:
+    """The worker's and its child's pid, once the fake engine is stuck."""
+    path = clip / "pids.json"
+    _wait_for(lambda: path.exists() and path.read_text().endswith("]"))
+    return json.loads(path.read_text())
+
+
+def _assert_stopped_and_replaced(pool, queue, clips_dir: Path, pids: list[int]) -> None:
+    assert pool._slots[0].worker is None and not pool._slots[0].busy
+    _wait_for(lambda: not any(map(_alive, pids)), 5)
+    again = _submit(queue)
+    _run(queue, again, clips_dir)
+    assert again.status == JobStatus.COMPLETED, again.error_message
+    assert _worker_pid(clips_dir / "shot") not in pids
+
+
+@linux_only
+def test_cancel_kills_a_worker_that_ignores_it(pool, events, tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_sandbox, "_CANCEL_GRACE", 1.0)
+    clip = _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="hang")
+    thread = _start(queue, job, tmp_path)
+    pids = _held_pids(clip)
+    for pid in pids:  # the worker, and the child that inherits it
+        assert Path(f"/proc/{pid}/oom_score_adj").read_text().strip() == "1000"
+    assert worker.cancel_local_job(job.id)
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert job.status == JobStatus.CANCELLED
+    assert _statuses(events) == ["running", "cancelled"]
+    _assert_stopped_and_replaced(pool, queue, tmp_path, pids)
+
+
+@linux_only
+def test_a_job_over_its_time_limit_is_stopped(pool, events, tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_sandbox, "_JOB_BASE_SECONDS", 2)
+    monkeypatch.setenv("CK_LOCAL_GPU_SECONDS_PER_FRAME", "1")
+    clip = _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="hang")
+    thread = _start(queue, job, tmp_path)
+    pids = _held_pids(clip)
+    thread.join(timeout=50)
+    assert not thread.is_alive()
+    assert job.status == JobStatus.FAILED
+    assert events.send_job_status.call_args.kwargs["error"] == "Processing took too long and was stopped."
+    monkeypatch.setattr(gpu_sandbox, "_JOB_BASE_SECONDS", 1800)
+    _assert_stopped_and_replaced(pool, queue, tmp_path, pids)
+
+
+@linux_only
+@pytest.mark.parametrize(("own_mb", "child_mb"), [(400, 0), (0, 400), (250, 250)], ids=["own", "child", "both"])
+def test_a_worker_over_the_memory_limit_is_stopped(pool, events, tmp_path, monkeypatch, own_mb, child_mb):
+    clip = _clip(tmp_path)
+    queue = InMemoryJobState()
+    _run(queue, _submit(queue), tmp_path)
+    idle = gpu_sandbox.group_usage(pool._slots[0].worker.proc.pid)[0]
+    monkeypatch.setenv("CK_LOCAL_GPU_MEMORY_MB", str((idle >> 20) + 350))
+    job = _submit(queue, fake="hang", own_mb=own_mb, child_mb=child_mb)
+    thread = _start(queue, job, tmp_path)
+    pids = _held_pids(clip)
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+    assert job.status == JobStatus.FAILED
+    assert events.send_job_status.call_args.kwargs["error"] == "Processing used too much memory and was stopped."
+    _assert_stopped_and_replaced(pool, queue, tmp_path, pids)
+
+
+@linux_only
+def test_the_slot_is_released_when_closing_the_worker_fails(pool, events, tmp_path, monkeypatch, caplog):
+    close = gpu_sandbox._Worker.close
+
+    def stuck(self):
+        close(self)
+        raise subprocess.TimeoutExpired("gpu worker", 30)
+
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="oom")
+    with monkeypatch.context() as patch:
+        patch.setattr(gpu_sandbox._Worker, "close", stuck)
+        thread = _start(queue, job, tmp_path)
+        thread.join(timeout=50)
+    assert job.status == JobStatus.FAILED
+    assert events.send_job_status.call_args.kwargs["error"].startswith("GPU ran out of memory")
+    assert pool._slots[0].worker is None and not pool._slots[0].busy
+    assert "Could not stop GPU worker" in caplog.text
+    again = _submit(queue)
+    _run(queue, again, tmp_path)
+    assert again.status == JobStatus.COMPLETED
+
+
+@linux_only
+def test_cancel_ends_a_job_whose_worker_filled_the_request_pipe(pool, events, tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_sandbox, "_SEND_TIMEOUT", 0.5)
+    monkeypatch.setattr(gpu_sandbox, "_CANCEL_GRACE", 0.5)
+    clip = _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="jam_hang")
+    thread = _start(queue, job, tmp_path)
+    pids = _held_pids(clip)
+    assert worker.cancel_local_job(job.id)
+    thread.join(timeout=10)
+    stuck = thread.is_alive()
+    if stuck:
+        os.killpg(pids[0], signal.SIGKILL)
+    assert not stuck
+    assert job.status == JobStatus.CANCELLED
+    _assert_stopped_and_replaced(pool, queue, tmp_path, pids)
+
+
+@linux_only
+def test_a_warm_worker_that_takes_no_requests_is_replaced(pool, events, tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_sandbox, "_SEND_TIMEOUT", 0.5)
+    clip = _clip(tmp_path)
+    queue = InMemoryJobState()
+    _run(queue, _submit(queue, fake="jam"), tmp_path)
+    jammed = _worker_pid(clip)
+    assert pool._slots[0].worker.proc.pid == jammed
+
+    job = _submit(queue)
+    thread = _start(queue, job, tmp_path)
+    thread.join(timeout=30)
+    stuck = thread.is_alive()
+    if stuck:
+        os.killpg(jammed, signal.SIGKILL)
+    assert not stuck
+    assert job.status == JobStatus.COMPLETED, job.error_message
+    assert _worker_pid(clip) != jammed
+
+
+@linux_only
+def test_a_large_request_gets_through(pool, events, tmp_path):
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    for _ in range(2):  # a new worker, then a warm one
+        job = _submit(queue, padding="x" * (4 << 20))
+        _run(queue, job, tmp_path)
+        assert job.status == JobStatus.COMPLETED, job.error_message
+
+
+@linux_only
+@pytest.mark.parametrize("ending", ["worker dies", "time limit"])
+def test_a_cancelled_job_that_ends_in_the_grace_period_is_cancelled(pool, events, tmp_path, monkeypatch, ending):
+    dies = ending == "worker dies"
+    if not dies:
+        monkeypatch.setattr(gpu_sandbox, "_JOB_BASE_SECONDS", 2)
+        monkeypatch.setenv("CK_LOCAL_GPU_SECONDS_PER_FRAME", "1")
+    _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="die_after_cancel" if dies else "hang")
+    thread = _start(queue, job, tmp_path)
+    _wait_for(lambda: events.send_job_progress.called)
+    assert worker.cancel_local_job(job.id)
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+    assert job.status == JobStatus.CANCELLED
+    assert _statuses(events) == ["running", "cancelled"]
+
+
+@linux_only
+def test_a_worker_that_lowers_its_oom_score_is_stopped(pool, events, tmp_path):
+    # Anyone may lower the score as far as the value this process started with.
+    score = int(Path("/proc/self/oom_score_adj").read_text())
+    if score >= 1000:
+        pytest.skip("already the first choice of the OOM killer")
+    clip = _clip(tmp_path)
+    queue = InMemoryJobState()
+    job = _submit(queue, fake="lower_oom", score=score)
+    thread = _start(queue, job, tmp_path)
+    # It can be stopped before it has started holding, so wait for the end only.
+    thread.join(timeout=60)
+    stopped = not thread.is_alive()
+    if not stopped:
+        os.killpg(_held_pids(clip)[0], signal.SIGKILL)
+    assert stopped
+    assert job.status == JobStatus.FAILED
+    assert events.send_job_status.call_args.kwargs["error"] == "Processing changed a safety setting and was stopped."
+
+
+def test_a_flood_of_messages_does_not_postpone_the_limits(monkeypatch):
+    monkeypatch.setattr(gpu_sandbox, "group_usage", lambda pgid: (0, 1000))
+    flood = SimpleNamespace(
+        proc=SimpleNamespace(pid=0),
+        prefers_oom_kill=True,
+        receive=lambda timeout: [{"type": "warning", "message": "x"}] * 5000,
+    )
+    job = SimpleNamespace(id="j", clip_name="shot", is_cancelled=False)
+    started = time.monotonic()
+    with pytest.raises(CorridorKeyError, match="took too long"):
+        gpu_sandbox.GPUSandbox()._follow(flood, job, 0.2, None, None, lambda message: time.sleep(0.001), None)
+    assert time.monotonic() - started < 2
+
+
+def test_a_waiting_job_starts_when_a_slot_is_released():
+    pool = gpu_sandbox.GPUSandbox()
+    slot = pool._acquire("a")
+    got = []
+    thread = threading.Thread(target=lambda: got.append(pool._acquire("b")), daemon=True)
+    thread.start()
+    thread.join(timeout=0.2)
+    assert not got
+    pool._release(slot, keep=False)
+    thread.join(timeout=2)
+    assert got == [slot]
+
+
+def _spawn(code: str) -> subprocess.Popen:
+    """A process in its own group that runs ``code``, then waits to be killed."""
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-c", f"import mmap, time\n{code}\nprint(flush=True)\ntime.sleep(60)"],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    proc.stdout.readline()
+    return proc
+
+
+def _kill(*procs: subprocess.Popen) -> None:
+    for proc in procs:
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+
+
+@linux_only
+def test_shared_memory_counts():
+    proc = _spawn("data = mmap.mmap(-1, 200 << 20)\ndata.write(bytes(200 << 20))")
+    try:
+        assert gpu_sandbox.group_usage(proc.pid)[0] >= 200 << 20
+    finally:
+        _kill(proc)
+
+
+@linux_only
+def test_an_unrelated_process_does_not_count():
+    small, big = _spawn(""), _spawn("data = b'x' * (200 << 20)")
+    try:
+        assert gpu_sandbox.group_usage(small.pid)[0] < 100 << 20
+    finally:
+        _kill(small, big)
+
+
+def test_swapped_memory_counts(monkeypatch):
+    files = {
+        "/proc/7/stat": "7 (a worker) S 1 7 7",
+        "/proc/7/status": "RssAnon:\t 1 kB\nRssFile:\t 900 kB\nRssShmem:\t 2 kB\nVmSwap:\t 4 kB\n",
+        "/proc/7/oom_score_adj": "1000\n",
+    }
+    monkeypatch.setattr(gpu_sandbox.os, "listdir", lambda path: ["7", "self"])
+    monkeypatch.setattr(gpu_sandbox, "_read_text", files.__getitem__)
+    assert gpu_sandbox.group_usage(7) == (7 * 1024, 1000)
+
+
+def test_time_limit_grows_with_the_frame_count(monkeypatch):
+    def seconds(frames):
+        return gpu_sandbox.job_seconds(SimpleNamespace(input_asset=SimpleNamespace(frame_count=frames)))
+
+    assert seconds(100) == 1800 + 30 * 100
+    assert seconds(10**12) == 86400
+    assert seconds(-(10**17)) == 1800
+    assert gpu_sandbox.job_seconds(SimpleNamespace(input_asset=None)) == 1800
+    monkeypatch.setenv("CK_LOCAL_GPU_SECONDS_PER_FRAME", "2.5")
+    assert seconds(100) == 2050
+    monkeypatch.setenv("CK_LOCAL_GPU_SECONDS_PER_FRAME", "nonsense")
+    assert seconds(100) == 4800
+    monkeypatch.setenv("CK_LOCAL_GPU_SECONDS_PER_FRAME", "0")
+    assert seconds(100) is None
+
+
+@pytest.mark.parametrize(("cgroup", "expected"), [("max\n", 12), ("8589934592\n", 6), (None, 12)])
+def test_memory_limit_defaults_to_three_quarters(monkeypatch, cgroup, expected):
+    def read(path):
+        if path == "/proc/meminfo":
+            return "MemTotal:       16777216 kB\n"
+        if cgroup is None:
+            raise FileNotFoundError(path)
+        return cgroup
+
+    monkeypatch.setattr(gpu_sandbox, "_read_text", read)
+    assert gpu_sandbox.memory_limit() == expected * 1024**3
+    monkeypatch.setenv("CK_LOCAL_GPU_MEMORY_MB", "0")
+    assert gpu_sandbox.memory_limit() == expected * 1024**3
+    monkeypatch.setenv("CK_LOCAL_GPU_MEMORY_MB", "2048")
+    assert gpu_sandbox.memory_limit() == 2 * 1024**3
+    assert gpu_sandbox.memory_limit(2) == 2 * 1024**3
+    monkeypatch.delenv("CK_LOCAL_GPU_MEMORY_MB")
+    assert gpu_sandbox.memory_limit(2) == expected * 1024**3 // 2
+
+
+def test_memory_limit_reads_a_cgroup_v1_limit(monkeypatch):
+    files = {
+        "/proc/meminfo": "MemTotal:       16777216 kB\n",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes": "8589934592\n",
+    }
+
+    def read(path):
+        if path not in files:
+            raise FileNotFoundError(path)
+        return files[path]
+
+    monkeypatch.setattr(gpu_sandbox, "_read_text", read)
+    assert gpu_sandbox.memory_limit() == 6 * 1024**3
 
 
 # --- Opting out ---

@@ -12,8 +12,7 @@ Settings:
   (default 3600 = 1 hour). Allows new orgs to submit jobs before
   they've set up nodes.
 - CK_CREDIT_SECONDS_PER_FRAME_INFERENCE: credit GPU-seconds per frame for
-  keying (default 1.5). The legacy gvm_alpha and videomama_alpha job types run
-  the same CorridorKey 2.0 inference, so they cost the same.
+  keying (default 1.5).
 Invalid, negative, or non-finite rate overrides fall back to their defaults.
 
 Hours an org earns with its nodes, or gets from an admin, are its own. Free
@@ -48,21 +47,17 @@ CREDIT_GRACE = float(os.environ.get("CK_CREDIT_GRACE", "3600").strip())
 # Fixed credit rates (GPU-seconds per frame) by job type. CPU jobs are free.
 _DEFAULT_RATES: dict[str, float] = {
     "inference": 1.5,
-    "gvm_alpha": 1.5,
-    "videomama_alpha": 1.5,
     "video_extract": 0.0,
     "video_stitch": 0.0,
 }
 
-_RATE_ENV_VARS: dict[str, str] = dict.fromkeys(
-    ("inference", "gvm_alpha", "videomama_alpha"), "CK_CREDIT_SECONDS_PER_FRAME_INFERENCE"
-)
+_RATE_ENV_VARS: dict[str, str] = {
+    "inference": "CK_CREDIT_SECONDS_PER_FRAME_INFERENCE",
+}
 
 # Default wall-clock seconds-per-frame estimates when no history is available.
 _DEFAULT_SPF = {
     "inference": 1.5,
-    "gvm_alpha": 1.5,
-    "videomama_alpha": 1.5,
     "video_extract": 0.05,
     "video_stitch": 0.02,
 }

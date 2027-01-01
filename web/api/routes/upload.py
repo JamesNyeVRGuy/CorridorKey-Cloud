@@ -10,6 +10,7 @@ import zipfile
 
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile
 
+from backend.frame_numbers import SUPPORTED_FRAMES_TEXT, is_sidecar_file, list_names, unsupported_images
 from backend.job_queue import GPUJob, JobType
 from backend.project import (
     create_project,
@@ -19,8 +20,9 @@ from backend.project import (
 )
 
 from .. import media_sandbox
+from ..clip_retention import load_retention_context
 from ..deps import get_queue, get_service
-from ..org_isolation import resolve_clips_dir
+from ..org_isolation import resolve_clips_dir, resolve_org_id
 from ..path_security import safe_extract_zip
 from ..routes import clips as _clips_mod
 from ..storage_quota import check_storage_quota, finish_upload
@@ -48,6 +50,40 @@ async def _save_upload(file: UploadFile, dest: str) -> None:
                     detail=f"Upload exceeds maximum size ({_MAX_UPLOAD_BYTES // (1024 * 1024)} MB)",
                 )
             f.write(chunk)
+
+
+def _is_frame(filename: str) -> bool:
+    return is_image_file(filename) and not is_sidecar_file(filename)
+
+
+def _find_frames(extract_dir: str) -> tuple[str, list[str]]:
+    """Return the one folder of an extracted ZIP that holds frames, and the frame names."""
+    found: dict[str, list[str]] = {}
+    for path, dirs, files in os.walk(extract_dir):  # does not follow symlinked folders
+        dirs[:] = sorted(d for d in dirs if not is_sidecar_file(d))
+        frames = [f for f in files if _is_frame(f) and not os.path.islink(os.path.join(path, f))]
+        if frames:
+            found[path] = frames
+    if not found:
+        raise HTTPException(status_code=400, detail=f"No image files found in zip. {SUPPORTED_FRAMES_TEXT}")
+    if len(found) > 1:
+        names = ["the top folder" if p == extract_dir else os.path.relpath(p, extract_dir) for p in found]
+        raise HTTPException(
+            status_code=400,
+            detail=f"Frames are in more than one folder: {list_names(names, full_paths=True)}. "
+            "Put the frames of one clip in one folder.",
+        )
+    return found.popitem()
+
+
+def _refuse_unsupported_frames(names: list[str]) -> None:
+    """Reject the whole ZIP, before extraction drops the files without notice."""
+    bad = unsupported_images(names)
+    if bad:
+        raise HTTPException(
+            status_code=400,
+            detail=f"These files can't be keyed: {list_names(bad)}. {SUPPORTED_FRAMES_TEXT}",
+        )
 
 
 @router.post("/video", summary="Upload video file")
@@ -146,16 +182,15 @@ async def upload_video(
                     user = get_current_user(request)
                     if user:
                         job.submitted_by = user.user_id
-                        from ..org_isolation import resolve_org_id
-
-                        job.org_id = resolve_org_id(request)
+                        job.org_id = resolve_org_id(request)  # the org the file was just saved in
                     if queue.submit(job):
                         extract_jobs.append(job.id)
                         logger.info(f"Auto-queued extraction job {job.id} for '{clip.name}'")
 
+        retention_ctx = load_retention_context(resolve_org_id(request))
         return {
             "status": "ok",
-            "clips": [_clips_mod._clip_to_schema(c) for c in new_clips],
+            "clips": [_clips_mod._clip_to_schema(c, retention=retention_ctx.for_clip(c.root_path)) for c in new_clips],
             "extract_jobs": extract_jobs,
         }
     finally:
@@ -166,9 +201,9 @@ async def upload_video(
 async def upload_frames(file: UploadFile, request: Request, name: str | None = None):
     """Upload a zip of image frames to create a new clip.
 
-    The zip should contain image files (PNG, EXR, JPG, etc.) at the
-    top level or in a single subdirectory. They'll be placed into
-    a new project's Frames/ directory.
+    The zip should contain image files (PNG, EXR, JPG, etc.) in one
+    folder, at any depth. They'll be placed into a new project's
+    Frames/ directory.
     """
     if not file.filename:
         raise HTTPException(status_code=400, detail="No filename provided")
@@ -192,22 +227,12 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
             extract_dir = os.path.join(tmpdir, "extracted")
             try:
                 with zipfile.ZipFile(zip_path, "r") as zf:
+                    _refuse_unsupported_frames(zf.namelist())
                     safe_extract_zip(zf, extract_dir)
             except zipfile.BadZipFile:
                 raise HTTPException(status_code=400, detail="Invalid zip file") from None
 
-            # Find image files — may be at root or in a single subdirectory
-            image_files = [f for f in os.listdir(extract_dir) if is_image_file(f)]
-            if not image_files:
-                subdirs = [d for d in os.listdir(extract_dir) if os.path.isdir(os.path.join(extract_dir, d))]
-                if len(subdirs) == 1:
-                    subdir_path = os.path.join(extract_dir, subdirs[0])
-                    image_files = [f for f in os.listdir(subdir_path) if is_image_file(f)]
-                    if image_files:
-                        extract_dir = subdir_path
-
-            if not image_files:
-                raise HTTPException(status_code=400, detail="No image files found in zip")
+            frame_dir, image_files = _find_frames(extract_dir)
 
             # Create project structure manually (create_project expects video)
             from datetime import datetime
@@ -226,7 +251,7 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
             os.makedirs(frames_dir, exist_ok=True)
 
             for fname in sorted(image_files):
-                src = os.path.join(extract_dir, fname)
+                src = os.path.join(frame_dir, fname)
                 dst = os.path.join(frames_dir, fname)
                 shutil.copy2(src, dst)
 
@@ -245,9 +270,10 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
         clips = service.scan_clips(resolve_clips_dir(request))
         new_clips = [c for c in clips if c.root_path.startswith(project_dir)]
 
+        retention_ctx = load_retention_context(resolve_org_id(request))
         return {
             "status": "ok",
-            "clips": [_clips_mod._clip_to_schema(c) for c in new_clips],
+            "clips": [_clips_mod._clip_to_schema(c, retention=retention_ctx.for_clip(c.root_path)) for c in new_clips],
             "frame_count": len(image_files),
         }
     finally:
@@ -264,24 +290,24 @@ async def upload_images(
 ):
     """Upload one or more image files directly (no zip required).
 
-    Accepts PNG, JPG, EXR, TIFF, BMP, DPX files. When `project` is set,
+    Accepts PNG, JPG and EXR files. When `project` is set,
     adds to that existing project. Otherwise creates a new project.
     """
     if not files:
         raise HTTPException(status_code=400, detail="No files provided")
 
     # Validate all files are images
-    for f in files:
-        if not f.filename:
-            raise HTTPException(status_code=400, detail="File missing filename")
-        safe_name = os.path.basename(f.filename)
-        if not is_image_file(safe_name):
-            ext = os.path.splitext(safe_name)[1]
-            raise HTTPException(
-                status_code=400,
-                detail=f"Not a supported image format (got {ext}). "
-                "Supported: .png, .jpg, .jpeg, .exr, .tif, .tiff, .bmp, .dpx",
-            )
+    if any(not f.filename for f in files):
+        raise HTTPException(status_code=400, detail="File missing filename")
+    files = [f for f in files if not is_sidecar_file(os.path.basename(f.filename))]
+    if not files:
+        raise HTTPException(status_code=400, detail=f"No image files to upload. {SUPPORTED_FRAMES_TEXT}")
+    bad = [os.path.basename(f.filename) for f in files if not is_image_file(f.filename)]
+    if bad:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Not a supported image format: {list_names(bad)}. {SUPPORTED_FRAMES_TEXT}",
+        )
 
     check_storage_quota(request)
     try:
@@ -360,9 +386,10 @@ async def upload_images(
         clips = service.scan_clips(resolve_clips_dir(request))
         new_clips = [c for c in clips if c.root_path.startswith(project_dir)]
 
+        retention_ctx = load_retention_context(resolve_org_id(request))
         return {
             "status": "ok",
-            "clips": [_clips_mod._clip_to_schema(c) for c in new_clips],
+            "clips": [_clips_mod._clip_to_schema(c, retention=retention_ctx.for_clip(c.root_path)) for c in new_clips],
             "frame_count": len(saved_files),
         }
     finally:
@@ -382,12 +409,17 @@ def upload_alpha_hint_legacy(clip_name: str, file: UploadFile, request: Request)
 
     info = upload_alpha_hint(clip_name, request, file)
     clip = _find_clip(request, clip_name)
-    return {"status": "ok", "clip": _clip_to_schema(clip), "alpha_frames": info.frames}
+    retention_ctx = load_retention_context(resolve_org_id(request))
+    return {
+        "status": "ok",
+        "clip": _clip_to_schema(clip, retention=retention_ctx.for_clip(clip.root_path)),
+        "alpha_frames": info.frames,
+    }
 
 
-@router.post("/mask/{clip_name}", summary="Upload VideoMaMa mask frames")
+@router.post("/mask/{clip_name}", summary="Upload mask frames")
 async def upload_videomama_mask(clip_name: str, file: UploadFile, request: Request):
-    """Upload VideoMaMa mask hint frames (zip) for an existing clip.
+    """Upload mask hint frames (zip) for an existing clip.
 
     Extracts images into the clip's VideoMamaMaskHint/ directory.
     Transitions clip to MASKED state.
@@ -419,34 +451,32 @@ async def upload_videomama_mask(clip_name: str, file: UploadFile, request: Reque
             extract_dir = os.path.join(tmpdir, "extracted")
             try:
                 with zipfile.ZipFile(zip_path, "r") as zf:
+                    _refuse_unsupported_frames(zf.namelist())
                     safe_extract_zip(zf, extract_dir)
             except zipfile.BadZipFile:
                 raise HTTPException(status_code=400, detail="Invalid zip file") from None
 
-            image_files = [f for f in os.listdir(extract_dir) if is_image_file(f)]
-            if not image_files:
-                subdirs = [d for d in os.listdir(extract_dir) if os.path.isdir(os.path.join(extract_dir, d))]
-                if len(subdirs) == 1:
-                    extract_dir = os.path.join(extract_dir, subdirs[0])
-                    image_files = [f for f in os.listdir(extract_dir) if is_image_file(f)]
-
-            if not image_files:
-                raise HTTPException(status_code=400, detail="No image files found in zip")
+            frame_dir, image_files = _find_frames(extract_dir)
 
             mask_dir = os.path.join(clip.root_path, "VideoMamaMaskHint")
             os.makedirs(mask_dir, exist_ok=True)
 
             for fname in sorted(image_files):
-                src = os.path.join(extract_dir, fname)
+                src = os.path.join(frame_dir, fname)
                 dst = os.path.join(mask_dir, fname)
                 shutil.copy2(src, dst)
 
         clips = service.scan_clips(resolve_clips_dir(request))
         updated = next((c for c in clips if c.name == clip_name), None)
 
+        retention_ctx = load_retention_context(resolve_org_id(request))
         return {
             "status": "ok",
-            "clip": _clips_mod._clip_to_schema(updated) if updated else None,
+            "clip": (
+                _clips_mod._clip_to_schema(updated, retention=retention_ctx.for_clip(updated.root_path))
+                if updated
+                else None
+            ),
             "mask_frames": len(image_files),
         }
     finally:

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ChangeEvent, CSSProperties, PointerEvent, SyntheticEvent } from 'react';
-import { api, getFileTransferBase } from '@/lib/api';
+import { api, authFetch, getFileTransferBase } from '@/lib/api';
 import {
 	formatFrameCounter,
 	formatNotReadyHint,
@@ -11,6 +11,7 @@ import {
 } from '@/lib/frames';
 import { clampViewerPasses, PASS_LABELS } from '@/lib/passes';
 import type { ViewerMode as Mode } from '@/lib/passes';
+import type { RetentionNotice } from '@/lib/retention';
 import {
 	ArrowLeftRight,
 	ChevronDown,
@@ -44,7 +45,7 @@ import styles from './FrameViewer.module.css';
 
 /** Keyboard shortcut hint shown at the end of a menu item. */
 function Kbd({ children }: { children: string }) {
-	return <kbd className="ml-auto font-mono text-[10px] text-muted-foreground">{children}</kbd>;
+	return <kbd className="ml-auto tabular-nums text-[10px] text-muted-foreground">{children}</kbd>;
 }
 
 type CompareMode = 'split' | 'wipe';
@@ -135,6 +136,8 @@ interface FrameViewerProps {
 	onMarkIn?: (frame: number) => void;
 	onMarkOut?: (frame: number) => void;
 	onClearMarks?: () => void;
+	/** Optional retention message shown above the Download action. */
+	retentionNotice?: RetentionNotice | null;
 }
 
 export default function FrameViewer({
@@ -150,6 +153,7 @@ export default function FrameViewer({
 	onMarkIn,
 	onMarkOut,
 	onClearMarks,
+	retentionNotice = null,
 }: FrameViewerProps) {
 	const [currentFrame, setCurrentFrame] = useState(0);
 	// Latest frame and mark handlers for the window key listener.
@@ -501,15 +505,9 @@ export default function FrameViewer({
 		let stopped = false;
 		const timer = setInterval(async () => {
 			try {
-				const headers: Record<string, string> = {};
-				const tk = localStorage.getItem('ck:auth_token');
-				if (tk) headers['Authorization'] = `Bearer ${tk}`;
-				const orgId = localStorage.getItem('ck:active_org');
-				if (orgId) headers['X-Org-Id'] = orgId;
 				const base = getFileTransferBase();
-				const res = await fetch(
-					`${base}/api/preview/${encodeURIComponent(clipName)}/${selectedPass}/video/progress?fps=${playbackFps}`,
-					{ headers }
+				const res = await authFetch(
+					`${base}/api/preview/${encodeURIComponent(clipName)}/${selectedPass}/video/progress?fps=${playbackFps}`
 				);
 				const data = await res.json();
 				if (stopped) return;
@@ -640,26 +638,26 @@ export default function FrameViewer({
 				<>
 					<div className={styles['compare-side']}>
 						{frameNotReady ? (
-							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
+							<div className={styles['not-ready-overlay']}><span>Not yet rendered</span></div>
 						) : imgUrl ? (
 							<>
 								<img src={imgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
 								{fullRes && fullResImgUrl && <img src={fullResImgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass} full resolution`} onLoad={() => markFullResLoaded(fullResImgUrl)} style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
 							</>
 						) : null}
-						<span className={cx(styles['compare-label'], 'mono')}>{PASS_LABELS[selectedPass] ?? selectedPass}</span>
+						<span className={styles['compare-label']}>{PASS_LABELS[selectedPass] ?? selectedPass}</span>
 					</div>
 					<div className={styles['compare-divider']} />
 					<div className={styles['compare-side']}>
 						{compareNotReady ? (
-							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
+							<div className={styles['not-ready-overlay']}><span>Not yet rendered</span></div>
 						) : compareUrl ? (
 							<>
 								<img src={compareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass}`} onLoad={onImgLoad} style={{ opacity: compareFullResLoaded ? 0 : undefined }} />
 								{fullRes && fullResCompareUrl && <img src={fullResCompareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass} full resolution`} onLoad={() => markFullResLoaded(fullResCompareUrl)} style={{ opacity: compareFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
 							</>
 						) : null}
-						<span className={cx(styles['compare-label'], 'mono')}>{PASS_LABELS[comparePass] ?? comparePass}</span>
+						<span className={styles['compare-label']}>{PASS_LABELS[comparePass] ?? comparePass}</span>
 					</div>
 				</>
 			) : mode === 'compare' && compareMode === 'wipe' ? (
@@ -667,7 +665,7 @@ export default function FrameViewer({
 					{/* Wipe: B layer (full, right side) */}
 					<div className={cx(styles['wipe-layer'], styles['wipe-b'])}>
 						{compareNotReady ? (
-							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
+							<div className={styles['not-ready-overlay']}><span>Not yet rendered</span></div>
 						) : compareUrl ? (
 							<>
 								<img src={compareUrl} crossOrigin="use-credentials" alt={`Compare — ${comparePass}`} onLoad={onImgLoad} style={{ opacity: compareFullResLoaded ? 0 : undefined }} />
@@ -678,7 +676,7 @@ export default function FrameViewer({
 					{/* Wipe: A layer (clipped, left side) */}
 					<div className={cx(styles['wipe-layer'], styles['wipe-a'])} style={{ clipPath: `inset(0 ${100 - wipePos}% 0 0)` }}>
 						{frameNotReady ? (
-							<div className={styles['not-ready-overlay']}><span className="mono">Not yet rendered</span></div>
+							<div className={styles['not-ready-overlay']}><span>Not yet rendered</span></div>
 						) : imgUrl ? (
 							<>
 								<img src={imgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
@@ -699,12 +697,12 @@ export default function FrameViewer({
 							<svg width="8" height="16" viewBox="0 0 8 16" fill="none"><path d="M2 4v8M6 4v8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" /></svg>
 						</div>
 					</div>
-					<span className={cx(styles['compare-label'], 'mono', styles['wipe-label-a'])} style={{ left: '8px' }}>{PASS_LABELS[selectedPass] ?? selectedPass}</span>
-					<span className={cx(styles['compare-label'], 'mono', styles['wipe-label-b'])} style={{ right: '8px' }}>{PASS_LABELS[comparePass] ?? comparePass}</span>
+					<span className={cx(styles['compare-label'], styles['wipe-label-a'])} style={{ left: '8px' }}>{PASS_LABELS[selectedPass] ?? selectedPass}</span>
+					<span className={cx(styles['compare-label'], styles['wipe-label-b'])} style={{ right: '8px' }}>{PASS_LABELS[comparePass] ?? comparePass}</span>
 				</>
 			) : mode === 'video' && (encodeStatus === 'encoding' || encodeStatus === 'stitching') ? (
 				<div className={styles['encode-progress']}>
-					<div className={cx(styles['encode-label'], 'mono')}>
+					<div className={styles['encode-label']}>
 						{encodeStatus === 'stitching'
 							? 'Stitching video...'
 							: <>Converting frames... {encodeCurrent} / {encodeTotal}</>}
@@ -716,15 +714,15 @@ export default function FrameViewer({
 						/>
 					</div>
 					{encodeTotal > 0 && (
-						<span className={cx(styles['encode-pct'], 'mono')}>{Math.round((encodeCurrent / encodeTotal) * 100)}%</span>
+						<span className={styles['encode-pct']}>{Math.round((encodeCurrent / encodeTotal) * 100)}%</span>
 					)}
 				</div>
 			) : mode === 'video' && videoUrl ? (
 				<video src={videoUrl} crossOrigin="use-credentials" controls loop autoPlay className={styles['video-player']} onLoadedMetadata={onVideoMetadata} />
 			) : frameNotReady ? (
 				<div className={styles['not-ready-overlay']}>
-					<span className="mono">Not yet rendered</span>
-					<span className={cx(styles['not-ready-hint'], 'mono')}>{formatNotReadyHint(currentFrame, completedFrames)}</span>
+					<span>Not yet rendered</span>
+					<span className={styles['not-ready-hint']}>{formatNotReadyHint(currentFrame, completedFrames)}</span>
 				</div>
 			) : imgUrl && !error ? (
 				<>
@@ -754,13 +752,13 @@ export default function FrameViewer({
 				<div className={styles.overlay}><div className={styles.spinner} /></div>
 			)}
 			{error && mode === 'frame' && (
-				<div className={styles.overlay}><span className="mono">Frame unavailable</span></div>
+				<div className={styles.overlay}><span>Frame unavailable</span></div>
 			)}
 			{frameCount === 0 && !videoUrl && (
-				<div className={styles.overlay}><span className="mono">No frames</span></div>
+				<div className={styles.overlay}><span>No frames</span></div>
 			)}
 			{isZoomed && (
-				<button type="button" className={cx(styles['zoom-badge'], 'mono')} onClick={resetZoom} title="Reset zoom (0)">
+				<button type="button" className={styles['zoom-badge']} onClick={resetZoom} title="Reset zoom (0)">
 					{Math.round(view.zoom * 100)}%
 				</button>
 			)}
@@ -789,10 +787,10 @@ export default function FrameViewer({
 						</Button>
 						{canMark && (
 							<>
-								<Button variant="ghost" size="sm" className={cx('h-7 px-1.5 font-mono text-[11px]', inPoint != null && 'text-primary')} onClick={() => onMarkIn?.(clampedFrame)} title={inPoint != null ? `Mark in at this frame (I) · in is ${inPoint}, Shift+I jumps there` : 'Mark in at this frame (I)'} aria-label="Mark in">
+								<Button variant="ghost" size="sm" className={cx('h-7 px-1.5 tabular-nums text-[11px]', inPoint != null && 'text-primary')} onClick={() => onMarkIn?.(clampedFrame)} title={inPoint != null ? `Mark in at this frame (I) · in is ${inPoint}, Shift+I jumps there` : 'Mark in at this frame (I)'} aria-label="Mark in">
 									[I
 								</Button>
-								<Button variant="ghost" size="sm" className={cx('h-7 px-1.5 font-mono text-[11px]', outPoint != null && 'text-primary')} onClick={() => onMarkOut?.(clampedFrame)} title={outPoint != null ? `Mark out at this frame (O) · out is ${outPoint}, Shift+O jumps there` : 'Mark out at this frame (O)'} aria-label="Mark out">
+								<Button variant="ghost" size="sm" className={cx('h-7 px-1.5 tabular-nums text-[11px]', outPoint != null && 'text-primary')} onClick={() => onMarkOut?.(clampedFrame)} title={outPoint != null ? `Mark out at this frame (O) · out is ${outPoint}, Shift+O jumps there` : 'Mark out at this frame (O)'} aria-label="Mark out">
 									O]
 								</Button>
 								{hasMarks && (
@@ -826,7 +824,7 @@ export default function FrameViewer({
 								aria-valuetext={formatScrubberValueText(currentFrame, frameCount)}
 							/>
 						</div>
-						<span className={cx(styles.counter, 'mono')} title="Current frame / last frame (frame numbers start at 0)">
+						<span className={styles.counter} title="Current frame / last frame (frame numbers start at 0)">
 							{counter.current}
 							<span className={styles['counter-total']}> / {counter.total}</span>
 						</span>
@@ -834,7 +832,7 @@ export default function FrameViewer({
 				)}
 				{mode === 'video' && frameCount > 1 && (
 					<div className={styles.transport}>
-						<span className={cx(styles['bar-label'], 'mono')}>Preview video</span>
+						<span className={styles['bar-label']}>Preview video</span>
 						<Select value={String(playbackFps)} onValueChange={(v) => changeFps(Number(v))}>
 							<SelectTrigger size="sm" className="h-7 w-[86px] px-2 text-xs" aria-label="Playback FPS" title="Changing FPS re-encodes the preview">
 								<SelectValue />
@@ -858,7 +856,7 @@ export default function FrameViewer({
 						>
 							{mode === 'compare' ? (
 								<span className="flex min-w-0 items-center gap-1.5 *:data-[slot=select-value]:line-clamp-1">
-									<span className={cx(styles['bar-label'], 'mono')} aria-hidden="true">A</span>
+									<span className={styles['bar-label']} aria-hidden="true">A</span>
 									<SelectValue />
 								</span>
 							) : (
@@ -879,7 +877,7 @@ export default function FrameViewer({
 							<Select value={comparePass} onValueChange={setComparePass}>
 								<SelectTrigger size="sm" className="h-7 w-[118px] px-2 text-xs max-md:w-auto max-md:min-w-[96px] max-md:flex-1" aria-label="Pass B" title="Pass B (right)">
 									<span className="flex min-w-0 items-center gap-1.5 *:data-[slot=select-value]:line-clamp-1">
-										<span className={cx(styles['bar-label'], 'mono')} aria-hidden="true">B</span>
+										<span className={styles['bar-label']} aria-hidden="true">B</span>
 										<SelectValue />
 									</span>
 								</SelectTrigger>
@@ -923,14 +921,14 @@ export default function FrameViewer({
 					)}
 					<DropdownMenu>
 						<DropdownMenuTrigger asChild>
-							<Button variant="ghost" size="sm" className="h-7 gap-1 px-2 font-mono text-[11px]" title="Zoom" aria-label="Zoom">
+							<Button variant="ghost" size="sm" className="h-7 gap-1 px-2 tabular-nums text-[11px]" title="Zoom" aria-label="Zoom">
 								{isZoomed ? `${Math.round(view.zoom * 100)}%` : 'Fit'}
 								{(fullRes || fullResToggled) && <span className="text-primary">·HD</span>}
 								<ChevronDown className="size-3 opacity-60" aria-hidden="true" />
 							</Button>
 						</DropdownMenuTrigger>
 						<DropdownMenuContent align="end" side="top" className="w-48">
-							<DropdownMenuLabel>ZOOM</DropdownMenuLabel>
+							<DropdownMenuLabel>Zoom</DropdownMenuLabel>
 							<DropdownMenuRadioGroup
 								value={zoomIs(1) ? '1' : zoomIs(2) ? '2' : zoomIs(4) ? '4' : ''}
 								onValueChange={(v) => setView(v === '1' ? RESET_VIEW : (cur) => ({ ...cur, zoom: Number(v) }))}
@@ -955,7 +953,7 @@ export default function FrameViewer({
 							</Button>
 						</DropdownMenuTrigger>
 						<DropdownMenuContent align="end" side="top" className="w-56">
-							<DropdownMenuLabel className="flex items-center">BACKGROUND <Kbd>B</Kbd></DropdownMenuLabel>
+							<DropdownMenuLabel className="flex items-center">Background <Kbd>B</Kbd></DropdownMenuLabel>
 							<DropdownMenuRadioGroup value={bgMode} onValueChange={(v) => setBgMode(v as BgMode)}>
 								{BG_MODES.map((m) => (
 									<DropdownMenuRadioItem key={m} value={m}>{BG_LABELS[m]}</DropdownMenuRadioItem>
@@ -973,6 +971,18 @@ export default function FrameViewer({
 							{downloadUrl && (
 								<>
 									<DropdownMenuSeparator />
+									{retentionNotice && (
+										<p
+											className={cx(
+												'px-2 pt-1 pb-1.5 text-xs leading-snug',
+												retentionNotice.urgent
+													? 'text-[var(--state-raw)]'
+													: 'text-muted-foreground',
+											)}
+										>
+											{retentionNotice.text}
+										</p>
+									)}
 									<DropdownMenuItem asChild>
 										<a href={downloadUrl}>
 											<Download aria-hidden="true" />

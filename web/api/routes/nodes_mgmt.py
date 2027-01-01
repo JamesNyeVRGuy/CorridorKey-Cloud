@@ -28,6 +28,7 @@ from ..node_tokens import NodeToken, get_node_token_store
 from ..nodes import NodeInfo, NodeSchedule
 from ..orgs import Org, get_org_store
 from ..replica_liveness import is_local_claimer
+from ..result_verification import public_job_type
 from ..tier_guard import require_member
 from ..ws import manager
 
@@ -286,7 +287,8 @@ def get_node_metrics(node_id: str, request: Request):
         fps = j.total_frames / duration if duration > 0 and j.total_frames > 0 else 0
         entry: dict = {
             "job_id": j.id,
-            "job_type": j.job_type.value,
+            # A check must look like any other job to the node's owner.
+            "job_type": public_job_type(j),
             "status": j.status.value,
             "total_frames": j.total_frames,
             "duration_seconds": round(duration, 1),

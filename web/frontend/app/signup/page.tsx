@@ -4,7 +4,10 @@ import { Suspense, useEffect, useRef, useState, type KeyboardEvent } from 'react
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { login } from '@/lib/auth';
-import styles from './page.module.css';
+import { consumeAfterAuthPath } from '@/lib/entry';
+import AuthLayout from '@/components/auth/AuthLayout';
+import { Button } from '@/components/ui/button';
+import styles from '@/components/auth/auth.module.css';
 
 interface TurnstileApi {
 	render: (container: HTMLElement, opts: Record<string, unknown>) => string;
@@ -136,7 +139,7 @@ function SignupForm() {
 			// status "active": the account is confirmed, sign in right away.
 			try {
 				await login(email, password);
-				router.push('/clips');
+				router.push(consumeAfterAuthPath());
 			} catch {
 				router.push('/login');
 			}
@@ -154,104 +157,101 @@ function SignupForm() {
 	return (
 		<>
 			<title>Sign Up — CorridorKey</title>
-			<div className={styles['auth-page']}>
-				<div className={styles['auth-card']}>
-					<img src="/Corridor_Digital_Logo.svg" alt="Corridor Digital" className={styles['auth-logo']} />
-					<div className={styles['logo-row']}>
-						<h1 className={`${styles['auth-title']} mono`}>CORRIDORKEY</h1>
-						<span className={`${styles['beta-badge']} mono`}>BETA</span>
-					</div>
-					<p className={styles['auth-subtitle']}>Create your account</p>
+			<AuthLayout title="Create your account">
+				{error && <div className={styles['auth-error']}>{error}</div>}
 
-					{error && <div className={`${styles['auth-error']} mono`}>{error}</div>}
+				<div className={styles['auth-form']}>
+					<label className={styles['auth-field']}>
+						<span className={styles['field-label']}>Name</span>
+						<input
+							type="text"
+							className={styles['auth-input']}
+							value={name}
+							onChange={(e) => setName(e.target.value)}
+							placeholder="Your name"
+							onKeyDown={onKeyDown}
+						/>
+					</label>
+					<label className={styles['auth-field']}>
+						<span className={styles['field-label']}>Email</span>
+						<input
+							type="email"
+							className={styles['auth-input']}
+							value={email}
+							onChange={(e) => setEmail(e.target.value)}
+							placeholder="you@studio.com"
+							onKeyDown={onKeyDown}
+						/>
+					</label>
+					<label className={styles['auth-field']}>
+						<span className={styles['field-label']}>Password</span>
+						<input
+							type="password"
+							className={styles['auth-input']}
+							value={password}
+							onChange={(e) => setPassword(e.target.value)}
+							placeholder="••••••••"
+							onKeyDown={onKeyDown}
+						/>
+					</label>
 
-					<div className={styles['auth-form']}>
+					<div className={styles['auth-optional']}>
+						<span className={styles['section-hint']}>Optional: tell us a bit about yourself</span>
 						<label className={styles['auth-field']}>
-							<span className={`${styles['field-label']} mono`}>NAME</span>
+							<span className={styles['field-label']}>Company / studio</span>
 							<input
 								type="text"
-								value={name}
-								onChange={(e) => setName(e.target.value)}
-								placeholder="Your name"
+								className={styles['auth-input']}
+								value={company}
+								onChange={(e) => setCompany(e.target.value)}
+								placeholder="e.g. Corridor Digital"
 								onKeyDown={onKeyDown}
 							/>
 						</label>
 						<label className={styles['auth-field']}>
-							<span className={`${styles['field-label']} mono`}>EMAIL</span>
+							<span className={styles['field-label']}>Role</span>
 							<input
-								type="email"
-								value={email}
-								onChange={(e) => setEmail(e.target.value)}
-								placeholder="you@studio.com"
+								type="text"
+								className={styles['auth-input']}
+								value={role}
+								onChange={(e) => setRole(e.target.value)}
+								placeholder="e.g. VFX Artist, Producer, Editor"
 								onKeyDown={onKeyDown}
 							/>
 						</label>
 						<label className={styles['auth-field']}>
-							<span className={`${styles['field-label']} mono`}>PASSWORD</span>
+							<span className={styles['field-label']}>How will you use CorridorKey?</span>
 							<input
-								type="password"
-								value={password}
-								onChange={(e) => setPassword(e.target.value)}
-								placeholder="••••••••"
+								type="text"
+								className={styles['auth-input']}
+								value={useCase}
+								onChange={(e) => setUseCase(e.target.value)}
+								placeholder="e.g. Green screen compositing for short films"
 								onKeyDown={onKeyDown}
 							/>
 						</label>
-
-						<div className={styles['profile-section']}>
-							<span className={styles['section-hint']}>Optional — tell us a bit about yourself</span>
-							<label className={styles['auth-field']}>
-								<span className={`${styles['field-label']} mono`}>COMPANY / STUDIO</span>
-								<input
-									type="text"
-									value={company}
-									onChange={(e) => setCompany(e.target.value)}
-									placeholder="e.g. Corridor Digital"
-									onKeyDown={onKeyDown}
-								/>
-							</label>
-							<label className={styles['auth-field']}>
-								<span className={`${styles['field-label']} mono`}>ROLE</span>
-								<input
-									type="text"
-									value={role}
-									onChange={(e) => setRole(e.target.value)}
-									placeholder="e.g. VFX Artist, Producer, Editor"
-									onKeyDown={onKeyDown}
-								/>
-							</label>
-							<label className={styles['auth-field']}>
-								<span className={`${styles['field-label']} mono`}>HOW WILL YOU USE CORRIDORKEY?</span>
-								<input
-									type="text"
-									value={useCase}
-									onChange={(e) => setUseCase(e.target.value)}
-									placeholder="e.g. Green screen compositing for short films"
-									onKeyDown={onKeyDown}
-								/>
-							</label>
-						</div>
-
-						<label className={styles['tos-check']}>
-							<input type="checkbox" checked={tosAccepted} onChange={(e) => setTosAccepted(e.target.checked)} />
-							<span>I agree to not redistribute content processed through this platform</span>
-						</label>
-						{turnstileSiteKey && <div className={styles['turnstile-wrap']} ref={setTurnstileContainer}></div>}
-						<button
-							className={styles['auth-btn']}
-							onClick={handleSignup}
-							disabled={loading || !tosAccepted || (!!turnstileSiteKey && !captchaToken)}
-						>
-							{loading ? 'Creating account...' : 'Create Account'}
-						</button>
 					</div>
 
-					<div className={styles['auth-footer']}>
-						<span>
-							Already have an account? <Link href="/login">Sign in</Link>
-						</span>
-					</div>
+					<label className={styles['tos-check']}>
+						<input type="checkbox" checked={tosAccepted} onChange={(e) => setTosAccepted(e.target.checked)} />
+						<span>I agree to not redistribute content processed through this platform</span>
+					</label>
+					{turnstileSiteKey && <div className={styles['turnstile-wrap']} ref={setTurnstileContainer}></div>}
+					<Button
+						size="xl"
+						onClick={handleSignup}
+						disabled={loading || !tosAccepted || (!!turnstileSiteKey && !captchaToken)}
+					>
+						{loading ? 'Creating account...' : 'Create account'}
+					</Button>
 				</div>
-			</div>
+
+				<div className={styles['auth-footer']}>
+					<span>
+						Already have an account? <Link href="/login">Log in</Link>
+					</span>
+				</div>
+			</AuthLayout>
 		</>
 	);
 }

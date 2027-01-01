@@ -238,7 +238,7 @@ export function SliderField({
       />
       <NumberInput
         id={id}
-        className="h-7 w-14 shrink-0 px-1.5 text-right font-mono text-xs tabular-nums"
+        className="h-7 w-14 shrink-0 px-1.5 text-right text-xs tabular-nums"
         value={value}
         min={min}
         max={max}

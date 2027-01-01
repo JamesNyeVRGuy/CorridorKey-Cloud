@@ -32,7 +32,7 @@ export default function InspectorSection({
         <span className="flex min-w-0 flex-1 items-center justify-between gap-3">
           <span>{title}</span>
           {summary != null && (
-            <span className="truncate font-mono text-xs font-normal text-muted-foreground">
+            <span className="truncate text-xs font-normal text-muted-foreground">
               {summary}
             </span>
           )}

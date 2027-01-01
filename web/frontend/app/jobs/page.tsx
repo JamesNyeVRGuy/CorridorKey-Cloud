@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { api } from '@/lib/api';
+import { api, authFetch } from '@/lib/api';
 import type { Job } from '@/lib/api';
 import { getStoredUser } from '@/lib/auth';
 import { useJobs, refreshJobs, clearDismissed } from '@/lib/stores/jobs';
@@ -131,9 +131,7 @@ export default function JobsPage() {
 		setIsAdmin(admin);
 		if (!admin) return;
 		let cancelled = false;
-		fetch('/api/admin/orgs', {
-			headers: { Authorization: `Bearer ${localStorage.getItem('ck:auth_token')}` },
-		})
+		authFetch('/api/admin/orgs')
 			.then((r) => r.json())
 			.then((data) => {
 				if (!cancelled) setOrgList(data.orgs ?? []);
@@ -334,10 +332,10 @@ export default function JobsPage() {
 				>
 					<div className={styles['shard-group-header']}>
 						<span className={styles['type-dot']} style={dotStyle} />
-						<span className={`${styles['shard-group-label']} mono`}>SHARDED</span>
+						<span className={styles['shard-group-label']}>Sharded</span>
 						<span className={styles['shard-group-clip']}>{g.clip_name}</span>
-						<span className={`${styles['shard-group-info']} mono`}>{info}</span>
-						<span className={`${styles['shard-group-expand']} mono`}>{open ? '▲' : '▼'}</span>
+						<span className={styles['shard-group-info']}>{info}</span>
+						<span className={styles['shard-group-expand']}>{open ? '▲' : '▼'}</span>
 					</div>
 					{withProgress && (
 						<ProgressBar
@@ -354,7 +352,7 @@ export default function JobsPage() {
 		);
 	}
 
-	const tabClass = (t: Tab) => `${styles.tab} ${activeTab === t ? styles.active : ''} mono`;
+	const tabClass = (t: Tab) => `${styles.tab} ${activeTab === t ? styles.active : ''}`;
 
 	return (
 		<div className={styles.page}>
@@ -397,7 +395,7 @@ export default function JobsPage() {
 				<div className={styles['filter-bar']}>
 					<input
 						type="text"
-						className={`${styles['filter-search']} mono`}
+						className={styles['filter-search']}
 						placeholder="Search clip name or job ID..."
 						aria-label="Search jobs by clip name or job ID"
 						value={searchQuery}
@@ -405,7 +403,7 @@ export default function JobsPage() {
 					/>
 					{showTypeSelect && (
 						<select
-							className={`${styles['filter-select']} mono`}
+							className={styles['filter-select']}
 							aria-label="Filter by job type"
 							value={typeFilter}
 							onChange={(e) => setTypeFilter(e.target.value)}
@@ -419,7 +417,7 @@ export default function JobsPage() {
 					)}
 					{activeTab === 'history' && (
 						<select
-							className={`${styles['filter-select']} mono`}
+							className={styles['filter-select']}
 							aria-label="Filter by status"
 							value={statusFilter}
 							onChange={(e) => setStatusFilter(e.target.value)}
@@ -432,7 +430,7 @@ export default function JobsPage() {
 					)}
 					{isAdmin && orgList.length > 0 && (
 						<select
-							className={`${styles['filter-select']} mono`}
+							className={styles['filter-select']}
 							aria-label="Filter by organization"
 							value={orgFilter}
 							onChange={(e) => setOrgFilter(e.target.value)}
@@ -524,8 +522,8 @@ export default function JobsPage() {
 					{activeTab === 'history' && (
 						<>
 							<div className={styles['history-header']}>
-								<button type="button" className={`${styles['clear-btn']} mono`} onClick={clearDismissed}>
-									SHOW ALL
+								<button type="button" className={styles['clear-btn']} onClick={clearDismissed}>
+									Show all
 								</button>
 							</div>
 							{filtered.history.length > 0 ? (

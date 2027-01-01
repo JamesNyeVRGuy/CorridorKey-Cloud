@@ -1,7 +1,6 @@
 """GPU job queue with mutual exclusion.
 
-Ensures only ONE GPU job runs at a time across all job types
-(inference, GVM alpha gen, VideoMaMa alpha gen). This prevents VRAM
+Ensures only ONE GPU job runs at a time across all job types. This prevents VRAM
 contention — CorridorKey alone needs ~22.7GB of 24GB.
 
 Design:
@@ -28,19 +27,44 @@ from enum import Enum
 from typing import Any, Callable
 
 from .errors import JobCancelledError
-from .vram import vram_meets_requirement
+from .vram import MIN_VRAM_INFERENCE_HIGH_RES_GB, vram_meets_requirement
 
 logger = logging.getLogger(__name__)
 
 
+# Removed job types that still exist in Postgres history, Redis, or old nodes'
+# accepted_types. They all map to inference in CorridorKey 2.0.
+LEGACY_JOB_TYPES: frozenset[str] = frozenset({"gvm_alpha", "videomama_alpha"})
+
+
+def normalize_job_type(value: str) -> str:
+    """Map removed legacy job type names to ``"inference"``."""
+    return "inference" if value in LEGACY_JOB_TYPES else value
+
+
+def normalize_job_types(values: list[str]) -> list[str]:
+    """``normalize_job_type`` over a list, without duplicates."""
+    return list(dict.fromkeys(normalize_job_type(v) for v in values))
+
+
 class JobType(Enum):
     INFERENCE = "inference"
-    GVM_ALPHA = "gvm_alpha"
-    VIDEOMAMA_ALPHA = "videomama_alpha"
     PREVIEW_REPROCESS = "preview_reprocess"
     VIDEO_EXTRACT = "video_extract"
     VIDEO_STITCH = "video_stitch"
+    # An inference job rendered again on another owner's node to check the first
+    # result. Nodes see it as plain "inference"; the local worker never runs it.
+    VERIFY_INFERENCE = "verify_inference"
 
+    @classmethod
+    def _missing_(cls, value: object) -> JobType | None:
+        if isinstance(value, str) and value in LEGACY_JOB_TYPES:
+            return cls.INFERENCE
+        return None
+
+
+# Job param listing the claimer tags that may not claim a verification job.
+VERIFY_NOT_BY = "_verify_not_by"
 
 _WAITING_ENGINE_PREFIX = "Waiting for a node with "
 
@@ -55,6 +79,11 @@ LOCAL_CLAIMER_PREFIX = "local:"
 def is_local_claimer(claimer_id: str | None) -> bool:
     """True for local worker claims (legacy ``"local"`` or ``"local:<instance>"``)."""
     return bool(claimer_id) and (claimer_id == LOCAL_CLAIMER or claimer_id.startswith(LOCAL_CLAIMER_PREFIX))
+
+
+def _org_key(org_id: str | None) -> str:
+    """Normalize None/empty org IDs so orgless jobs share one group."""
+    return org_id or ""
 
 
 class JobStatus(Enum):
@@ -161,6 +190,8 @@ class GPUJob:
         job.shard_index = d.get("shard_index", 0)
         job.shard_total = d.get("shard_total", 1)
         job.min_vram_gb = float(d.get("min_vram_gb", 0) or 0)
+        if d["job_type"] in LEGACY_JOB_TYPES:  # the removed matte jobs asked for more than inference needs
+            job.min_vram_gb = min(job.min_vram_gb, MIN_VRAM_INFERENCE_HIGH_RES_GB)
         raw_billable = d.get("billable_frames")
         job.billable_frames = None if raw_billable is None else max(0, int(raw_billable))
         job.current_frame = d.get("current_frame", 0)
@@ -185,7 +216,7 @@ class GPUJobQueue:
     Usage (CLI mode):
         queue = GPUJobQueue()
         queue.submit(GPUJob(JobType.INFERENCE, "shot1", params={...}))
-        queue.submit(GPUJob(JobType.GVM_ALPHA, "shot2", params={...}))
+        queue.submit(GPUJob(JobType.VIDEO_EXTRACT, "shot2", params={...}))
 
         # Process all jobs sequentially
         while queue.has_pending:
@@ -226,22 +257,29 @@ class GPUJobQueue:
         """Add a job to the queue. Returns False if duplicate detected.
 
         PREVIEW_REPROCESS uses replacement semantics — any existing preview
-        reprocess in the queue is replaced by the new one (latest-only).
+        reprocess in the queue for the same org is replaced by the new one (latest-only).
         """
         with self._lock:
-            # PREVIEW_REPROCESS: replace existing queued preview jobs (latest-only)
+            job_org = _org_key(job.org_id)
+            # PREVIEW_REPROCESS: replace existing queued preview jobs for this org (latest-only)
             if job.job_type == JobType.PREVIEW_REPROCESS:
-                replaced = [j for j in self._queue if j.job_type == JobType.PREVIEW_REPROCESS]
+                replaced = [
+                    j for j in self._queue if j.job_type == JobType.PREVIEW_REPROCESS and _org_key(j.org_id) == job_org
+                ]
                 for old in replaced:
                     self._queue.remove(old)
                     old.status = JobStatus.CANCELLED
                     logger.debug(f"Preview reprocess [{old.id}] replaced by [{job.id}]")
             else:
-                # Deduplication: reject if same clip+job_type already queued or running
+                # Deduplication: reject if same org+clip+job_type already queued or running
                 # Sharded jobs (shard_group set) bypass dedup — they're intentional splits
                 if not job.shard_group:
                     for existing in self._queue:
-                        if existing.clip_name == job.clip_name and existing.job_type == job.job_type:
+                        if (
+                            existing.clip_name == job.clip_name
+                            and existing.job_type == job.job_type
+                            and _org_key(existing.org_id) == job_org
+                        ):
                             logger.warning(
                                 f"Duplicate job rejected: {job.job_type.value} for '{job.clip_name}' "
                                 f"(already queued as {existing.id})"
@@ -251,6 +289,7 @@ class GPUJobQueue:
                         if (
                             running.clip_name == job.clip_name
                             and running.job_type == job.job_type
+                            and _org_key(running.org_id) == job_org
                             and running.status == JobStatus.RUNNING
                         ):
                             logger.warning(
@@ -260,17 +299,17 @@ class GPUJobQueue:
                             return False
 
             job.status = JobStatus.QUEUED
-            # Insert sorted by priority (higher first). Same priority = FIFO.
-            inserted = False
-            for idx in range(len(self._queue)):
-                if self._queue[idx].priority < job.priority:
-                    self._queue.insert(idx, job)
-                    inserted = True
-                    break
-            if not inserted:
-                self._queue.append(job)
+            self._insert_by_priority(job)
             logger.info(f"Job queued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
             return True
+
+    def _insert_by_priority(self, job: GPUJob) -> None:
+        """Insert sorted by priority (higher first). Same priority = FIFO. Caller holds the lock."""
+        for idx, other in enumerate(self._queue):
+            if other.priority < job.priority:
+                self._queue.insert(idx, job)
+                return
+        self._queue.append(job)
 
     def next_job(self) -> GPUJob | None:
         """Get the next pending job without starting it. Returns None if empty."""
@@ -288,6 +327,7 @@ class GPUJobQueue:
         engines: list[str] | None = None,
         default_engine: str | None = None,
         vram_gb: float | None = None,
+        claimer_tags: list[str] | None = None,
         claimer_org: str | None = None,
     ) -> GPUJob | None:
         """Atomically pop the next job and mark it as running.
@@ -298,6 +338,8 @@ class GPUJobQueue:
             org_id: Org filter — only claim jobs from this org. None = any org (CRKY-19).
             exclude_orgs: Skip jobs from these orgs (shared node opt-out).
             vram_gb: Total VRAM (GB) of the claiming GPU. None or <= 0 disables VRAM filtering.
+            claimer_tags: Who the claimer is (node, owner, org). Verification jobs
+                skip claimers sharing a tag with the node being checked.
             claimer_org: Org the claiming node belongs to. Jobs marked OWN_NODES_ONLY list who may claim them.
 
         Returns:
@@ -315,7 +357,15 @@ class GPUJobQueue:
                 if not is_local_claimer(claimer_id) and job.job_type in _LOCAL_ONLY:
                     continue
                 # Skip jobs this claimer can't handle
-                if accepted_types and job.job_type.value not in accepted_types:
+                is_verify = job.job_type == JobType.VERIFY_INFERENCE
+                seen_type = JobType.INFERENCE.value if is_verify else job.job_type.value
+                if accepted_types and seen_type not in normalize_job_types(accepted_types):
+                    continue
+                if is_verify and (
+                    is_local_claimer(claimer_id)
+                    or not claimer_tags
+                    or set(claimer_tags) & set(job.params.get(VERIFY_NOT_BY, []))
+                ):
                     continue
                 # Skip jobs from other orgs (CRKY-19)
                 if org_id and job.org_id and job.org_id != org_id:
@@ -398,8 +448,19 @@ class GPUJobQueue:
                     return True
             return False
 
+    def set_job_priority(self, job_id: str, priority: int) -> bool:
+        """Put a queued job last among jobs of *priority*. Returns False if it isn't queued."""
+        with self._lock:
+            job = next((j for j in self._queue if j.id == job_id), None)
+            if job is None:
+                return False
+            self._queue.remove(job)
+            job.priority = priority
+            self._insert_by_priority(job)
+            return True
+
     def requeue_job(self, job: GPUJob) -> None:
-        """Return a running job to the front of the queue (e.g. orphan reaper)."""
+        """Return a running job to the front of its priority group (e.g. orphan reaper)."""
         with self._lock:
             job.status = JobStatus.QUEUED
             job.claimed_by = None
@@ -411,7 +472,8 @@ class GPUJobQueue:
             job.last_progress_at = 0
             if job in self._running_jobs:
                 self._running_jobs.remove(job)
-            self._queue.appendleft(job)
+            front = next((i for i, other in enumerate(self._queue) if other.priority <= job.priority), len(self._queue))
+            self._queue.insert(front, job)
             logger.info(f"Job requeued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
     def mark_cancelled(self, job: GPUJob) -> bool:

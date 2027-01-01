@@ -11,25 +11,23 @@
 
 .code {
 	font-size: 48px;
-	letter-spacing: 0.1em;
 	color: var(--accent);
 }
 
 .title {
-	font-size: 18px;
+	font-size: 20px;
 	font-weight: 600;
 	color: var(--text-primary);
 }
 
 .text {
-	font-size: 14px;
+	font-size: 15px;
 	color: var(--text-secondary);
 }
 
 .link {
 	margin-top: var(--sp-2);
-	font-size: 12px;
-	letter-spacing: 0.1em;
+	font-size: 13px;
 	color: var(--accent);
 	border: 1px solid var(--accent-strong);
 	border-radius: var(--radius-sm);

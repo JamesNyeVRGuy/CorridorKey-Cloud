@@ -3,8 +3,14 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { authFetch } from '@/lib/api';
 import { getStoredUser, storeTokens, type AuthUser } from '@/lib/auth';
-import styles from './page.module.css';
+import { hasTeamOrg } from '@/lib/orgAccess';
+import { loadUserOrgs } from '@/lib/stores/orgs';
+import { LoadingState } from '@/components/AsyncState';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Card, CardColumn, CardGrid, Field, InlineForm, Message, OrgTypeBadge, Page, PageHeader, Row, Rows, TierBadge } from '@/components/page';
 
 interface OrgInfo {
 	org_id: string;
@@ -14,11 +20,8 @@ interface OrgInfo {
 	created_at: number;
 }
 
-async function authFetch(path: string, opts?: RequestInit) {
-	const token = localStorage.getItem('ck:auth_token');
-	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-	if (token) headers['Authorization'] = `Bearer ${token}`;
-	const res = await fetch(path, { ...opts, headers });
+async function fetchJson(path: string, opts?: RequestInit) {
+	const res = await authFetch(path, { ...opts, headers: { 'Content-Type': 'application/json' } });
 	if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
 	return res.json();
 }
@@ -49,7 +52,7 @@ export default function ProfilePage() {
 
 	async function loadOrgs() {
 		try {
-			const res = await authFetch('/api/orgs');
+			const res = await fetchJson('/api/orgs');
 			setOrgs(res.orgs);
 		} catch {
 			setOrgs([]);
@@ -66,7 +69,7 @@ export default function ProfilePage() {
 		}
 		setSavingName(true);
 		try {
-			await authFetch('/api/auth/me', {
+			await fetchJson('/api/auth/me', {
 				method: 'PATCH',
 				body: JSON.stringify({ name: trimmed }),
 			});
@@ -109,13 +112,9 @@ export default function ProfilePage() {
 		setChangingPassword(true);
 		try {
 			// Password change via server proxy
-			const token = localStorage.getItem('ck:auth_token');
-			const res = await fetch('/api/auth/password', {
+			const res = await authFetch('/api/auth/password', {
 				method: 'PUT',
-				headers: {
-					'Content-Type': 'application/json',
-					Authorization: `Bearer ${token}`,
-				},
+				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
 					current_password: currentPassword,
 					password: newPassword,
@@ -149,10 +148,11 @@ export default function ProfilePage() {
 		if (!user) return;
 		setLeavingOrg(orgId);
 		try {
-			await authFetch(`/api/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(user.id)}`, {
+			await fetchJson(`/api/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(user.id)}`, {
 				method: 'DELETE',
 			});
 			await loadOrgs();
+			void loadUserOrgs();
 		} catch {
 			// silently fail
 		} finally {
@@ -173,7 +173,7 @@ export default function ProfilePage() {
 			setEditName(current.name || '');
 			// Fetch latest name from server
 			try {
-				const me = await authFetch('/api/auth/me');
+				const me = await fetchJson('/api/auth/me');
 				if (me.name) {
 					current = { ...current, name: me.name };
 					if (!cancelled) {
@@ -186,7 +186,7 @@ export default function ProfilePage() {
 				/* ignore */
 			}
 			try {
-				const res = await authFetch('/api/orgs');
+				const res = await fetchJson('/api/orgs');
 				if (!cancelled) setOrgs(res.orgs);
 			} catch {
 				if (!cancelled) setOrgs([]);
@@ -201,149 +201,115 @@ export default function ProfilePage() {
 	return (
 		<>
 			<title>Profile — CorridorKey</title>
-			<div className={styles['profile-page']}>
+			<Page>
 				{loading ? (
-					<div className={`${styles.loading} mono`}>Loading...</div>
+					<LoadingState label="Loading profile" />
 				) : user ? (
 					<>
-						<div className={styles['profile-header']}>
-							<h1 className={`${styles['page-title']} mono`}>PROFILE</h1>
-						</div>
+						<PageHeader title="Profile" />
+						<CardGrid>
+							<CardColumn>
+								<Card title="Account">
+									<Rows>
+										<Row label="Email">{user.email}</Row>
+										<Row label="Tier">
+											<TierBadge tier={user.tier} />
+										</Row>
+									</Rows>
+								</Card>
 
-						{/* Account Info */}
-						<div className={styles.section}>
-							<h2 className={`${styles['section-title']} mono`}>ACCOUNT</h2>
-							<div className={styles['info-grid']}>
-								<div className={styles['info-row']}>
-									<span className={`${styles['info-label']} mono`}>EMAIL</span>
-									<span className={styles['info-value']}>{user.email}</span>
-								</div>
-								<div className={styles['info-row']}>
-									<span className={`${styles['info-label']} mono`}>TIER</span>
-									<span className={`${styles['tier-badge']} mono`} data-tier={user.tier}>
-										{user.tier}
-									</span>
-								</div>
-							</div>
-						</div>
+								<Card title="Display name" hint="Shown in place of your email across the site.">
+									{nameError && <Message>{nameError}</Message>}
+									{nameSuccess && <Message tone="good">{nameSuccess}</Message>}
+									<InlineForm onSubmit={() => void saveName()}>
+										<Input
+											type="text"
+											aria-label="Display name"
+											value={editName}
+											onChange={(e) => setEditName(e.target.value)}
+											placeholder="Your display name"
+											maxLength={100}
+										/>
+										<Button type="submit" disabled={savingName}>
+											{savingName ? 'Saving…' : 'Save'}
+										</Button>
+									</InlineForm>
+								</Card>
 
-						{/* Display Name */}
-						<div className={styles.section}>
-							<h2 className={`${styles['section-title']} mono`}>DISPLAY NAME</h2>
-							<div className={styles['name-form']}>
-								{nameError && <div className={`${styles['form-error']} mono`}>{nameError}</div>}
-								{nameSuccess && <div className={`${styles['form-success']} mono`}>{nameSuccess}</div>}
-								<div className={styles['name-row']}>
-									<input
-										type="text"
-										className={styles['name-input']}
-										value={editName}
-										onChange={(e) => setEditName(e.target.value)}
-										placeholder="Your display name"
-										maxLength={100}
-									/>
-									<button
-										className={`${styles.btn} ${styles['btn-primary']} mono`}
-										onClick={saveName}
-										disabled={savingName}
-									>
-										{savingName ? '...' : 'SAVE'}
-									</button>
-								</div>
-								<p className={`${styles['name-hint']} mono`}>
-									This name is shown in place of your email across the platform.
-								</p>
-							</div>
-						</div>
-
-						{/* Change Password */}
-						<div className={styles.section}>
-							<h2 className={`${styles['section-title']} mono`}>CHANGE PASSWORD</h2>
-							<div className={styles['password-form']}>
-								{passwordError && <div className={`${styles['form-error']} mono`}>{passwordError}</div>}
-								{passwordSuccess && <div className={`${styles['form-success']} mono`}>{passwordSuccess}</div>}
-								{passwordWarning && <div className={`${styles['form-error']} mono`} role="alert">{passwordWarning}</div>}
-								<label className={styles['form-field']}>
-									<span className={`${styles['field-label']} mono`}>CURRENT PASSWORD</span>
-									<input
-										type="password"
-										autoComplete="current-password"
-										value={currentPassword}
-										onChange={(e) => setCurrentPassword(e.target.value)}
-										placeholder="••••••••"
-									/>
-								</label>
-								<label className={styles['form-field']}>
-									<span className={`${styles['field-label']} mono`}>NEW PASSWORD</span>
-									<input
-										type="password"
-										autoComplete="new-password"
-										value={newPassword}
-										onChange={(e) => setNewPassword(e.target.value)}
-										placeholder="••••••••"
-									/>
-								</label>
-								<label className={styles['form-field']}>
-									<span className={`${styles['field-label']} mono`}>CONFIRM PASSWORD</span>
-									<input
-										type="password"
-										autoComplete="new-password"
-										value={confirmPassword}
-										onChange={(e) => setConfirmPassword(e.target.value)}
-										placeholder="••••••••"
-									/>
-								</label>
-								<button
-									className={`${styles.btn} ${styles['btn-primary']} mono`}
-									onClick={changePassword}
-									disabled={changingPassword}
-								>
-									{changingPassword ? 'Changing...' : 'Change Password'}
-								</button>
-							</div>
-						</div>
-
-						{/* Organizations */}
-						<div className={styles.section}>
-							<h2 className={`${styles['section-title']} mono`}>
-								ORGANIZATIONS <span className={styles.count}>{orgs.length}</span>
-							</h2>
-							{orgs.length === 0 ? (
-								<p className={styles['empty-text']}>No organization memberships.</p>
-							) : (
-								<div className={styles['org-list']}>
-									{orgs.map((org) => (
-										<Link
-											key={org.org_id}
-											href="/orgs"
-											className={styles['org-card']}
-											onClick={() => localStorage.setItem('ck:selected_org', org.org_id)}
-										>
-											<div className={styles['org-info']}>
-												<span className={styles['org-name']}>{org.name}</span>
-												{org.personal ? (
-													<span className={`${styles['org-type']} mono ${styles.personal}`}>PERSONAL</span>
-												) : (
-													<span className={`${styles['org-type']} mono ${styles.team}`}>TEAM</span>
-												)}
-											</div>
-											{!org.personal && org.owner_id !== user.id && (
-												<button
-													className={`${styles.btn} ${styles['btn-subtle']} mono`}
-													onClick={() => leaveOrg(org.org_id)}
-													disabled={leavingOrg === org.org_id}
+								{hasTeamOrg(orgs) && (
+									<Card title="Organizations">
+										<Rows>
+											{orgs.map((org) => (
+												<Row
+													key={org.org_id}
+													label={
+														<Link href={`/orgs/${org.org_id}`} className="font-semibold hover:underline">
+															{org.name}
+														</Link>
+													}
 												>
-													LEAVE
-												</button>
-											)}
-										</Link>
-									))}
-								</div>
-							)}
-						</div>
+													<OrgTypeBadge personal={org.personal} />
+													{!org.personal && org.owner_id !== user.id && (
+														<Button
+															variant="outline"
+															size="sm"
+															onClick={() => void leaveOrg(org.org_id)}
+															disabled={leavingOrg === org.org_id}
+														>
+															Leave
+														</Button>
+													)}
+												</Row>
+											))}
+										</Rows>
+									</Card>
+								)}
+							</CardColumn>
+
+							<Card title="Change password">
+								{passwordError && <Message>{passwordError}</Message>}
+								{passwordSuccess && <Message tone="good">{passwordSuccess}</Message>}
+								{passwordWarning && <Message>{passwordWarning}</Message>}
+								<form
+									className="flex flex-col gap-4"
+									onSubmit={(e) => {
+										e.preventDefault();
+										void changePassword();
+									}}
+								>
+									<Field label="Current password">
+										<Input
+											type="password"
+											autoComplete="current-password"
+											value={currentPassword}
+											onChange={(e) => setCurrentPassword(e.target.value)}
+										/>
+									</Field>
+									<Field label="New password">
+										<Input
+											type="password"
+											autoComplete="new-password"
+											value={newPassword}
+											onChange={(e) => setNewPassword(e.target.value)}
+										/>
+									</Field>
+									<Field label="Confirm password">
+										<Input
+											type="password"
+											autoComplete="new-password"
+											value={confirmPassword}
+											onChange={(e) => setConfirmPassword(e.target.value)}
+										/>
+									</Field>
+									<Button type="submit" className="self-start" disabled={changingPassword}>
+										{changingPassword ? 'Changing…' : 'Change password'}
+									</Button>
+								</form>
+							</Card>
+						</CardGrid>
 					</>
 				) : null}
-			</div>
+			</Page>
 		</>
 	);
 }
