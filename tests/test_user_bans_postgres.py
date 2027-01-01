@@ -245,8 +245,11 @@ def test_revoke_tokens_sets_the_cutoff_and_kept_session(postgres_dsn, monkeypatc
         assert start <= after.tokens_valid_after <= time.time() and after.kept_session_id == "sess-a"
         assert "tokens_valid_after" not in after.to_dict()
 
+        with conn.cursor() as cur:  # set by a host whose clock is ahead
+            cur.execute("UPDATE ck.users SET tokens_valid_after = %s WHERE user_id = %s", (start + 500, user_id))
         assert store.revoke_tokens(user_id)
-        assert store.get_user(user_id).kept_session_id == ""
+        later = store.get_user(user_id)
+        assert (later.tokens_valid_after, later.kept_session_id) == (start + 500, "")
         assert not store.revoke_tokens(str(uuid.uuid4()))
 
         with conn.cursor() as cur:

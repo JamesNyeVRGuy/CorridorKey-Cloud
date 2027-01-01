@@ -184,8 +184,9 @@ def token_revoked(record: Any, claims: dict) -> bool:
     keep = getattr(record, "kept_session_id", "")
     if keep and claims.get("session_id") == keep:
         return False
+    # A media cookie is judged by the token behind it, not by when it was minted.
     # iat has one-second resolution, so the same second counts as older.
-    return float(claims.get("iat") or 0) <= cutoff
+    return float(claims.get("token_iat", claims.get("iat")) or 0) <= cutoff
 
 
 def account_state(user_id: str, claims: dict) -> tuple[str, bool]:
@@ -307,6 +308,7 @@ def _encode_media_token(user: UserContext, now: int | None = None) -> str:
             "aud": "ck_media",
             "iss": MEDIA_COOKIE_ISSUER,
             "iat": issued_at,
+            "token_iat": user.raw_claims.get("iat", issued_at),
             "exp": issued_at + MEDIA_COOKIE_TTL,
         },
         JWT_SECRET,

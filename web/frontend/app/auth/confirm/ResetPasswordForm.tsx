@@ -23,6 +23,7 @@ export default function ResetPasswordForm({
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState('');
 	const [expired, setExpired] = useState(false);
+	const [warning, setWarning] = useState('');
 
 	async function submit() {
 		if (!newPassword) {
@@ -50,6 +51,13 @@ export default function ResetPasswordForm({
 				setError(ERRORS[data.code] ?? data.detail ?? 'Could not update password');
 				return;
 			}
+			const data = await res.json().catch(() => ({}));
+			if (data.other_sessions_revoked === false) {
+				setWarning(
+					'Password updated. Other devices may still be signed in. Sign out on those devices, or ask an administrator to end your sessions.',
+				);
+				return;
+			}
 			onSuccess();
 		} catch {
 			setError('Could not update password');
@@ -61,7 +69,16 @@ export default function ResetPasswordForm({
 	return (
 		<div className={styles['auth-form']}>
 			{error && <div className={`${styles['auth-error']} mono`}>{error}</div>}
-			{expired ? (
+			{warning ? (
+				<>
+					<div className={`${styles['auth-error']} mono`} role="alert">
+						{warning}
+					</div>
+					<button className={styles['auth-btn']} onClick={onSuccess}>
+						Continue to sign in
+					</button>
+				</>
+			) : expired ? (
 				<Link href="/login" className={styles.retry}>
 					Request a new reset link
 				</Link>

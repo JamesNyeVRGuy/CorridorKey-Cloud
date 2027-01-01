@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -51,10 +52,26 @@ AUTH_TIMEOUT_SECONDS = 5.0
 # How often an open socket rechecks its account, in case no close message arrives
 ACCOUNT_RECHECK_SECONDS = 30.0
 
+# Rechecks share the database pool, which fails when empty instead of waiting
+_MAX_CONCURRENT_RECHECKS = 3
+_recheck_slots: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+
+
+def _recheck_semaphore() -> asyncio.Semaphore:
+    """The semaphore of the running loop; one cannot be shared between loops."""
+    global _recheck_slots
+    loop = asyncio.get_running_loop()
+    if _recheck_slots is None or _recheck_slots[0] is not loop:
+        _recheck_slots = (loop, asyncio.Semaphore(_MAX_CONCURRENT_RECHECKS))
+    return _recheck_slots[1]
+
+
 # RFC 6455 "service restart": the client should reconnect.
 CLOSE_SERVICE_RESTART = 1012
 RESTART_REASON = "Service restart"
 _CLOSE_TIMEOUT = 5.0
+# Shorter when closing one user's sockets: a client that never answers is not waited for
+_USER_CLOSE_TIMEOUT = 2.0
 
 
 @dataclass
@@ -207,20 +224,24 @@ class ConnectionManager:
             c for c in self._connections if c.user_id == user_id and not (keep_session and c.session_id == keep_session)
         ]
         reason = "Session ended" if code == 4001 else "Account suspended"
-        for conn in matches:
-            try:
-                await conn.ws.close(code=code, reason=reason)
-            except Exception:
-                logger.debug("Could not close a user's WebSocket", exc_info=True)
-            await self.disconnect_async(conn.ws)
+        # Removed first, so nothing more is sent to them while a close waits for its reply.
+        closing = {id(c) for c in matches}
+        self._connections = [c for c in self._connections if id(c) not in closing]
+        await self._close_removed(matches, code, reason, _USER_CLOSE_TIMEOUT)
 
     async def close_all(self, code: int = CLOSE_SERVICE_RESTART, reason: str = RESTART_REASON) -> None:
         """Close every socket, so clients reconnect to another replica."""
         connections, self._connections = self._connections, []
+        await self._close_removed(connections, code, reason, _CLOSE_TIMEOUT)
+
+    async def _close_removed(
+        self, connections: list[AuthenticatedConnection], code: int, reason: str, timeout: float
+    ) -> None:
+        """Close, all at once, connections already taken off the list."""
 
         async def _close(conn: AuthenticatedConnection) -> None:
             try:
-                await asyncio.wait_for(conn.ws.close(code=code, reason=reason), _CLOSE_TIMEOUT)
+                await asyncio.wait_for(conn.ws.close(code=code, reason=reason), timeout)
             except Exception:
                 logger.debug("Could not close WebSocket", exc_info=True)
             if conn.ws_slot is not None:
@@ -638,6 +659,8 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             return
         import time
 
+        # Random first wait, so sockets that connected together do not recheck together.
+        wait = random.uniform(0, ACCOUNT_RECHECK_SECONDS)
         while True:
             remaining = expires_at - time.time()
             if remaining <= 0:
@@ -646,11 +669,13 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 except Exception:
                     pass
                 return
-            await asyncio.sleep(min(remaining, ACCOUNT_RECHECK_SECONDS))
+            await asyncio.sleep(min(remaining, wait))
+            wait = ACCOUNT_RECHECK_SECONDS
             if not AUTH_ENABLED:
                 continue
             try:
-                _, banned = await asyncio.to_thread(account_state, user_id, claims)
+                async with _recheck_semaphore():
+                    _, banned = await asyncio.to_thread(account_state, user_id, claims)
                 if not banned:
                     continue
                 code, reason = 4003, "Account suspended"

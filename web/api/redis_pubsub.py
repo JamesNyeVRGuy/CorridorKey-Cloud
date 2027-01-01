@@ -20,6 +20,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 _subscriber_task: asyncio.Task | None = None
+_close_tasks: set[asyncio.Task] = set()  # held so they are not garbage collected
 
 
 async def _subscribe_loop(instance_id: str) -> None:
@@ -123,7 +124,10 @@ async def _handle_close_user(data: dict) -> None:
     code = raw_code if isinstance(raw_code, int) else 4003
     from .ws import manager
 
-    await manager.close_user(user_id, code, str(data.get("keep_session") or ""))
+    # Not awaited: a slow client must not delay the subscriber's other messages.
+    task = asyncio.create_task(manager.close_user(user_id, code, str(data.get("keep_session") or "")))
+    _close_tasks.add(task)
+    task.add_done_callback(_close_tasks.discard)
 
 
 def _handle_refresh_org(data: dict) -> None:

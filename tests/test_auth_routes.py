@@ -1508,3 +1508,58 @@ def test_reset_password_refuses_every_earlier_token(browsers, monkeypatch):
     # Signing in again gives a token from after the cut-off.
     newer = _access_token("sess-c", iat=int(store.get_user(UID).tokens_valid_after) + 1)
     assert client.get("/api/thing", headers=_bearer(newer)).status_code == 200
+
+
+def test_cutoff_is_saved_after_gotrue_has_the_new_password(browsers, monkeypatch):
+    client, fake, store, a, _b, _closed = browsers
+    seen = []
+    monkeypatch.setattr(gotrue_admin, "set_password", lambda *_: seen.append(store.get_user(UID).tokens_valid_after))
+    assert client.put("/api/auth/password", headers=_bearer(a), json=NEW_PASSWORD).status_code == 200
+    assert seen == [0.0] and store.get_user(UID).tokens_valid_after > 0
+
+
+def test_failed_save_for_a_rotated_session_is_reported(browsers, monkeypatch):
+    client, fake, store, a, _b, _closed = browsers
+    fake.grants.append({"access_token": _access_token("sess-new"), "user": {"id": UID}})
+    fake.logout_exc = [GoTrueError(401, '{"msg":"session revoked"}'), None]
+    save = store.revoke_tokens
+
+    def fail_for_new_session(user_id, keep_session=""):
+        if keep_session == "sess-new":
+            raise RuntimeError("down")
+        return save(user_id, keep_session)
+
+    monkeypatch.setattr(store, "revoke_tokens", fail_for_new_session)
+    r = client.put("/api/auth/password", headers=_bearer(a), json=NEW_PASSWORD)
+    assert r.json()["other_sessions_revoked"] is False
+
+
+def test_banned_answer_wins_over_a_revoked_token(browsers):
+    client, _fake, store, _a, b, _closed = browsers
+    store.revoke_tokens(UID)
+    store.ban_user(UID, "admin-1", "spam")
+    r = client.post("/api/auth/confirmed", headers=_bearer(b))
+    assert r.status_code == 403 and r.json()["code"] == "banned"
+    r = client.get("/api/auth/me", headers=_bearer(b))
+    assert r.status_code == 403 and r.json()["code"] == "banned"
+
+
+def test_reset_without_a_local_record_has_nothing_to_warn_about(env):
+    client, *_ = env
+    body = {"reset_token": auth_routes._issue_reset_ticket(UID), "new_password": "new-pw-1234"}
+    assert client.post("/api/auth/reset-password", json=body).json()["other_sessions_revoked"] is True
+
+
+def test_cutoff_never_moves_back(env, monkeypatch):
+    import types
+
+    from web.api import users
+
+    _, _fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    monkeypatch.setattr(users, "time", types.SimpleNamespace(time=lambda: 1000))
+    store.revoke_tokens(UID, "first")
+    monkeypatch.setattr(users, "time", types.SimpleNamespace(time=lambda: 910))  # a slow replica
+    store.revoke_tokens(UID, "second")
+    record = store.get_user(UID)
+    assert (record.tokens_valid_after, record.kept_session_id) == (1000, "second")

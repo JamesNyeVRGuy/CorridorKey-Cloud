@@ -397,7 +397,7 @@ Fresh installs with no JSON file skip step 1 (apart from having Postgres).
 
 Note: `deploy/Caddyfile` no longer forwards `/auth/*` or `/rest/*` to Supabase because `/auth/confirm` is a Next.js page. The backend talks to GoTrue/PostgREST internally.
 
-Unchanged: browser and render-node URLs (host port 3000, or 80/443 with TLS), the Projects data, and the database. To roll back, pin `corridorkey-web` and `corridorkey-api` to the previous tag/digest and restore the old compose files.
+Unchanged: browser and render-node URLs (host port 3000, or 80/443 with TLS), the Projects data, and the database. To roll back, pin `corridorkey-web` and `corridorkey-api` to the previous tag/digest and restore the old compose files. If the newer release added a database migration, the older API still serves requests, but `/api/health` returns 503 ("Can't locate revision"), so an orchestrator may treat it as failed.
 
 ## First-Time Setup
 

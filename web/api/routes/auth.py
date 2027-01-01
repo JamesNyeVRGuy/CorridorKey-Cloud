@@ -270,7 +270,9 @@ def _revoke_older_tokens(user_id: str, keep_session: str = "") -> bool:
     saved = False
     for attempt in (1, 2):
         try:
-            saved = get_user_store().revoke_tokens(user_id, keep_session)
+            # No record means the API never admitted this user, so there is nothing to cut off.
+            get_user_store().revoke_tokens(user_id, keep_session)
+            saved = True
             break
         except Exception as e:
             logger.error(
