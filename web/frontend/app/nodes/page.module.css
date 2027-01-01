@@ -79,7 +79,11 @@
 	font-size: 13px;
 }
 
-.graphFilter { position: absolute; top: 16px; left: 16px; z-index: 6; display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-2); }
+/* The list is made of sections; the graph fills the panel alone. */
+.panel { display: flex; flex-direction: column; gap: var(--sp-5); }
+
+/* Below the graph's legend, which takes two lines on a phone. */
+.graphFilter { position: absolute; top: 60px; left: 16px; z-index: 6; display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-2); }
 .graphNote { max-width: 260px; font-size: 14px; color: var(--text-secondary); }
 .graphNote a { color: var(--accent); text-decoration: underline; }
 
@@ -127,6 +131,7 @@
 		min-height: 390px;
 		border-radius: var(--radius-lg);
 	}
+	.graphFilter { top: 74px; left: 10px; }
 	.fleetStatsDocked {
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 		left: 10px;
@@ -236,7 +241,7 @@
 .btnDangerSm { color: var(--state-error); border-color: rgba(255, 82, 82, 0.3); }
 .btnDangerSm:hover { background: rgba(255, 82, 82, 0.1); border-color: var(--state-error); }
 
-.expandInfo { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-1); }
+.expandInfo { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--sp-1) var(--sp-6); }
 .infoRow { display: flex; justify-content: space-between; font-size: 13px; padding: 2px 0; }
 .infoLabel { color: var(--text-tertiary); }
 

@@ -774,7 +774,12 @@ export default function NodesPage() {
 	const nodeOf = (token: MyNode) => (usesNode(token) ? nodes.find((n) => n.node_id === token.node_id) : undefined);
 
 	function renderMyNodes(): ReactNode {
-		const active = myTokens?.filter((t) => !t.revoked) ?? [];
+		// Connected nodes first, then offline ones, then tokens nobody uses.
+		const rank = (t: MyNode) => {
+			const node = nodeOf(t);
+			return node ? (isOnline(node) ? 0 : 1) : 2;
+		};
+		const active = (myTokens?.filter((t) => !t.revoked) ?? []).sort((a, b) => rank(a) - rank(b));
 		const revoked = myTokens?.filter((t) => t.revoked) ?? [];
 		return (
 			<section id="my-nodes" ref={myNodesRef} tabIndex={-1} className={rowStyles.section} aria-labelledby="my-nodes-title">
@@ -875,7 +880,7 @@ export default function NodesPage() {
 				</div>
 			)}
 
-			<div id="nodes-panel" role="tabpanel" data-tour="nodes-overview" aria-labelledby={showGraph ? 'nodes-tab-graph' : 'nodes-tab-list'}>
+			<div id="nodes-panel" className={styles.panel} role="tabpanel" data-tour="nodes-overview" aria-labelledby={showGraph ? 'nodes-tab-graph' : 'nodes-tab-list'}>
 			{showGraph ? (
 				<div className={styles.graphStage}>
 					<NodeGraph
