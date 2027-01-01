@@ -168,7 +168,7 @@ export default function UploadModal({ upload, projects }: { upload: ClipUpload; 
 								</span>
 							))}
 						</div>
-						<p className={cx(styles['modal-hint'], 'mono')}>{FRAME_FORMATS_HINT}</p>
+						<p className={styles['modal-hint']}>{FRAME_FORMATS_HINT}</p>
 						<div className={styles['modal-actions']}>
 							<button type="button" className={cx(styles['btn-primary'], 'mono')} onClick={u.startUpload}>
 								Upload
