@@ -21,6 +21,7 @@ from ..orgs import get_org_store
 from ..tier_guard import require_admin
 from ..users import activate_user, get_user_store
 from .auth import heal_legacy_user_id
+from .nodes_mgmt import remove_nodes_of_user
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -208,11 +209,16 @@ def set_user_tier(user_id: str, req: SetTierRequest, request: Request):
 
 
 @router.delete("/users/{user_id}")
-def delete_user(user_id: str):
-    """Delete a user record. Does not delete the Supabase auth account."""
+def delete_user(user_id: str, request: Request):
+    """Delete a user record. Does not delete the Supabase auth account.
+
+    Also revokes the user's node tokens and removes their nodes.
+    """
     user_store = get_user_store()
-    if not user_store.delete_user(user_id):
+    if user_store.get_user(user_id) is None:
         raise HTTPException(status_code=404, detail="User not found")
+    remove_nodes_of_user(user_id, request)
+    user_store.delete_user(user_id)
     return {"status": "deleted"}
 
 

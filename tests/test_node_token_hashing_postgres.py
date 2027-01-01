@@ -161,3 +161,33 @@ def test_concurrent_new_addresses_give_one_alert_an_hour(upgraded, monkeypatch):
         cur.execute("UPDATE ck.node_tokens SET ip_reported_at = ip_reported_at - 3601")
     changed = store.validate(OLD_TOKEN, client_ip="192.0.2.7")
     assert changed.last_ip == "192.0.2.7" and len(events) == 2
+
+
+def test_known_addresses_are_seeded_and_022_can_be_reversed(upgraded):
+    config = Config(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "alembic.ini"))
+    command.downgrade(config, "021")  # allowed while tokens exist
+    addresses = {
+        "198.51.100.1": "198.51.100.1",
+        "2001:db8:0:1::5": "2001:db8:0:1::/64",
+        "::ffff:203.0.113.9": "203.0.113.9",
+        "testclient": "testclient",
+    }
+    with upgraded.cursor() as cur:
+        for i, ip in enumerate(addresses):
+            cur.execute(
+                "INSERT INTO ck.node_tokens (token_hash, org_id, last_ip, last_used_at) VALUES (%s, 'o1', %s, 12.5)",
+                (node_tokens.hash_token(f"fake-{i}"), ip),
+            )
+    command.upgrade(config, "022")
+    with upgraded.cursor() as cur:
+        cur.execute("SELECT last_ip, known_ips, alert FROM ck.node_tokens")
+        rows = {ip: (known, alert) for ip, known, alert in cur.fetchall()}
+    assert rows.pop(None) == ({}, None)  # never used
+    assert rows == {ip: ({key: 12.5}, None) for ip, key in addresses.items()}
+    for ip, key in addresses.items():
+        assert node_tokens.address_key(ip) == key
+
+    store = node_tokens.NodeTokenStore()
+    assert store.validate("fake-0", client_ip="198.51.100.1").alert is None
+    assert store.validate("fake-1", client_ip="2001:db8:0:1::6").alert is None
+    assert store.validate("fake-0", client_ip="192.0.2.7").alert["previous_ip"] == "198.51.100.1"
