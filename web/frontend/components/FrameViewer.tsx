@@ -11,6 +11,7 @@ import {
 } from '@/lib/frames';
 import { clampViewerPasses, PASS_LABELS } from '@/lib/passes';
 import type { ViewerMode as Mode } from '@/lib/passes';
+import type { RetentionNotice } from '@/lib/retention';
 import {
 	ArrowLeftRight,
 	ChevronDown,
@@ -135,6 +136,8 @@ interface FrameViewerProps {
 	onMarkIn?: (frame: number) => void;
 	onMarkOut?: (frame: number) => void;
 	onClearMarks?: () => void;
+	/** Optional retention message shown above the Download action. */
+	retentionNotice?: RetentionNotice | null;
 }
 
 export default function FrameViewer({
@@ -150,6 +153,7 @@ export default function FrameViewer({
 	onMarkIn,
 	onMarkOut,
 	onClearMarks,
+	retentionNotice = null,
 }: FrameViewerProps) {
 	const [currentFrame, setCurrentFrame] = useState(0);
 	// Latest frame and mark handlers for the window key listener.
@@ -973,6 +977,18 @@ export default function FrameViewer({
 							{downloadUrl && (
 								<>
 									<DropdownMenuSeparator />
+									{retentionNotice && (
+										<p
+											className={cx(
+												'px-2 pt-1 pb-1.5 text-xs leading-snug',
+												retentionNotice.urgent
+													? 'text-[var(--state-raw)]'
+													: 'text-muted-foreground',
+											)}
+										>
+											{retentionNotice.text}
+										</p>
+									)}
 									<DropdownMenuItem asChild>
 										<a href={downloadUrl}>
 											<Download aria-hidden="true" />

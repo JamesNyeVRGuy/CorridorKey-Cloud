@@ -9,6 +9,7 @@ import ContextMenu from '@/components/ContextMenu';
 import type { MenuItem } from '@/components/ContextMenu';
 import { api } from '@/lib/api';
 import type { Clip, Project } from '@/lib/api';
+import { getRetentionText } from '@/lib/retention';
 import { refreshClips, useClips } from '@/lib/stores/clips';
 import { refreshJobs } from '@/lib/stores/jobs';
 import { useOrgs } from '@/lib/stores/orgs';
@@ -54,7 +55,16 @@ function matchClip(c: Clip, q: string, projectName: string, stateFilter: string)
 export default function ClipsPage() {
 	const router = useRouter();
 	const allClips = useClips((s) => s.clips);
+	const retentionPolicy = useClips((s) => s.retentionPolicy);
 	const activeOrgId = useOrgs((s) => s.activeOrgId);
+	const [now, setNow] = useState<number | null>(null);
+
+	useEffect(() => {
+		setNow(Date.now() / 1000);
+	}, []);
+
+	const retentionPolicyHint =
+		now != null ? getRetentionText({ policy: retentionPolicy, now }).policyHint : null;
 
 	const [projects, setProjects] = useState<Project[]>([]);
 	const [loading, setLoading] = useState(true);
@@ -600,6 +610,9 @@ export default function ClipsPage() {
 						<div className={styles['drop-content']}>
 							<svg width="36" height="36" viewBox="0 0 36 36" fill="none"><path d="M18 6v18M10 14l8-8 8 8" stroke="var(--accent)" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" /><path d="M5 28h26" stroke="var(--accent)" strokeWidth="2.5" strokeLinecap="round" /></svg>
 							<span className={styles['drop-text']}>Drop videos or zipped frames</span>
+							{retentionPolicyHint && (
+								<span className={styles['retention-hint']}>{retentionPolicyHint}</span>
+							)}
 						</div>
 					</div>
 				)}
@@ -632,6 +645,9 @@ export default function ClipsPage() {
 								</svg>
 								<p className={styles['empty-text']}>No projects yet</p>
 								<p className={styles['empty-hint']}>Drag &amp; drop video files here, or click Upload to get started.</p>
+								{retentionPolicyHint && (
+									<p className={styles['retention-hint']}>{retentionPolicyHint}</p>
+								)}
 							</>
 						)}
 					</div>
@@ -756,7 +772,7 @@ export default function ClipsPage() {
 				items={ctx.items}
 			/>
 
-			<UploadModal upload={upload} projects={projects} />
+			<UploadModal upload={upload} projects={projects} retentionHint={retentionPolicyHint} />
 		</>
 	);
 }

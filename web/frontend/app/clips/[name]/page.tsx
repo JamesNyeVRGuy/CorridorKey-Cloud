@@ -50,6 +50,7 @@ import {
   formatCreditsLeft,
   scaleEstimateMinutes,
 } from "@/lib/credits";
+import { getRetentionText } from "@/lib/retention";
 import { refreshClips, useClips } from "@/lib/stores/clips";
 import { useCredits } from "@/lib/stores/credits";
 import { refreshJobs, useJobs } from "@/lib/stores/jobs";
@@ -120,6 +121,7 @@ export default function ClipDetailPage() {
   const [clip, setClip] = useState<Clip | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [currentFrame, setCurrentFrame] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -219,6 +221,10 @@ export default function ClipDetailPage() {
   }, [fetchClip, applyClip]);
 
   useEffect(() => {
+    setNow(Date.now() / 1000);
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     fetchClip()
       .then((res) => {
@@ -264,6 +270,17 @@ export default function ClipDetailPage() {
     [outputPasses],
   );
   const hasDownloadableOutputs = outputPasses.length > 0;
+  const retentionNotice = useMemo(
+    () =>
+      clip && now != null
+        ? getRetentionText({
+            retention: clip.retention,
+            hasOutputs: hasDownloadableOutputs,
+            now,
+          }).notice
+        : null,
+    [clip, hasDownloadableOutputs, now],
+  );
 
   const activeJobForClip =
     runningJobs.find(
@@ -466,6 +483,7 @@ export default function ClipDetailPage() {
               onMarkIn={clip.frame_count > 1 ? markIn : undefined}
               onMarkOut={clip.frame_count > 1 ? markOut : undefined}
               onClearMarks={clearMarks}
+              retentionNotice={retentionNotice}
             />
           </div>
 
@@ -706,6 +724,18 @@ export default function ClipDetailPage() {
                     {hasDownloadableOutputs && (
                       <>
                         <DropdownMenuLabel>Download</DropdownMenuLabel>
+                        {retentionNotice && (
+                          <p
+                            className={cn(
+                              "px-2 pb-1.5 text-xs leading-snug",
+                              retentionNotice.urgent
+                                ? "text-[var(--state-raw)]"
+                                : "text-muted-foreground",
+                            )}
+                          >
+                            {retentionNotice.text}
+                          </p>
+                        )}
                         {outputPasses.map((pass) => (
                           <DropdownMenuItem key={pass} asChild>
                             <a href={api.preview.downloadUrl(clip.name, pass)}>
@@ -730,6 +760,18 @@ export default function ClipDetailPage() {
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
+              {retentionNotice && (
+                <p
+                  className={cn(
+                    "text-xs leading-snug [overflow-wrap:anywhere]",
+                    retentionNotice.urgent
+                      ? "text-[var(--state-raw)]"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  {retentionNotice.text}
+                </p>
+              )}
             </footer>
           </aside>
         </div>

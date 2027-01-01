@@ -75,9 +75,9 @@ export default function PrivacyPage() {
 				filesystem. All data is hosted in the United States.
 			</p>
 			<p>
-				Processed output is automatically deleted after your retention period
-				(14-90 days depending on tier). You can delete your clips manually at
-				any time.
+				Processed output, or the whole clip, is automatically deleted after the
+				retention period for your account. The deletion date is shown on each
+				clip, and you can delete your clips manually at any time.
 			</p>
 
 			<h2>5. Data Sharing</h2>

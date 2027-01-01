@@ -173,6 +173,7 @@ async function sendUpload<T>(path: string, form: FormData, onProgress?: UploadPr
 }
 
 // --- Types ---
+import type { ClipRetention, RetentionPolicy } from '@/lib/retention';
 
 export interface ClipAsset {
 	path: string;
@@ -202,6 +203,7 @@ export interface Clip {
 	width: number | null;
 	height: number | null;
 	fps: number | null;
+	retention?: ClipRetention | null;
 }
 
 export interface AlphaHintInfo { present: boolean; kind: 'image' | 'sequence' | null; frames: number; width: number; height: number; filename: string | null; uploaded_at: number | null }
@@ -210,6 +212,7 @@ export interface AlphaHintParams { enabled: boolean; strength: number; internal_
 export interface ClipListResponse {
 	clips: Clip[];
 	clips_dir: string;
+	retention_policy?: RetentionPolicy | null;
 }
 
 export type JobPhase = '' | 'downloading' | 'first_pass' | 'keying' | 'uploading';
