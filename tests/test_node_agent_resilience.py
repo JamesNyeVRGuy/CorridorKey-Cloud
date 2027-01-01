@@ -53,6 +53,7 @@ def agent(monkeypatch):
     agent._stop = Stop(clock)
     agent._busy_lock = threading.Lock()
     agent._busy_gpus = set()
+    agent._job_runs = {}
     agent._check_gpu_ready = lambda *_: True
     agent.calls = []
     agent.replies = []
@@ -154,3 +155,53 @@ def test_transfers_retry_a_500(monkeypatch):
 
     assert transfer_mod._with_retry(flaky) == "done"
     assert len(calls) == 2
+
+
+def test_listing_files_retries_a_500(monkeypatch):
+    monkeypatch.setattr(transfer_mod._time, "sleep", lambda _s: None)
+    replies = [httpx.Response(500), httpx.Response(200, json={"directory": "Frames", "files": ["0001.png"]})]
+    client = httpx.Client
+    monkeypatch.setattr(
+        transfer_mod.httpx,
+        "Client",
+        lambda **kw: client(transport=httpx.MockTransport(lambda _request: replies.pop(0)), **kw),
+    )
+    transfer = transfer_mod.FileTransfer("http://server", "n1", auth_token=TOKEN)
+    transfer.set_job_id("job-1", job_routes=True)
+    assert transfer.list_files("job-1", "input") == ("Frames", ["0001.png"])
+    assert replies == []
+
+
+def test_late_result_is_dropped_when_another_gpu_runs_the_job_again(agent, caplog):
+    """The server requeued the job while GPU 0 was still retrying; GPU 1 now runs it."""
+    agent._release_gpu_memory = lambda: None
+    agent._process_job = lambda job, _gpu: agent._report_result(job["id"], "completed")
+    agent.replies = [(503, {})]
+    wait = agent._stop.wait
+    during_second_run = []
+
+    def requeued_meanwhile(seconds):
+        # A second run starts while the first is waiting, and is still going.
+        def second_run(_job, _gpu):
+            claimed.set()
+            finish.wait(10)
+            agent.replies = [OK]
+            agent._report_result("job-1", "completed")
+
+        if not during_second_run:
+            agent._process_job = second_run
+            run = threading.Thread(target=agent._process_job_on_gpu, args=({"id": "job-1"}, 1))
+            during_second_run.append(run)
+            run.start()
+            assert claimed.wait(10)
+        return wait(seconds)
+
+    claimed, finish = threading.Event(), threading.Event()
+    agent._stop.wait = requeued_meanwhile
+    agent._process_job_on_gpu({"id": "job-1"}, 0)
+    assert len(agent.calls) == 1
+    assert "this node is running it again" in caplog.text
+    finish.set()
+    during_second_run[0].join(10)
+    assert len(agent.calls) == 2  # the newer run reports as usual
+    assert agent._job_runs == {}

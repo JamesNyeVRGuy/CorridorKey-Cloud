@@ -135,6 +135,7 @@ class NodeAgent:
         self._dismissed = False  # Set when server returns 410 (explicitly removed)
         self._gpu_indices = self._resolve_gpus()
         self._busy_gpus: set[int] = set()  # GPU indices currently processing
+        self._job_runs: dict[str, int] = {}  # job id -> thread of its newest run
         self._busy_lock = threading.Lock()
         # Engine guard: one service must not run mixed-engine jobs concurrently.
 
@@ -474,6 +475,11 @@ class NodeAgent:
         deadline = time.monotonic() + _RESULT_RETRY_SECONDS
         delay = 2
         while True:
+            # The server may have given this job to another GPU of this node
+            # meanwhile. It would take this result as the newer run's.
+            if self._job_runs.get(job_id, threading.get_ident()) != threading.get_ident():
+                logger.warning(f"Not reporting job {job_id}: this node is running it again")
+                return
             try:
                 r = self._api("post", f"/api/nodes/{self.node_id}/job-result", json=payload)
             except Exception as e:
@@ -512,6 +518,7 @@ class NodeAgent:
 
         from .file_transfer import TransferCancelled
 
+        self._job_runs[job_data["id"]] = threading.get_ident()
         try:
             self._process_job(job_data, gpu_index)
         except TransferCancelled:
@@ -527,6 +534,8 @@ class NodeAgent:
             # A failed job's traceback keeps its tensors alive until here.
             self._release_gpu_memory()
             with self._busy_lock:
+                if self._job_runs.get(job_data["id"]) == threading.get_ident():
+                    del self._job_runs[job_data["id"]]
                 self._busy_gpus.discard(gpu_index)
 
     def _verify_output_produced(self, job_type: str, clip_dir: str) -> None:

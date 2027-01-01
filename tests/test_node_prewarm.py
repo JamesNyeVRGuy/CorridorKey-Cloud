@@ -42,6 +42,7 @@ def node(monkeypatch):
     agent._stop = threading.Event()
     agent._busy_gpus = {0}
     agent._busy_lock = threading.Lock()
+    agent._job_runs = {}
     return agent
 
 

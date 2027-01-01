@@ -13,6 +13,7 @@ def _agent() -> NodeAgent:
     agent = NodeAgent.__new__(NodeAgent)
     agent._stop = threading.Event()
     agent._busy_gpus = set()
+    agent._job_runs = {}
     agent._busy_lock = threading.Lock()
     return agent
 
