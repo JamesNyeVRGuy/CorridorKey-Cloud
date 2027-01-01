@@ -169,6 +169,26 @@ class AccountStoreUnavailable(Exception):
     """The user store can't be read, so nobody can be admitted or called banned."""
 
 
+class TokenRevoked(Exception):
+    """The token was issued before the user's password last changed."""
+
+
+SESSION_REVOKED_DETAIL = "Session ended. Please sign in again."
+
+
+def token_revoked(record: Any, claims: dict) -> bool:
+    """True if the user's cut-off covers this token."""
+    cutoff = getattr(record, "tokens_valid_after", 0) or 0
+    if not cutoff:
+        return False
+    keep = getattr(record, "kept_session_id", "")
+    if keep and claims.get("session_id") == keep:
+        return False
+    # A media cookie is judged by the token behind it, not by when it was minted.
+    # iat has one-second resolution, so the same second counts as older.
+    return float(claims.get("token_iat", claims.get("iat")) or 0) <= cutoff
+
+
 def account_state(user_id: str, claims: dict) -> tuple[str, bool]:
     """Resolve ``(tier, banned)`` with a single local-store lookup.
 
@@ -176,6 +196,7 @@ def account_state(user_id: str, claims: dict) -> tuple[str, bool]:
     bootstraps users with no local record (e.g. created via create-admin.sh).
     If the store raises, fail closed with AccountStoreUnavailable: it cannot
     prove that the account is safe to admit, but that is not a ban either.
+    Raises TokenRevoked for a token from before a password change; a ban wins.
     """
     jwt_tier = (claims.get("app_metadata") or {}).get("tier", "pending")
     try:
@@ -188,6 +209,9 @@ def account_state(user_id: str, claims: dict) -> tuple[str, bool]:
     if local_user is None:
         return jwt_tier, False
     banned = bool(getattr(local_user, "banned_at", 0))
+    # Without a sub there is no token to judge (the login tier overlay).
+    if not banned and claims.get("sub") and token_revoked(local_user, claims):
+        raise TokenRevoked
     return (local_user.tier or jwt_tier), banned
 
 
@@ -273,8 +297,10 @@ def _decode_jwt(token: str) -> dict[str, Any]:
 def _encode_media_token(user: UserContext, now: int | None = None) -> str:
     """Create a short-lived token containing only the claims media access needs."""
     issued_at = int(time.time()) if now is None else now
+    session_id = user.raw_claims.get("session_id")
     return jwt.encode(
         {
+            **({"session_id": session_id} if session_id else {}),
             "sub": user.user_id,
             "email": user.email,
             "app_metadata": {"tier": user.tier, "org_ids": list(user.org_ids)},
@@ -282,6 +308,7 @@ def _encode_media_token(user: UserContext, now: int | None = None) -> str:
             "aud": "ck_media",
             "iss": MEDIA_COOKIE_ISSUER,
             "iat": issued_at,
+            "token_iat": user.raw_claims.get("iat", issued_at),
             "exp": issued_at + MEDIA_COOKIE_TTL,
         },
         JWT_SECRET,
@@ -401,6 +428,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         try:
             tier, banned = account_state(user_id, claims)
+        except TokenRevoked:
+            return JSONResponse(status_code=401, content={"detail": SESSION_REVOKED_DETAIL, "code": "session_revoked"})
         except AccountStoreUnavailable:
             return JSONResponse(
                 status_code=503,

@@ -36,11 +36,13 @@ from ..auth import (
     MEDIA_COOKIE_NAME,
     MEDIA_COOKIE_PATH,
     MEDIA_COOKIE_TTL,
+    SESSION_REVOKED_DETAIL,
     UserContext,
     _encode_media_token,
     effective_tier,
     is_banned,
     require_user,
+    token_revoked,
 )
 from ..database import get_storage
 from ..email import email_confirmation_required, is_smtp_configured, site_url
@@ -105,6 +107,7 @@ def issue_media_cookie(request: Request):
             email=user.email,
             tier=user.tier,
             org_ids=list(user.org_ids),
+            raw_claims=user.raw_claims,
         )
     )
     response = Response(status_code=204, headers={"Cache-Control": "private, no-store"})
@@ -242,9 +245,41 @@ def _bearer_claims(request: Request) -> dict:
     if not auth_header.startswith("Bearer "):
         raise AuthError(401, "Authentication required", "unauthenticated")
     try:
-        return _decode_jwt(auth_header[7:])
+        claims = _decode_jwt(auth_header[7:])
     except Exception:
         raise AuthError(401, "Invalid token", "unauthenticated") from None
+    # These routes skip the middleware's check. A banned user still gets "banned".
+    rec = get_user_store().get_user(claims.get("sub", ""))
+    if not is_banned(rec) and token_revoked(rec, claims):
+        raise AuthError(401, SESSION_REVOKED_DETAIL, "session_revoked")
+    return claims
+
+
+def _session_id(token: str) -> str:
+    """Read session_id from a token GoTrue has just handed us."""
+    try:
+        return jwt.decode(token, options={"verify_signature": False}).get("session_id", "")
+    except jwt.InvalidTokenError:
+        return ""
+
+
+def _revoke_older_tokens(user_id: str, keep_session: str = "") -> bool:
+    """Cut off issued access tokens and close their sockets. False if the cut-off was not saved."""
+    from ..ws import manager
+
+    saved = False
+    for attempt in (1, 2):
+        try:
+            # No record means the API never admitted this user, so there is nothing to cut off.
+            get_user_store().revoke_tokens(user_id, keep_session)
+            saved = True
+            break
+        except Exception as e:
+            logger.error(
+                "Saving the token cut-off failed for user_id=%s attempt=%d: %s", user_id, attempt, type(e).__name__
+            )
+    manager.close_user_sync(user_id, 4001, keep_session=keep_session)
+    return saved
 
 
 @router.get("/me")
@@ -633,6 +668,9 @@ def change_password(req: ChangePasswordRequest, request: Request):
         logger.error("change_password: unexpected update error for user_id=%s: %s", user_id, type(e).__name__)
         raise AuthError(502, "Could not update password. Try again later.", "gotrue_unavailable") from e
 
+    # After GoTrue's update, so a token refreshed just before it is cut off too.
+    cutoff_saved = _revoke_older_tokens(user_id, claims.get("session_id", ""))
+
     # Revoke all other sessions (including the temporary verification session above).
     # One retry on transient failures; the response says whether it worked so the
     # user can be warned that other devices may still be signed in.
@@ -670,6 +708,8 @@ def change_password(req: ChangePasswordRequest, request: Request):
             fresh_tokens = _login_response(fresh)
             fresh_at = fresh.get("access_token", "") if isinstance(fresh, dict) else ""
             if fresh_at:
+                # Move the exemption to the session the caller now holds.
+                cutoff_saved = _revoke_older_tokens(user_id, _session_id(fresh_at))
                 gotrue_admin.logout(fresh_at, scope="others")
                 other_sessions_revoked = True
         except Exception as e2:
@@ -678,6 +718,8 @@ def change_password(req: ChangePasswordRequest, request: Request):
                 user_id,
                 type(e2).__name__,
             )
+
+    other_sessions_revoked = other_sessions_revoked and cutoff_saved
 
     if is_smtp_configured():
         try:
@@ -1178,7 +1220,7 @@ def reset_password(req: ResetPasswordRequest):
             raise AuthError(401, "Reset link is invalid or has expired.", "invalid_or_expired_link") from e
         logger.error("GoTrue reset-password error: %s", e)
         raise AuthError(502, "Could not reset the password. Try again later.", "gotrue_unavailable") from e
-    return {"status": "ok"}
+    return {"status": "ok", "other_sessions_revoked": _revoke_older_tokens(uid)}
 
 
 @router.get("/invites", dependencies=[Depends(require_admin)])

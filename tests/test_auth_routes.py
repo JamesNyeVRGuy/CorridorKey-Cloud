@@ -760,7 +760,7 @@ def test_reset_password(env):
     client, fake, store = env
     ticket = _reset_ticket(client, store)
     r = client.post("/api/auth/reset-password", json={"reset_token": ticket, "new_password": "new-pw-1234"})
-    assert r.status_code == 200 and r.json() == {"status": "ok"}
+    assert r.status_code == 200 and r.json() == {"status": "ok", "other_sessions_revoked": True}
     assert ("update_user", UID, ("password",)) in fake.calls
     assert fake.last_password == "new-pw-1234"
     assert "set_password" not in fake.names()
@@ -784,9 +784,7 @@ def test_reset_password_rejects_session_tokens(env):
 
     client, fake, store = env
     session_like = pyjwt.encode({"sub": UID, "aud": "authenticated", "exp": 9999999999}, auth_core.JWT_SECRET)
-    media = auth_core._encode_media_token(
-        type("U", (), {"user_id": UID, "email": "a@b", "tier": "member", "org_ids": []})()
-    )
+    media = auth_core._encode_media_token(auth_core.UserContext(user_id=UID, email="a@b", tier="member"))
     wrong_key = pyjwt.encode(
         {
             "sub": UID,
@@ -964,7 +962,7 @@ def test_verify_banned_403(env):
 
 
 def _pw_auth(monkeypatch, uid=UID, email="spoofed@example.com"):
-    monkeypatch.setattr("web.api.auth._decode_jwt", lambda t: {"sub": uid, "email": email})
+    monkeypatch.setattr("web.api.auth._decode_jwt", lambda t: {"sub": uid, "email": email, "session_id": "caller"})
     return {"Authorization": "Bearer caller-token"}
 
 
@@ -1373,3 +1371,195 @@ def test_password_changed_email_matches_revocation_outcome(monkeypatch):
     assert "were signed out" in sent[0][0] and "were signed out" in sent[0][1]
     assert "could not be signed out" in sent[1][0] and "could not be signed out" in sent[1][1]
     assert "{" not in sent[0][0] and "{" not in sent[1][1]
+
+
+# --- Old access tokens after a password change (CKC-67) ---
+
+SECRET = "test-secret-for-reset-tickets-0123456789"
+NEW_PASSWORD = {"current_password": "old-password", "password": "new-password-1"}
+REVOKED = {"detail": "Session ended. Please sign in again.", "code": "session_revoked"}
+
+
+def _access_token(session_id, iat=None):
+    import time
+
+    import jwt as pyjwt
+
+    now = int(time.time())
+    claims = {"sub": UID, "email": "owner@example.com", "aud": "authenticated", "exp": now + 3600}
+    claims |= {"iat": now - 60 if iat is None else iat, "session_id": session_id}
+    return pyjwt.encode(claims, SECRET, algorithm="HS256")
+
+
+def _bearer(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def browsers(env, monkeypatch):
+    """The routes behind the real middleware, with browsers A and B signed in."""
+    from fastapi import Request
+
+    from web.api import auth as auth_core
+    from web.api.ws import manager
+
+    _, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    store.set_tier(UID, "member")
+    monkeypatch.setattr(auth_core, "AUTH_ENABLED", True)
+    closed = []
+    monkeypatch.setattr(manager, "close_user_sync", lambda *a, **k: closed.append((a, k)))
+    auth_core._jwt_cache.clear()
+    app = FastAPI()
+    app.add_middleware(auth_core.AuthMiddleware)
+    app.include_router(auth_routes.router)
+
+    @app.get("/api/thing")
+    @app.get("/api/preview/thing")
+    def thing(request: Request):
+        return {"ok": True}
+
+    fake.grants = [{"access_token": "temp-token", "user": {"id": UID}}]
+    return TestClient(app), fake, store, _access_token("sess-a"), _access_token("sess-b"), closed
+
+
+def test_password_change_refuses_other_browsers_at_once(browsers):
+    client, _fake, store, a, b, closed = browsers
+    assert client.get("/api/thing", headers=_bearer(b)).status_code == 200  # now in _jwt_cache
+
+    r = client.put("/api/auth/password", headers=_bearer(a), json=NEW_PASSWORD)
+    assert r.json() == {"status": "updated", "other_sessions_revoked": True}
+    assert closed == [((UID, 4001), {"keep_session": "sess-a"})]
+
+    r = client.get("/api/thing", headers=_bearer(b))
+    assert r.status_code == 401 and r.json() == REVOKED
+    assert client.get("/api/thing", headers=_bearer(a)).status_code == 200
+    assert client.get("/api/auth/me", headers=_bearer(b)).json() == {"authenticated": False, "tier": None}
+    assert client.get("/api/auth/me", headers=_bearer(a)).json()["authenticated"] is True
+    r = client.post("/api/auth/confirmed", headers=_bearer(b))
+    assert r.status_code == 401 and r.json()["code"] == "session_revoked"
+
+
+def test_password_change_covers_preview_cookies(browsers):
+    from web.api.auth import MEDIA_COOKIE_NAME
+
+    client, _fake, _store, a, b, _closed = browsers
+
+    def cookie(token):
+        client.cookies.clear()
+        assert client.post("/api/auth/media-cookie", headers=_bearer(token)).status_code == 204
+        return client.cookies.get(MEDIA_COOKIE_NAME)
+
+    def preview(value):
+        client.cookies.clear()
+        return client.get("/api/preview/thing", headers={"Cookie": f"{MEDIA_COOKIE_NAME}={value}"}).status_code
+
+    cookie_a, cookie_b = cookie(a), cookie(b)
+    assert client.put("/api/auth/password", headers=_bearer(a), json=NEW_PASSWORD).status_code == 200
+    assert preview(cookie_b) == 401
+    assert preview(cookie_a) == 200
+    assert preview(cookie(a)) == 200
+
+
+def test_password_change_moves_the_exemption_to_a_rotated_session(browsers):
+    client, fake, store, a, _b, closed = browsers
+    fresh = _access_token("sess-new")
+    fake.grants.append({"access_token": fresh, "refresh_token": "rt", "user": {"id": UID}})
+    fake.logout_exc = [GoTrueError(401, '{"msg":"session revoked"}'), None]
+
+    r = client.put("/api/auth/password", headers=_bearer(a), json=NEW_PASSWORD)
+    assert r.json()["other_sessions_revoked"] is True
+    assert store.get_user(UID).kept_session_id == "sess-new"
+    assert closed[-1] == ((UID, 4001), {"keep_session": "sess-new"})
+    assert client.get("/api/thing", headers=_bearer(fresh)).status_code == 200
+    assert client.get("/api/thing", headers=_bearer(a)).status_code == 401
+
+
+def test_password_change_warns_when_the_cutoff_cannot_be_saved(browsers, monkeypatch):
+    client, _fake, store, a, _b, _closed = browsers
+    attempts = []
+
+    def fail(*args):
+        attempts.append(args)
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(store, "revoke_tokens", fail)
+    r = client.put("/api/auth/password", headers=_bearer(a), json=NEW_PASSWORD)
+    assert r.json() == {"status": "updated", "other_sessions_revoked": False}
+    assert len(attempts) == 2
+
+
+def test_reset_password_refuses_every_earlier_token(browsers, monkeypatch):
+    import time
+    import types
+
+    from web.api import users
+
+    client, _fake, store, a, b, closed = browsers
+    # Backdate the cut-off, so the later sign-in needs no waiting.
+    past = time.time() - 10
+    monkeypatch.setattr(users, "time", types.SimpleNamespace(time=lambda: past))
+    ticket = auth_routes._issue_reset_ticket(UID)
+    r = client.post("/api/auth/reset-password", json={"reset_token": ticket, "new_password": "new-pw-1234"})
+    assert r.json() == {"status": "ok", "other_sessions_revoked": True}
+    assert closed == [((UID, 4001), {"keep_session": ""})]
+    for token in (a, b):
+        assert client.get("/api/thing", headers=_bearer(token)).json() == REVOKED
+    # Signing in again gives a token from after the cut-off.
+    newer = _access_token("sess-c", iat=int(store.get_user(UID).tokens_valid_after) + 1)
+    assert client.get("/api/thing", headers=_bearer(newer)).status_code == 200
+
+
+def test_cutoff_is_saved_after_gotrue_has_the_new_password(browsers, monkeypatch):
+    client, fake, store, a, _b, _closed = browsers
+    seen = []
+    monkeypatch.setattr(gotrue_admin, "set_password", lambda *_: seen.append(store.get_user(UID).tokens_valid_after))
+    assert client.put("/api/auth/password", headers=_bearer(a), json=NEW_PASSWORD).status_code == 200
+    assert seen == [0.0] and store.get_user(UID).tokens_valid_after > 0
+
+
+def test_failed_save_for_a_rotated_session_is_reported(browsers, monkeypatch):
+    client, fake, store, a, _b, _closed = browsers
+    fake.grants.append({"access_token": _access_token("sess-new"), "user": {"id": UID}})
+    fake.logout_exc = [GoTrueError(401, '{"msg":"session revoked"}'), None]
+    save = store.revoke_tokens
+
+    def fail_for_new_session(user_id, keep_session=""):
+        if keep_session == "sess-new":
+            raise RuntimeError("down")
+        return save(user_id, keep_session)
+
+    monkeypatch.setattr(store, "revoke_tokens", fail_for_new_session)
+    r = client.put("/api/auth/password", headers=_bearer(a), json=NEW_PASSWORD)
+    assert r.json()["other_sessions_revoked"] is False
+
+
+def test_banned_answer_wins_over_a_revoked_token(browsers):
+    client, _fake, store, _a, b, _closed = browsers
+    store.revoke_tokens(UID)
+    store.ban_user(UID, "admin-1", "spam")
+    r = client.post("/api/auth/confirmed", headers=_bearer(b))
+    assert r.status_code == 403 and r.json()["code"] == "banned"
+    r = client.get("/api/auth/me", headers=_bearer(b))
+    assert r.status_code == 403 and r.json()["code"] == "banned"
+
+
+def test_reset_without_a_local_record_has_nothing_to_warn_about(env):
+    client, *_ = env
+    body = {"reset_token": auth_routes._issue_reset_ticket(UID), "new_password": "new-pw-1234"}
+    assert client.post("/api/auth/reset-password", json=body).json()["other_sessions_revoked"] is True
+
+
+def test_cutoff_never_moves_back(env, monkeypatch):
+    import types
+
+    from web.api import users
+
+    _, _fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    monkeypatch.setattr(users, "time", types.SimpleNamespace(time=lambda: 1000))
+    store.revoke_tokens(UID, "first")
+    monkeypatch.setattr(users, "time", types.SimpleNamespace(time=lambda: 910))  # a slow replica
+    store.revoke_tokens(UID, "second")
+    record = store.get_user(UID)
+    assert (record.tokens_valid_after, record.kept_session_id) == (1000, "second")

@@ -7,7 +7,7 @@ ConnectionManager.
 Channels:
     ck:ws:broadcast   — WS event fan-out across instances
     ck:ws:cancel      — cross-instance job cancellation
-    ck:ws:close_user  — cross-instance disconnect for banned users
+    ck:ws:close_user  — cross-instance disconnect (ban, password change)
     ck:ws:refresh_org — cross-instance org membership refresh
 """
 
@@ -20,6 +20,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 _subscriber_task: asyncio.Task | None = None
+_close_tasks: set[asyncio.Task] = set()  # held so they are not garbage collected
 
 
 async def _subscribe_loop(instance_id: str) -> None:
@@ -113,7 +114,7 @@ def _handle_cancel(data: dict) -> None:
 
 
 async def _handle_close_user(data: dict) -> None:
-    """Close local WebSockets for a user banned on another replica."""
+    """Close local WebSockets for a ban or password change on another replica."""
     if not isinstance(data, dict):
         return
     user_id = data.get("user_id")
@@ -123,7 +124,10 @@ async def _handle_close_user(data: dict) -> None:
     code = raw_code if isinstance(raw_code, int) else 4003
     from .ws import manager
 
-    await manager.close_user(user_id, code)
+    # Not awaited: a slow client must not delay the subscriber's other messages.
+    task = asyncio.create_task(manager.close_user(user_id, code, str(data.get("keep_session") or "")))
+    _close_tasks.add(task)
+    task.add_done_callback(_close_tasks.discard)
 
 
 def _handle_refresh_org(data: dict) -> None:

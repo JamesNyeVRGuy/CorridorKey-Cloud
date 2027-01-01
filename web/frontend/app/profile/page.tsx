@@ -136,7 +136,7 @@ export default function ProfilePage() {
 			setPasswordSuccess('Password changed successfully');
 			if (data?.other_sessions_revoked === false) {
 				setPasswordWarning(
-					'Other devices may still be signed in. Sign out on those devices, or ask an administrator to end your sessions.',
+					'Other devices may still be signed in. Change your password again to sign them out.',
 				);
 			}
 			setCurrentPassword('');
