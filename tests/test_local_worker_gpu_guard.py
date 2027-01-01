@@ -21,6 +21,8 @@ def _reset_worker_state(monkeypatch):
     monkeypatch.setattr(worker, "_local_gpu_enabled", True)
     monkeypatch.setattr(worker, "_vram_limit_gb", 0.0)
     monkeypatch.setattr(worker, "_local_claim_delay", 0.0)
+    monkeypatch.setattr(worker, "_settings_loaded_at", None)
+    monkeypatch.setattr(worker, "_settings_refreshing", False)
     monkeypatch.setattr(worker, "_running_gpu_count", 0)
     monkeypatch.setattr(worker, "_capability_cache", None)
     monkeypatch.setattr(worker, "_logged_gpu_unavailable_reason", None)
