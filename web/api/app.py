@@ -235,9 +235,14 @@ async def lifespan(app: FastAPI):
     check_no_legacy_state(clips_dir)
 
     # Set base clips dir for org isolation (CRKY-10)
+    from .clip_retention import ensure_clips_root_id
     from .org_isolation import set_base_clips_dir
 
     set_base_clips_dir(clips_dir)
+    try:
+        ensure_clips_root_id(clips_dir)
+    except OSError:
+        logger.warning("Could not initialize clips root marker in %s", clips_dir, exc_info=True)
 
     # Restore persisted settings before starting workers
     from .worker import restore_settings
