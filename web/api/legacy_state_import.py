@@ -129,9 +129,10 @@ _TABLE_COPIES: dict[str, str] = {
         VALUES ('default', %s::jsonb)
         ON CONFLICT (id) DO NOTHING""",
     "gpu_credits": """
-        INSERT INTO ck.gpu_credits (org_id, contributed_seconds, consumed_seconds)
+        INSERT INTO ck.gpu_credits (org_id, contributed_seconds, consumed_seconds, granted_seconds)
         SELECT key, COALESCE((value->>'contributed_seconds')::float8, 0),
-               COALESCE((value->>'consumed_seconds')::float8, 0)
+               COALESCE((value->>'consumed_seconds')::float8, 0),
+               COALESCE((value->>'granted_seconds')::float8, 0)
         FROM jsonb_each(%s::jsonb)
         ON CONFLICT (org_id) DO NOTHING""",
     # Imported after gpu_credits, so the free part of each balance can be marked.

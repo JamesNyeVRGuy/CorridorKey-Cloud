@@ -234,14 +234,18 @@ def charge_job(
 
 @dataclass
 class Budget:
-    """What one org may use, given every org its owner has."""
+    """What one org may use, given every org its owner has.
+
+    Only earned (node-contributed) seconds are multiplied by CREDIT_RATIO.
+    Admin grants (own org) and free hours (monthly/starter, shared) count 1:1.
+    """
 
     org: OrgCredits
     others: list[OrgCredits]
 
     def _free_left(self, extra: float = 0.0) -> float:
         """Free seconds left for the owner after this org uses *extra* more. Negative when overspent."""
-        granted = (self.org.free + sum(o.free for o in self.others)) * CREDIT_RATIO
+        granted = self.org.free + sum(o.free for o in self.others)
         spent = self.org.beyond_earned(CREDIT_RATIO, extra) + sum(o.beyond_earned(CREDIT_RATIO) for o in self.others)
         return granted - spent
 
@@ -249,7 +253,7 @@ class Budget:
         return CREDIT_GRACE - self.org.consumed_seconds - sum(o.consumed_seconds for o in self.others)
 
     def allows(self, seconds: float) -> bool:
-        if self.org.consumed_seconds + seconds <= self.org.earned * CREDIT_RATIO:
+        if self.org.consumed_seconds + seconds <= self.org.own_allowance(CREDIT_RATIO):
             return True
         return self._free_left(seconds) >= 0 or self._grace_left() >= seconds
 
@@ -257,7 +261,7 @@ class Budget:
         """Seconds the org can still use, or None when enforcement is off."""
         if CREDIT_RATIO <= 0:
             return None
-        own = max(0.0, self.org.earned * CREDIT_RATIO - self.org.consumed_seconds)
+        own = max(0.0, self.org.own_allowance(CREDIT_RATIO) - self.org.consumed_seconds)
         return max(own + max(0.0, self._free_left()), self._grace_left())
 
 
@@ -350,6 +354,7 @@ def _with_pending(budget: Budget, pending: dict[str, float]) -> Budget:
             contributed_seconds=credits.contributed_seconds,
             consumed_seconds=credits.consumed_seconds + extra,
             free_seconds=credits.free_seconds,
+            granted_seconds=credits.granted_seconds,
         )
 
     return Budget(org=_add(budget.org), others=[_add(o) for o in budget.others])
