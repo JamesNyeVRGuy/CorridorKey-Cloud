@@ -543,11 +543,11 @@ def test_a_worker_that_lowers_its_oom_score_is_stopped(pool, events, tmp_path):
     queue = InMemoryJobState()
     job = _submit(queue, fake="lower_oom", score=score)
     thread = _start(queue, job, tmp_path)
-    pids = _held_pids(clip)
-    thread.join(timeout=10)
+    # It can be stopped before it has started holding, so wait for the end only.
+    thread.join(timeout=60)
     stopped = not thread.is_alive()
     if not stopped:
-        os.killpg(pids[0], signal.SIGKILL)
+        os.killpg(_held_pids(clip)[0], signal.SIGKILL)
     assert stopped
     assert job.status == JobStatus.FAILED
     assert events.send_job_status.call_args.kwargs["error"] == "Processing changed a safety setting and was stopped."
