@@ -19,7 +19,7 @@ export default function LandingHero({ reducedMotion, onStartKeying, onJoinFarm }
 
 			<div className={`${styles.wrap} ${styles.headlineGrid}`}>
 				<h1>
-					Every pass.
+					Perfect keys.
 					<br />
 					No GPU needed.
 				</h1>
