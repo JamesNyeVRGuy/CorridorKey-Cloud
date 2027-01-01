@@ -277,6 +277,17 @@ chunk of 8 frames in normal mode (13.94 × 1.1 + 0.3 ≈ 15.6 GB); larger
 windows fall back to smaller chunks or low-VRAM mode. The selection is
 logged per clip ("Auto VRAM: ...") — no operator action is required.
 
+Node registration and job routing use the following minimums (with a 0.3 GB
+tolerance for cards reporting slightly under nominal VRAM):
+
+- `CK_MIN_NODE_VRAM_GB` (default `4`, set to `0` to disable): minimum VRAM for
+  at least one GPU on a registering node.
+- Inference jobs require 4 GB up to 2560×1440 total pixels (independent of
+  orientation), and 6 GB above that or when resolution is unknown.
+- GVM and VideoMaMa matte jobs require 10 GB and are routed only to 10 GB+ cards.
+- Multi-GPU nodes send `gpu_index` on `/next-job`; older nodes or unknown
+  indices fall back to the smallest registered GPU.
+
 
 ## Architecture
 

@@ -23,6 +23,7 @@ import time
 from typing import Any, Callable
 
 from backend.job_queue import GPUJob, JobStatus, JobType
+from backend.vram import VRAM_TOLERANCE_GB
 
 from .nodes import NodeInfo
 from .redis_client import get_redis, run_script
@@ -53,6 +54,8 @@ local org_id = ARGV[3]
 local local_only_json = ARGV[4]
 local now = tonumber(ARGV[5])
 local exclude_orgs_json = ARGV[6]
+local vram_gb = tonumber(ARGV[7])
+local vram_tolerance = tonumber(ARGV[8]) or 0
 
 local accepted_types = {}
 if accepted_types_json ~= "" then
@@ -95,6 +98,12 @@ for _, job_id in ipairs(job_ids) do
         end
         if not skip and org_id ~= "" and not is_null(job.org_id) and job.org_id ~= org_id then
             skip = true
+        end
+        if not skip and vram_gb ~= nil and vram_gb > 0 then
+            local req_vram = tonumber(job.min_vram_gb) or 0
+            if req_vram > 0 and (vram_gb + vram_tolerance + 1e-6) < req_vram then
+                skip = true
+            end
         end
         if not skip then
             redis.call('ZREM', queue_key, job_id)
@@ -473,6 +482,7 @@ class RedisJobState:
         exclude_orgs: set[str] | None = None,
         engines: list[str] | None = None,
         default_engine: str | None = None,
+        vram_gb: float | None = None,
     ) -> GPUJob | None:
         job_id = run_script(
             "claim_job",
@@ -485,6 +495,8 @@ class RedisJobState:
                 json.dumps(_LOCAL_ONLY_TYPES),
                 str(time.time()),
                 json.dumps(list(exclude_orgs)) if exclude_orgs else "",
+                "" if vram_gb is None else str(vram_gb),
+                str(VRAM_TOLERANCE_GB),
             ],
         )
         if job_id is None:
@@ -837,6 +849,7 @@ class RedisJobState:
                 shard_total=old.shard_total,
                 org_id=old.org_id,
                 submitted_by=old.submitted_by,
+                min_vram_gb=old.min_vram_gb,
             )
             if self.submit(job):
                 submitted.append(job)

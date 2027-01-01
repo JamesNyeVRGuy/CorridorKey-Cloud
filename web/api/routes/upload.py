@@ -139,6 +139,7 @@ async def upload_video(
                 )
                 if has_video or clip.state.value == "EXTRACTING":
                     job = GPUJob(job_type=JobType.VIDEO_EXTRACT, clip_name=clip.name)
+                    _clips_mod.set_job_min_vram(job, clip)
                     # Stamp with user/org context so the worker finds the clip in the right org dir
                     from ..auth import get_current_user
 

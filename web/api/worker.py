@@ -456,9 +456,12 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
             )
             return
 
+    from .routes.clips import set_job_min_vram
+
     for next_job in next_jobs:
         next_job.org_id = job.org_id
         next_job.submitted_by = job.submitted_by
+        set_job_min_vram(next_job, clip)
         # Pin to the same node for single (non-sharded) jobs only
         if len(next_jobs) == 1 and job.claimed_by and not is_local_claimer(job.claimed_by):
             next_job.preferred_node = job.claimed_by
