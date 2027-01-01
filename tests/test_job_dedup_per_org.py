@@ -255,12 +255,12 @@ class TestInferenceRoutePerOrg:
 
         try:
             req = InferenceJobRequest(clip_names=["shot_010"])
-            submitted_a = jobs_mod.submit_inference(req, _make_request(user_a, org_a.org_id))
-            assert len(submitted_a) == 1
+            jobs_mod.submit_inference(req, _make_request(user_a, org_a.org_id))
+            assert len(queue.queue_snapshot) == 1
 
             # Org B must not get 409 for its own shot_010.
-            submitted_b = jobs_mod.submit_inference(req, _make_request(user_b, org_b.org_id))
-            assert len(submitted_b) == 1
+            jobs_mod.submit_inference(req, _make_request(user_b, org_b.org_id))
+            assert len(queue.queue_snapshot) == 2
 
             # Real duplicate inside Org A is still refused.
             with pytest.raises(HTTPException) as exc:
@@ -307,13 +307,9 @@ class TestInferenceRoutePerOrg:
 
         try:
             req = InferenceJobRequest(clip_names=["shot_010"])
-            submitted_1 = jobs_mod.submit_inference(req, _make_request(user_1))
-            submitted_2 = jobs_mod.submit_inference(req, _make_request(user_2))
-            assert len(submitted_1) == 1
-            assert len(submitted_2) == 1
-
-            job_1 = queue.find_job_by_id(submitted_1[0].id)
-            job_2 = queue.find_job_by_id(submitted_2[0].id)
+            jobs_mod.submit_inference(req, _make_request(user_1))
+            jobs_mod.submit_inference(req, _make_request(user_2))
+            job_1, job_2 = queue.queue_snapshot
             assert job_1.org_id and job_2.org_id
             assert job_1.org_id != job_2.org_id
         finally:
