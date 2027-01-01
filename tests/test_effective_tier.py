@@ -16,7 +16,7 @@ from web.api.auth import AuthMiddleware, effective_tier, require_tier
 SECRET = "test_secret_key_at_least_32_characters_long"
 
 
-def _token(tier: str | None, sub: str = "u1") -> str:
+def _token(tier: str | None, sub: str = "u1", **extra) -> str:
     meta = {"tier": tier} if tier else {}
     payload = {
         "sub": sub,
@@ -24,6 +24,7 @@ def _token(tier: str | None, sub: str = "u1") -> str:
         "aud": "authenticated",
         "exp": int(time.time()) + 3600,
         "app_metadata": meta,
+        **extra,
     }
     return jwt.encode(payload, SECRET, algorithm="HS256")
 
@@ -32,13 +33,21 @@ class _FakeStore:
     def __init__(self, tiers: dict[str, str] | None = None, raises: bool = False):
         self.tiers = tiers or {}
         self.banned: set[str] = set()
+        self.cutoffs: dict[str, tuple[float, str]] = {}  # uid -> (cut-off, kept session)
         self.raises = raises
 
     def get_user(self, uid):
         if self.raises:
             raise RuntimeError("store down")
         if uid in self.tiers:
-            return SimpleNamespace(tier=self.tiers[uid], name="", banned_at=1.0 if uid in self.banned else 0.0)
+            cutoff, kept = self.cutoffs.get(uid, (0.0, ""))
+            return SimpleNamespace(
+                tier=self.tiers[uid],
+                name="",
+                banned_at=1.0 if uid in self.banned else 0.0,
+                tokens_valid_after=cutoff,
+                kept_session_id=kept,
+            )
         return None
 
     def link_uuid(self, email, real_uuid):
@@ -152,6 +161,54 @@ class TestMiddleware:
 
     def test_invite_consume_not_public(self, client):
         assert client.post("/api/auth/invite/consume").status_code == 401
+
+
+class TestTokenCutoff:
+    CUTOFF = int(time.time()) - 100
+
+    def _call(self, client, token):
+        return client.get("/api/member", headers={"Authorization": f"Bearer {token}"})
+
+    @pytest.mark.parametrize(
+        "claims, status",
+        [
+            ({"iat": CUTOFF - 1, "session_id": "other"}, 401),
+            ({"iat": CUTOFF, "session_id": "other"}, 401),
+            ({"iat": CUTOFF}, 401),
+            ({}, 401),
+            ({"iat": CUTOFF + 1, "session_id": "other"}, 200),
+            ({"iat": CUTOFF, "session_id": "kept"}, 200),
+        ],
+    )
+    def test_older_same_second_newer_and_exempt(self, client, store, claims, status):
+        store.tiers["u1"] = "member"
+        store.cutoffs["u1"] = (self.CUTOFF, "kept")
+        r = self._call(client, _token("member", **claims))
+        assert r.status_code == status
+        if status == 401:
+            assert r.json() == {"detail": "Session ended. Please sign in again.", "code": "session_revoked"}
+
+    def test_cached_token_is_refused_on_the_next_request(self, client, store):
+        store.tiers["u1"] = "member"
+        token = _token("member", iat=self.CUTOFF, session_id="other")
+        assert self._call(client, token).status_code == 200
+        assert token in auth._jwt_cache
+        store.cutoffs["u1"] = (self.CUTOFF, "kept")
+        assert self._call(client, token).status_code == 401
+
+    def test_ban_wins_over_a_cached_revoked_token(self, client, store):
+        store.tiers["u1"] = "member"
+        token = _token("member", iat=self.CUTOFF)
+        assert self._call(client, token).status_code == 200
+        store.banned.add("u1")
+        store.cutoffs["u1"] = (self.CUTOFF, "")
+        r = self._call(client, token)
+        assert r.status_code == 403 and r.json()["code"] == "banned"
+
+    def test_tier_overlay_without_a_token_is_not_refused(self, store):
+        store.tiers["u1"] = "member"
+        store.cutoffs["u1"] = (self.CUTOFF, "")
+        assert effective_tier("u1", {"app_metadata": {}}) == "member"
 
 
 class _FakeWS:

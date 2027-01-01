@@ -39,6 +39,7 @@ services:
       dockerfile: web/Dockerfile.api
     # Must exceed CK_SHUTDOWN_DRAIN_SECONDS plus about 15s for thread joins.
     stop_grace_period: ${CK_STOP_GRACE_PERIOD:-45s}
+    init: true  # reaps processes left behind by killed workers
     restart: unless-stopped
     depends_on:
       redis:
@@ -95,18 +96,29 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
+      - CK_COOKIE_SECURE=${CK_COOKIE_SECURE:-}
+      - CK_COOKIE_DOMAIN=${CK_COOKIE_DOMAIN:-}
+      - CK_MEDIA_COOKIE_SECURE=${CK_MEDIA_COOKIE_SECURE:-}
+      - CK_CORS_ORIGINS=${CK_CORS_ORIGINS:-}
       - HF_HOME=/app/.cache/huggingface
       - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
       - CK_MAX_UPLOAD_MB=${CK_MAX_UPLOAD_MB:-10240}
       - CK_CHUNK_SIZE_MB=${CK_CHUNK_SIZE_MB:-10}
       - CK_MEDIA_SANDBOX=${CK_MEDIA_SANDBOX:-on}
       - CK_LOCAL_GPU_SANDBOX=${CK_LOCAL_GPU_SANDBOX:-on}
+      - CK_LOCAL_GPU_SCOPE=${CK_LOCAL_GPU_SCOPE:-clip}
+      - CK_LOCAL_GPU_SECONDS_PER_FRAME=${CK_LOCAL_GPU_SECONDS_PER_FRAME:-30}
+      - CK_LOCAL_GPU_MEMORY_MB=${CK_LOCAL_GPU_MEMORY_MB:-0}
       - CK_MEDIA_SANDBOX_WORKERS=${CK_MEDIA_SANDBOX_WORKERS:-4}
       - CK_MEDIA_SANDBOX_MEMORY_MB=${CK_MEDIA_SANDBOX_MEMORY_MB:-8192}
       - CK_MEDIA_SANDBOX_TIMEOUT=${CK_MEDIA_SANDBOX_TIMEOUT:-60}
       - CK_MEDIA_MAX_FILE_MB=${CK_MEDIA_MAX_FILE_MB:-1024}
       - CK_MEDIA_MAX_DIMENSION=${CK_MEDIA_MAX_DIMENSION:-16384}
       - CK_MEDIA_MAX_PIXELS=${CK_MEDIA_MAX_PIXELS:-200000000}
+      - CK_VERIFY_PERCENT=${CK_VERIFY_PERCENT:-5}
+      - CK_VERIFY_FRAMES=${CK_VERIFY_FRAMES:-8}
+      - CK_VERIFY_PSNR_THRESHOLD=${CK_VERIFY_PSNR_THRESHOLD:-30}
+      - CK_VERIFY_MAX_WAIT_HOURS=${CK_VERIFY_MAX_WAIT_HOURS:-24}
       # mTLS edge listener + plain HTTP internal listener (healthcheck/metrics).
       - CK_API_MTLS=${CK_API_MTLS:-on}
       - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
@@ -172,12 +184,14 @@ services:
       - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
       - CK_WEB_UPSTREAM=${CK_WEB_UPSTREAM:-corridorkey-web:3000}
       - CK_EDGE_STATIC=true
+      - CK_EDGE_STATIC_KEEP_HOURS=${CK_EDGE_STATIC_KEEP_HOURS:-48}
       - CK_EDGE_TRUSTED_PROXIES=${CK_EDGE_TRUSTED_PROXIES:-}
       - CK_EDGE_DIAL_TIMEOUT=${CK_EDGE_DIAL_TIMEOUT:-10s}
       - CK_EDGE_READ_TIMEOUT=${CK_EDGE_READ_TIMEOUT:-0}
       - CK_EDGE_WRITE_TIMEOUT=${CK_EDGE_WRITE_TIMEOUT:-0}
       - CK_EDGE_RESPONSE_HEADER_TIMEOUT=${CK_EDGE_RESPONSE_HEADER_TIMEOUT:-0}
     volumes:
+      - edge-static:/srv/static/_next/static
       - ${CK_EDGE_CERT_DIR:-./certs}/ca.crt:/certs/ca.crt:ro
       - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.crt:/certs/edge-client.crt:ro
       - ${CK_EDGE_CERT_DIR:-./certs}/edge-client.key:/certs/edge-client.key:ro
@@ -194,6 +208,7 @@ volumes:
   supabase-db-data:
   redis-data:
   hf-cache:
+  edge-static:
 
 networks:
   default: {}

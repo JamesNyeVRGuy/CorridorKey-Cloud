@@ -67,6 +67,7 @@ services:
       dockerfile: develop/Dockerfile.api
       args:
         WITH_CUDA: ${WITH_CUDA:-false}
+    init: true  # reaps processes left behind by killed workers
     restart: unless-stopped
     user: "${UID:-1000}:${GID:-1000}"
     depends_on:
@@ -108,6 +109,9 @@ services:
       - CK_SMTP_FROM_EMAIL=${SMTP_ADMIN_EMAIL:-noreply@corridorkey.cloud}
       - CK_SMTP_FROM_NAME=${SMTP_SENDER_NAME:-CorridorKey}
       - CK_SITE_URL=${SITE_URL:-http://localhost:3000}
+      - CK_COOKIE_SECURE=${CK_COOKIE_SECURE:-}
+      - CK_COOKIE_DOMAIN=${CK_COOKIE_DOMAIN:-}
+      - CK_MEDIA_COOKIE_SECURE=${CK_MEDIA_COOKIE_SECURE:-}
       - CK_API_MTLS=${CK_API_MTLS:-on}
       - CK_API_TLS_PORT=${CK_API_TLS_PORT:-3443}
       - CK_API_INTERNAL_BIND=${CK_API_INTERNAL_BIND:-127.0.0.1}

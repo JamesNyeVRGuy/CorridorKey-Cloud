@@ -125,7 +125,7 @@
 		--ck-slice-d 0.5s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Only a source for the canvases. Not display: none, which can stop playback. */
+/* Only a source for the canvas. Not display: none, which can stop playback. */
 .stageVideo {
 	position: absolute;
 	width: 1px;
@@ -144,10 +144,28 @@
 	inset: 0;
 	width: 100%;
 	height: 100%;
-	object-fit: cover;
-	object-position: var(--ck-stage-x) 50%;
 	background-size: cover;
 	background-position: var(--ck-stage-x) 50%;
+}
+
+.stageCanvas {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	visibility: hidden;
+	/* Read by heroRenderer. */
+	object-position: var(--ck-stage-x) 50%;
+}
+
+.stageLayers[data-playing] .stageCanvas {
+	visibility: visible;
+}
+
+/* The canvas draws these itself. */
+.stageLayers[data-playing] .stageLayer,
+.stageLayers[data-playing] .divider {
+	visibility: hidden;
 }
 
 .slicePlate {
@@ -437,6 +455,10 @@
 	94%, to {
 		transform: scaleX(1);
 	}
+}
+
+.diagram[data-paused] .progressFill {
+	animation-play-state: paused;
 }
 
 .prog7 {
@@ -789,7 +811,7 @@
 
 @media (max-width: 560px) {
 	/* The phone clip is already cropped around the subject; the still images are not. */
-	canvas.stageLayer {
+	.stageCanvas {
 		object-position: 50% 50%;
 	}
 

@@ -1,10 +1,16 @@
 """Tests for per-org file isolation (CRKY-10)."""
 
+import json
 import os
 from unittest.mock import MagicMock
 
 import pytest
 
+from backend import clip_state
+from backend.errors import CorridorKeyError
+from backend.job_queue import GPUJob, JobType
+from backend.service import CorridorKeyService
+from web.api import auth, gpu_sandbox, worker
 from web.api.auth import UserContext
 from web.api.org_isolation import resolve_clips_dir, set_base_clips_dir, validate_clip_access
 
@@ -256,3 +262,66 @@ class TestJobOrgMatchesClipsDir:
         user = UserContext(user_id="lonely", email="l@test.com", tier="member")
         assert resolve_org_id(_make_request(user=user)) is None
         assert get_org_store().list_user_orgs("lonely") == []
+
+
+class TestExternalOriginalPath:
+    """A clip with an empty Source/ falls back to the path in its metadata."""
+
+    @staticmethod
+    def _clip(base, original):
+        root = base / "org-a" / "project" / "clips" / "shot"
+        (root / "Source").mkdir(parents=True)
+        (root / "clip.json").write_text(json.dumps({"source": {"original_path": str(original)}}))
+        return root
+
+    @staticmethod
+    def _scan(base, monkeypatch, *, auth_enabled):
+        monkeypatch.setattr(auth, "AUTH_ENABLED", auth_enabled)
+        # Stands in for a decoder: the refused file must never be handed to one.
+        opened = []
+        monkeypatch.setattr(clip_state, "_video_frame_counter", lambda path: opened.append(path) or 5)
+        clips = clip_state.scan_clips_dir(str(base / "org-a"), allow_standalone_videos=False)
+        return clips, opened
+
+    @pytest.mark.parametrize("target", ["outside", "other_org", "link", "missing"])
+    def test_outside_the_organization_is_refused(self, setup_isolation, monkeypatch, target):
+        base = setup_isolation
+        outside = base.parent / f"{base.name}-outside.mp4"
+        outside.write_bytes(b"x")
+        other_org = base / "org-b" / "theirs.mp4"
+        other_org.parent.mkdir()
+        other_org.write_bytes(b"x")
+        (base / "org-a").mkdir()
+        link = base / "org-a" / "link.mp4"
+        link.symlink_to(outside)
+        original = {"outside": outside, "other_org": other_org, "link": link, "missing": base / "no.mp4"}[target]
+        self._clip(base, original)
+
+        (clip,), opened = self._scan(base, monkeypatch, auth_enabled=True)
+
+        assert clip.input_asset is None and not opened
+        assert clip.state == clip_state.ClipState.ERROR
+        assert clip.error_message == "The source video is outside your organization's folder. Upload it again."
+
+    def test_inside_the_organization_is_used(self, setup_isolation, monkeypatch):
+        video = setup_isolation / "org-a" / "shared.mp4"
+        video.parent.mkdir()
+        video.write_bytes(b"x")
+        self._clip(setup_isolation, video)
+        (clip,), _ = self._scan(setup_isolation, monkeypatch, auth_enabled=True)
+        assert clip.input_asset.path == str(video) and clip.error_message is None
+
+    def test_sign_in_off_changes_nothing(self, setup_isolation, monkeypatch):
+        outside = setup_isolation.parent / f"{setup_isolation.name}-local.mp4"
+        outside.write_bytes(b"x")
+        self._clip(setup_isolation, outside)
+        (clip,), _ = self._scan(setup_isolation, monkeypatch, auth_enabled=False)
+        assert clip.input_asset.path == str(outside) and clip.error_message is None
+
+    def test_a_job_on_a_refused_clip_fails_with_the_reason(self, setup_isolation, monkeypatch):
+        self._clip(setup_isolation, setup_isolation / "org-b" / "theirs.mp4")
+        monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+        monkeypatch.setattr(gpu_sandbox, "get_pool", lambda: pytest.fail("reached a worker"))
+        job = GPUJob(job_type=JobType.INFERENCE, clip_name="shot")
+        with pytest.raises(CorridorKeyError, match="outside your organization"):
+            worker._execute_gpu_job(CorridorKeyService(), job, str(setup_isolation / "org-a"))

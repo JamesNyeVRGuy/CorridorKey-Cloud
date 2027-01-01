@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { authFetch } from '@/lib/api';
 import { getActiveOrgId } from '@/lib/auth';
 
 interface CreditsState {
@@ -27,10 +28,7 @@ export async function refreshCredits(): Promise<void> {
 		return;
 	}
 	try {
-		const token = window.localStorage.getItem('ck:auth_token');
-		const headers: Record<string, string> = {};
-		if (token) headers['Authorization'] = `Bearer ${token}`;
-		const res = await fetch(`/api/orgs/${orgId}/credits`, { headers });
+		const res = await authFetch(`/api/orgs/${orgId}/credits`);
 		if (seq !== requestSeq) return;
 		if (!res.ok) {
 			if (useCredits.getState().orgId !== orgId) {

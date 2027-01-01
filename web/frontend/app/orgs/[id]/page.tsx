@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { LoadError, LoadingState } from '@/components/AsyncState';
+import { authFetch } from '@/lib/api';
 import { getStoredUser } from '@/lib/auth';
 import { canShowOrgsNav } from '@/lib/orgAccess';
 import { formatDeletedStorageHint, formatGracePeriod } from '@/lib/orgs';
@@ -86,11 +87,8 @@ const getUserIdSnapshot = () => getStoredUser()?.id ?? '';
 const getUserTierSnapshot = () => getStoredUser()?.tier ?? '';
 const getUserServerSnapshot = () => '';
 
-async function authFetch<T>(path: string, opts?: RequestInit): Promise<T> {
-	const token = localStorage.getItem('ck:auth_token');
-	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-	if (token) headers['Authorization'] = `Bearer ${token}`;
-	const res = await fetch(path, { ...opts, headers });
+async function fetchJson<T>(path: string, opts?: RequestInit): Promise<T> {
+	const res = await authFetch(path, { ...opts, headers: { 'Content-Type': 'application/json' } });
 	if (!res.ok) {
 		throw new Error(
 			((await res.json().catch(() => ({}))) as { detail?: string }).detail || res.statusText,
@@ -135,17 +133,17 @@ export default function OrgDetailPage() {
 	const loadAll = useCallback(async () => {
 		const [orgRes, membersRes, creditsRes, storageRes, alRes, prefsRes, hooksRes] =
 			await Promise.all([
-				authFetch<Org>(`/api/orgs/${orgId}`),
-				authFetch<{ members: Member[] }>(`/api/orgs/${orgId}/members`),
-				authFetch<Credits>(`/api/orgs/${orgId}/credits`).catch(() => null),
-				authFetch<Storage>(`/api/orgs/${orgId}/storage`).catch(() => null),
-				authFetch<{ cidrs?: string[] }>(`/api/orgs/${orgId}/ip-allowlist`).catch(
+				fetchJson<Org>(`/api/orgs/${orgId}`),
+				fetchJson<{ members: Member[] }>(`/api/orgs/${orgId}/members`),
+				fetchJson<Credits>(`/api/orgs/${orgId}/credits`).catch(() => null),
+				fetchJson<Storage>(`/api/orgs/${orgId}/storage`).catch(() => null),
+				fetchJson<{ cidrs?: string[] }>(`/api/orgs/${orgId}/ip-allowlist`).catch(
 					() => ({ cidrs: [] as string[] }),
 				),
-				authFetch<Preferences>(`/api/orgs/${orgId}/preferences`).catch(() => ({
+				fetchJson<Preferences>(`/api/orgs/${orgId}/preferences`).catch(() => ({
 					allow_shared_nodes: true,
 				})),
-				authFetch<{ webhooks?: Webhook[] }>(`/api/orgs/${orgId}/webhooks`).catch(
+				fetchJson<{ webhooks?: Webhook[] }>(`/api/orgs/${orgId}/webhooks`).catch(
 					() => ({ webhooks: [] as Webhook[] }),
 				),
 			]);
@@ -171,7 +169,7 @@ export default function OrgDetailPage() {
 		if (!addEmail.trim()) return;
 		setAddError('');
 		try {
-			await authFetch(`/api/orgs/${orgId}/members`, {
+			await fetchJson(`/api/orgs/${orgId}/members`, {
 				method: 'POST',
 				body: JSON.stringify({ email: addEmail.trim(), role: addRole }),
 			});
@@ -183,14 +181,14 @@ export default function OrgDetailPage() {
 	};
 
 	const removeMember = async (uid: string) => {
-		await authFetch(`/api/orgs/${orgId}/members/${encodeURIComponent(uid)}`, {
+		await fetchJson(`/api/orgs/${orgId}/members/${encodeURIComponent(uid)}`, {
 			method: 'DELETE',
 		});
 		await loadAll();
 	};
 
 	const changeRole = async (uid: string, role: string) => {
-		await authFetch(`/api/orgs/${orgId}/members/${encodeURIComponent(uid)}/role`, {
+		await fetchJson(`/api/orgs/${orgId}/members/${encodeURIComponent(uid)}/role`, {
 			method: 'PATCH',
 			body: JSON.stringify({ role }),
 		});
@@ -198,7 +196,7 @@ export default function OrgDetailPage() {
 	};
 
 	const savePreferences = async (next: Preferences) => {
-		await authFetch(`/api/orgs/${orgId}/preferences`, {
+		await fetchJson(`/api/orgs/${orgId}/preferences`, {
 			method: 'PUT',
 			body: JSON.stringify(next),
 		});
@@ -207,7 +205,7 @@ export default function OrgDetailPage() {
 	const addCidr = async () => {
 		if (!newCidr.trim()) return;
 		const updated = [...ipAllowlist, newCidr.trim()];
-		await authFetch(`/api/orgs/${orgId}/ip-allowlist`, {
+		await fetchJson(`/api/orgs/${orgId}/ip-allowlist`, {
 			method: 'PUT',
 			body: JSON.stringify({ cidrs: updated }),
 		});
@@ -217,7 +215,7 @@ export default function OrgDetailPage() {
 
 	const removeCidr = async (cidr: string) => {
 		const updated = ipAllowlist.filter((c) => c !== cidr);
-		await authFetch(`/api/orgs/${orgId}/ip-allowlist`, {
+		await fetchJson(`/api/orgs/${orgId}/ip-allowlist`, {
 			method: 'PUT',
 			body: JSON.stringify({ cidrs: updated }),
 		});
@@ -226,7 +224,7 @@ export default function OrgDetailPage() {
 
 	const addWebhook = async () => {
 		if (!newWebhookUrl.trim()) return;
-		await authFetch(`/api/orgs/${orgId}/webhooks`, {
+		await fetchJson(`/api/orgs/${orgId}/webhooks`, {
 			method: 'POST',
 			body: JSON.stringify({
 				url: newWebhookUrl.trim(),
@@ -239,12 +237,12 @@ export default function OrgDetailPage() {
 	};
 
 	const deleteWebhook = async (hookId: string) => {
-		await authFetch(`/api/orgs/${orgId}/webhooks/${hookId}`, { method: 'DELETE' });
+		await fetchJson(`/api/orgs/${orgId}/webhooks/${hookId}`, { method: 'DELETE' });
 		await loadAll();
 	};
 
 	const testWebhook = async (hookId: string) => {
-		await authFetch(`/api/orgs/${orgId}/webhooks/${hookId}/test`, { method: 'POST' });
+		await fetchJson(`/api/orgs/${orgId}/webhooks/${hookId}/test`, { method: 'POST' });
 		toast.success('Test event sent');
 	};
 
@@ -256,7 +254,7 @@ export default function OrgDetailPage() {
 	};
 
 	const deleteOrg = async () => {
-		await authFetch(`/api/orgs/${orgId}`, { method: 'DELETE' });
+		await fetchJson(`/api/orgs/${orgId}`, { method: 'DELETE' });
 		await loadUserOrgs();
 		const { userOrgs: refreshed, deletedOrgs: refreshedDeleted } = useOrgs.getState();
 		router.push(canShowOrgsNav(getStoredUser()?.tier, refreshed, refreshedDeleted) ? '/orgs' : '/clips');

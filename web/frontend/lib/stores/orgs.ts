@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { authFetch } from '@/lib/api';
 import { getActiveOrgId, setActiveOrgId } from '@/lib/auth';
 
 /** Active org store — tracks which org the user is currently working in. */
@@ -45,12 +46,9 @@ export function switchOrg(orgId: string): void {
 }
 
 /** Load user's orgs from the API and ensure activeOrgId is valid. */
-export async function loadUserOrgs(fetchFn: typeof fetch = fetch): Promise<void> {
+export async function loadUserOrgs(): Promise<void> {
 	try {
-		const token = localStorage.getItem('ck:auth_token');
-		const headers: Record<string, string> = {};
-		if (token) headers['Authorization'] = `Bearer ${token}`;
-		const res = await fetchFn('/api/orgs', { headers });
+		const res = await authFetch('/api/orgs');
 		if (!res.ok) return;
 		const data = await res.json();
 		const orgs: OrgSummary[] = (data.orgs ?? []).map((o: Record<string, unknown>) => ({

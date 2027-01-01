@@ -54,6 +54,25 @@ def _run_import(tmp_path, backend, state, *, age: float = -60) -> list[str]:
     return import_legacy_state(str(tmp_path), backend)
 
 
+def test_imported_grants_are_marked_free_and_dated(tmp_path, backend):
+    grant = {"org_id": "o1", "grant_type": "monthly", "period": "2026-11", "seconds": 3600}
+    _run_import(
+        tmp_path,
+        backend,
+        {
+            "gpu_credits": {"o1": {"contributed_seconds": 9000, "consumed_seconds": 5}},
+            "credit_grants": {"o1:monthly:2026-11": grant, "x": {**grant, "org_id": "o2"}},
+        },
+    )
+    # Pre-019 exports mark free credits at 1x; importing multiplies free_seconds
+    # (and its share of contributed_seconds) by CK_CREDIT_RATIO (default 2.0).
+    assert _rows("SELECT org_id, contributed_seconds, free_seconds FROM ck.gpu_credits") == [("o1", 12600, 7200)]
+    assert _rows("SELECT day::text, org_id FROM ck.usage_daily ORDER BY org_id") == [
+        ("2026-11-01", "o1"),
+        ("2026-11-01", "o2"),
+    ]
+
+
 def test_every_table_copy_runs(tmp_path, backend):
     state = {
         "users": {"u1": {"email": "a@example.test", "tier": "member", "banned_at": 5}},
@@ -267,3 +286,78 @@ def test_marker_prevents_restoring_deleted_rows_unless_forced(tmp_path, backend)
     assert import_legacy_state(str(tmp_path), backend, force=True) == ["users"]
     assert _rows("SELECT user_id FROM ck.users") == [("u1",)]
     assert backend.get_setting(IMPORTED_MARKER) == marker
+
+
+_GRANT = {"org_id": "o1", "grant_type": "monthly", "period": "2026-11", "seconds": 3600}
+_GRANTS = {"o1:monthly:2026-11": _GRANT}
+
+
+def _file_credits(contributed: float = 7200, **extra) -> dict:
+    return {"o1": {"contributed_seconds": contributed, "consumed_seconds": 0, **extra}}
+
+
+def _db_credits(contributed: float, free: float) -> None:
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO ck.gpu_credits (org_id, contributed_seconds, free_seconds) VALUES ('o1', %s, %s)",
+            (contributed, free),
+        )
+
+
+def _balances() -> list[tuple]:
+    return _rows("SELECT contributed_seconds, consumed_seconds, free_seconds FROM ck.gpu_credits")
+
+
+def test_recorded_free_seconds_are_not_counted_twice(tmp_path, backend):
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(free_seconds=3600), "credit_grants": _GRANTS})
+    assert _balances() == [(7200, 0, 3600)]
+
+
+def test_recorded_free_seconds_survive_without_grants(tmp_path, backend):
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(free_seconds=3600)})
+    assert _balances() == [(7200, 0, 3600)]
+
+
+def test_new_grant_leaves_an_existing_balance_alone(tmp_path, backend):
+    _db_credits(7200, 3600)
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(free_seconds=3600), "credit_grants": _GRANTS})
+    assert _balances() == [(7200, 0, 3600)]
+    assert _rows("SELECT org_id, seconds FROM ck.credit_grants") == [("o1", 3600)]
+
+
+def test_known_grant_leaves_an_existing_balance_alone(tmp_path, backend):
+    _db_credits(7200, 3600)
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO ck.credit_grants (org_id, grant_type, period, seconds)"
+            " VALUES ('o1', 'monthly', '2026-11', 3600)"
+        )
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(free_seconds=3600), "credit_grants": _GRANTS})
+    assert _balances() == [(7200, 0, 3600)]
+
+
+@pytest.mark.parametrize("recorded", [{"free_seconds": 3600}, {}], ids=["current", "legacy"])
+def test_earned_hours_in_the_database_stay_earned(tmp_path, backend, recorded):
+    _db_credits(3600, 0)
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(**recorded), "credit_grants": _GRANTS})
+    assert _balances() == [(3600, 0, 0)]
+
+
+@pytest.mark.parametrize("free, expected", [(9000, 7200), (-5, 0)])
+def test_imported_free_seconds_are_clamped(tmp_path, backend, free, expected):
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(free_seconds=free)})
+    assert _balances() == [(7200, 0, expected)]
+
+
+def test_rerun_after_a_rejected_grant_still_marks_free_hours(tmp_path, backend):
+    credits = _file_credits(9000)
+    with pytest.raises(MigrationConflict):
+        _run_import(tmp_path, backend, {"gpu_credits": credits, "credit_grants": {"g": {"seconds": 1}}})
+    _run_import(tmp_path, backend, {"gpu_credits": credits, "credit_grants": _GRANTS})
+    assert _balances() == [(12600, 0, 7200)]
+
+
+def test_unreadable_grants_do_not_drop_the_balances(tmp_path, backend):
+    state = {"gpu_credits": _file_credits(), "credit_grants": {"g": {**_GRANT, "seconds": "many"}}}
+    assert _run_import(tmp_path, backend, state) == ["gpu_credits"]
+    assert _balances() == [(7200, 0, 0)]

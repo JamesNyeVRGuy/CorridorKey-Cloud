@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import shutil
 import subprocess
 import time
 import uuid
 from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import psycopg2
 import pytest
@@ -148,7 +151,14 @@ def _fresh_schema(conn, *, gotrue_ban_column: bool) -> str:
         user_id = str(uuid.uuid4())
         cur.execute("INSERT INTO auth.users(id, email) VALUES (%s, 'ban@example.test')", (user_id,))
         cur.execute("INSERT INTO ck.users(user_id, email, tier) VALUES (%s, 'ban@example.test', 'member')", (user_id,))
+        _token_cutoff_migration(cur, "upgrade")
     return user_id
+
+
+def _token_cutoff_migration(cur, direction: str) -> None:
+    migration = importlib.import_module("web.api.migrations.versions.020_user_token_cutoff")
+    with patch.object(migration, "op", SimpleNamespace(execute=cur.execute)):
+        getattr(migration, direction)()
 
 
 def _pg_store(conn, monkeypatch) -> UserStore:
@@ -216,5 +226,40 @@ def test_mirror_gotrue_ban_used_by_legacy_migration(postgres_dsn):
         user_id = _fresh_schema(conn, gotrue_ban_column=False)
         with conn.cursor() as cur:
             assert _mirror_gotrue_ban(cur, [user_id], True) == 0
+    finally:
+        conn.close()
+
+
+def test_revoke_tokens_sets_the_cutoff_and_kept_session(postgres_dsn, monkeypatch):
+    conn = psycopg2.connect(postgres_dsn)
+    conn.autocommit = True
+    try:
+        user_id = _fresh_schema(conn, gotrue_ban_column=False)
+        store = _pg_store(conn, monkeypatch)
+        before = store.get_user(user_id)
+        assert (before.tokens_valid_after, before.kept_session_id) == (0.0, "")
+
+        start = int(time.time())
+        with monkeypatch.context() as slow:  # the API host's clock is behind; the database's counts
+            slow.setattr("web.api.users.time.time", lambda: start - 500)
+            assert store.revoke_tokens(user_id, "sess-a")
+        after = store.get_user(user_id)
+        assert start <= after.tokens_valid_after <= time.time() and after.kept_session_id == "sess-a"
+        assert "tokens_valid_after" not in after.to_dict()
+
+        with conn.cursor() as cur:  # set by a host whose clock is ahead
+            cur.execute("UPDATE ck.users SET tokens_valid_after = %s WHERE user_id = %s", (start + 500, user_id))
+        assert store.revoke_tokens(user_id)
+        later = store.get_user(user_id)
+        assert (later.tokens_valid_after, later.kept_session_id) == (start + 500, "")
+        assert not store.revoke_tokens(str(uuid.uuid4()))
+
+        with conn.cursor() as cur:
+            _token_cutoff_migration(cur, "downgrade")
+            cur.execute(
+                """SELECT count(*) FROM information_schema.columns WHERE table_schema = 'ck'
+                   AND table_name = 'users' AND column_name IN ('tokens_valid_after', 'kept_session_id')"""
+            )
+            assert cur.fetchone() == (0,)
     finally:
         conn.close()

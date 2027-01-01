@@ -68,6 +68,17 @@ async function handle401(method: string, path: string, opts: RequestInit): Promi
 	return fetch(`${BASE}${path}`, { ...opts, headers: retryHeaders });
 }
 
+/** fetch() with the sign-in and org headers, refreshing an expired sign-in like the api calls do. */
+export async function authFetch(path: string, init: RequestInit = {}): Promise<Response> {
+	const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
+	await attachAuth(headers);
+	const opts: RequestInit = { ...init, headers };
+	const res = await fetch(`${BASE}${path}`, opts);
+	if (res.status !== 401) return res;
+	// If sign-in can't be renewed, callers still get the 401 and its message.
+	return (await handle401(opts.method ?? 'GET', path, opts)) ?? res;
+}
+
 /** Request failure that keeps the HTTP status and any Retry-After (seconds). */
 export class ApiError extends Error {
 	constructor(
@@ -251,6 +262,11 @@ export interface JobListResponse {
 	history: Job[];
 }
 
+export interface JobBatch {
+	queued: Job[];
+	left_out: { clip_name: string; reason: string }[];
+}
+
 export interface InferenceParams {
 	input_is_linear: boolean;
 	despill_strength: number;
@@ -361,7 +377,7 @@ export const api = {
 			output_config?: Partial<OutputConfig>,
 			frame_range?: [number, number] | null
 		) =>
-			request<Job[]>('POST', '/api/jobs/inference', {
+			request<JobBatch>('POST', '/api/jobs/inference', {
 				clip_names,
 				params: params ?? {},
 				output_config: output_config ?? {},
@@ -369,18 +385,16 @@ export const api = {
 			}),
 		submitPipeline: (
 			clip_names: string[],
-			alpha_method = 'gvm',
 			params?: Partial<InferenceParams>,
 			output_config?: Partial<OutputConfig>
 		) =>
-			request<Job[]>('POST', '/api/jobs/pipeline', {
+			request<JobBatch>('POST', '/api/jobs/pipeline', {
 				clip_names,
-				alpha_method,
 				params: params ?? {},
 				output_config: output_config ?? {}
 			}),
 		submitExtract: (clip_names: string[]) =>
-			request<Job[]>('POST', '/api/jobs/extract', { clip_names }),
+			request<JobBatch>('POST', '/api/jobs/extract', { clip_names }),
 		estimate: (jobType: string, frameCount: number, numShards = 1) =>
 			request<{ estimated_gpu_minutes: number; estimated_gpu_seconds?: number; estimated_wall_clock_seconds: number; avg_seconds_per_frame: number; based_on_history: number }>(
 				'GET', `/api/jobs/estimate?job_type=${jobType}&frame_count=${frameCount}&num_shards=${numShards}`),

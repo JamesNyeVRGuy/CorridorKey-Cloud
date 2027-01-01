@@ -3,6 +3,7 @@
 import { Suspense, useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
+import { authFetch } from '@/lib/api';
 import { getStoredUser, hasSession, logout, refreshToken } from '@/lib/auth';
 import { consumeAfterAuthPath } from '@/lib/entry';
 import AuthLayout from '@/components/auth/AuthLayout';
@@ -44,9 +45,7 @@ function PendingView() {
 				const session = await refreshToken();
 				if (!session) return;
 
-				const res = await fetch('/api/auth/me', {
-					headers: { Authorization: `Bearer ${session.access_token}` },
-				});
+				const res = await authFetch('/api/auth/me');
 
 				if (res.status === 503 || res.status === 502) {
 					setServerOverloaded(true);

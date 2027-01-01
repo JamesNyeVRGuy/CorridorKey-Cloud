@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from backend.job_queue import normalize_job_types
+
 logger = logging.getLogger(__name__)
 
 # Timezone used for node schedule HH:MM comparisons. CRKY-198: pinned so
@@ -138,6 +140,9 @@ class NodeInfo:
     cpu_stats: dict = field(default_factory=dict)  # {cpu_percent, cpu_count, ram_*}
     health_history: list[dict] = field(default_factory=list, repr=False)  # last N snapshots
     recent_logs: list[str] = field(default_factory=list, repr=False)
+
+    def __post_init__(self) -> None:
+        self.accepted_types = normalize_job_types(self.accepted_types)
 
     def record_health(self, max_entries: int = 60) -> None:
         """Record a health snapshot from current cpu_stats."""

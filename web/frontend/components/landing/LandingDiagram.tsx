@@ -1,5 +1,6 @@
 'use client';
 
+import { useEffect, useRef } from 'react';
 import styles from './landing.module.css';
 
 interface PacketDef {
@@ -147,8 +148,24 @@ interface LandingDiagramProps {
 }
 
 export default function LandingDiagram({ reducedMotion }: LandingDiagramProps) {
+	const sectionRef = useRef<HTMLElement>(null);
+
+	// Browsers keep animating SVGs that are off screen or hidden, so run only the one being looked at.
+	useEffect(() => {
+		const observer = new IntersectionObserver((entries) => {
+			for (const { target, isIntersecting } of entries) {
+				const svg = target as SVGSVGElement;
+				svg.toggleAttribute('data-paused', !isIntersecting);
+				if (isIntersecting) svg.unpauseAnimations();
+				else svg.pauseAnimations();
+			}
+		});
+		sectionRef.current?.querySelectorAll('svg').forEach((svg) => observer.observe(svg));
+		return () => observer.disconnect();
+	}, []);
+
 	return (
-		<section className={styles.how} id="how-it-works">
+		<section ref={sectionRef} className={styles.how} id="how-it-works">
 			<div className={styles.wrap}>
 				<div className={styles.howTop}>
 					<h2>One queue. Everybody's GPUs.</h2>

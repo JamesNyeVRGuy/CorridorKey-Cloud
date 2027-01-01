@@ -4,6 +4,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import InferenceForm from '@/components/InferenceForm';
+import { authFetch } from '@/lib/api';
 import { getActiveOrgId, getStoredUser } from '@/lib/auth';
 import {
 	useAutoExtractFrames,
@@ -44,10 +45,7 @@ export default function SettingsPage() {
 				const orgId = getActiveOrgId() || '';
 				setActiveOrgId(orgId);
 				if (!orgId) return;
-				const token = localStorage.getItem('ck:auth_token');
-				const res = await fetch(`/api/orgs/${orgId}/preferences`, {
-					headers: token ? { Authorization: `Bearer ${token}` } : {},
-				});
+				const res = await authFetch(`/api/orgs/${orgId}/preferences`);
 				if (res.ok) {
 					const data = await res.json();
 					setAllowSharedNodes(data.allow_shared_nodes ?? true);
@@ -63,10 +61,9 @@ export default function SettingsPage() {
 		setAllowSharedNodes(value);
 		if (!activeOrgId) return;
 		try {
-			const token = localStorage.getItem('ck:auth_token');
-			await fetch(`/api/orgs/${activeOrgId}/preferences`, {
+			await authFetch(`/api/orgs/${activeOrgId}/preferences`, {
 				method: 'PUT',
-				headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ allow_shared_nodes: value }),
 			});
 		} catch {

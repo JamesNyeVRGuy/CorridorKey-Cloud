@@ -8,15 +8,17 @@ import ClipCard from '@/components/ClipCard';
 import ContextMenu from '@/components/ContextMenu';
 import type { MenuItem } from '@/components/ContextMenu';
 import { api } from '@/lib/api';
-import type { Clip, Project } from '@/lib/api';
+import type { Clip, JobBatch, Project } from '@/lib/api';
 import { getRetentionText } from '@/lib/retention';
 import { refreshClips, useClips } from '@/lib/stores/clips';
 import { refreshJobs } from '@/lib/stores/jobs';
 import { useOrgs } from '@/lib/stores/orgs';
 import { useDefaultOutputConfig, useDefaultParams } from '@/lib/stores/settings';
 import { toast } from '@/lib/stores/toasts';
+import { leftOutMessage } from '@/lib/leftOut';
 import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import UploadModal from './UploadModal';
+import { UPLOAD_ACCEPT } from './uploadFormats';
 import { useClipUpload } from './useClipUpload';
 import { stateLabel } from '@/lib/utils';
 import styles from './page.module.css';
@@ -161,12 +163,17 @@ export default function ClipsPage() {
 		}
 	}
 
+	function reportStarted(batch: JobBatch, started: string) {
+		const partial = leftOutMessage(batch);
+		if (partial) toast.warning(partial, 8000);
+		else toast.success(started);
+	}
+
 	function showSelectionContext(e: MouseEvent) {
 		const names = [...selectedClips];
-		const run = (label: string, fn: () => Promise<unknown>): MenuItem['action'] => async () => {
+		const run = (label: string, fn: () => Promise<JobBatch>): MenuItem['action'] => async () => {
 			try {
-				await fn();
-				toast.success(`${label} started for ${names.length} clips`);
+				reportStarted(await fn(), `${label} started for ${names.length} clips`);
 				await refreshJobs();
 				clearSelection();
 			} catch (err) {
@@ -216,8 +223,8 @@ export default function ClipsPage() {
 				disabled: project.clip_count === 0,
 				action: async () => {
 					try {
-						await api.jobs.submitPipeline(clipNames);
-						toast.success(`Pipeline started for ${clipNames.length} clips`);
+						const batch = await api.jobs.submitPipeline(clipNames);
+						reportStarted(batch, `Pipeline started for ${clipNames.length} clips`);
 						await refreshJobs();
 					} catch (err) {
 						toast.error(errMsg(err));
@@ -323,8 +330,12 @@ export default function ClipsPage() {
 				label: 'Run full pipeline',
 				disabled: clip.state === 'COMPLETE',
 				action: async () => {
-					await api.jobs.submitPipeline([clip.name]);
-					await refreshJobs();
+					try {
+						await api.jobs.submitPipeline([clip.name]);
+						await refreshJobs();
+					} catch (err) {
+						toast.error(errMsg(err));
+					}
 				},
 			},
 			SEPARATOR,
@@ -526,7 +537,7 @@ export default function ClipsPage() {
 							{uploading ? `Uploading ${uploadProgress}%` : 'Upload'}
 							<input
 								type="file"
-								accept=".mp4,.mov,.avi,.mkv,.mxf,.webm,.m4v,.zip,.png,.jpg,.jpeg,.exr,.tif,.tiff,.bmp,.dpx"
+								accept={UPLOAD_ACCEPT}
 								multiple
 								hidden
 								onChange={onFileInput}

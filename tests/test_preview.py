@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import subprocess
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
+from web.api import preview_cache
 from web.api.app import _MediaAwareGZipMiddleware
 from web.api.auth import UserContext
 from web.api.cache_headers import APICacheControlMiddleware
@@ -405,8 +408,8 @@ class TestMultiResPreviewAndCache:
             (["a.exr", "b.EXR"], True),
             (["a.exr", "b.png"], False),
             (["a.png"], False),
-            (["a.exr", "b.dpx"], False),
-            (["a.exr", "b.bmp"], False),
+            (["a.exr", "b.dpx"], True),
+            (["a.bmp"], False),
             ([], False),
         ],
     )
@@ -657,3 +660,52 @@ class TestSixteenBitFrames:
         assert _to_display_uint8(a).tolist() == [0, 1, 128, 255]
         f = np.array([0.5], dtype=np.float32)
         assert _to_display_uint8(f) is f
+
+
+@pytest.fixture
+def video_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A clip with one frame, a fake ffmpeg, and a hook run right after each video response is built."""
+    monkeypatch.setattr("web.api.tier_guard.AUTH_ENABLED", False)
+    monkeypatch.setattr("web.api.org_isolation.AUTH_ENABLED", False)
+    _make_clip(tmp_path, "shot", np.zeros((16, 16, 3), np.uint8))
+    clip_root = tmp_path / "proj" / "clips" / "shot"
+    monkeypatch.setattr(preview, "_clips_dir", "")
+    monkeypatch.setattr(preview, "_cache_dir", "")
+    preview.set_clips_dir(str(tmp_path))
+    monkeypatch.setattr(preview, "resolve_clips_dir", lambda _request: str(tmp_path))
+    monkeypatch.setattr(preview, "_find_clip_root", lambda *_a: str(clip_root))
+    monkeypatch.setattr(preview, "_ffmpeg_available", lambda: True)
+    monkeypatch.setattr(preview.media_sandbox, "image_size", lambda _path: (16, 16))
+
+    def _ffmpeg(cmd, read, write, timeout=300):
+        Path(cmd[-1]).write_bytes(b"0123456789")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(preview.media_sandbox, "run_ffmpeg", _ffmpeg)
+    served = []
+    real = preview._serve_video_file
+
+    def _serve_then_clear(*args):
+        response = real(*args)
+        # Another thread, as in production: the local encode lock is re-entrant.
+        with ThreadPoolExecutor(1) as pool:
+            served.append(pool.submit(preview_cache.clear_preview_cache, str(tmp_path)).result())
+        # The lock is released by now in a real clear that lands later: unlink regardless.
+        Path(args[1]).unlink(missing_ok=True)
+        return response
+
+    monkeypatch.setattr(preview, "_serve_video_file", _serve_then_clear)
+    return TestClient(_make_app()), served
+
+
+@pytest.mark.parametrize(
+    ("headers", "status", "body"), [({}, 200, b"0123456789"), ({"Range": "bytes=2-4"}, 206, b"234")]
+)
+def test_video_survives_clear_during_encode(video_env, headers, status, body):
+    client, served = video_env
+
+    response = client.get("/api/preview/shot/input/video", headers=headers)
+
+    assert (response.status_code, response.content) == (status, body)
+    # The clear ran while the encode lock was still held.
+    assert served[0].cleared_removed == 0

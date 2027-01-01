@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { advancedSteps, getNextStep } from '../app/clips/[name]/nextStep.ts';
+import { advancedSteps, getNextStep, rerunStep } from '../app/clips/[name]/nextStep.ts';
 
 const clip = (state, extra = {}) => ({ state, has_outputs: false, error_message: null, ...extra });
 const job = (extra = {}) => ({
@@ -132,7 +132,8 @@ test('has_outputs -> Outputs ready / download', () => {
 	const s = getNextStep(clip('COMPLETE', { has_outputs: true }), null);
 	assert.equal(s.kind, 'download');
 	assert.equal(s.title, 'Outputs ready');
-	assert.deepEqual(s.estimateTypes, []);
+	// Re-run sits next to Download, so its price shows.
+	assert.deepEqual(s.estimateTypes, ['inference']);
 });
 
 test('EXTRACTING -> inference pipeline', () => {
@@ -142,7 +143,7 @@ test('EXTRACTING -> inference pipeline', () => {
 	assert.deepEqual(s.estimateTypes, ['inference']);
 });
 
-test('RAW -> pipeline with GVM + inference', () => {
+test('RAW -> pipeline with inference', () => {
 	const s = getNextStep(clip('RAW'), null);
 	assert.equal(s.kind, 'pipeline');
 	assert.equal(s.description, 'Key the footage with CorridorKey 2.0.');
@@ -199,4 +200,20 @@ test('advancedSteps COMPLETE without outputs drops inference', () => {
 
 test('advancedSteps EXTRACTING keeps extract', () => {
 	assert.deepEqual(advancedSteps(flags('EXTRACTING'), 'pipeline'), ['extract']);
+});
+
+test('an errored clip without readable frames is not called a processing failure', () => {
+	const s = getNextStep(clip('ERROR', { frame_count: 0, error_message: ".dpx frames can't be keyed." }), null);
+	assert.equal(s.title, 'Cannot key this clip');
+	assert.match(s.description, /\.dpx frames/);
+});
+
+test('Re-run keys a finished clip again, and is only offered next to Download', () => {
+	const rerun = (state, kind) => rerunStep(advancedSteps(flags(state, true), kind), kind);
+	assert.equal(rerun('COMPLETE', 'download'), 'inference');
+	assert.equal(rerun('READY', 'download'), 'inference');
+	assert.equal(rerun('RAW', 'download'), 'pipeline');
+	assert.equal(rerun('EXTRACTING', 'download'), 'pipeline');
+	assert.equal(rerun('MASKED', 'download'), null);
+	assert.equal(rerun('COMPLETE', 'active'), null);
 });

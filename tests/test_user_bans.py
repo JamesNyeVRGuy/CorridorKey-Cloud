@@ -31,7 +31,11 @@ def api(store, monkeypatch):
     events = []
     monkeypatch.setattr(audit, "audit_from_request", lambda action, request, **k: events.append((action, k)))
     monkeypatch.setattr(admin_routes, "get_current_user", lambda request: SimpleNamespace(user_id="admin-1"))
-    monkeypatch.setattr(admin_routes, "get_org_store", lambda: SimpleNamespace(list_user_orgs=lambda uid: []))
+    monkeypatch.setattr(
+        admin_routes,
+        "get_org_store",
+        lambda: SimpleNamespace(list_user_orgs=lambda uid: [], list_deleted_orgs=lambda owner_id=None: []),
+    )
     app = FastAPI()
     app.include_router(admin_users.router)
     app.include_router(admin_routes.router)
@@ -417,12 +421,16 @@ class TestBanRoutes:
 
 
 class _Job:
-    def __init__(self, by, started, completed, frames, status="completed"):
+    def __init__(self, by, started, completed, frames, status="completed", job_type="inference"):
         self.submitted_by = by
         self.started_at = started
         self.completed_at = completed
         self.total_frames = frames
         self.current_frame = frames
+        self.billable_frames = frames
+        self.job_type = SimpleNamespace(value=job_type)
+        self.params = {}
+        self.phase = ""
         self.status = SimpleNamespace(value=status)
 
 
@@ -442,6 +450,7 @@ class TestOverview:
                 _Job("old", now - 500, now - 400, 10),
                 _Job("old", now - 300, now - 200, 5),
                 _Job("new", now - 100, now - 90, 3),
+                _Job("new", now - 5000, 0, 0, "cancelled"),  # no end time, must not count as still running
                 _Job("old", now - 90 * 86400, now - 90 * 86400 + 5, 99),  # outside window
                 _Job("ghost", now - 100, now - 50, 1),  # unknown user
             ],
@@ -477,7 +486,8 @@ class TestOverview:
         assert body["counts"] == {"total": 4, "pending": 1, "banned": 1, "new_7d": 3}
         assert [t["user"]["user_id"] for t in body["top_users"]] == ["old", "new"]
         assert body["top_users"][0]["jobs"] == 2 and body["top_users"][0]["frames"] == 15
-        assert body["top_users"][0]["credits_used"] == 200.0
+        assert body["top_users"][0]["credits_used"] == 22.5
+        assert body["top_users"][1]["credits_used"] == 4.5
         assert [u["user_id"] for u in body["new_accounts"]] == ["bad", "new", "pend"]
         assert seen["ids"] == {"old", "new", "pend"}  # banned excluded
         assert body["flagged"] == [
