@@ -6,7 +6,6 @@ import io
 import json
 import logging
 import os
-import re
 import tarfile
 import threading
 from typing import NamedTuple
@@ -15,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFil
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
+from backend.frame_numbers import resolve_frame_numbers, unique_trailing_numbers
 from backend.frame_ranges import inclusive_frame_slice
 from backend.job_queue import GPUJob, JobStatus
 from backend.natural_sort import natsorted
@@ -248,17 +248,22 @@ def _expected_frame_indices(job: GPUJob, clip) -> set[int] | None:
     frame_files = get_files() if callable(get_files) else []
     if not frame_files:
         return None
+    numbers = resolve_frame_numbers(frame_files)
     if end is not None:
-        frame_files = frame_files[start : end + 1]
-    indices: set[int] = set()
-    for name in frame_files:
-        stem = os.path.splitext(os.path.basename(name))[0]
-        match = re.search(r"(\d+)$", stem)
-        if not match:
-            # Odd-named input sequence: fall back to capping by count instead of refusing honest work.
-            return None
-        indices.add(int(match.group(1)))
-    return indices or None
+        numbers = numbers[start : end + 1]
+    return set(numbers) or None
+
+
+def _frame_numbering(clip) -> str | None:
+    """Return 'trailing' or 'position' for a sequence clip, or None otherwise."""
+    input_asset = getattr(clip, "input_asset", None) if clip is not None else None
+    if input_asset is None or input_asset.asset_type == "video":
+        return None
+    get_files = getattr(input_asset, "get_frame_files", None)
+    frame_files = get_files() if callable(get_files) else []
+    if not frame_files:
+        return None
+    return "trailing" if unique_trailing_numbers(frame_files) is not None else "position"
 
 
 def _matches_expected_frame(filename: str, expected_indices: set[int] | None) -> bool:
@@ -1126,6 +1131,9 @@ async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Q
         # A shared-storage node reads the clip folder directly, so it needs the path.
         "shared_clip_root": clip.root_path if clip and use_shared else None,
     }
+    frame_numbering = _frame_numbering(clip)
+    if frame_numbering is not None and not use_shared:
+        payload["frame_numbering"] = frame_numbering
     # Clip names often carry client or project names, and the node owner may be
     # another org. Only agents that predate the job-keyed routes get them.
     if _OPAQUE_CAPABILITY not in node.capabilities:

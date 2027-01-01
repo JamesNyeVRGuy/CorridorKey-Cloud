@@ -266,7 +266,7 @@ def test_fix2b_http_rejects_junk_names_empty_files_and_keeps_odd_sequences(env):
     )
     assert count == 0 and saved == []
 
-    # Odd-named image sequence (no trailing digits) falls back to capping by count.
+    # Odd-named image sequence (no trailing digits) falls back to 0-based positions.
     odd_dir = _mk_clip(env.root / "odd", 0, names=["alpha.png", "beta.png", "gamma.png"])
     odd_clip = SimpleNamespace(
         input_asset=SimpleNamespace(
@@ -274,7 +274,7 @@ def test_fix2b_http_rejects_junk_names_empty_files_and_keeps_odd_sequences(env):
         ),
         root_path=str(odd_dir),
     )
-    assert N._expected_frame_indices(GPUJob(JobType.INFERENCE, "shot"), odd_clip) is None
+    assert N._expected_frame_indices(GPUJob(JobType.INFERENCE, "shot"), odd_clip) == {0, 1, 2}
 
     # Video & 1001-based sequence & frame range matching.
     vid_clip = SimpleNamespace(input_asset=SimpleNamespace(asset_type="video", frame_count=100))
