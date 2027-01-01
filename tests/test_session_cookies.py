@@ -15,7 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from web.api import auth as auth_core
-from web.api import gotrue_admin, session_cookies
+from web.api import gotrue_admin, node_tokens, session_cookies
 from web.api.gotrue_admin import GoTrueError
 from web.api.routes import auth as auth_routes
 from web.api.routes import nodes as node_routes
@@ -413,7 +413,10 @@ def test_cookie_never_authenticates_a_node_call(env, monkeypatch):
     client, url = _signed_in(env), "/api/nodes/n1/heartbeat"
     assert client.post(url, json={}, headers={"Origin": SITE}).status_code == 401
     # An agent sends its own token, and needs no Origin.
-    agent = client.post(url, json={}, headers={"Authorization": "Bearer node-secret"})
+    node = SimpleNamespace(org_id="o1", created_by=None, node_id="n1", token="node-token", token_hash="h")
+    accept = lambda _self, token, **_kw: node if token == "node-token" else None  # noqa: E731
+    monkeypatch.setattr(node_tokens.NodeTokenStore, "validate", accept)
+    agent = client.post(url, json={}, headers={"Authorization": "Bearer node-token"})
     assert agent.status_code not in (401, 403)
 
 
