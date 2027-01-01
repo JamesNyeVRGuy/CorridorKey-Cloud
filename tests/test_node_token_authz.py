@@ -409,6 +409,7 @@ def report_env(env, monkeypatch):
     env.credits, env.calls, env.sent = credits, calls, sent
     for job in (env.job_a, env.job_b):
         job.started_at = 1.0
+        job.billable_frames = 10
     return env
 
 
