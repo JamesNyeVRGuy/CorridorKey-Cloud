@@ -368,3 +368,126 @@ class TestCloseUserPubSub:
             assert sock.closed == (4003, "Account suspended")
 
         asyncio.run(exercise())
+
+
+class TestPasswordChangeClosesSockets:
+    def _auth_socket(self, monkeypatch, record):
+        """Serve one socket of session "old" whose user record is *record*."""
+        mgr = ws.ConnectionManager()
+        monkeypatch.setattr(ws, "manager", mgr)
+        monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+        monkeypatch.setattr(ws, "ACCOUNT_RECHECK_SECONDS", 0.01)
+        claims = {"sub": "u1", "iat": 100, "exp": time.time() + 60, "session_id": "old", "app_metadata": {}}
+        monkeypatch.setattr(ws, "_validate_ws_token", lambda _t: claims)
+        monkeypatch.setattr(users, "get_user_store", lambda: SimpleNamespace(get_user=lambda _uid: record))
+        return mgr
+
+    def _record(self, **changes):
+        return SimpleNamespace(**{"tier": "member", "banned_at": 0, "tokens_valid_after": 0} | changes)
+
+    def test_keep_session_is_left_open(self):
+        mgr = ws.ConnectionManager()
+
+        async def exercise():
+            kept, other, legacy = _FakeWS(), _FakeWS(), _FakeWS()
+            assert await mgr.connect(kept, user_id="u1", session_id="sess-a")
+            assert await mgr.connect(other, user_id="u1", session_id="sess-b")
+            assert await mgr.connect(legacy, user_id="u1")
+            await mgr.close_user("u1", 4001, keep_session="sess-a")
+            assert kept.closed is None
+            assert other.closed == legacy.closed == (4001, "Session ended")
+            assert mgr.connection_count == 1
+
+        asyncio.run(exercise())
+
+    def test_keep_session_reaches_other_replicas(self, monkeypatch):
+        server = fakeredis.FakeServer()
+        client = fakeredis.FakeRedis(server=server, decode_responses=True)
+        monkeypatch.setattr(distributed, "shared_client", lambda: client)
+        pubsub = client.pubsub()
+        pubsub.subscribe("ck:ws:close_user")
+        pubsub.get_message(timeout=1)
+        mgr = ws.ConnectionManager()
+        mgr.close_user_sync("u1", 4001, keep_session="sess-a")
+        data = json.loads(pubsub.get_message(timeout=1)["data"])
+
+        rep_b = ws.ConnectionManager()
+        monkeypatch.setattr(ws, "manager", rep_b)
+
+        async def exercise():
+            kept, other = _FakeWS(), _FakeWS()
+            assert await rep_b.connect(kept, user_id="u1", session_id="sess-a")
+            assert await rep_b.connect(other, user_id="u1", session_id="sess-b")
+            await redis_pubsub._handle_close_user(data)
+            assert kept.closed is None
+            assert other.closed == (4001, "Session ended")
+
+        asyncio.run(exercise())
+
+    @pytest.mark.parametrize(
+        "change, closed",
+        [
+            ({"tokens_valid_after": 100, "kept_session_id": "new"}, (4001, "Session ended")),
+            ({"banned_at": 1}, (4003, "Account suspended")),
+        ],
+    )
+    def test_open_socket_is_rechecked_without_redis(self, monkeypatch, change, closed):
+        record = self._record()
+        self._auth_socket(monkeypatch, record)
+
+        class Sock(_FakeWS):
+            messages = 0
+
+            async def receive_text(self):
+                self.messages += 1
+                if self.messages == 1:
+                    return await super().receive_text()
+                vars(record).update(change)  # changed on another replica, nothing published
+                for _ in range(200):
+                    if self.closed:
+                        break
+                    await asyncio.sleep(0.01)
+                raise ws.WebSocketDisconnect()
+
+        sock = Sock(token="tok")
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert sock.closed == closed
+
+    def test_exempt_socket_stays_open(self, monkeypatch):
+        self._auth_socket(monkeypatch, self._record(tokens_valid_after=100, kept_session_id="old"))
+
+        class Sock(_FakeWS):
+            messages = 0
+
+            async def receive_text(self):
+                self.messages += 1
+                if self.messages == 1:
+                    return await super().receive_text()
+                await asyncio.sleep(0.1)
+                raise ws.WebSocketDisconnect()
+
+        sock = Sock(token="tok")
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert sock.closed is None
+
+    def test_revoked_token_cannot_connect(self, monkeypatch):
+        mgr = self._auth_socket(monkeypatch, self._record(tokens_valid_after=100, kept_session_id="new"))
+        sock = _FakeWS(token="tok")
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert sock.closed == (4001, "Session ended")
+        assert mgr.connection_count == 0
+
+    def test_change_during_registration_closes_socket(self, monkeypatch):
+        mgr = self._auth_socket(monkeypatch, self._record())
+        states = [("member", False)]
+
+        def state(*_):
+            if states:
+                return states.pop()
+            raise auth.TokenRevoked
+
+        monkeypatch.setattr(auth, "account_state", state)
+        sock = _FakeWS(token="tok")
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert sock.closed == (4001, "Session ended")
+        assert mgr.connection_count == 0

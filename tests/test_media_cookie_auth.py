@@ -176,3 +176,13 @@ def test_cookie_secure_defaults_to_https_and_allows_local_override(monkeypatch):
     assert routes_auth._media_cookie_secure(https_request)
     monkeypatch.setenv("CK_MEDIA_COOKIE_SECURE", "false")
     assert not routes_auth._media_cookie_secure(https_request)
+
+
+@pytest.mark.parametrize("session_id, status", [("sess-a", 200), ("sess-b", 401), (None, 401)])
+def test_media_cookie_follows_the_password_cutoff(media_client, monkeypatch, session_id, status):
+    record = SimpleNamespace(tier="member", banned_at=0.0, tokens_valid_after=time.time() + 1, kept_session_id="sess-a")
+    monkeypatch.setattr("web.api.users.get_user_store", lambda: SimpleNamespace(get_user=lambda _uid: record))
+    claims = {"session_id": session_id} if session_id else {}
+    user = auth_module.UserContext("user-a", tier="member", org_ids=["org-a"], raw_claims=claims)
+    media_client.cookies.set(MEDIA_COOKIE_NAME, auth_module._encode_media_token(user), path=MEDIA_COOKIE_PATH)
+    assert media_client.get("/api/preview/test").status_code == status
