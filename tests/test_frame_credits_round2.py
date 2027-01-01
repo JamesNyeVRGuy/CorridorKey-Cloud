@@ -369,7 +369,7 @@ def test_fix4_legacy_import_scales_once_and_skips_new_format(backend, postgres_d
     # New-format file (has granted_seconds/free_seconds) is NOT scaled.
     li._copy_into_table(
         "gpu_credits",
-        {"o2": {"contributed_seconds": 7200, "consumed_seconds": 0, "free_seconds": 0, "granted_seconds": 0}},
+        {"o2": {"contributed_seconds": 7200, "consumed_seconds": 0, "granted_seconds": 0}},
     )
     li._copy_into_table(
         "credit_grants",
