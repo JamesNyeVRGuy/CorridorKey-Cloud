@@ -100,10 +100,10 @@ for _, job_id in ipairs(job_ids) do
         if not skip and org_id ~= "" and not is_null(job.org_id) and job.org_id ~= org_id then
             skip = true
         end
-        -- OWN_NODES_ONLY: the org can't pay for this job, so only its own nodes may run it
-        if not skip and type(job.params) == "table" and job.params["_own_nodes_only"]
+        -- OWN_NODES_ONLY: the org can't pay for this job, so only its owner's nodes may run it
+        if not skip and type(job.params) == "table" and type(job.params["_own_nodes_only"]) == "table"
             and not contains(local_only, job.job_type)
-            and (claimer_org == "" or claimer_org ~= job.org_id) then
+            and not contains(job.params["_own_nodes_only"], claimer_org) then
             skip = true
         end
         if not skip and vram_gb ~= nil and vram_gb > 0 then

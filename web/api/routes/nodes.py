@@ -9,6 +9,7 @@ import os
 import re
 import tarfile
 import threading
+from typing import NamedTuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -97,12 +98,27 @@ def _transfer_key(job_id: str, token: str) -> str:
     return f"ck:job:{job_id}:xfer:{token}"
 
 
-def _record_claim_info(job: GPUJob, use_shared: bool, expected_indices: set[int] | None) -> None:
-    """Remember how files are transferred and which frames count, as decided when the job was claimed.
+class ClaimInfo(NamedTuple):
+    mode: str  # "shared" or "http"
+    frames: set[int] | None
+    node_org: str | None
+    own_gpu: bool
+
+
+def _record_claim_info(job: GPUJob, use_shared: bool, expected_indices: set[int] | None, node: NodeInfo) -> None:
+    """Remember what was decided when the job was claimed: transfer, frames that count, and whose GPU it is.
 
     The clip can change while the job runs (an extraction may turn a video into
-    a growing frame folder), so the result must not be judged by its later state.
+    a growing frame folder), and the node can be removed or registered again by
+    another account, so the result must not be judged by their later state.
     """
+    from ..credit_guard import is_own_gpu
+
+    try:
+        own_gpu = is_own_gpu(job, node)
+    except Exception:
+        logger.exception("Could not compare the owners of job %s and its node", job.id)
+        own_gpu = False
     runs: list[list[int]] | None = None
     if expected_indices is not None:
         runs = []
@@ -111,7 +127,12 @@ def _record_claim_info(job: GPUJob, use_shared: bool, expected_indices: set[int]
                 runs[-1][1] = index
             else:
                 runs.append([index, index])
-    info = {"mode": "shared" if use_shared else "http", "frames": runs}
+    info = {
+        "mode": "shared" if use_shared else "http",
+        "frames": runs,
+        "node_org": node.org_id,
+        "own_gpu": own_gpu,
+    }
     token = _claim_token(job)
     from .. import distributed
 
@@ -123,8 +144,8 @@ def _record_claim_info(job: GPUJob, use_shared: bool, expected_indices: set[int]
         _claim_info_local[(job.id, token)] = info
 
 
-def _get_claim_info(job: GPUJob) -> tuple[str, set[int] | None] | None:
-    """Return (transfer mode, expected frame indices) stored at claim, or None if nothing is stored."""
+def _get_claim_info(job: GPUJob) -> ClaimInfo | None:
+    """Return what was stored when the job was claimed, or None (local jobs, and claims from before an upgrade)."""
     token = _claim_token(job)
     from .. import distributed
 
@@ -139,7 +160,7 @@ def _get_claim_info(job: GPUJob) -> tuple[str, set[int] | None] | None:
         return None
     runs = info["frames"]
     frames = None if runs is None else {i for first, last in runs for i in range(first, last + 1)}
-    return info["mode"], frames
+    return ClaimInfo(info["mode"], frames, info["node_org"], info["own_gpu"])
 
 
 def _take_output_snapshot(clip, passes: list[str]) -> dict[str, dict[str, list[int]]]:
@@ -1093,7 +1114,7 @@ async def get_next_job(node_id: str, request: Request, gpu_index: int | None = Q
     if use_shared and not _may_use_shared_storage(node, owner_id, job):
         use_shared = False
         logger.info("Node %s: job %s uses file transfer, shared storage is not allowed for it", node_id, job.id)
-    _record_claim_info(job, use_shared, _expected_frame_indices(job, clip))
+    _record_claim_info(job, use_shared, _expected_frame_indices(job, clip), node)
     if use_shared and clip is not None:
         _record_output_snapshot(job, clip, _enabled_output_passes(job))
 
@@ -1287,7 +1308,7 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
 
         claim_info = _get_claim_info(job)
         if claim_info is not None:
-            use_shared = claim_info[0] == "shared"
+            use_shared = claim_info.mode == "shared"
         else:
             owner_id = (
                 (node.owner_user_id or (_get_node_owner_id(request, node_id) if request is not None else None))
@@ -1302,7 +1323,7 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request):
         billable = _effective_billable_frames(job, clip_frame_count=clip_frame_count)
         if job_price(job.job_type.value, 1) > 0 and billable > 0:
             passes = _enabled_output_passes(job)
-            expected_indices = claim_info[1] if claim_info is not None else _expected_frame_indices(job, clip)
+            expected_indices = claim_info.frames if claim_info is not None else _expected_frame_indices(job, clip)
             received = (
                 _count_disk_frames(job, clip, passes, expected_indices)
                 if use_shared

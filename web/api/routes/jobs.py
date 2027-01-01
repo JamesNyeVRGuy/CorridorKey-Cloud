@@ -117,19 +117,19 @@ def _stamp_job(
 
     check_tier_limits(request, frame_count=frame_count)
     # Check credit balance with projected cost (CRKY-37)
+    from ..org_isolation import resolve_org_id
+
     if not job.params.get(OWN_NODES_ONLY):
         try:
             check_credit_balance(request, estimated_seconds=estimated_seconds)
         except HTTPException as exc:
-            if exc.status_code != 402 or not restrict_to_own_nodes(job, request):
+            if exc.status_code != 402 or not restrict_to_own_nodes(job, resolve_org_id(request)):
                 raise
     user = get_current_user(request)
     if user:
         job.submitted_by = user.user_id
         # Same org rules as resolve_clips_dir, so the job's org is the one whose
         # clips folder the clip was found in.
-        from ..org_isolation import resolve_org_id
-
         job.org_id = resolve_org_id(request)
     _maybe_set_waiting_for_vram(job)
     return job
@@ -510,7 +510,8 @@ def retry_shard_group(group_id: str, request: Request):
             from ..auth import AUTH_ENABLED
 
             user = get_current_user(request)
-            if AUTH_ENABLED and (not user or not user.is_admin):
+            own_only = bool(failed_shards) and all(j.params.get(OWN_NODES_ONLY) for j in failed_shards)
+            if AUTH_ENABLED and not own_only and (not user or not user.is_admin):
                 try:
                     check_credit_balance_by_org(group_org_id, retry_price)
                 except ValueError as e:

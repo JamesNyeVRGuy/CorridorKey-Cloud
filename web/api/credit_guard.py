@@ -31,6 +31,8 @@ from dataclasses import dataclass
 
 from fastapi import HTTPException, Request
 
+from backend.job_queue import OWN_NODES_ONLY
+
 from .auth import AUTH_ENABLED, get_current_user
 from .gpu_credits import OrgCredits, get_credits_for
 from .org_isolation import resolve_org_id
@@ -198,29 +200,40 @@ def is_own_gpu(job, node) -> bool:
     return bool(job_org and node_org and job_org.owner_id and job_org.owner_id == node_org.owner_id)
 
 
-def restrict_to_own_nodes(job, request: Request) -> bool:
-    """Let an org without credits still run *job* for free on its own GPU.
+def restrict_to_own_nodes(job, org_id: str | None) -> bool:
+    """Let an org without credits still run *job* for free on a GPU of its owner.
 
-    Returns False if the org has no connected node that can run the job.
+    Returns False if the owner has no connected node that can run the job.
     """
-    from backend.job_queue import _WAITING_ENGINE_PREFIX, OWN_NODES_ONLY, JobType
+    from backend.job_queue import _WAITING_ENGINE_PREFIX, JobType
     from backend.vram import vram_meets_requirement
 
     from .deps import get_node_state
+    from .org_prefs import get_orgs_disallowing_shared_nodes
 
-    org_id = resolve_org_id(request)
     if not org_id:
         return False
+    store = get_org_store()
+    org = store.get_org(org_id)
+    own_orgs = {org_id}
+    # Nodes of the owner's other orgs reach this org's jobs only as shared nodes.
+    if org and org.owner_id and org_id not in get_orgs_disallowing_shared_nodes():
+        own_orgs |= {o.org_id for o in store.list_owned_orgs(org.owner_id)}
     # A pipeline starts with an extraction on the server; its GPU step is what the node has to run.
     gpu_type = "inference" if job.job_type == JobType.VIDEO_EXTRACT else job.job_type.value
     for node in get_node_state().list_nodes():
-        if node.org_id != org_id or not node.version_ok or not node.accepts_job_type(gpu_type):
+        if node.org_id not in own_orgs or (node.org_id != org_id and node.visibility != "shared"):
+            continue
+        if not node.is_alive or not node.version_ok or not node.accepts_job_type(gpu_type):
             continue
         vram = max([g.vram_total_gb for g in node.gpus] + [node.vram_total_gb])
         if vram <= 0 or vram_meets_requirement(vram, job.min_vram_gb):
-            job.params[OWN_NODES_ONLY] = True
+            job.params[OWN_NODES_ONLY] = sorted(own_orgs)
             if job.job_type != JobType.VIDEO_EXTRACT:
-                job.error_message = f"{_WAITING_ENGINE_PREFIX}your own GPU. You're out of credits, and it's free there."
+                job.error_message = (
+                    f"{_WAITING_ENGINE_PREFIX}your own GPU, where it's free, because you're out of credits. "
+                    "Once you have credits again, cancel this job and start it again to use other GPUs."
+                )
             return True
     return False
 
@@ -249,12 +262,22 @@ def charge_job(
     )
     if amount <= 0:
         return 0.0
+    claim = None
     try:
-        if is_own_gpu(job, node):
-            logger.info("Credit: job %s ran on its owner's own node, nothing charged or earned", job.id)
-            return 0.0
+        from .routes.nodes import _get_claim_info
+
+        # As it was at the claim: the node may be gone by now, or registered again by another account.
+        claim = _get_claim_info(job)
+        own = claim.own_gpu if claim else is_own_gpu(job, node)
     except Exception:
-        logger.exception("Could not compare the owners of job %s and its node; charging it", job.id)
+        logger.exception("Could not tell whose node ran job %s; charging it", job.id)
+        own = False
+    if own or (getattr(job, "params", None) or {}).get(OWN_NODES_ONLY):
+        logger.info("Credit: job %s ran on its owner's own node, nothing charged or earned", job.id)
+        return 0.0
+    if claim and node and node.org_id != claim.node_org:
+        logger.warning("Credit: node %s changed org during job %s, not paying it", node_id, job.id)
+        node = None
     if job.org_id:
         try:
             from .gpu_credits import add_consumed
@@ -362,8 +385,6 @@ def _pending_seconds_by_org(
     """Total price of queued and running jobs per org, reading the queue once."""
     if not org_ids:
         return {}
-    from backend.job_queue import OWN_NODES_ONLY
-
     from .deps import get_queue
 
     try:

@@ -507,7 +507,12 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
             )
         ]
 
-    from .credit_guard import check_credit_balance_by_org, job_price_for_job, owner_credit_lock
+    from .credit_guard import (
+        check_credit_balance_by_org,
+        job_price_for_job,
+        owner_credit_lock,
+        restrict_to_own_nodes,
+    )
     from .routes.clips import set_job_min_vram
 
     for next_job in next_jobs:
@@ -553,12 +558,21 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
     try:
         # Check credit balance before chaining (the initial pipeline submission
         # estimated the cost, but the balance or clip frame count may have changed)
-        if job.org_id and not job.params.get(OWN_NODES_ONLY):
+        if job.params.get(OWN_NODES_ONLY):
+            for next_job in next_jobs:  # already limited to the owner's GPUs; this adds the message for the user
+                restrict_to_own_nodes(next_job, job.org_id)
+        elif job.org_id:
+            problem: Exception | None = None
             try:
                 est = sum(job_price_for_job(j, status="queued") for j in next_jobs)
                 check_credit_balance_by_org(job.org_id, est, exclude_job_ids={job.id})
+            except ValueError as e:  # out of credits
+                if not all(restrict_to_own_nodes(j, job.org_id) for j in next_jobs):
+                    problem = e
             except Exception as e:
-                logger.warning(f"Pipeline chain: credit check failed for '{job.clip_name}': {e}")
+                problem = e
+            if problem is not None:
+                logger.warning(f"Pipeline chain: credit check failed for '{job.clip_name}': {problem}")
                 manager.send_job_warning(
                     job.id,
                     "Pipeline stopped: insufficient GPU credits for next step.",

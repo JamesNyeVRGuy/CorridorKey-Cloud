@@ -339,8 +339,8 @@ def test_claim_info_round_trip_in_redis(monkeypatch):
     j = GPUJob(JobType.INFERENCE, "shot", org_id="org")
     assert N._get_claim_info(j) is None
     for frames in (None, {1001, 1002, 1003, 1010}):
-        N._record_claim_info(j, True, frames)
-        assert N._get_claim_info(j) == ("shared", frames)
+        N._record_claim_info(j, True, frames, SimpleNamespace(org_id="org"))
+        assert N._get_claim_info(j) == ("shared", frames, "org", True)
 
 
 # --- 4. Legacy JSON import scales old format once and skips new format ---
