@@ -1056,8 +1056,10 @@ def worker_loop(
                     )
                 continue
             if not gpu_subprocess_pool.submit(job, pool_clips_dir):
-                # All GPUs busy (race), requeue
-                queue.requeue_job(job)
+                # All GPUs busy (race): back to the queue, or cancelled if the user asked meanwhile.
+                from .reaper import release_job
+
+                release_job(queue, job)
                 stop_event.wait(0.5)
         else:
             # One thread per GPU slot (never sleep inside the lock). The VRAM
