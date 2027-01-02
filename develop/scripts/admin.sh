@@ -2,8 +2,8 @@
 # Create the initial platform admin user (Supabase GoTrue).
 # Requires the auth stack to be running: ./scripts/up.sh --auth
 #
-# Usage: ./admin.sh <email> [password]
-# Example: ./admin.sh admin@example.com mypassword123
+# Usage: ./admin.sh <email> <password>
+# If run in a terminal, omitting the password prompts for it without echo.
 #
 # Adapted from deploy/create-admin.sh: reads develop/.env and reaches the
 # database through docker compose (no container-name guessing).
@@ -11,8 +11,25 @@
 set -e
 cd "$(dirname "$0")/.."
 
-EMAIL="${1:?Usage: ./admin.sh <email> [password]}"
-PASSWORD="${2:-changeme123}"
+usage() { echo "Usage: ./admin.sh <email> <password>" >&2; }
+if [ "$#" -lt 1 ]; then usage; exit 2; fi
+EMAIL="$1"
+PASSWORD="${2:-}"
+if [ -z "$PASSWORD" ]; then
+  if [ ! -t 0 ]; then usage; exit 2; fi
+  IFS= read -r -s -p "Password: " PASSWORD; echo >&2
+  IFS= read -r -s -p "Confirm password: " PASSWORD_CONFIRM; echo >&2
+  if [ "$PASSWORD" != "$PASSWORD_CONFIRM" ]; then
+    echo "Passwords do not match." >&2
+    exit 2
+  fi
+fi
+if [ -z "$PASSWORD" ]; then usage; exit 2; fi
+# Same minimum as the site. The admin API of the sign-in service does not check it.
+if [ "${#PASSWORD}" -lt 8 ]; then
+  echo "Password must be at least 8 characters." >&2
+  exit 2
+fi
 
 # Load env
 source .env 2>/dev/null || true
@@ -33,10 +50,11 @@ fi
 # Step 1: Create user via GoTrue admin API (works even with DISABLE_SIGNUP=true)
 if [ -n "$SERVICE_ROLE_KEY" ]; then
   echo "Using GoTrue admin API (service role key)..."
-  RESPONSE=$(curl -s -X POST "http://localhost:${GOTRUE_PORT}/admin/users" \
-    -H "Content-Type: application/json" \
-    -H "Authorization: Bearer ${SERVICE_ROLE_KEY}" \
-    -d "{\"email\":\"${EMAIL}\",\"password\":\"${PASSWORD}\",\"email_confirm\":true,\"app_metadata\":{\"tier\":\"platform_admin\"}}")
+  RESPONSE=$(EMAIL="$EMAIL" PASSWORD="$PASSWORD" python3 -c 'import json, os; print(json.dumps({"email": os.environ["EMAIL"], "password": os.environ["PASSWORD"], "email_confirm": True, "app_metadata": {"tier": "platform_admin"}}))' \
+    | curl -s -X POST "http://localhost:${GOTRUE_PORT}/admin/users" \
+      -H "Content-Type: application/json" \
+      -H "Authorization: Bearer ${SERVICE_ROLE_KEY}" \
+      -d @-)
 
   if echo "$RESPONSE" | grep -q '"id"'; then
     USER_ID=$(echo "$RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
@@ -44,7 +62,6 @@ if [ -n "$SERVICE_ROLE_KEY" ]; then
     echo ""
     echo "Admin user ready:"
     echo "  Email:    $EMAIL"
-    echo "  Password: $PASSWORD"
     echo "  Tier:     platform_admin"
     echo ""
     echo "Change your password after first login!"
@@ -54,15 +71,15 @@ if [ -n "$SERVICE_ROLE_KEY" ]; then
     # Get user ID by listing users
     USER_ID=$(curl -s "http://localhost:${GOTRUE_PORT}/admin/users" \
       -H "Authorization: Bearer ${SERVICE_ROLE_KEY}" \
-      | python3 -c "
-import sys, json
+      | EMAIL="$EMAIL" python3 -c '
+import json, os, sys
 data = json.load(sys.stdin)
-users = data.get('users', data) if isinstance(data, dict) else data
+users = data.get("users", data) if isinstance(data, dict) else data
 for u in users:
-    if u.get('email') == '${EMAIL}':
-        print(u['id'])
+    if (u.get("email") or "").lower() == os.environ["EMAIL"].lower():
+        print(u["id"])
         break
-" 2>/dev/null)
+' 2>/dev/null) || true
     if [ -n "$USER_ID" ]; then
       curl -s -X PUT "http://localhost:${GOTRUE_PORT}/admin/users/${USER_ID}" \
         -H "Content-Type: application/json" \
@@ -84,9 +101,10 @@ for u in users:
 fi
 
 # Fallback: direct signup + SQL tier update
-RESPONSE=$(curl -s -X POST "http://localhost:${GOTRUE_PORT}/signup" \
-  -H "Content-Type: application/json" \
-  -d "{\"email\":\"${EMAIL}\",\"password\":\"${PASSWORD}\"}")
+RESPONSE=$(EMAIL="$EMAIL" PASSWORD="$PASSWORD" python3 -c 'import json, os; print(json.dumps({"email": os.environ["EMAIL"], "password": os.environ["PASSWORD"]}))' \
+  | curl -s -X POST "http://localhost:${GOTRUE_PORT}/signup" \
+    -H "Content-Type: application/json" \
+    -d @-)
 
 if echo "$RESPONSE" | grep -q "access_token"; then
   USER_ID=$(echo "$RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin)['user']['id'])")
@@ -96,15 +114,15 @@ else
   echo "If the user already exists, setting tier via SQL..."
 fi
 
-# Set platform_admin tier via SQL (through compose)
+# Set platform_admin tier via SQL (through compose). psql quotes the e-mail itself (:'email').
 docker compose exec -T db env PGPASSWORD="$POSTGRES_PASSWORD" \
-  psql -U supabase_admin -d "$DB" -c \
-  "UPDATE auth.users SET raw_app_meta_data = raw_app_meta_data || '{\"tier\": \"platform_admin\"}'::jsonb WHERE email = '${EMAIL}';" 2>&1
+  psql -U supabase_admin -d "$DB" -v ON_ERROR_STOP=1 -v email="$EMAIL" 2>&1 <<'SQL'
+UPDATE auth.users SET raw_app_meta_data = raw_app_meta_data || '{"tier": "platform_admin"}'::jsonb WHERE lower(email) = lower(:'email');
+SQL
 
 echo ""
 echo "Admin user ready:"
 echo "  Email:    $EMAIL"
-echo "  Password: $PASSWORD"
 echo "  Tier:     platform_admin"
 echo ""
 echo "Change your password after first login!"

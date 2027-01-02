@@ -47,8 +47,8 @@ lint: ## Run ruff check + format check
 keys: ## Generate secrets into .env
 	./scripts/keys.sh --update-env
 
-admin: ## Create a platform admin (EMAIL=you@example.com [PASSWORD=secret])
-	@test -n "$(EMAIL)" || { echo "Usage: make admin EMAIL=you@example.com [PASSWORD=secret]" >&2; exit 1; }
+admin: ## Create a platform admin (EMAIL=you@example.com PASSWORD=secret)
+	@test -n "$(EMAIL)" || { echo "Usage: make admin EMAIL=you@example.com PASSWORD=secret" >&2; exit 1; }
 	./scripts/admin.sh "$(EMAIL)" "$(PASSWORD)"
 
 migrate: ## Run database migrations manually
