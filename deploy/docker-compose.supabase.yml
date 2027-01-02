@@ -8,14 +8,15 @@
 #   2. Generate secrets: openssl rand -hex 32
 #   3. Set POSTGRES_PASSWORD, JWT_SECRET, ANON_KEY, SERVICE_ROLE_KEY
 #   4. docker compose -f docker-compose.supabase.yml up -d
-#   5. Access Studio at http://localhost:54323
+#   5. Access Studio at http://127.0.0.1:54323 (use an SSH tunnel from another computer)
+# Published ports bind to localhost by default; set SUPABASE_BIND_ADDR only on trusted networks.
 
 services:
   supabase-db:
     image: supabase/postgres:15.6.1.143
     restart: unless-stopped
     ports:
-      - "${POSTGRES_HOST_PORT:-${POSTGRES_PORT:-54322}}:5432"
+      - "${SUPABASE_BIND_ADDR:-127.0.0.1}:${POSTGRES_HOST_PORT:-${POSTGRES_PORT:-54322}}:5432"
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.supabase}
       POSTGRES_DB: ${POSTGRES_DB:-corridorkey}
@@ -55,7 +56,7 @@ services:
       # itself with the CK_SMTP_* settings, so accounts must stay unconfirmed until the link is used.
       GOTRUE_MAILER_AUTOCONFIRM: "false"
     ports:
-      - "${GOTRUE_PORT:-54324}:9999"
+      - "${SUPABASE_BIND_ADDR:-127.0.0.1}:${GOTRUE_PORT:-54324}:9999"
 
   supabase-rest:
     image: postgrest/postgrest:v12.2.3
@@ -70,7 +71,7 @@ services:
       PGRST_JWT_SECRET: ${JWT_SECRET}
       PGRST_DB_USE_LEGACY_GUCS: "false"
     ports:
-      - "${POSTGREST_PORT:-54321}:3000"
+      - "${SUPABASE_BIND_ADDR:-127.0.0.1}:${POSTGREST_PORT:-54321}:3000"
 
   supabase-studio:
     image: supabase/studio:latest
@@ -88,7 +89,7 @@ services:
       SUPABASE_ANON_KEY: ${ANON_KEY:-}
       SUPABASE_SERVICE_KEY: ${SERVICE_ROLE_KEY:-}
     ports:
-      - "${STUDIO_PORT:-54323}:3000"
+      - "${SUPABASE_BIND_ADDR:-127.0.0.1}:${STUDIO_PORT:-54323}:3000"
 
   supabase-meta:
     image: supabase/postgres-meta:v0.84.2

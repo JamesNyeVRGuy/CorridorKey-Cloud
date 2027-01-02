@@ -18,7 +18,7 @@ Set `CK_BIND_ADDR=127.0.0.1` and add the address of your proxy to `CK_EDGE_TRUST
 
 ## Ports
 
-Only the site should be reachable from outside: ports 80 and 443, or port 3000 without HTTPS. The Compose files also publish the database and Supabase tools on ports 54321 to 54324. Block them with a firewall that applies to Docker's ports, or remove those `ports:` entries if you do not use them. `create-admin.sh` uses port 54324 on the server itself.
+Only the site should be reachable from outside: ports 80 and 443, or port 3000 without HTTPS. Supabase ports 54321 to 54324 bind to `127.0.0.1` by default. `create-admin.sh` uses port 54324 on the server. To use Studio from another computer, open an SSH tunnel, for example `ssh -L 54323:127.0.0.1:54323 user@server`, then visit `http://127.0.0.1:54323`. Set `SUPABASE_BIND_ADDR` in `.env` only when these ports should be reachable on a trusted network.
 
 ## Email
 

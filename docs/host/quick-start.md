@@ -28,15 +28,13 @@
 
     This fills `deploy/weights` and `deploy/vfms`, where the server looks for them.
 
-5. Close the ports that must not be public. See [Ports](https-email.md#ports).
-
-6. Start everything:
+5. Start everything:
 
     ```bash
     ./prod-up.sh
     ```
 
-7. Create the first admin. Always give your own password, because the script has a default one:
+6. Create the first admin with your chosen password:
 
     ```bash
     ./create-admin.sh admin@example.com 'a-long-password'

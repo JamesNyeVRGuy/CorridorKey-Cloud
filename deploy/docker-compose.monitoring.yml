@@ -12,7 +12,7 @@
 #   Set CK_LOG_FORMAT=json for structured log ingestion
 #
 # Access:
-#   Grafana:    http://localhost:3001  (admin / admin)
+#   Grafana:    http://127.0.0.1:3001  (user GF_ADMIN_USER, default admin; password GF_ADMIN_PASSWORD)
 #   Prometheus: http://localhost:9090
 #   Loki:       http://localhost:3100  (internal — query via Grafana)
 
@@ -21,7 +21,7 @@ services:
     image: prom/prometheus:v2.53.0
     restart: unless-stopped
     ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
+      - "${MONITORING_BIND_ADDR:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
@@ -35,7 +35,7 @@ services:
     image: grafana/loki:3.1.0
     restart: unless-stopped
     ports:
-      - "${LOKI_PORT:-3100}:3100"
+      - "${MONITORING_BIND_ADDR:-127.0.0.1}:${LOKI_PORT:-3100}:3100"
     volumes:
       - ./monitoring/loki/loki-config.yml:/etc/loki/local-config.yaml:ro
       - loki-data:/loki
@@ -59,10 +59,10 @@ services:
       - prometheus
       - loki
     ports:
-      - "${GRAFANA_PORT:-3001}:3000"
+      - "${MONITORING_BIND_ADDR:-127.0.0.1}:${GRAFANA_PORT:-3001}:3000"
     environment:
       - GF_SECURITY_ADMIN_USER=${GF_ADMIN_USER:-admin}
-      - GF_SECURITY_ADMIN_PASSWORD=${GF_ADMIN_PASSWORD:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GF_ADMIN_PASSWORD:?Set GF_ADMIN_PASSWORD in deploy/.env; for an existing grafana-data volume, set it here and reset the stored password with grafana cli admin reset-admin-password}
       - GF_USERS_ALLOW_SIGN_UP=false
       - GF_SERVER_ROOT_URL=${GF_ROOT_URL:-http://localhost:3001}
       - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/platform-overview.json
