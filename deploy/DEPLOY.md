@@ -196,6 +196,10 @@ Docker bridge gateway) to `CK_EDGE_TRUSTED_PROXIES`:
 docker network inspect <project>_default -f '{{(index .IPAM.Config 0).Gateway}}'
 ```
 
+If you also use a separate file host (`CKWEB_FILE_BASE`) behind that proxy, set
+`CK_FILE_SITE_ADDRESS=http://<file-host>` so Caddy serves it over plain HTTP
+instead of redirecting to HTTPS in a loop.
+
 Org IP allowlists and audit IPs are only reliable in this configuration:
 behind a trusted proxy the API sees the real client address, while a spoofed
 `X-Forwarded-For` from outside `CK_EDGE_TRUSTED_PROXIES` is discarded.
@@ -647,10 +651,13 @@ same-origin.
    CI default (`files.corridorkey.cloud`); any other hostname requires a local
    build.
 4. Restart `caddy-edge`. The provided `Caddyfile` adds a second vhost for
-   `{$CKWEB_FILE_BASE}` that proxies `/api/upload/*`, `/api/preview/*` and
-   `/api/auth/media-cookie` (plus `/api/auth/media-cookie/clear`) directly to
-   the API upstream and returns `404` on every other path. If you use your own
-   proxy for this host, pass the same paths, or previews and downloads fail.
+   `{$CK_FILE_SITE_ADDRESS}` (Compose defaults it to `CKWEB_FILE_BASE`) that
+   proxies `/api/upload/*`, `/api/preview/*` and `/api/auth/media-cookie` (plus
+   `/api/auth/media-cookie/clear`) directly to the API upstream and returns
+   `404` on every other path. Behind another HTTPS proxy with
+   `CK_SITE_ADDRESS=:80`, set `CK_FILE_SITE_ADDRESS=http://<file-host>` so
+   Caddy does not redirect HTTP to HTTPS. If you use your own proxy for this
+   host, pass the same paths, or previews and downloads fail.
 
 ### Behavior after enabling
 

@@ -1,7 +1,7 @@
 # Public TLS overlay for caddy-edge.
 #
-# Enables automatic HTTPS (Let's Encrypt) for CK_DOMAIN (and CKWEB_FILE_BASE
-# when set) and publishes ports 80 and 443 on caddy-edge.
+# Enables automatic HTTPS (Let's Encrypt) for CK_DOMAIN (and CK_FILE_SITE_ADDRESS,
+# defaulting to CKWEB_FILE_BASE, when set) and publishes ports 80 and 443 on caddy-edge.
 #
 # Run together with the rest of the stack:
 #   docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml \
@@ -22,7 +22,7 @@ services:
       - caddy-config:/config
     environment:
       - CK_SITE_ADDRESS=${CK_DOMAIN:?Set CK_DOMAIN in .env}
-      - CKWEB_FILE_BASE=${CKWEB_FILE_BASE:-http://files.disabled.invalid}
+      - CK_FILE_SITE_ADDRESS=${CK_FILE_SITE_ADDRESS:-${CKWEB_FILE_BASE:-http://files.disabled.invalid}}
 
 volumes:
   caddy-data:
