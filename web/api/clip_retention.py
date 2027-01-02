@@ -295,14 +295,20 @@ def _delete_clip_full(clip_root: str) -> int:
     """Delete entire clip directory. Cleans up empty project. Returns bytes freed."""
     freed = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fns in os.walk(clip_root) for f in fns)
     shutil.rmtree(clip_root)
-
-    # Clean up empty project folder (clips in folders/ keep it)
     from backend.project import project_has_content
 
-    project_dir = _find_project_dir(clip_root)
-    if project_dir and os.path.isdir(project_dir) and not project_has_content(project_dir):
-        shutil.rmtree(project_dir)
-        logger.info(f"Removed empty project: {project_dir}")
+    project = _find_project_dir(clip_root)
+    if project is None or project_has_content(project):  # not a loose clip, or others remain
+        return freed
+
+    # Clean up empty project folder
+    parent = os.path.dirname(clip_root)
+    if os.path.basename(parent) == "clips" and os.path.isdir(parent):
+        remaining = [d for d in os.listdir(parent) if not d.startswith(".")]
+        if not remaining:
+            project_dir = os.path.dirname(parent)
+            shutil.rmtree(project_dir)
+            logger.info(f"Removed empty project: {project_dir}")
 
     return freed
 
