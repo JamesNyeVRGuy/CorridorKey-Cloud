@@ -60,7 +60,9 @@ export function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke): void 
   ctx.lineWidth = stroke.size;
   ctx.lineCap = ctx.lineJoin = "round";
   ctx.beginPath();
-  if (rest.length === 0) {
+  // A pen reports pressure changes as moves that go nowhere, and a line of
+  // zero length paints nothing.
+  if (rest.every(([x, y]) => x === first[0] && y === first[1])) {
     ctx.arc(first[0], first[1], stroke.size / 2, 0, Math.PI * 2);
     ctx.fill();
     return;

@@ -57,6 +57,15 @@ test('a tap draws a dot, a drag draws a line, and erase cuts the mask out', () =
 	assert.deepEqual(drag.calls.find(([name]) => name === 'lineTo'), ['lineTo', 5, 6]);
 });
 
+test('a dab whose points are all the same still paints or erases a dot', () => {
+	for (const erase of [false, true]) {
+		const { ctx, calls } = fakeCtx();
+		drawStroke(ctx, stroke([[1, 2], [1, 2], [1, 2]], erase));
+		assert.equal(ctx.globalCompositeOperation, erase ? 'destination-out' : 'source-over');
+		assert.deepEqual(calls.map(([name]) => name), ['beginPath', 'arc', 'fill']);
+	}
+});
+
 test('a grey matte becomes alpha, with black fully transparent', () => {
 	const data = new Uint8ClampedArray([0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255]);
 	greyToAlpha(data);
