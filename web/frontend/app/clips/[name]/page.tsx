@@ -467,7 +467,8 @@ export default function ClipDetailPage() {
 
       {loading ? (
         <div className={styles["loading-state"]}>Loading…</div>
-      ) : error ? (
+      ) : error && !clip ? (
+        // A failed refresh keeps the clip, and whatever is open on it.
         <div role="alert" className={styles["error-banner"]}>
           {error}
         </div>
