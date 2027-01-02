@@ -12,17 +12,18 @@
 # Cron example (daily at 3am):
 #   0 3 * * * /path/to/deploy/backup-db.sh >> /var/log/ck-backup.log 2>&1
 
-set -e
+set -euo pipefail
 cd "$(dirname "$0")"
 
 # Load env
-source .env.supabase 2>/dev/null || true
+source scripts/env.sh
+load_env POSTGRES_PASSWORD POSTGRES_DB CK_DB_CONTAINER
 
 BACKUP_DIR="${1:-./backups}"
 RETAIN_DAYS="${CK_BACKUP_RETAIN_DAYS:-30}"
 DB="${POSTGRES_DB:-corridorkey}"
 PW="${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}"
-CONTAINER="deploy-supabase-db-1"
+CONTAINER="${CK_DB_CONTAINER:-deploy-supabase-db-1}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 BACKUP_FILE="${BACKUP_DIR}/ck_backup_${TIMESTAMP}.sql.gz"
 
@@ -30,12 +31,18 @@ mkdir -p "$BACKUP_DIR"
 
 echo "[$(date)] Starting backup..."
 
+# Write under another name first, so a failed run leaves no file that looks
+# like a backup. With set -e it also stops before old backups are pruned.
+PARTIAL="${BACKUP_FILE}.partial"
+trap 'rm -f "$PARTIAL"' EXIT
+
 # Dump the ck schema (app data) and auth schema (user accounts)
-docker exec -e PGPASSWORD="$PW" "$CONTAINER" \
+PGPASSWORD="$PW" docker exec -e PGPASSWORD "$CONTAINER" \
   pg_dump -U supabase_admin -d "$DB" \
   --schema=ck --schema=auth \
   --no-owner --no-privileges \
-  | gzip > "$BACKUP_FILE"
+  | gzip > "$PARTIAL"
+mv "$PARTIAL" "$BACKUP_FILE"
 
 SIZE=$(du -h "$BACKUP_FILE" | cut -f1)
 echo "[$(date)] Backup complete: $BACKUP_FILE ($SIZE)"
