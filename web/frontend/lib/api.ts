@@ -90,14 +90,11 @@ export class ApiError extends Error {
 	}
 }
 
-export type ClipSource = Pick<Clip, 'project_name' | 'folder_name'>;
+export type ClipSource = Pick<Clip, 'root_path'>;
 
 function clipSourceQuery(from?: ClipSource): URLSearchParams {
 	const qs = new URLSearchParams();
-	if (from?.project_name) {
-		qs.set('source_project', from.project_name);
-		qs.set('source_folder', from.folder_name ?? '');
-	}
+	if (from) qs.set('source_path', from.root_path);
 	return qs;
 }
 

@@ -16,6 +16,7 @@ import { useOrgs } from '@/lib/stores/orgs';
 import { useDefaultOutputConfig, useDefaultParams } from '@/lib/stores/settings';
 import { toast } from '@/lib/stores/toasts';
 import { leftOutMessage } from '@/lib/leftOut';
+import { projectClips, tickedClips } from '@/lib/clipSelection';
 import { useLiveUpdates } from '@/lib/useLiveUpdates';
 import UploadModal from './UploadModal';
 import { UPLOAD_ACCEPT } from './uploadFormats';
@@ -82,8 +83,9 @@ export default function ClipsPage() {
 	const [dropTargetClips, setDropTargetClips] = useState<string | null>(null);
 
 	// Multi-select
-	const [selectedClips, setSelectedClips] = useState<Set<string>>(new Set());
-	const hasSelection = selectedClips.size > 0;
+	const [selectedClips, setSelectedClips] = useState<Set<string>>(new Set()); // clip root_path
+	const selected = tickedClips(projects, selectedClips);
+	const hasSelection = selected.length > 0;
 
 	// Context menu state
 	const [ctx, setCtx] = useState<{ visible: boolean; x: number; y: number; items: MenuItem[] }>({
@@ -121,11 +123,11 @@ export default function ClipsPage() {
 
 	const reloadAll = useCallback(() => Promise.all([loadProjects(), refreshClips()]), [loadProjects]);
 
-	function toggleSelect(clipName: string) {
+	function toggleSelect(clipPath: string) {
 		setSelectedClips((prev) => {
 			const next = new Set(prev);
-			if (next.has(clipName)) next.delete(clipName);
-			else next.add(clipName);
+			if (next.has(clipPath)) next.delete(clipPath);
+			else next.add(clipPath);
 			return next;
 		});
 	}
@@ -170,7 +172,8 @@ export default function ClipsPage() {
 	}
 
 	function showSelectionContext(e: MouseEvent) {
-		const names = [...selectedClips];
+		const clips = selected;
+		const names = [...new Set(clips.map((c) => c.name))];
 		const run = (label: string, fn: () => Promise<JobBatch>): MenuItem['action'] => async () => {
 			try {
 				reportStarted(await fn(), `${label} started for ${names.length} clips`);
@@ -195,13 +198,13 @@ export default function ClipsPage() {
 			},
 			SEPARATOR,
 			{
-				label: `Delete Selected (${names.length})`,
+				label: `Delete Selected (${clips.length})`,
 				danger: true,
 				action: async () => {
-					if (!confirm(`Delete ${names.length} selected clips? This cannot be undone.`)) return;
-					for (const n of names) {
+					if (!confirm(`Delete ${clips.length} selected clips? This cannot be undone.`)) return;
+					for (const clip of clips) {
 						try {
-							await api.clips.delete(n);
+							await api.clips.delete(clip.name, clip);
 						} catch (err) {
 							toast.error(errMsg(err));
 						}
@@ -217,6 +220,7 @@ export default function ClipsPage() {
 
 	function showProjectContext(e: MouseEvent, project: Project) {
 		const clipNames = project.clips.map((c) => c.name);
+		const everyClip = projectClips(project);
 		openMenu(e, [
 			{
 				label: `Process All (${project.clip_count} clips)`,
@@ -244,12 +248,12 @@ export default function ClipsPage() {
 			},
 			SEPARATOR,
 			{
-				label: `Delete All Clips (${project.clip_count})`,
+				label: `Delete All Clips (${everyClip.length})`,
 				danger: true,
-				disabled: project.clip_count === 0,
+				disabled: everyClip.length === 0,
 				action: async () => {
-					if (!confirm(`Delete all ${project.clip_count} clips in "${project.display_name}"? This cannot be undone.`)) return;
-					for (const clip of project.clips) {
+					if (!confirm(`Delete all ${everyClip.length} clips in "${project.display_name}"? This cannot be undone.`)) return;
+					for (const clip of everyClip) {
 						try {
 							await api.clips.delete(clip.name, clip);
 						} catch (err) {
@@ -464,7 +468,7 @@ export default function ClipsPage() {
 		return (
 			<div
 				key={clip.name}
-				className={cx(styles['clip-wrap'], selectedClips.has(clip.name) && styles.selected)}
+				className={cx(styles['clip-wrap'], selectedClips.has(clip.root_path) && styles.selected)}
 				draggable
 				onDragStart={(e) => {
 					e.dataTransfer.setData('text/clip-name', clip.name);
@@ -480,8 +484,8 @@ export default function ClipsPage() {
 				<label className={styles['clip-checkbox']}>
 					<input
 						type="checkbox"
-						checked={selectedClips.has(clip.name)}
-						onChange={() => toggleSelect(clip.name)}
+						checked={selectedClips.has(clip.root_path)}
+						onChange={() => toggleSelect(clip.root_path)}
 						onClick={(e) => e.stopPropagation()}
 						aria-label={`Select ${clip.name}`}
 					/>
@@ -602,7 +606,7 @@ export default function ClipsPage() {
 				{hasSelection && (
 					<div className={styles['selection-bar']}>
 						<span className={styles['selection-count']}>
-							{selectedClips.size} clip{selectedClips.size !== 1 ? 's' : ''} selected
+							{selected.length} clip{selected.length !== 1 ? 's' : ''} selected
 						</span>
 						<button type="button" className={styles['btn-ghost-sm']} onClick={(e) => showSelectionContext(e)}>Actions</button>
 						<button type="button" className={styles['btn-ghost-sm']} onClick={clearSelection}>Clear</button>
