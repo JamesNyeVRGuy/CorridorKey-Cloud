@@ -748,25 +748,35 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         else:
             clip_frames = _execute_gpu_job(service, job, job_clips_dir, queue=queue)
 
-        if queue.complete_job(job) is False:
-            return
+        settlement = None
         if job.org_id:
-            from .credit_guard import charge_job
+            from .credit_guard import decide_charge
 
-            charge_job(job, status=JobStatus.COMPLETED.value, clip_frame_count=clip_frames)
+            settlement = decide_charge(job, status=JobStatus.COMPLETED.value, clip_frame_count=clip_frames)
+        if queue.complete_job(job, settlement=settlement) is False:
+            return
+        if settlement:
+            from .credit_guard import settle_charge
+
+            settle_charge(queue, settlement)
         manager.send_job_status(job.id, JobStatus.COMPLETED.value, org_id=job.org_id, clip_name=job.clip_name)
 
         # Auto-chain next pipeline step
         _chain_next_pipeline_step(job, queue, job_clips_dir, service)
     except JobCancelledError:
-        if queue.mark_cancelled(job) is False:
+        settlement = None
+        if job.org_id:
+            from .credit_guard import decide_charge
+
+            settlement = decide_charge(job, status=JobStatus.CANCELLED.value)
+        if queue.mark_cancelled(job, settlement=settlement) is False:
             return
         manager.send_job_status(job.id, JobStatus.CANCELLED.value, org_id=job.org_id, clip_name=job.clip_name)
         # Charge only for frames really completed before cancellation
-        if job.org_id:
-            from .credit_guard import charge_job
+        if settlement:
+            from .credit_guard import settle_charge
 
-            charge_job(job, status=JobStatus.CANCELLED.value)
+            settle_charge(queue, settlement)
         try:
             from .app import _save_history_snapshot
 
@@ -900,12 +910,17 @@ def worker_loop(
             job = queue.find_job_by_id(job_id)
             if job:
                 oid = job.org_id
-                if queue.complete_job(job) is False:
-                    return
+                settlement = None
                 if oid:
-                    from .credit_guard import charge_job
+                    from .credit_guard import decide_charge
 
-                    charge_job(job, status=JobStatus.COMPLETED.value)
+                    settlement = decide_charge(job, status=JobStatus.COMPLETED.value)
+                if queue.complete_job(job, settlement=settlement) is False:
+                    return
+                if settlement:
+                    from .credit_guard import settle_charge
+
+                    settle_charge(queue, settlement)
                 manager.send_job_status(job_id, JobStatus.COMPLETED.value, org_id=oid, clip_name=clip_name)
                 manager.send_clip_state_changed(clip_name, clip_state, org_id=oid)
                 # Use org-scoped clips dir for pipeline chaining

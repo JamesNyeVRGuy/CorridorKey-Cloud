@@ -40,12 +40,17 @@ _STALL_TIMEOUT = int(os.environ.get("CK_STALL_TIMEOUT", "600"))
 def release_job(queue: JobState, job: GPUJob) -> JobStatus:
     """Take a running job away from its node: back to the queue, or cancelled if the user asked."""
     if queue.is_cancel_requested(job):
-        if queue.mark_cancelled(job) is False:
-            return job.status
-        if job.org_id:
-            from .credit_guard import charge_job
+        settlement = None
+        if job.org_id and not is_verification(job):
+            from .credit_guard import decide_charge
 
-            charge_job(job, status=JobStatus.CANCELLED.value)
+            settlement = decide_charge(job, status=JobStatus.CANCELLED.value)
+        if queue.mark_cancelled(job, settlement=settlement) is False:
+            return job.status
+        if settlement:
+            from .credit_guard import settle_charge
+
+            settle_charge(queue, settlement)
     else:
         queue.requeue_job(job)
     if not is_verification(job):
