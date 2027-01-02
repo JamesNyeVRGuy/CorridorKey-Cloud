@@ -18,6 +18,9 @@ CorridorKey is the open keying model by Niko Pueringer and [Corridor Crew](https
 
 [corridorkey.cloud](https://corridorkey.cloud) is the public site that runs this code. You can also [host your own](#self-host). This is a community project, not an official Corridor Digital product.
 
+> [!NOTE]
+> GitHub shows this repository as a fork of the original CorridorKey, because it started there. The model it runs today comes from **[CorridorKey 2.0](https://github.com/nikopueringer/CorridorKey2.0)**, which is the upstream project for the keying code.
+
 ## Now on CorridorKey 2.0
 
 Every node now runs CorridorKey 2.0. Compared with the first version, it:
