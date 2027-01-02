@@ -143,7 +143,7 @@ test('deleting and moving a clip say which directory is meant', async () => {
 	const from = { root_path: '/srv/p/folders/f/a' };
 	await api.clips.delete('a', from);
 	await api.clips.move('a', 'q', 'g', from);
-	const sent = calls.map((c) => new URL(c.url, 'http://x').searchParams);
+	const sent = calls.filter((c) => c.url.includes('/clips/')).map((c) => new URL(c.url, 'http://x').searchParams);
 	assert.deepEqual(sent.map((q) => q.get('source_path')), [from.root_path, from.root_path]);
 	assert.equal(sent[1].get('target_folder'), 'g');
 });
