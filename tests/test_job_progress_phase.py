@@ -41,6 +41,7 @@ class _CopyingQueue:
 def _make_nodes_client(monkeypatch, queue: _CopyingQueue, ws_calls: list[dict]):
     app = FastAPI()
     app.include_router(nodes_routes.router)
+    app.dependency_overrides[nodes_routes._check_node_auth] = lambda: None
 
     monkeypatch.setattr(nodes_routes, "get_queue", lambda: queue)
     monkeypatch.setattr(nodes_routes, "_check_node_identity", lambda request, node_id: None)

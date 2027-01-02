@@ -14,7 +14,6 @@ from backend.clip_state import ClipState
 from backend.job_queue import OWN_NODES_ONLY, GPUJob, JobStatus, JobType
 from tests.test_legacy_state_import_postgres import backend  # noqa: F401  (fixture)
 from tests.test_org_limits import _request, store  # noqa: F401  (fixture)
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import credit_guard, reaper, redis_state, worker
 from web.api.gpu_credits import add_consumed, get_org_credits
 from web.api.nodes import NodeInfo

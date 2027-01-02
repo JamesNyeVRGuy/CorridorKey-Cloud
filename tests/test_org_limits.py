@@ -10,7 +10,6 @@ import pytest
 from fastapi import HTTPException
 
 from tests.test_legacy_state_import_postgres import _rows, backend, downgrade_to  # noqa: F401  (fixture)
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import credit_guard, database, gpu_credits, org_isolation, storage_quota, usage_log
 from web.api import orgs as orgs_mod
 from web.api.auth import UserContext
@@ -27,6 +26,8 @@ def store(request, monkeypatch):
     """An org store on both storage backends, with credit limits on."""
     if request.param == "postgres":
         request.getfixturevalue("backend")
+    else:  # node tokens exist only in Postgres
+        monkeypatch.setattr("web.api.node_tokens.NodeTokenStore.list_for_creator", lambda *_, **_kw: [])
     monkeypatch.setattr(orgs_mod, "_org_store", None)
     for module in (credit_guard, org_isolation, org_routes, storage_quota):
         monkeypatch.setattr(module, "AUTH_ENABLED", True)
