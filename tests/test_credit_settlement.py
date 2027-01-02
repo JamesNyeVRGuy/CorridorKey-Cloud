@@ -566,8 +566,6 @@ class TestRealCallersAndLoop:
         async def _noop_async():
             return None
 
-        # Leaving the lifespan marks the process as shutting down: keep that out of later tests.
-        monkeypatch.setattr("web.api.shutdown._draining", threading.Event())
         monkeypatch.setenv("CK_CLIPS_DIR", str(tmp_path))
         monkeypatch.setattr(app_mod, "CLIPS_DIR", str(tmp_path))
         monkeypatch.setattr("web.api.email.validate_startup_config", lambda: None)
