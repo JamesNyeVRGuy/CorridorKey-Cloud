@@ -1220,7 +1220,7 @@ networks:
 docker compose -f docker-compose.dev.yml -f docker-compose.monitoring.yml --env-file .env up -d
 ```
 
-Set `CK_METRICS_ENABLED=true`, `CK_API_INTERNAL_BIND=0.0.0.0` and `GF_ADMIN_PASSWORD` in `.env` before starting monitoring. `GF_ADMIN_PASSWORD` is required. Grafana (3001), Prometheus (9090) and Loki (3100) bind to `127.0.0.1` by default; set `MONITORING_BIND_ADDR` only for a trusted network. Existing `grafana-data` volumes keep their stored password; reset it with `docker exec <grafana-container> grafana cli admin reset-admin-password <new-password>`. Access:
+Set `CK_METRICS_ENABLED=true`, `CK_API_INTERNAL_BIND=0.0.0.0` and `GF_ADMIN_PASSWORD` in `.env` before starting monitoring. `GF_ADMIN_PASSWORD` is required. Grafana (3001), Prometheus (9090) and Loki (3100) bind to `127.0.0.1` by default; to open Grafana from another computer, use an SSH tunnel (`ssh -L 3001:127.0.0.1:3001 user@server`), or set `MONITORING_BIND_ADDR` on a trusted network. Existing `grafana-data` volumes keep their stored password; reset it with `docker exec <grafana-container> grafana cli admin reset-admin-password <new-password>`. Access:
 
 - Grafana: `http://127.0.0.1:3001` (user `GF_ADMIN_USER`, default `admin`; password `GF_ADMIN_PASSWORD`)
 - Prometheus: `http://localhost:9090`

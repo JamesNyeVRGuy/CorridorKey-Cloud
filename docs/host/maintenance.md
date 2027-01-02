@@ -40,6 +40,8 @@ Back up three things:
 - set `GF_ADMIN_PASSWORD` in `.env`; it is required to start monitoring
 - ports 3001, 9090 and 3100 bind to `127.0.0.1` by default
 
+To open Grafana from another computer, run `ssh -L 3001:127.0.0.1:3001 user@server` and visit `http://127.0.0.1:3001`. On a trusted network you can instead set `MONITORING_BIND_ADDR` in `.env` to the server's address.
+
 Grafana keeps its password in the `grafana-data` volume after its first start. To change it on an existing install, run `docker exec <grafana-container> grafana cli admin reset-admin-password <new-password>`.
 
 See [monitoring setup](https://github.com/JamesNyeVRGuy/CorridorKey-Cloud/blob/main/deploy/DEPLOY.md#monitoring-setup).
