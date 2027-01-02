@@ -22,6 +22,11 @@ if [ -z "$PASSWORD" ]; then
   fi
 fi
 if [ -z "$PASSWORD" ]; then usage; exit 2; fi
+# Same minimum as the site. The admin API of the sign-in service does not check it.
+if [ "${#PASSWORD}" -lt 8 ]; then
+  echo "Password must be at least 8 characters." >&2
+  exit 2
+fi
 
 # Load env (supports both unified .env and legacy .env.supabase)
 source .env 2>/dev/null || true

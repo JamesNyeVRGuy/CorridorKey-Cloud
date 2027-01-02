@@ -16,6 +16,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from web.api.routes.auth import MIN_PASSWORD_LENGTH
+
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="runs bash scripts")
@@ -175,19 +177,29 @@ def test_new_admin_keeps_secrets_out_of_arguments_and_output(sandbox: Sandbox) -
     assert password not in " ".join(call["args"])
 
 
+def test_short_password_is_refused_before_anything_is_sent(sandbox: Sandbox) -> None:
+    password = "x" * (MIN_PASSWORD_LENGTH - 1)
+    result = sandbox.run("create-admin.sh", "a@example.com", password, replies={"POST admin/users": {"id": "u1"}})
+    assert result.returncode == 2
+    assert f"at least {MIN_PASSWORD_LENGTH} characters" in result.stderr
+    assert not sandbox.calls("curl") and not sandbox.calls("docker")
+    result = sandbox.run("create-admin.sh", "a@example.com", password + "x", replies={"POST admin/users": {"id": "u1"}})
+    assert result.returncode == 0, result.stderr
+
+
 def test_refused_password_says_why_and_fails(sandbox: Sandbox) -> None:
-    refusal = {"error_code": "weak_password", "msg": "Password should be at least 8 characters."}
+    refusal = {"error_code": "weak_password", "msg": "Password is known to be weak."}
     result = sandbox.run(
         "create-admin.sh",
         "new@example.com",
-        "short",
+        "password1",
         replies={"POST admin/users": refusal, "POST signup": {"error_code": "signup_disabled"}},
         STUB_SQL="UPDATE 0",
     )
     assert result.returncode == 1
-    assert "weak_password: Password should be at least 8 characters." in result.stderr
+    assert "weak_password: Password is known to be weak." in result.stderr
     assert "Admin user ready" not in result.stdout
-    assert "short" not in result.stdout + result.stderr
+    assert "password1" not in result.stdout + result.stderr
 
 
 def test_existing_account_with_a_quote_in_the_email_is_promoted(sandbox: Sandbox) -> None:
