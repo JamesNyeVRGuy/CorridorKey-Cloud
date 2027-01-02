@@ -293,17 +293,18 @@ class TestWithoutPostgres:
             lambda *a, **k: events.append("reputation"),
         )
         monkeypatch.setattr(
-            "web.api.gpu_credits.add_contributed",
+            "web.api.gpu_credits.settle",
             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("CorridorKey needs Postgres for GPU credits")),
         )
 
         bg = BackgroundTasks()
         req = nodes_routes.JobResultRequest(job_id=claimed.id, status="completed")
-        with caplog.at_level(logging.ERROR, logger="web.api.routes.nodes"):
+        with caplog.at_level(logging.ERROR, logger="web.api.credit_guard"):
             result = nodes_routes._finish_verification("n1", node, claimed, req, 1.0, bg)
 
         assert result == {"status": "ok"}
         assert claimed.status == JobStatus.COMPLETED
+        assert len(queue.pending_settlements()) == 1
         assert events == ["reputation", "cleared", "idle:n1"]
         assert any(task.func is nodes_routes.verification.finish for task in bg.tasks)
         text = "\n".join(r.message for r in caplog.records)

@@ -426,13 +426,21 @@ def report_env(env, monkeypatch):
         calls.append((job.id, status))
         job.status = status
 
-    env.queue.complete_job = lambda job: _set(job, JobStatus.COMPLETED)
-    env.queue.mark_cancelled = lambda job: _set(job, JobStatus.CANCELLED)
+    env.queue.complete_job = lambda job, settlement=None: _set(job, JobStatus.COMPLETED)
+    env.queue.mark_cancelled = lambda job, settlement=None: _set(job, JobStatus.CANCELLED)
     env.queue.fail_job = lambda job, err: _set(job, JobStatus.FAILED)
     env.queue.update_job = lambda job: calls.append((job.id, "update"))
+    env.queue.remove_settlement = lambda sid: None
     env.state.set_idle = lambda node_id: None
-    monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda org, s: credits.append(("consumed", org, s)))
-    monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda org, s: credits.append(("contributed", org, s)))
+
+    def _fake_settle(charge):
+        if charge["debit_org"] and charge["debit_seconds"] > 0:
+            credits.append(("consumed", charge["debit_org"], charge["debit_seconds"]))
+        if charge["credit_org"] and charge["credit_seconds"] > 0:
+            credits.append(("contributed", charge["credit_org"], charge["credit_seconds"]))
+        return True
+
+    monkeypatch.setattr("web.api.gpu_credits.settle", _fake_settle)
     monkeypatch.setattr("web.api.node_reputation.record_job_completed", lambda *a, **k: None)
     monkeypatch.setattr("web.api.node_reputation.record_job_failed", lambda *a, **k: None)
     monkeypatch.setattr("web.api.worker._chain_next_pipeline_step", lambda *a, **k: None)

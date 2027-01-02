@@ -61,8 +61,15 @@ def env(request, monkeypatch, tmp_path):
     # One org on both sides keeps the setup small; test_own_gpu.py covers that own jobs are free.
     monkeypatch.setattr("web.api.credit_guard.is_own_gpu", lambda *_: False)
     con, ctr = [], []
-    monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda o, s: con.append((o, s)))
-    monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda o, s, **k: ctr.append((o, s)))
+
+    def _fake_settle(charge):
+        if charge["debit_org"] and charge["debit_seconds"] > 0:
+            con.append((charge["debit_org"], charge["debit_seconds"]))
+        if charge["credit_org"] and charge["credit_seconds"] > 0:
+            ctr.append((charge["credit_org"], charge["credit_seconds"]))
+        return True
+
+    monkeypatch.setattr("web.api.gpu_credits.settle", _fake_settle)
     node = NodeInfo(
         node_id="n1",
         name="n1",
@@ -556,10 +563,7 @@ def test_fix9_settle_keeps_granted_seconds(migrated_postgres):
 
 
 def test_fix10_failed_charge_logs_and_continues(monkeypatch, caplog):
-    monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda *a: (_ for _ in ()).throw(RuntimeError("db down")))
-    monkeypatch.setattr(
-        "web.api.gpu_credits.add_contributed", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down"))
-    )
+    monkeypatch.setattr("web.api.gpu_credits.settle", lambda *a: (_ for _ in ()).throw(RuntimeError("db down")))
     job = GPUJob(JobType.INFERENCE, "shot", id="job123", org_id="org", billable_frames=10, status=JobStatus.COMPLETED)
     node = NodeInfo(node_id="n1", name="n1", host="x", org_id="node-org", visibility="shared")
     with caplog.at_level(logging.ERROR, logger="web.api.credit_guard"):
