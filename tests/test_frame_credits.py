@@ -115,6 +115,7 @@ class TestNodePricingAndCharging:
         monkeypatch.setattr(nodes_routes, "_node_clips_dir", lambda *a, **k: "/tmp")
         monkeypatch.setattr(nodes_routes.manager, "send_job_status", lambda *a, **k: None)
         monkeypatch.setattr(nodes_routes.manager, "send_job_progress", lambda *a, **k: None)
+
         def _fake_settle(charge):
             if charge["debit_org"] and charge["debit_seconds"] > 0:
                 consumed.append((charge["debit_org"], charge["debit_seconds"]))

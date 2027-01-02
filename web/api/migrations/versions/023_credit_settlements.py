@@ -25,9 +25,7 @@ def upgrade() -> None:
             settled_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
     """)
-    op.execute(
-        "CREATE INDEX IF NOT EXISTS idx_ck_credit_settlements_settled_at ON ck.credit_settlements (settled_at)"
-    )
+    op.execute("CREATE INDEX IF NOT EXISTS idx_ck_credit_settlements_settled_at ON ck.credit_settlements (settled_at)")
     op.execute("""
         DO $$ BEGIN
             IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'postgres') THEN

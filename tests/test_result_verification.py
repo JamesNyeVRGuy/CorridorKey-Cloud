@@ -60,6 +60,7 @@ def farm(env, queue, monkeypatch):  # noqa: F811
     monkeypatch.setattr(rv, "VERIFY_PERCENT", 100)
     monkeypatch.setenv("CK_MEDIA_SANDBOX", "off")
     consumed, contributed, events, records = [], [], [], {}
+
     def _fake_settle(charge):
         if charge["debit_org"] and charge["debit_seconds"] > 0:
             consumed.append((charge["debit_org"], charge["debit_seconds"]))
