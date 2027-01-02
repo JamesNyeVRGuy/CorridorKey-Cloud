@@ -76,6 +76,7 @@ A node is a small program that connects your GPU to the network. While it is con
 1. [Sign in](https://corridorkey.cloud) and open **Nodes**.
 2. Follow the setup guide. It creates a token and gives you the Windows installer or a ready-made Docker Compose file.
 3. Start the node. It downloads the model and appears on the Nodes page.
+4. Open its details and change **Private** to **Shared**. A new node is private and only works for you; a shared one earns credits.
 
 You stay in control: pause the node, set the hours it works, or make it private at any time.
 
@@ -112,12 +113,12 @@ git clone https://github.com/JamesNyeVRGuy/CorridorKey-Cloud.git
 cd CorridorKey-Cloud/deploy
 cp .env.example .env
 sh scripts/generate-keys.sh --update-env   # creates the passwords and keys
-# Edit .env: domain, sign-in and email settings
+# Edit .env: set CK_AUTH_ENABLED=true, SITE_URL and the email settings
 ./prod-up.sh
-./create-admin.sh admin@example.com
+./create-admin.sh admin@example.com 'a-long-password'
 ```
 
-The site is then on port 3000. `prod-up.sh` runs `docker-compose.supabase.yml` and `docker-compose.web.yml`. Read the [deployment guide](deploy/DEPLOY.md) first: it covers the settings, email, HTTPS, backups, monitoring and updates.
+The site is then on port 3000. `prod-up.sh` runs `docker-compose.supabase.yml` and `docker-compose.web.yml`. Read the [deployment guide](deploy/DEPLOY.md) first: it covers the settings, email, HTTPS, backups, monitoring and updates. On a server that the internet can reach, block ports 54321 to 54324 in your firewall: they belong to the database and its tools.
 
 ## What's next
 
