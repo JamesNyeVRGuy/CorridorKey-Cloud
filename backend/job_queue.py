@@ -112,6 +112,7 @@ class GPUJob:
     started_at: float = 0  # timestamp when job started running
     completed_at: float = 0  # timestamp when job finished (for duration calc)
     priority: int = 0  # higher = processed first
+    queued_at: float = field(default_factory=time.time)  # when first submitted; 0 = unknown
     shard_group: str | None = None  # links shards of the same job
     shard_index: int = 0  # which shard this is (0-based)
     shard_total: int = 1  # total number of shards
@@ -155,6 +156,7 @@ class GPUJob:
             "started_at": self.started_at,
             "completed_at": self.completed_at,
             "priority": self.priority,
+            "queued_at": self.queued_at,
             "shard_group": self.shard_group,
             "shard_index": self.shard_index,
             "shard_total": self.shard_total,
@@ -186,6 +188,7 @@ class GPUJob:
         job.started_at = d.get("started_at", 0)
         job.completed_at = d.get("completed_at", 0)
         job.priority = d.get("priority", 0)
+        job.queued_at = d.get("queued_at", 0)
         job.shard_group = d.get("shard_group")
         job.shard_index = d.get("shard_index", 0)
         job.shard_total = d.get("shard_total", 1)

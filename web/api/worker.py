@@ -12,7 +12,7 @@ from backend.clip_state import ClipAsset, ClipState
 from backend.errors import CorridorKeyError, JobCancelledError
 from backend.ffmpeg_tools import extract_frames
 from backend.job_queue import OWN_NODES_ONLY, GPUJob, JobStatus, JobType
-from backend.project import is_video_file
+from backend.project import is_video_file, stamp_retention
 from backend.service import CorridorKeyService
 from web.shared.gpu_job import run_engine_job
 
@@ -529,8 +529,28 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, q
     except Exception:
         pass
 
+    # Saved while the job still counts as running, so no cleanup can slip in between.
+    if job.job_type == JobType.INFERENCE:
+        stamp_retention(clip.root_path)
+
     manager.send_clip_state_changed(job.clip_name, state, org_id=job.org_id)
     return clip_frames
+
+
+def _record_keyed(service: CorridorKeyService, job: GPUJob, clips_dir: str) -> None:
+    """Restart the clip's retention days after a successful keying."""
+    if job.job_type != JobType.INFERENCE:
+        return
+    try:
+        if job.org_id:
+            from .org_isolation import resolve_node_clips_dir
+
+            clips_dir = resolve_node_clips_dir(job.org_id) or clips_dir
+        clip = _find_clip(service, clips_dir, job.clip_name)
+        if clip is not None:
+            stamp_retention(clip.root_path)
+    except Exception:
+        logger.warning("Failed to save the keying date for '%s'", job.clip_name, exc_info=True)
 
 
 def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, service: CorridorKeyService) -> None:
@@ -910,6 +930,7 @@ def worker_loop(
             job = queue.find_job_by_id(job_id)
             if job:
                 oid = job.org_id
+                _record_keyed(service, job, clips_dir)  # before the job counts as finished
                 settlement = None
                 if oid:
                     from .credit_guard import decide_charge
