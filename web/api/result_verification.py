@@ -35,6 +35,8 @@ import random
 import shutil
 import time
 
+from backend.clip_state import ClipAsset
+from backend.frame_numbers import resolve_frame_numbers
 from backend.job_queue import VERIFY_NOT_BY, GPUJob, JobType
 
 logger = logging.getLogger(__name__)
@@ -111,9 +113,27 @@ def _inputs_changed_since(clip_root: str, since: float) -> bool:
     return False
 
 
+def _expected_frame_numbers(clip_root: str, frame_range) -> set[int] | None:
+    """Output frame numbers for *frame_range* from the clip's input frame list.
+
+    Returns None when the clip has no extracted input frame sequence (e.g. a video),
+    so callers compare numeric output names directly against *frame_range*.
+    """
+    start, end = int(frame_range[0]), int(frame_range[1])
+    if start < 0 or end < start:
+        return set()
+    for sub in ("Frames", "Input"):
+        path = os.path.join(clip_root, sub)
+        if os.path.isdir(path) and os.listdir(path):
+            files = ClipAsset(path, "sequence").get_frame_files()
+            return set(resolve_frame_numbers(files)[start : end + 1]) if files else None
+    return None
+
+
 def _pick_samples(job: GPUJob, clip_root: str) -> dict[str, list[str]]:
     """Choose random output frames that *job* wrote, per output pass."""
     frame_range = (job.params or {}).get("frame_range")
+    expected = _expected_frame_numbers(clip_root, frame_range) if frame_range else None
     samples: dict[str, list[str]] = {}
     for sub in _OUTPUT_DIRS:
         path = os.path.join(clip_root, sub)
@@ -125,8 +145,13 @@ def _pick_samples(job: GPUJob, clip_root: str) -> dict[str, list[str]]:
                 stem = os.path.splitext(entry.name)[0]
                 if not stem.isdecimal() or not entry.is_file(follow_symlinks=False):
                     continue
-                if frame_range and not int(frame_range[0]) <= int(stem) <= int(frame_range[1]):
-                    continue  # another shard's frame
+                if frame_range:
+                    num = int(stem)
+                    in_range = (
+                        num in expected if expected is not None else int(frame_range[0]) <= num <= int(frame_range[1])
+                    )
+                    if not in_range:
+                        continue  # another shard's frame
                 if entry.stat().st_mtime >= job.started_at:
                     names.append(entry.name)
         if names:

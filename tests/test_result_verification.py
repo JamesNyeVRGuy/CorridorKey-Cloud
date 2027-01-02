@@ -262,3 +262,118 @@ def test_list_verifications_uses_storage_without_postgres(monkeypatch):
         rv.record_verification_result(job_id, "v", passed, {})
     assert [r["status"] for r in rv.list_verifications()] == ["inconclusive", "failed", "passed"]
     assert [r["original_job_id"] for r in rv.list_verifications(status="failed")] == ["j2"]
+
+
+def _write_files(directory, names, *, mtime):
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        path = directory / name
+        path.write_bytes(b"frame")
+        os.utime(path, (mtime, mtime))
+
+
+def _assert_picked(samples: dict[str, list[str]], expected: list[str]) -> None:
+    picked = samples["Output/Processed"]
+    assert picked
+    assert set(picked) <= set(expected)
+    assert len(picked) == min(rv.VERIFY_FRAMES, len(expected))
+
+
+def test_pick_samples_maps_frame_range_using_input_frames(tmp_path):
+    started = time.time() - 10
+    _write_files(tmp_path / "Frames", [f"{i}.png" for i in range(1001, 1011)], mtime=started - 50)
+    _write_files(tmp_path / "Output" / "Processed", [f"{i:05d}.exr" for i in range(1001, 1011)], mtime=started + 5)
+
+    first = GPUJob(JobType.INFERENCE, "shot", params={"frame_range": [0, 4]})
+    first.started_at = started
+    _assert_picked(rv._pick_samples(first, str(tmp_path)), [f"{i:05d}.exr" for i in range(1001, 1006)])
+
+    second = GPUJob(JobType.INFERENCE, "shot", params={"frame_range": [5, 9]})
+    second.started_at = started
+    _assert_picked(rv._pick_samples(second, str(tmp_path)), [f"{i:05d}.exr" for i in range(1006, 1011)])
+
+
+def test_pick_samples_incomplete_outputs_use_input_frame_positions(tmp_path):
+    started = time.time() - 10
+    _write_files(tmp_path / "Frames", [f"{i}.png" for i in range(1001, 1011)], mtime=started - 50)
+    _write_files(tmp_path / "Output" / "Processed", [f"{i:05d}.exr" for i in range(1006, 1011)], mtime=started + 5)
+
+    later = GPUJob(JobType.INFERENCE, "shot", params={"frame_range": [5, 9]})
+    later.started_at = started
+    _assert_picked(rv._pick_samples(later, str(tmp_path)), [f"{i:05d}.exr" for i in range(1006, 1011)])
+
+    earlier = GPUJob(JobType.INFERENCE, "shot", params={"frame_range": [0, 4]})
+    earlier.started_at = started
+    assert rv._pick_samples(earlier, str(tmp_path)) == {}
+
+
+def test_pick_samples_handles_gaps_and_unrelated_outputs(tmp_path):
+    started = time.time() - 10
+    _write_files(tmp_path / "Frames", ["1001.png", "1003.png", "1007.png", "1009.png"], mtime=started - 50)
+    _write_files(
+        tmp_path / "Output" / "Processed",
+        ["01001.exr", "01002.exr", "01003.exr", "01007.exr", "01009.exr", "bad.exr"],
+        mtime=started + 5,
+    )
+
+    first = GPUJob(JobType.INFERENCE, "shot", params={"frame_range": [0, 1]})
+    first.started_at = started
+    _assert_picked(rv._pick_samples(first, str(tmp_path)), ["01001.exr", "01003.exr"])
+
+    middle = GPUJob(JobType.INFERENCE, "shot", params={"frame_range": [1, 2]})
+    middle.started_at = started
+    _assert_picked(rv._pick_samples(middle, str(tmp_path)), ["01003.exr", "01007.exr"])
+
+    beyond = GPUJob(JobType.INFERENCE, "shot", params={"frame_range": [4, 6]})
+    beyond.started_at = started
+    assert rv._pick_samples(beyond, str(tmp_path)) == {}
+
+
+def test_pick_samples_respects_zero_based_mtime_and_video_fallback(tmp_path):
+    started = time.time() - 10
+    _write_files(tmp_path / "Frames", [f"{i:05d}.png" for i in range(6)], mtime=started - 50)
+    _write_files(
+        tmp_path / "Output" / "Processed",
+        [f"{i:05d}.exr" for i in range(1, 6)] + ["note.exr"],
+        mtime=started + 5,
+    )
+    _write_files(tmp_path / "Output" / "Processed", ["00000.exr"], mtime=started - 5)
+
+    zero_based = GPUJob(JobType.INFERENCE, "shot", params={"frame_range": [0, 2]})
+    zero_based.started_at = started
+    _assert_picked(rv._pick_samples(zero_based, str(tmp_path)), ["00001.exr", "00002.exr"])
+
+    video_root = tmp_path / "video_clip"
+    _write_files(video_root / "Source", ["clip.mp4"], mtime=started - 50)
+    _write_files(
+        video_root / "Output" / "Processed",
+        [f"{i:05d}.exr" for i in range(6)] + ["note.exr"],
+        mtime=started + 5,
+    )
+    video_job = GPUJob(JobType.INFERENCE, "video_clip", params={"frame_range": [1, 3]})
+    video_job.started_at = started
+    _assert_picked(rv._pick_samples(video_job, str(video_root)), ["00001.exr", "00002.exr", "00003.exr"])
+
+    no_range = GPUJob(JobType.INFERENCE, "video_clip")
+    no_range.started_at = started
+    _assert_picked(rv._pick_samples(no_range, str(video_root)), [f"{i:05d}.exr" for i in range(6)])
+
+
+def test_pick_samples_uses_whole_input_folder_for_numbering(tmp_path):
+    started = time.time() - 10
+    _write_files(tmp_path / "Frames", ["shot_0001.png", "shot_0002.png", "shot_final.png"], mtime=started - 50)
+    _write_files(tmp_path / "Output" / "Processed", ["00000.exr", "00001.exr", "00002.exr"], mtime=started + 5)
+
+    job = GPUJob(JobType.INFERENCE, "shot", params={"frame_range": [0, 1]})
+    job.started_at = started
+    _assert_picked(rv._pick_samples(job, str(tmp_path)), ["00000.exr", "00001.exr"])
+
+
+def test_pick_samples_supports_legacy_input_dir(tmp_path):
+    started = time.time() - 10
+    _write_files(tmp_path / "Input", [f"{i}.png" for i in range(1001, 1006)], mtime=started - 50)
+    _write_files(tmp_path / "Output" / "Processed", [f"{i:05d}.exr" for i in range(1001, 1006)], mtime=started + 5)
+
+    job = GPUJob(JobType.INFERENCE, "shot", params={"frame_range": [0, 2]})
+    job.started_at = started
+    _assert_picked(rv._pick_samples(job, str(tmp_path)), ["01001.exr", "01002.exr", "01003.exr"])
