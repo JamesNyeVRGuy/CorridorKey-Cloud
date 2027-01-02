@@ -38,12 +38,11 @@ NOT_ADMIN = ("member", "former", "outsider")
 REAL_SEND_EMAIL = email_mod.send_email
 
 
-@pytest.fixture(params=["json", "postgres"])
+@pytest.fixture
 def env(request, monkeypatch):
-    """One team org with every kind of user, on the JSON fallback and on Postgres."""
-    if request.param == "postgres":
-        request.getfixturevalue("backend")
-        run_migrations()
+    """One team org with every kind of user, on Postgres."""
+    request.getfixturevalue("backend")
+    run_migrations()
     monkeypatch.setattr(orgs_mod, "_org_store", None)
     monkeypatch.setattr(node_tokens, "_store", None)
     monkeypatch.setattr("web.api.auth.AUTH_ENABLED", True)

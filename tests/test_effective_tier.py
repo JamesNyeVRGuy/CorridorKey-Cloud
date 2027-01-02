@@ -258,6 +258,7 @@ class TestWebSocket:
         monkeypatch.setattr(auth, "JWT_SECRET", SECRET)
         states = iter([("member", False), ("member", True)])
         monkeypatch.setattr(auth, "account_state", lambda *_: next(states))
+        monkeypatch.setattr("web.api.orgs.get_org_store", lambda: SimpleNamespace(list_user_orgs=lambda _uid: []))
 
         class Manager:
             def __init__(self):

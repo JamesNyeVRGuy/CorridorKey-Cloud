@@ -17,7 +17,7 @@ from web.api.state import InMemoryJobState
 
 
 @pytest.fixture
-def site(monkeypatch, tmp_path):
+def site(migrated_postgres, monkeypatch, tmp_path):
     store = orgs.OrgStore()
     queue = InMemoryJobState()
     user = UserContext(user_id="u1", tier="member", email="a@example.test")

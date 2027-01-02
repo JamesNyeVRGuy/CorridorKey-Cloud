@@ -27,6 +27,7 @@ def env(tmp_path, monkeypatch):
         mark_used_by_node=lambda *a, **k: None,
     )
     monkeypatch.setattr(node_tokens, "get_node_token_store", lambda: fake_tokens)
+    monkeypatch.setattr("web.api.orgs.get_org_store", lambda: SimpleNamespace(list_deleted_orgs=lambda: []))
     monkeypatch.setattr(nodes_routes, "_AUTH_TOKEN", "")
     app = FastAPI()
     app.include_router(nodes_routes.router)

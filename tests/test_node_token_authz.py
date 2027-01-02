@@ -80,6 +80,12 @@ def env(tmp_path, monkeypatch):
         mark_used_by_node=lambda token_hash, node_id: setattr(tokens[token_hash], "node_id", node_id),
     )
     monkeypatch.setattr(node_tokens, "get_node_token_store", lambda: store)
+    fake_orgs = SimpleNamespace(
+        list_deleted_orgs=lambda: [],
+        get_org=lambda oid, **_: SimpleNamespace(org_id=oid, owner_id=oid, personal=False, deleted_at=None),
+    )
+    monkeypatch.setattr("web.api.orgs.get_org_store", lambda: fake_orgs)
+    monkeypatch.setattr("web.api.credit_guard.get_org_store", lambda: fake_orgs)
     monkeypatch.setattr(nodes_routes, "_AUTH_TOKEN", "")
     monkeypatch.setattr(nodes_routes, "_is_user_banned", lambda _owner: False)
     monkeypatch.setattr("web.api.auth.is_banned", lambda _owner: False)

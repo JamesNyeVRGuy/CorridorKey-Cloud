@@ -10,18 +10,19 @@ from backend import clip_state
 from backend.errors import CorridorKeyError
 from backend.job_queue import GPUJob, JobType
 from backend.service import CorridorKeyService
+from tests._org_helpers import create_user_with_org
 from web.api import auth, gpu_sandbox, worker
 from web.api.auth import UserContext
 from web.api.org_isolation import resolve_clips_dir, set_base_clips_dir, validate_clip_access
 
 
 @pytest.fixture
-def setup_isolation(tmp_path):
-    """Initialize storage and base clips dir for isolation tests."""
+def setup_isolation(migrated_postgres, tmp_path, monkeypatch):
+    """Initialize Postgres-backed org store and base clips dir for isolation tests."""
     import web.api.orgs as orgs_mod
 
     set_base_clips_dir(str(tmp_path))
-    orgs_mod._org_store = None
+    monkeypatch.setattr(orgs_mod, "_org_store", None)
 
     yield tmp_path
 
@@ -60,10 +61,7 @@ class TestResolveClipsDir:
 
         from web.api.orgs import get_org_store
 
-        store = get_org_store()
-        org = store.create_org("Studio", "user-1")
-
-        user = UserContext(user_id="user-1", email="a@b.com", tier="member")
+        user, org = create_user_with_org(get_org_store(), "user-1", "a@b.com", org_name="Studio")
         request = _make_request(user=user)
         result = resolve_clips_dir(request)
         assert result == os.path.join(str(setup_isolation), org.org_id)
@@ -150,13 +148,11 @@ class TestValidateClipAccess:
 
         from web.api.orgs import get_org_store
 
-        store = get_org_store()
-        org = store.create_org("My Studio", "user-1")
+        user, org = create_user_with_org(get_org_store(), "user-1", "a@b.com", org_name="My Studio")
 
         clip_path = os.path.join(str(setup_isolation), org.org_id, "clips", "my_clip")
         os.makedirs(clip_path, exist_ok=True)
 
-        user = UserContext(user_id="user-1", email="a@b.com", tier="member")
         request = _make_request(user=user)
         assert validate_clip_access(request, clip_path)
 

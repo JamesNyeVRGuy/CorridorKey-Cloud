@@ -174,6 +174,7 @@ class TestSharedUserConnectionCap:
         monkeypatch.setattr(ws, "_validate_ws_token", lambda _t: {"sub": "u1", "exp": 0, "app_metadata": {}})
         states = iter([("member", False), ("member", True)])
         monkeypatch.setattr(auth, "account_state", lambda *_: next(states))
+        monkeypatch.setattr("web.api.orgs.get_org_store", lambda: SimpleNamespace(list_user_orgs=lambda _uid: []))
 
         sock = _FakeWS(token="tok")
         asyncio.run(ws.websocket_endpoint(sock))
@@ -397,6 +398,7 @@ class TestPasswordChangeClosesSockets:
         claims = {"sub": "u1", "iat": 100, "exp": time.time() + 60, "session_id": "old", "app_metadata": {}}
         monkeypatch.setattr(ws, "_validate_ws_token", lambda _t: claims)
         monkeypatch.setattr(users, "get_user_store", lambda: SimpleNamespace(get_user=lambda _uid: record))
+        monkeypatch.setattr("web.api.orgs.get_org_store", lambda: SimpleNamespace(list_user_orgs=lambda _uid: []))
         return mgr
 
     def _record(self, **changes):

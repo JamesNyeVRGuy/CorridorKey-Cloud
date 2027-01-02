@@ -1,16 +1,21 @@
 """Tests for the organization model (CRKY-4)."""
 
+from contextlib import contextmanager
+
 import pytest
 
-from web.api.orgs import Org, OrgMember, OrgStore
+from tests._memory_storage import MemoryStorage
+from web.api import database
+from web.api import orgs as orgs_mod
+from web.api.orgs import Org, OrgMember, OrgStore, heal_missing_personal_orgs
 
 
 @pytest.fixture
-def org_store(tmp_path):
-    """Create an OrgStore backed by in-memory storage."""
-
-    store = OrgStore()
-    yield store
+def org_store(migrated_postgres, monkeypatch):
+    """Create an OrgStore backed by migrated Postgres."""
+    monkeypatch.setattr(orgs_mod, "_org_store", None)
+    yield OrgStore()
+    orgs_mod._org_store = None
 
 
 class TestOrgCRUD:
@@ -159,3 +164,131 @@ class TestDataclasses:
         d = m.to_dict()
         assert d["role"] == "admin"
         assert d["joined_at"] == 456.0
+
+
+class TestRequiresPostgres:
+    @pytest.fixture(autouse=True)
+    def _no_postgres(self, monkeypatch):
+        storage = MemoryStorage()
+
+        @contextmanager
+        def _none_conn():
+            yield None
+
+        monkeypatch.setattr(database, "get_storage", lambda: storage)
+        monkeypatch.setattr(database, "get_pg_conn", _none_conn)
+        monkeypatch.setattr(orgs_mod, "_org_store", None)
+        self.storage = storage
+
+    def test_every_org_method_raises_without_postgres(self):
+        store = OrgStore()
+        calls = [
+            lambda: store.create_org("Studio", "u1"),
+            lambda: store.create_team_org("Team", "u1", 2),
+            lambda: store.list_owned_orgs("u1"),
+            lambda: store.list_deleted_orgs(),
+            lambda: store.get_org("o1"),
+            lambda: store.rename_org("o1", "New"),
+            lambda: store.list_orgs(),
+            lambda: store.list_user_orgs("u1"),
+            lambda: store.get_personal_org("u1"),
+            lambda: store.ensure_personal_org("u1", "u1@example.test"),
+            lambda: store.add_member("o1", "u1"),
+            lambda: store.remove_member("o1", "u1"),
+            lambda: store.list_members("o1"),
+            lambda: store.get_member("o1", "u1"),
+            lambda: store.is_org_admin("o1", "u1"),
+            lambda: store.is_member("o1", "u1"),
+            lambda: store.update_member_role("o1", "u1", "admin"),
+            lambda: store.delete_org("o1"),
+            lambda: store.restore_org("o1", 2),
+            lambda: store.purge_org("o1"),
+            lambda: store.try_purge_org("o1", 0.0),
+            heal_missing_personal_orgs,
+        ]
+        for call in calls:
+            with pytest.raises(RuntimeError, match="needs Postgres"):
+                call()
+        assert self.storage.settings == {}
+
+    def test_retention_skips_org_when_db_unavailable(self, tmp_path, monkeypatch):
+        from web.api import clip_retention
+
+        org_dir = tmp_path / "org-1"
+        cas_dir = org_dir / ".cas"
+        cas_dir.mkdir(parents=True)
+        sentinel = cas_dir / "keep.bin"
+        sentinel.write_bytes(b"data")
+
+        assert clip_retention._get_org_tier("org-1") is None
+        monkeypatch.setattr(clip_retention, "get_retention_policy", lambda: clip_retention.RetentionPolicy())
+        stats: dict = {}
+        result = clip_retention.cleanup_once(str(tmp_path), stats=stats)
+        assert sentinel.exists()
+        assert result == {}
+        assert stats["bytes_freed"] == 0
+
+    def test_ws_closes_1013_instead_of_using_stale_jwt_orgs(self, monkeypatch):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from web.api import ws as ws_mod
+
+        monkeypatch.setattr("web.api.auth.AUTH_ENABLED", True)
+        monkeypatch.setattr(
+            ws_mod,
+            "_validate_ws_token",
+            lambda _tok: {
+                "sub": "u1",
+                "exp": 9_999_999_999,
+                "app_metadata": {"tier": "member", "org_ids": ["stale-org"]},
+            },
+        )
+        monkeypatch.setattr("web.api.auth.account_state", lambda _uid, _claims: ("member", False))
+        connect_mock = AsyncMock(return_value=True)
+        monkeypatch.setattr(ws_mod.manager, "connect", connect_mock)
+
+        sock = AsyncMock()
+        sock.query_params = {"token": "jwt"}
+        sock.headers = {}
+        sock.cookies = {}
+        sock.receive_text = AsyncMock(return_value='{"type": "auth", "token": "jwt"}')
+
+        asyncio.run(ws_mod.websocket_endpoint(sock))
+        sock.close.assert_awaited_once_with(code=1013, reason="Try again later")
+        connect_mock.assert_not_awaited()
+
+    def test_node_clip_lookup_does_not_turn_db_error_into_404(self):
+        from types import SimpleNamespace
+
+        from fastapi import HTTPException
+
+        from web.api.routes import nodes as nodes_routes
+
+        job = SimpleNamespace(org_id="org-1", clip_name="shot")
+        not_found = HTTPException(status_code=404, detail="missing")
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("web.api.org_isolation.AUTH_ENABLED", True)
+            mp.setattr("web.api.org_isolation._base_clips_dir", "/tmp")
+            with pytest.raises(RuntimeError, match="needs Postgres"):
+                nodes_routes._clip_for_job(job, not_found)
+
+    def test_no_login_mode_starts_and_lists_without_org_blob_store(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+
+        from web.api.app import create_app
+
+        monkeypatch.setenv("CK_AUTH_ENABLED", "false")
+        monkeypatch.setenv("CK_GPU_MOCK", "true")
+        monkeypatch.setenv("CK_CLIPS_DIR", str(tmp_path))
+        monkeypatch.setattr(database, "_backend", self.storage)
+
+        app = create_app()
+        with TestClient(app) as client:
+            assert client.get("/api/health").status_code == 200
+            assert client.get("/api/projects").status_code == 200
+            assert client.get("/api/jobs").status_code == 200
+            assert client.get("/api/orgs").status_code == 200
+            assert client.post("/api/projects", json={"name": "local"}).status_code == 200
+        assert "orgs" not in self.storage.settings
+        assert "org_members" not in self.storage.settings
