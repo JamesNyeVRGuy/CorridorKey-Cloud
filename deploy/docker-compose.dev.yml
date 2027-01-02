@@ -216,6 +216,7 @@ services:
       - CK_COOKIE_DOMAIN=${CK_COOKIE_DOMAIN:-}
       - CK_MEDIA_COOKIE_SECURE=${CK_MEDIA_COOKIE_SECURE:-}
       - CK_CORS_ORIGINS=${CK_CORS_ORIGINS:-}
+      - CKWEB_FILE_BASE=${CKWEB_FILE_BASE-}
       # Off by default in dev so local sign-ups work without SMTP. Set true (with SMTP_*) to test confirmation.
       - CK_REQUIRE_EMAIL_CONFIRMATION=${CK_REQUIRE_EMAIL_CONFIRMATION:-false}
       - HF_HOME=/app/.cache/huggingface
