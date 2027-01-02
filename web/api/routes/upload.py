@@ -17,6 +17,7 @@ from backend.project import (
     is_image_file,
     is_video_file,
     sanitize_stem,
+    stamp_retention,
 )
 
 from .. import media_sandbox
@@ -258,6 +259,7 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
             clip_dir, clip_name = _dedupe_path(clips_dir, clip_name)
             frames_dir = os.path.join(clip_dir, "Frames")
             os.makedirs(frames_dir, exist_ok=True)
+            stamp_retention(clip_dir)  # before the copy, so a cleanup cannot take a half-uploaded clip
 
             for fname in sorted(image_files):
                 src = os.path.join(frame_dir, fname)
@@ -353,6 +355,7 @@ async def upload_images(
                 clip_dir, clip_name = _dedupe_path(parent, clip_name)
                 frames_dir = os.path.join(clip_dir, "Frames")
                 os.makedirs(frames_dir, exist_ok=True)
+                stamp_retention(clip_dir)  # before the copy, as above
 
                 for fname in sorted(saved_files):
                     shutil.copy2(os.path.join(tmpdir, fname), os.path.join(frames_dir, fname))
@@ -375,6 +378,7 @@ async def upload_images(
                 clip_dir, clip_name = _dedupe_path(clips_subdir, clip_name)
                 frames_dir = os.path.join(clip_dir, "Frames")
                 os.makedirs(frames_dir, exist_ok=True)
+                stamp_retention(clip_dir)  # before the copy, as above
 
                 for fname in sorted(saved_files):
                     shutil.copy2(os.path.join(tmpdir, fname), os.path.join(frames_dir, fname))
