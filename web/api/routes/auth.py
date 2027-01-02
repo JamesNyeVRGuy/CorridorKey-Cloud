@@ -41,6 +41,7 @@ from ..auth import (
     MEDIA_COOKIE_PATH,
     MEDIA_COOKIE_TTL,
     SESSION_REVOKED_DETAIL,
+    AccountStoreUnavailable,
     UserContext,
     _encode_media_token,
     effective_tier,
@@ -315,6 +316,8 @@ def get_current_user_info(request: Request):
             "name": name,
             "banned": False,
         }
+    except AccountStoreUnavailable as e:
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable. Please try again.") from e
     except Exception:
         return {"authenticated": False, "tier": None}
 
@@ -412,6 +415,8 @@ def _login_response(data: dict) -> dict:
             app_md = dict(user.get("app_metadata") or {})
             app_md["tier"] = effective_tier(user["id"], {"app_metadata": app_md})
             out["user"] = {**user, "app_metadata": app_md}
+    except AccountStoreUnavailable:
+        raise
     except Exception:
         logger.warning("login: tier overlay failed", exc_info=True)
     return out
@@ -518,6 +523,8 @@ def login_proxy(req: LoginRequest, request: Request, response: Response):
         return _session_body(request, response, _login_response(data))
     except (HTTPException, AuthError):
         raise
+    except AccountStoreUnavailable as e:
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable. Please try again.") from e
     except Exception as e:
         logger.error(f"GoTrue login proxy error: {e}")
         raise HTTPException(status_code=401, detail="Login failed") from e
@@ -768,13 +775,14 @@ def change_password(req: ChangePasswordRequest, request: Request, response: Resp
         # session and revoke everything else so the caller stays signed in.
         try:
             fresh = gotrue_admin.password_grant(email, req.password)
-            fresh_tokens = _login_response(fresh)
             fresh_at = fresh.get("access_token", "") if isinstance(fresh, dict) else ""
             if fresh_at:
                 # Move the exemption to the session the caller now holds.
                 cutoff_saved = _revoke_older_tokens(user_id, _session_id(fresh_at))
                 gotrue_admin.logout(fresh_at, scope="others")
                 other_sessions_revoked = True
+            # Last: it can fail on the user lookup, and the other sessions must end anyway.
+            fresh_tokens = _login_response(fresh)
         except Exception as e2:
             logger.warning(
                 "change_password: session rotation/revocation failed for user_id=%s: %s",

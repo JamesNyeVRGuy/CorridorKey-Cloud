@@ -21,7 +21,6 @@ from starlette.requests import Request
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.service import CorridorKeyService
 from tests.test_legacy_state_import_postgres import backend  # noqa: F401
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401
 from web.api import credit_guard as cg
 from web.api import database, distributed, redis_state, worker
 from web.api import gpu_credits as gc

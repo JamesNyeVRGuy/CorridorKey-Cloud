@@ -524,6 +524,7 @@ def scan_project_clips(project_dir: str) -> list[ClipEntry]:
 def scan_clips_dir(
     clips_dir: str,
     allow_standalone_videos: bool = True,
+    keep_duplicates: bool = False,
 ) -> list[ClipEntry]:
     """Scan a directory for clip folders and optionally standalone video files.
 
@@ -539,6 +540,7 @@ def scan_clips_dir(
         clips_dir: Path to scan.
         allow_standalone_videos: If False, loose video files at top level are ignored.
             Set False for the Projects root where videos live inside Source/ subdirs.
+        keep_duplicates: Return every clip directory, also when names repeat.
     """
     entries: list[ClipEntry] = []
     if not os.path.isdir(clips_dir):
@@ -567,7 +569,7 @@ def scan_clips_dir(
             if is_v2_project(item_path):
                 # v2 project: scan its clips/ subdirectory
                 for clip in scan_project_clips(item_path):
-                    if clip.name not in seen_names:
+                    if keep_duplicates or clip.name not in seen_names:
                         entries.append(clip)
                         seen_names.add(clip.name)
             else:
@@ -580,8 +582,10 @@ def scan_clips_dir(
                 )
                 if has_nested_projects:
                     # Org-level directory: recurse to find projects inside
-                    for clip in scan_clips_dir(item_path, allow_standalone_videos=False):
-                        if clip.name not in seen_names:
+                    for clip in scan_clips_dir(
+                        item_path, allow_standalone_videos=False, keep_duplicates=keep_duplicates
+                    ):
+                        if keep_duplicates or clip.name not in seen_names:
                             entries.append(clip)
                             seen_names.add(clip.name)
                 else:

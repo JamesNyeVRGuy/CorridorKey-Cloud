@@ -6,8 +6,8 @@ from web.api.users import UserRecord, UserStore
 
 
 @pytest.fixture
-def user_store(tmp_path):
-    """Create a UserStore backed by in-memory storage."""
+def user_store(migrated_postgres):
+    """Create a UserStore backed by Postgres."""
 
     store = UserStore()
     yield store
@@ -153,3 +153,41 @@ class TestApprovalWorkflow:
         user_store.set_tier("u1", "member", approved_by="admin-1")
         user_store.set_tier("u1", "contributor")
         assert user_store.get_user("u1").tier == "contributor"
+
+
+class TestWithoutPostgres:
+    """Every store operation and auth/ban/tier check refuses without Postgres."""
+
+    def test_store_methods_raise_without_postgres(self):
+        store = UserStore()
+        for call in (
+            lambda: store.record_signup("u1", "alice@test.com"),
+            lambda: store.get_user("u1"),
+            lambda: store.get_user_by_email("alice@test.com"),
+            lambda: store.link_uuid("alice@test.com", "uuid-1"),
+            lambda: store.list_users(),
+            lambda: store.count_users(),
+            lambda: store.set_tier("u1", "member"),
+            lambda: store.activate("u1"),
+            lambda: store.ban_user("u1", "admin-1", "spam"),
+            lambda: store.unban_user("u1"),
+            lambda: store.update_name("u1", "Alice"),
+            lambda: store.revoke_tokens("u1"),
+            lambda: store.delete_user("u1"),
+            lambda: store.get_legacy_approval("u1"),
+        ):
+            with pytest.raises(RuntimeError, match="needs Postgres for user accounts"):
+                call()
+
+    def test_ban_tier_and_limit_checks_refuse_without_postgres(self, monkeypatch):
+        from web.api import auth, tier_limits, users
+
+        monkeypatch.setattr(users, "get_user_store", UserStore)
+        monkeypatch.setattr(tier_limits, "AUTH_ENABLED", True)
+
+        with pytest.raises(auth.AccountStoreUnavailable):
+            auth.is_banned("u1")
+        with pytest.raises(auth.AccountStoreUnavailable):
+            auth.effective_tier("u1", {"app_metadata": {"tier": "platform_admin"}})
+        with pytest.raises(RuntimeError, match="needs Postgres for user accounts"):
+            tier_limits.get_user_concurrent_limit("u1")
