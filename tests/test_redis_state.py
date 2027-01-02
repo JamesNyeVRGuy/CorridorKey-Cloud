@@ -417,6 +417,58 @@ class TestRedisJobState:
         assert job_state.has_pending
         assert len(job_state.running_jobs) == 0
 
+    def test_requeue_rejects_finished_snapshot(self, job_state, fake_redis):
+        job = _make_job()
+        job_state.submit(job)
+        claimed = job_state.claim_job("node-a")
+        stale = GPUJob.from_dict(claimed.to_dict())
+        assert job_state.complete_job(claimed)
+        before = fake_redis.get(f"ck:job:{job.id}")
+        assert job_state.requeue_job(stale) is False
+        assert fake_redis.get(f"ck:job:{job.id}") == before
+        assert fake_redis.zscore("ck:queue", job.id) is None
+        assert fake_redis.sismember("ck:jobs:running", job.id) == 0
+
+    def test_requeue_rejects_job_claimed_by_another_node(self, job_state, fake_redis):
+        job = _make_job()
+        job_state.submit(job)
+        claimed = job_state.claim_job("node-a")
+        stale = GPUJob.from_dict(claimed.to_dict())
+        # Simulate a release and subsequent claim by another node.
+        assert job_state.requeue_job(claimed)
+        latest = job_state.claim_job("node-b")
+        before = fake_redis.get(f"ck:job:{job.id}")
+        assert job_state.requeue_job(stale) is False
+        assert fake_redis.get(f"ck:job:{job.id}") == before
+        assert latest.claimed_by == "node-b"
+
+    def test_only_one_replica_can_requeue_a_snapshot(self, job_state):
+        job = _make_job()
+        job_state.submit(job)
+        claimed = job_state.claim_job("node-a")
+        replica_snapshot = GPUJob.from_dict(claimed.to_dict())
+        assert job_state.requeue_job(claimed) is True
+        assert job_state.requeue_job(replica_snapshot) is False
+
+    def test_requeue_does_not_recreate_removed_job(self, job_state, fake_redis):
+        job = _make_job()
+        job_state.submit(job)
+        claimed = job_state.claim_job("node-a")
+        fake_redis.delete(f"ck:job:{job.id}")
+        fake_redis.srem("ck:jobs:running", job.id)
+        assert job_state.requeue_job(claimed) is False
+        assert fake_redis.get(f"ck:job:{job.id}") is None
+        assert fake_redis.zscore("ck:queue", job.id) is None
+
+    def test_requeue_preserves_cancel_requested_after_check(self, job_state, fake_redis):
+        job = _make_job()
+        job_state.submit(job)
+        claimed = job_state.claim_job("node-a")
+        fake_redis.set(f"ck:job:{job.id}:cancel", "1")
+        assert job_state.requeue_job(claimed) is False
+        assert fake_redis.get(f"ck:job:{job.id}:cancel") == "1"
+        assert fake_redis.sismember("ck:jobs:running", job.id)
+
     def test_cancel_queued_job(self, job_state):
         job = _make_job()
         job_state.submit(job)

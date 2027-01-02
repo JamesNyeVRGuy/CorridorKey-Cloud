@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import itertools
 import json
+import time
 from types import SimpleNamespace
 
 import fakeredis
 import pytest
 from fastapi import HTTPException
 
-from backend.job_queue import GPUJob, JobType
+from backend.job_queue import GPUJob, JobStatus, JobType
 from web.api import redis_state
 from web.api.routes import jobs as jobs_routes
 from web.api.state import InMemoryJobState
@@ -86,6 +87,48 @@ def test_requeued_job_goes_first_in_its_priority(queue, clock):
     _add(queue, "urgent", 1)
     queue.requeue_job(job)
     assert _claim_all(queue) == ["urgent", "a", "b"]
+
+
+def test_requeue_rejects_snapshot_after_finish(queue):
+    job = _add(queue, "a")
+    claimed = queue.claim_job("n1")
+    stale = GPUJob.from_dict(claimed.to_dict())
+    assert queue.complete_job(claimed)
+    assert queue.requeue_job(stale) is False
+    current = queue.find_job_by_id(job.id)
+    assert current.status == JobStatus.COMPLETED
+    assert queue.queue_snapshot == []
+
+
+def test_requeue_rejects_snapshot_after_claim_changes(queue):
+    job = _add(queue, "a")
+    claimed = queue.claim_job("n1")
+    stale = GPUJob.from_dict(claimed.to_dict())
+    assert queue.requeue_job(claimed)
+    latest = queue.claim_job("n2")
+    assert queue.requeue_job(stale) is False
+    assert latest.claimed_by == "n2"
+    assert queue.find_job_by_id(job.id).status == JobStatus.RUNNING
+
+
+def test_requeue_rejects_snapshot_after_the_same_node_claimed_again(queue, monkeypatch):
+    job = _add(queue, "a")
+    now = time.time()
+    monkeypatch.setattr("time.time", lambda: now)
+    stale = GPUJob.from_dict(queue.claim_job("n1").to_dict())
+    assert queue.requeue_job(GPUJob.from_dict(stale.to_dict()))
+    monkeypatch.setattr("time.time", lambda: now + 0.1)
+    assert queue.claim_job("n1").id == job.id
+    assert queue.requeue_job(stale) is False
+    assert queue.find_job_by_id(job.id).status == JobStatus.RUNNING
+    assert queue.queue_snapshot == []
+
+
+def test_requeue_updates_the_snapshot_it_was_given(queue):
+    _add(queue, "a")
+    snapshot = GPUJob.from_dict(queue.claim_job("n1").to_dict())
+    assert queue.requeue_job(snapshot)
+    assert (snapshot.status, snapshot.claimed_by) == (JobStatus.QUEUED, None)
 
 
 def test_changing_the_priority_reorders(queue):

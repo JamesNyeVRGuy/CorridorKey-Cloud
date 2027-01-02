@@ -423,6 +423,50 @@ def test_fix5_chain_lock_failure_warns_without_failing_completed_job(monkeypatch
 # --- 6. Missing clip fails at claim and multi-GPU pool path checks clip ---
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_job_the_gpu_pool_cannot_take_is_not_left_running(monkeypatch, tmp_path, cancelled):
+    import web.api.gpu_pool as gp
+
+    q = InMemoryJobState()
+    q.submit(GPUJob(JobType.INFERENCE, "shot"))
+    stop = threading.Event()
+
+    class BusyPool:
+        gpu_count = 2
+
+        def set_callbacks(self, **_k):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def has_idle_gpu(self):
+            return True
+
+        def submit(self, job, _clips_dir):
+            if cancelled:
+                q.cancel_job(job)
+            stop.set()
+            return False
+
+    monkeypatch.setattr(gp, "GPUWorkerPool", BusyPool)
+    monkeypatch.setattr(worker, "local_gpu_capable", lambda force=False: (True, None))
+    monkeypatch.setattr(worker, "local_gpu_allowed", lambda: True)
+    monkeypatch.setattr(worker, "_local_gpu_enabled", True)
+    monkeypatch.setattr(worker.gpu_sandbox, "enabled", lambda: False)
+    monkeypatch.setattr(worker, "is_draining", lambda: False)
+    monkeypatch.setattr(worker, "verify_clip_frame_count", lambda *_a: None)
+    monkeypatch.setattr(worker, "_find_clip", lambda *_a: None)
+
+    worker.worker_loop(SimpleNamespace(), q, str(tmp_path), stop, 2, 1)
+    assert q.running_jobs == []
+    jobs = q.history_snapshot if cancelled else q.queue_snapshot
+    assert [j.status for j in jobs] == [JobStatus.CANCELLED if cancelled else JobStatus.QUEUED]
+
+
 @pytest.mark.parametrize("read_error", [False, True])
 def test_fix6_missing_clip_fails_at_claim_and_pool_checks_clip(monkeypatch, tmp_path, read_error):
     j = GPUJob(JobType.INFERENCE, "shot", billable_frames=1, params={"_clip_frame_count": 1})

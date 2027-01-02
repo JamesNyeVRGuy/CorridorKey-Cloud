@@ -742,7 +742,8 @@ def _release_jobs_of_restarted_node(node_id: str) -> None:
     for job in list(queue.running_jobs):
         if job.status == JobStatus.RUNNING and job.claimed_by == node_id:
             outcome = release_job(queue, job)
-            logger.warning("Node %s restarted while running job %s; job is now %s", node_id, job.id, outcome.value)
+            if outcome is not None:
+                logger.warning("Node %s restarted while running job %s; job is now %s", node_id, job.id, outcome.value)
     get_node_state().set_idle(node_id)
 
 
