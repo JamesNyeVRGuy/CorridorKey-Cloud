@@ -2,13 +2,15 @@
 
 import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
-import { ImageUp, Trash2 } from "lucide-react";
+import { Brush, ImageUp, Trash2 } from "lucide-react";
 import ConfirmDialog from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { api } from "@/lib/api";
-import type { AlphaHintParams, Clip } from "@/lib/api";
+import type { AlphaHintInfo, AlphaHintParams, Clip } from "@/lib/api";
 import { alphaHintProblem, DEFAULT_ALPHA_HINT } from "@/lib/inferenceDefaults";
+import { markedFrame, rememberMarkedFrame } from "@/lib/hintPainter";
+import AlphaHintPainter from "./AlphaHintPainter";
 import { FieldHint, SliderField, SwitchField } from "./fields";
 import InspectorSection from "./InspectorSection";
 import type { ParamsSectionProps } from "./types";
@@ -33,6 +35,9 @@ export default function AlphaHintSection({
   const [progress, setProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [painter, setPainter] = useState<"closed" | "confirm" | "open">(
+    "closed",
+  );
 
   const hint = clip.alpha_hint;
   const present = Boolean(hint?.present);
@@ -42,6 +47,25 @@ export default function AlphaHintSection({
   // A single image always keys the first processed frame (set on submit).
   const referenceFrame = params.frame_start ?? 0;
   const mismatch = alphaHintProblem(params, clip);
+  const { width, height } = clip;
+  const canPaint =
+    clip.frame_count > 0 && clip.state !== "EXTRACTING" && width && height;
+  const paintedOn =
+    hint?.kind === "image" && typeof window !== "undefined"
+      ? markedFrame(window.localStorage, clip.name, hint.uploaded_at)
+      : null;
+
+  async function painted(info: AlphaHintInfo) {
+    rememberMarkedFrame(
+      window.localStorage,
+      clip.name,
+      info.uploaded_at,
+      referenceFrame,
+    );
+    await onHintChanged();
+    setHint({ enabled: true });
+    setPainter("closed");
+  }
 
   async function upload(e: ChangeEvent<HTMLInputElement>) {
     const input = e.currentTarget;
@@ -122,7 +146,7 @@ export default function AlphaHintSection({
           className="h-7 px-2 text-[11px]"
           disabled={progress != null}
           onClick={() => fileRef.current?.click()}
-          title="A matte image, a matte video, or a ZIP of matte frames, at the clip's resolution"
+          title="A first-frame image, or a full matte sequence (video or ZIP), at the clip's resolution"
         >
           <ImageUp aria-hidden="true" />
           {present ? "Replace" : "Upload"}
@@ -141,6 +165,32 @@ export default function AlphaHintSection({
           </Button>
         )}
       </div>
+      <FieldHint>
+        Upload a first-frame image, or a full matte sequence (video or ZIP).
+      </FieldHint>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={!canPaint || progress != null}
+        onClick={() =>
+          setPainter(present && hint.kind === "sequence" ? "confirm" : "open")
+        }
+      >
+        <Brush aria-hidden="true" />
+        Mark subject on first frame
+      </Button>
+      {!canPaint && (
+        <FieldHint>
+          You can mark the subject once the frames have been extracted.
+        </FieldHint>
+      )}
+      {paintedOn != null && paintedOn !== referenceFrame && (
+        <p role="status" className="text-xs text-amber-400">
+          You painted the hint on frame {paintedOn}, but it will be used on
+          frame {referenceFrame}. Mark the subject again to fix this.
+        </p>
+      )}
       {progress != null && (
         <Progress value={progress} aria-label="Alpha hint upload progress" />
       )}
@@ -198,6 +248,28 @@ export default function AlphaHintSection({
             </p>
           )}
         </>
+      )}
+
+      {painter === "confirm" && (
+        <ConfirmDialog
+          title="Replace your matte sequence?"
+          body="This clip has a full matte sequence. Saving a painted hint deletes it and keeps only your one painted frame."
+          confirmLabel="Continue"
+          danger
+          onCancel={() => setPainter("closed")}
+          onConfirm={() => setPainter("open")}
+        />
+      )}
+      {painter === "open" && width && height && (
+        <AlphaHintPainter
+          clip={clip}
+          width={width}
+          height={height}
+          frame={referenceFrame}
+          paintedOn={paintedOn}
+          onClose={() => setPainter("closed")}
+          onSaved={painted}
+        />
       )}
 
       {confirmRemove && (
