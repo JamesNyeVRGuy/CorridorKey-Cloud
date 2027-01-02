@@ -40,7 +40,7 @@ def _clip(root, project, name, folder=None, mark="x"):
 
 
 def _tree(root):
-    return {str(p.relative_to(root)): p.read_text() for p in root.rglob("*") if p.is_file() and p.suffix != ".json"}
+    return {str(p.relative_to(root)): p.read_text() for p in root.rglob("*") if p.is_file() and p.suffix != ".json" and p.name != ".ck-retention"}
 
 
 def _refused(status, call, *args, **kwargs):
