@@ -80,6 +80,7 @@ Pick the passes as A and B, and use **Swap A and B** to exchange them.
 Other viewer tools:
 
 - **Preview video** plays the pass as a video.
+- **Filmstrip** shows evenly spaced thumbnails under the bar. Click one to jump to that frame. It opens by default on desktop and stays behind a toggle on phones.
 - **View options** sets the background (checkerboard, black, white or green, ++b++), an RGB histogram (++h++) and onion skin (++n++), which overlays the frames before and after.
 - The zoom menu offers Fit, 200% and 400%, and **Full resolution** (++f++).
 - The arrow keys step through frames. ++home++ and ++end++ jump to the first and last.
