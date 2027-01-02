@@ -1,336 +1,164 @@
+<div align="center">
+
 # CorridorKey Cloud
+
+**Free AI green screen keying, powered by GPUs the community shares.**
+
+[**corridorkey.cloud**](https://corridorkey.cloud) · [Discord](https://discord.gg/nzz5ecPwCM)
 
 ![Status](https://corridorkey.cloud/api/status/badge)
 
-https://github.com/user-attachments/assets/1fb27ea8-bc91-4ebc-818f-5a3b5585af08
+<img src="docs/images/clip-page.webp" alt="A green screen clip in CorridorKey Cloud, with the original on the left and the keyed result on the right" width="100%">
 
+</div>
 
-AI-powered green screen keying for professional VFX pipelines, running on a community-powered GPU farm. Upload your footage, get production-ready EXR output — no GPU required on your end.
+CorridorKey Cloud runs [CorridorKey](https://github.com/nikopueringer/CorridorKey2.0) in your browser. Upload a green screen shot, and a GPU in the community network keys it and returns EXR files that are ready for compositing. You don't need a GPU or an installation.
 
-**[corridorkey.cloud](https://corridorkey.cloud)**
+CorridorKey is the open keying model by [Corridor Crew](https://www.youtube.com/@CorridorCrew). It started with the [original CorridorKey](https://github.com/nikopueringer/CorridorKey), and version 2.0 was designed and trained by Zachary Harris together with Corridor Digital. They give the model away for free. This project adds a shared GPU network, so artists can use it without paying each other for computing time.
 
-Self-hosted deployments run from `deploy/` using `caddy-edge` (published on port 3000 by default, proxying `/api` and `/ws` to `corridorkey-api` and pages to `corridorkey-web`), along with Redis and Postgres. See [deploy/DEPLOY.md](deploy/DEPLOY.md) for setup details.
+[corridorkey.cloud](https://corridorkey.cloud) is the public site that runs this code. You can also [host your own](#self-host). This is a community project, not an official Corridor Digital product.
 
-## How It Works
+> [!NOTE]
+> GitHub shows this repository as a fork of the original CorridorKey, because it started there. The model it runs today comes from **[CorridorKey 2.0](https://github.com/nikopueringer/CorridorKey2.0)**, which is the upstream project for the keying code.
 
-Traditional keyers struggle with semi-transparent pixels — motion blur, hair, out-of-focus edges. They force you into hours of garbage mattes and manual rotoscoping. CorridorKey's neural network solves the *unmixing* problem: for every pixel, it predicts the true foreground color and a clean linear alpha channel, as if the green screen was never there.
+## Now on CorridorKey 2.0
 
-1. **Upload** — Drag in your green screen video or image sequence. Any resolution, any length.
-2. **Process** — The pipeline generates alpha hints automatically, then runs inference. Each job runs on one available GPU in the community render farm.
-3. **Download** — Get your keyed EXRs: premultiplied RGBA ready for Nuke, After Effects, DaVinci Resolve, or Blender.
+Every node now runs CorridorKey 2.0. Compared with the first version, it:
 
-### Output Passes
+- is faster and needs fewer resources: 4 GB of GPU memory for shots up to 1440p, 6 GB for 4K
+- looks at neighbouring frames, for steadier mattes
+- needs no alpha hint; you can still upload one to guide the result
 
-| Pass | Format | Description |
-|------|--------|-------------|
-| **Processed** | 4-channel EXR (linear, premultiplied RGBA) | Drop directly into any compositor |
-| **FG** | 3-channel EXR (sRGB straight) | Raw foreground color |
-| **Matte** | 1-channel EXR (linear) | Clean alpha channel |
-| **Comp** | PNG (sRGB) | Quick preview over checkerboard |
+## How it works
 
-## Getting Started
+1. **Upload** a video (MP4, MOV, MKV, MXF and more) or an image sequence (EXR, PNG, JPG).
+2. **Key** it. The next available GPU in the network takes the job.
+3. **Compare** the original and the result in the browser.
+4. **Download** the passes you need:
 
-### Use the Cloud (Recommended)
+| Pass | Contents |
+|---|---|
+| **Processed** | Keyed foreground with alpha, spill removed |
+| **Foreground** | Foreground color without the green screen |
+| **Matte** | Alpha channel |
+| **Comp** | Preview over a checkerboard |
 
-1. Go to [corridorkey.cloud](https://corridorkey.cloud)
-2. Sign up (open beta — tell us about yourself to speed up approval)
-3. Upload your footage
-4. Download your keyed results
+Each pass can be saved as EXR or PNG. Color in EXR files is scene-linear, and **Processed** has straight (unpremultiplied) alpha, so premultiply it in your compositor if needed.
 
-No installation, no GPU, no Python. Processing happens on community-contributed GPU nodes.
+## Free credits
 
-### Self-Host the Server
+Credits are measured in GPU time. Keying costs a fixed **1.5 GPU-seconds per frame**, whichever GPU runs the job.
 
-Run your own CorridorKey Cloud instance on your local network or studio infrastructure.
+| On corridorkey.cloud | Credits | Frames | At 24 fps |
+|---|---|---|---|
+| When you join, once | 2 hours | 4,800 | 3 min 20 s |
+| Every month | 2 hours | 4,800 | 3 min 20 s |
+| For every frame your GPU keys for others | 3 seconds | 2 | – |
 
-**Docker Compose (recommended):**
-```bash
-git clone https://github.com/JamesNyeVRGuy/CorridorKey.git
-cd CorridorKey/deploy
-cp .env.example .env
-# Edit .env — set database password, secrets, domain, auth settings, etc.
-docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env up -d
-# Open http://localhost:3000
-```
+- **Unused credits stay** on your account.
+- **Sharing your GPU pays double:** each frame it keys for someone else gives you two frames of your own.
+- **Your own clips on your own GPU are free.** They cost no credits and earn none.
+- **Limits:** a new account can key clips of up to 1,000 frames. The limit grows with the frames your GPU has processed.
 
-For a shorthand launcher, run `./prod-up.sh` from `deploy/`. To build and run the full development stack from source, use `deploy/docker-compose.dev.yml` (or `./dev-up.sh`). The root `docker-compose.yml` only defines the `gpu`, `cpu`, and `node` profiles and does not include a `web` profile.
+Credits can only be used for keying. They have no cash value. We plan to review the free amount, and hope to raise it, as we see how usage balances out.
 
-**From source** (needs a running Postgres; the API does not start without one):
-```bash
-git clone https://github.com/JamesNyeVRGuy/CorridorKey.git
-cd CorridorKey
-uv sync --group dev --extra web --extra cuda
-export CK_DATABASE_URL=postgresql://user:password@localhost:5432/corridorkey
-uv run uvicorn web.api.app:create_app --factory --port 3000
-```
+## Share your GPU
 
-## Contributing a GPU Node
+A node is a small program that connects your GPU to the network. While it is connected, it keys clips for other people and earns you credits.
 
-CorridorKey Cloud runs on a distributed render farm powered by the community. Connect your idle GPU as a node — it processes jobs for other users, and you earn credits to process your own footage.
+| GPU | Windows app | Docker on Linux |
+|---|---|---|
+| NVIDIA RTX 20 series or newer, 4 GB or more | ✓ | ✓ |
+| AMD RX 7800 XT or better | ✓ | ✓ (ROCm) |
 
-> **Minimum 4 GB VRAM to contribute a node (RTX 20-series or newer).** Jobs are routed by VRAM requirement: inference up to 1440p runs on 4 GB+ cards, and 4K and higher-resolution inference runs on 6 GB+ cards. Operators can override the registration minimum via `CK_MIN_NODE_VRAM_GB` (set to `0` to disable).
+4K jobs only go to GPUs with 6 GB or more.
 
-### Option 1: Docker (Linux)
+1. [Sign in](https://corridorkey.cloud) and open **Nodes**.
+2. Follow the setup guide. It creates a token and gives you the Windows installer or a ready-made Docker Compose file.
+3. Start the node. It downloads the model and appears on the Nodes page.
+4. Open its details and change **Private** to **Shared**. A new node is private and only works for you; a shared one earns credits.
 
-From the Nodes page in the web UI, select your GPU type (NVIDIA or AMD), generate a token, and copy the Docker Compose file. Or manually:
+You stay in control: pause the node, set the hours it works, or make it private at any time.
 
-```yaml
-services:
-  corridorkey-node:
-    image: ghcr.io/jamesnyevrguy/corridorkey-node:nvidia
-    restart: unless-stopped
-    labels:
-      - com.centurylinklabs.watchtower.enable=true
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-    environment:
-      - CK_MAIN_URL=https://corridorkey.cloud
-      - CK_AUTH_TOKEN=<your-token>
-      - CK_NODE_NAME=my-node
-      - CK_NODE_GPUS=auto
-    volumes:
-      - ck-weights-v2:/app/weights
-      - ck-vfms:/app/vfms
-      - ck-compile-cache:/app/.cache/corridorkey
+### Use only your own GPU
 
-  # Auto-updater — checks for new node images every hour
-  watchtower:
-    image: nickfedor/watchtower
-    restart: unless-stopped
-    environment:
-      - WATCHTOWER_LABEL_ENABLE=true
-      - WATCHTOWER_CLEANUP=true
-      - WATCHTOWER_POLL_INTERVAL=3600
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+Want your clips to stay on your own hardware? Set your node to **Private** and turn off **Allow shared community nodes** in Settings. Your clips then run only on your own nodes, for free. They are still uploaded to the site; if they must not leave your network, [self-host](#self-host).
 
-volumes:
-  ck-weights-v2:
-  ck-vfms:
-  ck-compile-cache:
-```
+### What a node can see
 
-```bash
-docker compose up -d
-```
+A node that keys your clip receives its frames. It gets a job number instead of your clip and file names. If that is not acceptable for a project, use only your own GPU.
 
-For **AMD GPUs**, use `ghcr.io/jamesnyevrguy/corridorkey-node:amd` and replace the `deploy` block with:
-```yaml
-    devices:
-      - /dev/kfd
-      - /dev/dri
-    security_opt:
-      - seccomp=unconfined
-    group_add:
-      - video
-```
-
-### Option 2: Standalone Binary (Windows & Linux)
-
-Download the installer from [GitHub Releases](https://github.com/JamesNyeVRGuy/CorridorKey/releases). No Docker or Python needed.
-
-1. Run the installer
-2. Paste your server URL and auth token on first launch
-3. The node runs in the system tray — shows status, credits earned, and GPU info
-4. Auto-updates (Windows) from signed releases: an update is only installed if its manifest verifies against the key built into the node and the download matches the listed SHA-256
-
-The standalone binary ships with CPU torch and downloads GPU acceleration (CUDA or ROCm) on first launch.
-
-### Node Configuration
+<details>
+<summary>Node settings for Docker</summary>
 
 | Variable | Default | Description |
 |---|---|---|
 | `CK_MAIN_URL` | `http://localhost:3000` | Server address |
-| `CK_AUTH_TOKEN` | | Auth token from the Nodes page |
-| `CK_NODE_NAME` | hostname | Display name in the UI |
-| `CK_NODE_GPUS` | `auto` | GPU indices: `auto`, `0`, `0,1` |
-| `CK_SHARED_STORAGE` | | Path to shared NAS mount (skips HTTP transfer) |
-| `CK_NODE_PREWARM` | `true` | Pre-load model into VRAM on startup |
-| `CK_NODE_ACCEPTED_TYPES` | | Comma-separated job types to accept (empty = all) |
+| `CK_AUTH_TOKEN` | | Token from the Nodes page |
+| `CK_NODE_NAME` | hostname | Name shown on the site |
+| `CK_NODE_GPUS` | `auto` | GPUs to use: `auto`, `0` or `0,1` |
+| `CK_NODE_PREWARM` | `true` | Load the model at startup |
+| `CK_SHARED_STORAGE` | | Path to storage shared with your own server, to skip file transfers |
 
-### What a Node Can See
+Images: `ghcr.io/jamesnyevrguy/corridorkey-node:nvidia` and `:amd`. Compose files are in [`deploy/`](deploy/).
 
-A node may render jobs for other organizations, so it is given an opaque job ID instead of the clip name, and input files arrive under numbered aliases. Keep in mind:
+</details>
 
-- **Older agents still receive clip and file names** until they are updated.
-- **Shared storage** is only used when the job belongs to the node's own organization, or a platform admin runs the node. For any other job the node gets no path and transfers files like a remote node, even with `CK_SHARED_STORAGE` set.
-- A machine with the storage mounted can still read it directly, names included. Only mount it on machines you trust with every project on it. Agent logs use the job ID.
+## Self-host
 
-### Render Farm Features
+You can run the whole platform on your own server, for a studio or a home network. You need Docker with Compose, and at least one GPU on the server or on a node.
 
-- **Multi-GPU** — nodes with multiple GPUs process jobs in parallel
-- **GPU credit system** — contribute compute, earn processing credits
-- **Shared storage** — mount the same NAS on server and nodes for zero-transfer processing
-- **Auto weight sync** — nodes download model weights on first start
-- **Per-node scheduling** — set active hours for overnight rendering
-- **Pause / resume** — stop accepting jobs without shutting down
-- **Node health monitoring** — CPU, RAM, VRAM, job history, logs viewable from the web UI
+```bash
+git clone https://github.com/JamesNyeVRGuy/CorridorKey-Cloud.git
+cd CorridorKey-Cloud/deploy
+cp .env.example .env
+sh scripts/generate-keys.sh --update-env   # creates the passwords and keys
+# Edit .env: set CK_AUTH_ENABLED=true, SITE_URL and the email settings
+./prod-up.sh
+./create-admin.sh admin@example.com 'a-long-password'
+```
 
-## GPU Support
+The site is then on port 3000. `prod-up.sh` runs `docker-compose.supabase.yml` and `docker-compose.web.yml`. Read the [deployment guide](deploy/DEPLOY.md) first: it covers the settings, email, HTTPS, backups, monitoring and updates. On a server that the internet can reach, block ports 54321 to 54324 in your firewall: they belong to the database and its tools.
 
-| GPU | VRAM | Status |
-|-----|------|--------|
-| NVIDIA GeForce RTX 20xx/30xx/40xx/50xx | 4GB+ (6GB for 4K) | Supported (CUDA; RTX 20-series beta) |
-| NVIDIA RTX Pro / Quadro | 4GB+ (6GB for 4K) | Supported (CUDA) |
-| AMD RX 7900 XTX / XT | 20-24GB | Supported (ROCm, Linux) |
-| AMD RX 7800 XT | 16GB | Supported (ROCm, Linux with GTT fallback) |
-| Apple Silicon M1+ | 8GB+ unified | Supported (MLX backend) |
-| Intel ARC | | Community extension: [CorridorKeyOpenVINO](https://github.com/daniil-lyakhov/CorridorKeyOpenVINO) |
+## What's next
 
-**Minimum VRAM for inference:** 4 GB for shots up to 1440p (total pixels up to 2560×1440, regardless of orientation), 6 GB for 4K and larger.
+**Split long clips across several GPUs.** With CorridorKey 1.0, a clip could be split into parts that several GPUs keyed at the same time, because every frame was keyed on its own. CorridorKey 2.0 works on overlapping groups of frames, called [Hann windows](https://github.com/nikopueringer/CorridorKey2.0#hann-windows), and passes information along from one window to the next. That makes results steadier, but a clip that is simply cut into parts can show a visible change where the parts meet. For now, one GPU keys the whole clip.
 
-**Minimum VRAM for contributing a farm node:** 4 GB (default `CK_MIN_NODE_VRAM_GB=4`, with a 0.3 GB tolerance for cards that report slightly below nominal VRAM). See [Contributing a GPU Node](#contributing-a-gpu-node).
-
-## Platform Features
-
-### Web UI
-- Drag-and-drop upload (video or image sequences)
-- One-click full pipeline: extract → alpha hint → inference
-- Real-time progress via WebSocket
-- Frame viewer with A/B comparison, zoom, wipe mode
-- Per-pass download (FG, Matte, Processed, Comp)
-- Job queue with priority ordering
-- Keyboard shortcuts (press `?`)
-
-### Authentication & Multi-Tenancy
-- Open signup with structured profile and admin approval
-- Organization workspaces with per-org file isolation
-- Trust tiers: pending, member, contributor, org admin, platform admin
-- Per-tier resource limits (frame count, concurrent jobs, storage retention)
-- GPU credit system — contribute compute to earn processing credits
-- Automatic clip cleanup with tier-based retention policies
-
-### Infrastructure
-- Redis-backed stateless architecture for multi-instance deployment behind load balancers
-- WebSocket pub/sub fan-out across server instances
-- Distributed job reaper with Redis lock (single-writer safety)
-
-### Monitoring
-- Prometheus metrics endpoint (`/metrics`)
-- Grafana dashboards (platform overview, node fleet, log explorer)
-- Node reputation scoring (success rate, speed, uptime)
-- Per-node health history graphs
-- Status badge: ![Status](https://corridorkey.cloud/api/status/badge)
+We want to find a reliable way to split the work again, so that large jobs can use the whole network. If you have ideas, [open an issue](https://github.com/JamesNyeVRGuy/CorridorKey-Cloud/issues) or join us on [Discord](https://discord.gg/nzz5ecPwCM).
 
 ## Development
 
 ```bash
-# Setup
-uv sync --group dev --extra web --extra cuda
-
-# Tests
-uv run pytest                      # all tests
-uv run pytest -m "not gpu"         # skip GPU tests (CI default)
-
-# Lint & format
-uv run ruff check                  # lint
-uv run ruff format --check         # format check
+git clone https://github.com/JamesNyeVRGuy/CorridorKey-Cloud.git
+cd CorridorKey-Cloud/develop
+./scripts/bootstrap.sh   # creates .env, builds and starts everything with hot reload
 ```
 
-For the CLI wizard (local processing without the cloud):
-```bash
-uv sync --group dev --extra cuda
-uv run corridorkey wizard /path/to/clips
-```
+Then open <http://localhost:5173>. See [`develop/README.md`](develop/README.md) for the options. To test the full stack with sign-in, use `deploy/docker-compose.dev.yml`.
 
-For detailed engine internals, see `/CorridorKeyModule/README.md` and `/docs/LLM_HANDOVER.md`.
+| Directory | Contents |
+|---|---|
+| `web/frontend/` | Website (Next.js) |
+| `web/api/` | API server (FastAPI): accounts, credits, job queue, nodes |
+| `web/node/` | Node program for Windows and Docker |
+| `backend/` | Clips, jobs, frame files, and the connection to the model |
+| `corridorkey/` | CorridorKey 2.0 model code, from [upstream](https://github.com/nikopueringer/CorridorKey2.0) |
+| `deploy/`, `develop/` | Production and development setups |
 
-Auto-generated codebase docs: [DeepWiki](https://deepwiki.com/nikopueringer/CorridorKey)
-
-## Contributing
-
-We welcome contributions — bug fixes, new features, GPU optimizations, documentation improvements.
-
-### Getting Set Up
-
-1. **Fork** the repository on GitHub
-2. **Clone** your fork:
-   ```bash
-   git clone https://github.com/YOUR_USERNAME/CorridorKey.git
-   cd CorridorKey
-   ```
-3. **Install** dependencies:
-   ```bash
-   uv sync --group dev --extra web --extra cuda
-   ```
-4. **Create a branch** for your work:
-   ```bash
-   git checkout -b feat/my-feature
-   ```
-
-### Before Submitting a PR
-
-Run the full check suite — CI will reject PRs that fail any of these:
-
-```bash
-uv run pytest -m "not gpu"     # tests pass (GPU tests skipped in CI)
-uv run ruff check              # no lint errors
-uv run ruff format --check     # code is formatted
-```
-
-Auto-fix formatting:
-```bash
-uv run ruff format             # auto-format
-uv run ruff check --fix        # auto-fix safe lint issues
-```
-
-### PR Guidelines
-
-- **One logical change per PR.** A bug fix + a feature = two PRs.
-- **Write a clear title and description.** Explain *what* and *why*, not just *how*.
-- **Include tests** for new functionality when possible. Tests live in `tests/`.
-- **Don't break the NVIDIA path.** All AMD/ROCm code must be gated behind detection checks. Existing NVIDIA and MPS users should never notice your changes.
-- **Vendored code** (`gvm_core/`, `VideoMaMaInferenceModule/`) is excluded from linting. Keep changes to these directories minimal.
-- **Frontend** is SvelteKit 5 (runes mode) at `web/frontend/src/`. Follow the existing design system in `app.css`.
-
-### Architecture Overview
-
-| Directory | Purpose |
-|-----------|---------|
-| `CorridorKeyModule/` | Neural network model, inference engine, color math |
-| `backend/` | Service layer — frame I/O, job queue, clip state |
-| `web/api/` | FastAPI server — routes, auth, WebSocket, metrics |
-| `web/frontend/` | SvelteKit UI |
-| `web/node/` | Node agent — tray app, file transfer, weight sync |
-| `web/shared/` | GPU subprocess worker (shared between server and node) |
-| `device_utils.py` | Cross-platform GPU detection (NVIDIA, AMD, MPS) |
-| `gvm_core/` | GVM alpha hint generator (vendored, upstream research code) |
-| `VideoMaMaInferenceModule/` | VideoMaMa alpha hint generator (vendored) |
-| `BiRefNetModule/` | BiRefNet salient object detector (vendored) |
-
-### Test Markers
-
-- `@pytest.mark.gpu` — requires CUDA GPU (skipped in CI)
-- `@pytest.mark.mlx` — requires Apple Silicon + MLX
-- `@pytest.mark.slow` — long-running tests
-
-## Licensing
-
-Use CorridorKey for whatever you'd like, including commercial projects. You MAY NOT repackage and sell it. Variations must remain under the same license and include the CorridorKey name.
-
-You MAY NOT offer inference with this model as a paid API service. For commercial software integration, contact contact@corridordigital.com.
-
-This license is a variation of [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains the setup, tests and code style.
 
 ## Credits
 
-**CorridorKey** — Created by [Niko Pueringer](https://github.com/nikopueringer) / [Corridor Digital](https://www.youtube.com/@corridorcrew)
+- **CorridorKey** by [Niko Pueringer](https://github.com/nikopueringer) and [Corridor Digital](https://www.youtube.com/@CorridorCrew). Version 2.0 was designed and trained by Zachary Harris. If you'd rather key inside your editing software, they also sell an [official plugin](https://corridorkey.com).
+- **CorridorKey Cloud** by [James Nye](https://github.com/JamesNyeVRGuy) and [DCRepublic](https://github.com/DCRepublic).
+- CorridorKey 2.0 builds on [C-RADIO](https://github.com/NVlabs/RADIO), [MoGe](https://github.com/microsoft/MoGe) and [RVM](https://github.com/google-deepmind/representations4d).
 
-**CorridorKey Cloud** — Distributed GPU platform by [James Nye](https://github.com/JamesNyeVRGuy) and [DCRepublic](https://github.com/DCRepublic)
+## License
 
-**Alpha Hint Generators:**
-- **[GVM](https://github.com/aim-uofa/GVM)** — Generative Video Matting by the AIM research team at Zhejiang University. Licensed under [BSD-2-Clause](https://opensource.org/license/bsd-2-clause).
-- **[VideoMaMa](https://github.com/cvlab-kaist/VideoMaMa)** — Video matting by CVLAB at KAIST. Licensed under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Model checkpoints subject to [Stability AI Community License](https://stability.ai/license).
+What you make with CorridorKey is yours, including for commercial work. The code and model use a variation of [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) with extra terms. In short:
 
-By using these optional modules, you agree to their respective licenses.
+- You may not sell CorridorKey or offer it as a paid service.
+- Versions you release must stay free, keep the same license and keep the CorridorKey name.
+- Organizations with more than US $20 million in yearly revenue need a seat of the [official plugin](https://corridorkey.com) for each person who uses CorridorKey 2.0.
 
-## Community
-
-- **Discord:** [Corridor Creates](https://discord.gg/44tHTSCGVQ)
-- **Easy install UI:** [EZ-CorridorKey](https://github.com/edenaion/EZ-CorridorKey) by edenaion
-- **Intel support:** [CorridorKeyOpenVINO](https://github.com/daniil-lyakhov/CorridorKeyOpenVINO) by daniil-lyakhov
+The full terms are in [LICENSE](LICENSE), and in [corridorkey/LICENSE](corridorkey/LICENSE) for the CorridorKey 2.0 model.
