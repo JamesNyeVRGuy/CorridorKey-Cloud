@@ -885,6 +885,8 @@ The API supports two sign-in styles:
   and previews do not.
 - Do not set `CK_COOKIE_SECURE=true` if people open the site on plain http. The
   browser drops the cookies, and signing in leads back to the login page.
+- Behind another HTTPS proxy, such as Traefik, set `CK_EDGE_TRUSTED_PROXIES`.
+  Without it the API sees plain http and sets the cookies without `Secure`.
 - A request that changes something and uses a cookie must come from the site
   itself or from an origin in the CORS list. Otherwise the API answers 403
   `bad_origin`. If every such request fails, a proxy is changing the `Host`

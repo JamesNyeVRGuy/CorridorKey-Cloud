@@ -4,6 +4,8 @@
  * holds the user's details and the time the sign-in must be renewed.
  */
 
+import { getFileTransferBase } from './fileTransfer';
+
 const MARKER_KEY = 'ck:session_expires';
 const USER_KEY = 'ck:auth_user';
 const ORG_KEY = 'ck:active_org';
@@ -56,9 +58,14 @@ export async function initAuth(): Promise<{ enabled: boolean }> {
 	return { enabled: data.auth_enabled };
 }
 
-/** Run one session change at a time across tabs. Do not nest. Plain http has no lock. */
+let lastChange: Promise<unknown> = Promise.resolve();
+
+/** Run one session change at a time across tabs. Do not nest. Plain http only has this tab's queue. */
 export async function withSessionLock<T>(fn: () => Promise<T>): Promise<T> {
-	return globalThis.navigator?.locks ? navigator.locks.request('ck:session', fn) : fn();
+	if (globalThis.navigator?.locks) return navigator.locks.request('ck:session', fn);
+	const change = lastChange.then(fn);
+	lastChange = change.catch(() => {});
+	return change;
 }
 
 /** Login with email/password via server proxy. Returns session or throws. */
@@ -211,13 +218,12 @@ export function getStoredUser(): AuthUser | null {
 
 /** Sign out. Without a connection, finishSignOut() ends the session on a later visit. */
 export async function logout(): Promise<void> {
-	// Without the lock (plain http), a refresh that ends after this would sign in again.
-	await refreshing;
 	await withSessionLock(async () => {
 		const access = localStorage.getItem(TOKEN_KEY);
 		const refresh = localStorage.getItem(REFRESH_KEY);
 		localStorage.setItem(SIGNOUT_KEY, '1');
 		clearSession();
+		void clearOldMediaCookie();
 		await requestLogout({
 			...(access && { Authorization: `Bearer ${access}` }),
 			...(refresh && { 'X-Refresh-Token': refresh }),
@@ -232,6 +238,18 @@ export async function finishSignOut(): Promise<void> {
 		// Somebody may have signed in while this waited.
 		if (localStorage.getItem(SIGNOUT_KEY)) await requestLogout({});
 	});
+}
+
+/** Version 2.0.0 put a cookie for previews on the file host, where /logout cannot reach it. */
+async function clearOldMediaCookie(): Promise<void> {
+	const base = getFileTransferBase();
+	if (!base) return;
+	await fetch(`${base}/api/auth/media-cookie/clear`, {
+		method: 'POST',
+		credentials: 'include',
+		keepalive: true,
+		signal: AbortSignal.timeout(LOGOUT_TIMEOUT_MS),
+	}).catch(() => {});
 }
 
 async function requestLogout(headers: Record<string, string>): Promise<void> {

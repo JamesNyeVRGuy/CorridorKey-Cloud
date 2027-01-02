@@ -15,7 +15,7 @@ registerHooks({
 		else if (specifier.startsWith('.') && context.parentURL?.includes('.ts')) url = new URL(`${specifier}.ts`, context.parentURL);
 		if (url && existsSync(url)) {
 			// Each `?tab` of auth.ts is a browser tab with its own memory.
-			const tab = specifier === './auth' ? new URL(context.parentURL).search : '';
+			const tab = ['./auth', './fileTransfer'].includes(specifier) ? new URL(context.parentURL).search : '';
 			return { url: url.href + tab, shortCircuit: true };
 		}
 		return nextResolve(specifier, context);
@@ -267,6 +267,33 @@ test('signing out clears this browser and tells the server', async () => {
 		{ url: '/api/auth/logout', headers: { Authorization: 'Bearer old-access', 'X-Refresh-Token': 'old-refresh' } },
 	]);
 	assert.equal(data.size, 0);
+});
+
+test('signing out removes the preview cookie an old version left on the file host', async (t) => {
+	process.env.NEXT_PUBLIC_CKWEB_FILE_BASE = 'https://files.example.test';
+	t.after(() => delete process.env.NEXT_PUBLIC_CKWEB_FILE_BASE);
+	const auth = await openTab();
+	cookieSession(HOUR);
+	answers = [() => { throw new TypeError('offline'); }, () => new Response(null, { status: 204 })];
+	await auth.logout();
+	assert.deepEqual(calls.map((c) => c.url), ['https://files.example.test/api/auth/media-cookie/clear', '/api/auth/logout']);
+	assert.equal(data.size, 0);
+});
+
+test('without locks, a login waits for the sign-out that runs before it', async () => {
+	setNavigator({});
+	const auth = await openTab();
+	data.set(PENDING, '1');
+	let finish;
+	answers = [() => new Promise((resolve) => (finish = resolve)), () => json(SESSION)];
+	const signOut = auth.finishSignOut();
+	const login = auth.login('a@b.c', 'pw');
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(calls.map((c) => c.url), ['/api/auth/logout']);
+	finish(new Response(null, { status: 204 }));
+	await Promise.all([signOut, login]);
+	assert.deepEqual(calls.map((c) => c.url), ['/api/auth/logout', '/api/auth/login']);
+	assert.ok(auth.hasSession());
 });
 
 test('a sign-out while offline is completed on the next visit', async () => {
