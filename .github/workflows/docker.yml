@@ -12,8 +12,6 @@ on:
       - "device_utils.py"
       - "pyproject.toml"
       - "uv.lock"
-      - "CorridorKeyModule/**"
-      - "Dockerfile"
   workflow_dispatch:
 
 env:

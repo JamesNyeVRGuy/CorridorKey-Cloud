@@ -1,28 +1,32 @@
-# CorridorKey
+# CorridorKey Cloud
 
-CorridorKey is a deep-learning keying engine for VFX compositing: it
-estimates per-pixel alpha mattes from footage shot over green or blue
-screens, and composites the result over plates.
+CorridorKey Cloud runs [CorridorKey](https://github.com/nikopueringer/CorridorKey2.0), an AI green screen keyer, in your browser. You upload a shot. A GPU in the community network keys it. You download frames that are ready for compositing. You do not need a GPU or an installation.
 
-## Where Things Live
+The public site is [corridorkey.cloud](https://corridorkey.cloud).
 
-- **Engine internals** — the handover guide ([LLM_HANDOVER.md](LLM_HANDOVER.md))
-  covers the v2-only architecture, weights layout, and dataflow contract.
-- **Deployment** — `deploy/DEPLOY.md` in the repository root documents the
-  cloud stack (Supabase auth, web server, render-farm nodes), the v2 model
-  weights, GPU memory planning, and Swarm deployment.
-- **Quick start & CLI** — the repository `README.md` covers installation,
-  the web UI, and the local CLI wizard.
+![A green screen clip, with the original on the left and the keyed result on the right](images/clip-page.webp)
 
-## Model Weights
+## Where to start
 
-CorridorKey v2 weights and foundation models are not shipped with the
-repository. Provision them once per server (GPU nodes fetch them on startup,
-see the deployment guide):
+| I want to | Read |
+|---|---|
+| Key a clip | [Getting started](use/getting-started.md) |
+| Share a GPU and earn credits | [Requirements for a node](share/requirements.md) |
+| Run my own server | [Host your own](host/index.md) |
 
-```bash
-python scripts/download_weights.py
-```
+## Words used on these pages
 
-This downloads the main model, normalization stats, and the foundation
-checkpoints (C-RADIO, MoGe, RVM) into `weights/` and `vfms/`.
+Clip
+:   One shot: a video, or a sequence of image frames.
+
+GPU
+:   The graphics card. The keying model runs on it.
+
+Node
+:   A small program that connects a GPU to the server, so that it can key clips.
+
+Credits
+:   GPU time that you can spend on keying. See [Credits and limits](use/credits.md).
+
+Pass
+:   One kind of output, for example the matte.

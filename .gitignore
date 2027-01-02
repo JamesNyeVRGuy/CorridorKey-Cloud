@@ -15,13 +15,6 @@ env.bak/
 venv.bak/
 
 # Project Specific
-ClipsForInference/*
-!ClipsForInference/.gitkeep
-Output/*
-!Output/.gitkeep
-Ignored*/*
-!Ignored*/.gitkeep
-CorridorKey_remote.bat
 .ipynb_checkpoints/
 .DS_Store
 
@@ -30,8 +23,6 @@ Projects/
 
 # WebUI
 web/frontend/node_modules/
-web/frontend/build/
-web/frontend/.svelte-kit/
 
 # Deploy secrets and local weight copies — NEVER commit these
 deploy/.env
@@ -61,19 +52,9 @@ weights/
 vfms/
 *.npz
 
-# Checkpoint Directories
-CorridorKeyModule/checkpoints/*
-!CorridorKeyModule/checkpoints/.gitkeep
-CorridorKeyModule/IgnoredCheckpoints/*
-!CorridorKeyModule/IgnoredCheckpoints/.gitkeep
-VideoMaMaInferenceModule/checkpoints/*
-!VideoMaMaInferenceModule/checkpoints/.gitkeep
-gvm_core/weights/*
-!gvm_core/weights/.gitkeep
-BiRefNetModule/checkpoints/*
-!BiRefNetModule/checkpoints/.gitkeep
-
-site
 .hypothesis
 dist
 build
+
+# Built documentation site
+site/

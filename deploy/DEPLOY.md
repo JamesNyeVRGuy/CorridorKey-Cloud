@@ -496,7 +496,7 @@ It builds the latest commit of `main`, tags it, deploys the site, and publishes 
 
 | Version | Site | Docker nodes | Windows nodes |
 |---|---|---|---|
-| New, `v2.1.0` | Deployed | `corridorkey-node:v2.1.0-nvidia` and `-amd`; `:nvidia` and `:amd` move to it | Update by themselves |
+| New, `v2.1.0` | Deployed | `corridorkey-node:v2.1.0-nvidia` and `-amd`; `:nvidia` and `:amd` move to it | Downloaded by the app; the owner chooses **Update & Restart** |
 | Pre-release, `v2.1.0-beta.1` | Deployed | Only `corridorkey-node:v2.1.0-beta.1-nvidia` and `-amd` | Not built |
 | Existing, `v2.0.0` | Deployed again | Not changed | Not changed |
 

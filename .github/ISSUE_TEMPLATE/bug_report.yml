@@ -26,9 +26,9 @@ body:
   - type: input
     id: installation_method
     attributes:
-      label: Installation Method
-      description: How did you install CorridorKey? (e.g., Windows batch installer, `uv sync`, Docker, manual setup)
-      placeholder: "Windows batch installer, uv sync --extra cuda, Docker"
+      label: Where You Use It
+      description: Where does it happen? (e.g., corridorkey.cloud, a self-hosted server, a Docker node, a Windows node)
+      placeholder: "corridorkey.cloud, Windows node 2.0.0"
     validations:
       required: true
 
