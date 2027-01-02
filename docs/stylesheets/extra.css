@@ -1,0 +1,24 @@
+/* The site's yellow. It is only readable as text on a dark background. */
+[data-md-color-scheme="default"] {
+  --md-typeset-a-color: #6f5f00;
+  --md-accent-fg-color: #8a7600;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-typeset-a-color: #fff203;
+  --md-accent-fg-color: #fff203;
+}
+
+.md-tabs__link--active,
+.md-tabs__item--active .md-tabs__link {
+  color: var(--md-typeset-a-color);
+}
+
+/* The yellow logo disappears on the white header. */
+[data-md-color-scheme="default"] .md-header__button.md-logo img {
+  filter: brightness(0.5);
+}
+
+.md-typeset img {
+  border-radius: 0.4rem;
+}
