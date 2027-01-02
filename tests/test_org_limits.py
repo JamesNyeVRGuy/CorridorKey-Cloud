@@ -21,11 +21,9 @@ from web.api.routes import orgs as org_routes
 HOUR = 3600
 
 
-@pytest.fixture(params=["json", "postgres"])
-def store(request, monkeypatch):
-    """An org store on both storage backends, with credit limits on."""
-    if request.param == "postgres":
-        request.getfixturevalue("backend")
+@pytest.fixture
+def store(migrated_postgres, monkeypatch):
+    """An org store on Postgres, with credit limits on."""
     monkeypatch.setattr(orgs_mod, "_org_store", None)
     for module in (credit_guard, org_isolation, org_routes, storage_quota):
         monkeypatch.setattr(module, "AUTH_ENABLED", True)

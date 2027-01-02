@@ -1476,9 +1476,20 @@ def _finish_verification(node_id, node, job, req: JobResultRequest, elapsed: flo
         # Same rule as charge_job: nothing for your own jobs, or if the node changed org since the claim.
         if claim and not claim.own_gpu and node and node.org_id and node.org_id == claim.node_org and frames > 0:
             from ..credit_guard import job_price
-            from ..gpu_credits import add_contributed
 
-            add_contributed(node.org_id, job_price(verification.public_job_type(job), frames))
+            amount = job_price(verification.public_job_type(job), frames)
+            try:
+                from ..gpu_credits import add_contributed
+
+                add_contributed(node.org_id, amount)
+            except Exception:
+                logger.exception(
+                    "Failed to credit %.1fs for verification job %s (node %s -> org %s)",
+                    amount,
+                    job.id,
+                    node_id,
+                    node.org_id,
+                )
         from ..node_reputation import record_job_completed
 
         record_job_completed(

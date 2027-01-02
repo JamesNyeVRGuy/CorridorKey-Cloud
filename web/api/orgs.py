@@ -856,74 +856,43 @@ class OrgStore:
         Returns ``(purged_org, credits_settled)`` or ``(None, False)`` if the org
         no longer qualifies (missing, personal, restored, or within the grace window).
         """
-        from .database import get_pg_conn
-        from .gpu_credits import _settle_in_storage, _settle_with_cursor
+        from .gpu_credits import _pg_conn, _settle_with_cursor
 
-        with get_pg_conn() as conn:
-            if conn is not None:
-                conn.autocommit = False
-                try:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            f"SELECT {_ORG_COLS} FROM ck.orgs WHERE org_id = %s FOR UPDATE",
-                            (org_id,),
-                        )
-                        row = cur.fetchone()
-                        if row is None:
-                            conn.rollback()
-                            return None, False
-                        org = _row_to_org(row)
-                        if org.personal or org.deleted_at is None or org.deleted_at > cutoff:
-                            conn.rollback()
-                            return None, False
-                        if before_delete is not None:
-                            before_delete(org)
-                        cur.execute(
-                            """SELECT org_id FROM ck.orgs
-                               WHERE owner_id = %s AND personal = TRUE AND deleted_at IS NULL
-                               ORDER BY created_at ASC, org_id ASC LIMIT 1""",
-                            (org.owner_id,),
-                        )
-                        personal_row = cur.fetchone()
-                        settled = False
-                        if personal_row:
-                            settled = _settle_with_cursor(cur, org.org_id, personal_row[0], credit_ratio)
-                        cur.execute("DELETE FROM ck.node_tokens WHERE org_id = %s", (org.org_id,))
-                        cur.execute("DELETE FROM ck.orgs WHERE org_id = %s", (org.org_id,))
-                    conn.commit()
-                    return org, settled
-                except BaseException:
-                    conn.rollback()
-                    raise
-
-        with self._team_org_lock:
-            orgs = self._load_orgs_blob()
-            data = orgs.get(org_id)
-            if not data:
-                return None, False
-            org = _dict_to_org(data)
-            if org.personal or org.deleted_at is None or org.deleted_at > cutoff:
-                return None, False
-            if before_delete is not None:
-                before_delete(org)
-            personals = [
-                _dict_to_org(v)
-                for v in orgs.values()
-                if v.get("owner_id") == org.owner_id and v.get("personal") and v.get("deleted_at") is None
-            ]
-            personals.sort(key=lambda o: (o.created_at, o.org_id))
-            settled = False
-            if personals:
-                settled = _settle_in_storage(self._storage, org.org_id, personals[0].org_id, credit_ratio)
-            tokens = self._storage.get_setting("node_tokens", {})
-            kept_tokens = {k: v for k, v in tokens.items() if v.get("org_id") != org.org_id}
-            if len(kept_tokens) != len(tokens):
-                self._storage.set_setting("node_tokens", kept_tokens)
-            del orgs[org_id]
-            self._save_orgs_blob(orgs)
-            members = self._load_members_blob()
-            self._save_members_blob([m for m in members if m["org_id"] != org_id])
-            return org, settled
+        with _pg_conn() as conn:
+            conn.autocommit = False
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT {_ORG_COLS} FROM ck.orgs WHERE org_id = %s FOR UPDATE",
+                        (org_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        conn.rollback()
+                        return None, False
+                    org = _row_to_org(row)
+                    if org.personal or org.deleted_at is None or org.deleted_at > cutoff:
+                        conn.rollback()
+                        return None, False
+                    if before_delete is not None:
+                        before_delete(org)
+                    cur.execute(
+                        """SELECT org_id FROM ck.orgs
+                           WHERE owner_id = %s AND personal = TRUE AND deleted_at IS NULL
+                           ORDER BY created_at ASC, org_id ASC LIMIT 1""",
+                        (org.owner_id,),
+                    )
+                    personal_row = cur.fetchone()
+                    settled = False
+                    if personal_row:
+                        settled = _settle_with_cursor(cur, org.org_id, personal_row[0], credit_ratio)
+                    cur.execute("DELETE FROM ck.node_tokens WHERE org_id = %s", (org.org_id,))
+                    cur.execute("DELETE FROM ck.orgs WHERE org_id = %s", (org.org_id,))
+                conn.commit()
+                return org, settled
+            except BaseException:
+                conn.rollback()
+                raise
 
 
 def heal_missing_personal_orgs() -> int:

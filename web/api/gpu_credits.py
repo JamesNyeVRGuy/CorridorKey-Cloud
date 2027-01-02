@@ -5,8 +5,8 @@ wall-clock time) contributed by nodes and consumed by jobs per org.
 Used by the credit enforcement system (CRKY-37) to ensure fair
 resource sharing.
 
-Credits are stored in ck.gpu_credits (org_id keyed). When Postgres is
-not available, falls back to the JSON storage backend.
+Credits are stored in ck.gpu_credits (org_id keyed). Postgres is required;
+there is no JSON fallback.
 
 Monthly recurring grants (CRKY-185) are gated by a separate ledger
 (ck.credit_grants) so the sweep is idempotent within a calendar month
@@ -17,11 +17,24 @@ from __future__ import annotations
 
 import logging
 import os
-import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_PG_REQUIRED = "CorridorKey needs Postgres for GPU credits: set CK_DATABASE_URL"
+
+
+@contextmanager
+def _pg_conn():
+    """Yield a Postgres connection or fail closed when Postgres is unavailable."""
+    from .database import get_pg_conn
+
+    with get_pg_conn() as conn:
+        if conn is None:
+            raise RuntimeError(_PG_REQUIRED)
+        yield conn
 
 # Starter credits granted to new orgs on user approval (GPU-seconds, 1:1).
 # Default 7200 = 2 hours. Set to 0 to disable.
@@ -103,17 +116,6 @@ class OrgCredits:
 _CREDIT_COLS = "org_id, contributed_seconds, consumed_seconds, free_seconds, granted_seconds"
 
 
-def _from_blob(org_id: str, data: dict) -> OrgCredits:
-    # The JSON fallback store is dev/test-only; missing granted_seconds defaults to 0.
-    return OrgCredits(
-        org_id=org_id,
-        contributed_seconds=data.get("contributed_seconds", 0.0),
-        consumed_seconds=data.get("consumed_seconds", 0.0),
-        free_seconds=data.get("free_seconds", 0.0),
-        granted_seconds=data.get("granted_seconds", 0.0),
-    )
-
-
 def _revoke_amounts(credits: OrgCredits, revoke: float, ratio: float) -> tuple[float, float]:
     """Return (contributed_delta, granted_delta) removing *revoke* seconds of own allowance.
 
@@ -132,19 +134,12 @@ def _revoke_amounts(credits: OrgCredits, revoke: float, ratio: float) -> tuple[f
 
 def get_credits_for(org_ids: list[str]) -> list[OrgCredits]:
     """Get the credit balances for several orgs, in the given order."""
-    from .database import get_pg_conn, get_storage
-
-    found: dict[str, OrgCredits] = {}
-    with get_pg_conn() as conn:
-        if conn is not None:
-            cur = conn.cursor()
-            cur.execute(f"SELECT {_CREDIT_COLS} FROM ck.gpu_credits WHERE org_id = ANY(%s)", (list(org_ids),))
-            found = {row[0]: OrgCredits(*row) for row in cur.fetchall()}
-            cur.close()
-            return [found.get(oid) or OrgCredits(org_id=oid) for oid in org_ids]
-
-    credits = get_storage().get_setting("gpu_credits", {})
-    return [_from_blob(oid, credits.get(oid, {})) for oid in org_ids]
+    with _pg_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(f"SELECT {_CREDIT_COLS} FROM ck.gpu_credits WHERE org_id = ANY(%s)", (list(org_ids),))
+        found = {row[0]: OrgCredits(*row) for row in cur.fetchall()}
+        cur.close()
+        return [found.get(oid) or OrgCredits(org_id=oid) for oid in org_ids]
 
 
 def get_org_credits(org_id: str) -> OrgCredits:
@@ -191,32 +186,12 @@ def _change_with_cursor(
 def _change(org_id: str, kind: str, contributed: float = 0.0, consumed: float = 0.0) -> None:
     """Change a balance and record it in the daily totals, in one transaction."""
     from .credit_guard import CREDIT_RATIO
-    from .database import get_pg_conn, get_storage
-    from .usage_log import record_blob
 
-    free = contributed if kind in FREE_KINDS else 0.0
-    granted = contributed if (kind == "admin" and contributed > 0) else 0.0
-    with get_pg_conn() as conn:
-        if conn is not None:
-            conn.autocommit = False
-            with conn.cursor() as cur:
-                _change_with_cursor(cur, org_id, kind, CREDIT_RATIO, contributed=contributed, consumed=consumed)
-            conn.commit()
-            return
-
-    storage = get_storage()
-    credits = storage.get_setting("gpu_credits", {})
-    c = _from_blob(org_id, credits.get(org_id, {}))
-    if contributed < 0:
-        contributed, granted = _revoke_amounts(c, -contributed, CREDIT_RATIO)
-    credits[org_id] = {
-        "contributed_seconds": c.contributed_seconds + contributed,
-        "consumed_seconds": c.consumed_seconds + consumed,
-        "free_seconds": c.free_seconds + free,
-        "granted_seconds": c.granted_seconds + granted,
-    }
-    storage.set_setting("gpu_credits", credits)
-    record_blob(storage, kind, org_id, contributed + consumed)
+    with _pg_conn() as conn:
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            _change_with_cursor(cur, org_id, kind, CREDIT_RATIO, contributed=contributed, consumed=consumed)
+        conn.commit()
 
 
 def add_contributed(org_id: str, seconds: float, kind: str = "node") -> None:
@@ -240,17 +215,12 @@ def add_consumed(org_id: str, seconds: float) -> None:
 
 def get_all_credits() -> list[OrgCredits]:
     """Get credits for all orgs (admin view)."""
-    from .database import get_pg_conn, get_storage
-
-    with get_pg_conn() as conn:
-        if conn is not None:
-            cur = conn.cursor()
-            cur.execute(f"SELECT {_CREDIT_COLS} FROM ck.gpu_credits")
-            result = [OrgCredits(*row) for row in cur.fetchall()]
-            cur.close()
-            return result
-
-    return [_from_blob(oid, data) for oid, data in get_storage().get_setting("gpu_credits", {}).items()]
+    with _pg_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(f"SELECT {_CREDIT_COLS} FROM ck.gpu_credits")
+        result = [OrgCredits(*row) for row in cur.fetchall()]
+        cur.close()
+        return result
 
 
 def _settle_with_cursor(cur, org_id: str, owner_org_id: str, ratio: float) -> bool:
@@ -274,23 +244,6 @@ def _settle_with_cursor(cur, org_id: str, owner_org_id: str, ratio: float) -> bo
     return True
 
 
-def _settle_in_storage(storage, org_id: str, owner_org_id: str, ratio: float) -> bool:
-    """Move *org_id*'s free credits and excess use to *owner_org_id* in the JSON fallback store."""
-    credits = storage.get_setting("gpu_credits", {})
-    if org_id not in credits:
-        return False
-    gone = _from_blob(org_id, credits.pop(org_id))
-    c = _from_blob(owner_org_id, credits.get(owner_org_id, {}))
-    credits[owner_org_id] = {
-        "contributed_seconds": c.contributed_seconds + gone.free,
-        "consumed_seconds": c.consumed_seconds + gone.beyond_earned(ratio),
-        "free_seconds": c.free_seconds + gone.free,
-        "granted_seconds": c.granted_seconds,
-    }
-    storage.set_setting("gpu_credits", credits)
-    return True
-
-
 def settle_deleted_org(org_id: str, owner_org_id: str, ratio: float) -> bool:
     """Move a deleted org's free credits, and the use charged to them, to the owner's personal org.
 
@@ -298,17 +251,12 @@ def settle_deleted_org(org_id: str, owner_org_id: str, ratio: float) -> bool:
     Hours the org earned itself, and use covered by them, end with the org.
     Safe to repeat: returns True only when a credit row existed and was settled.
     """
-    from .database import get_pg_conn, get_storage
-
-    with get_pg_conn() as conn:
-        if conn is not None:
-            conn.autocommit = False
-            with conn.cursor() as cur:
-                settled = _settle_with_cursor(cur, org_id, owner_org_id, ratio)
-            conn.commit()
-            return settled
-
-    return _settle_in_storage(get_storage(), org_id, owner_org_id, ratio)
+    with _pg_conn() as conn:
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            settled = _settle_with_cursor(cur, org_id, owner_org_id, ratio)
+        conn.commit()
+        return settled
 
 
 # --- Monthly recurring grants (CRKY-185) ---
@@ -339,44 +287,22 @@ def grant_monthly_credits(org_id: str, period: str, seconds: float) -> bool:
         return False
 
     from .credit_guard import CREDIT_RATIO
-    from .database import get_pg_conn
 
-    with get_pg_conn() as conn:
-        if conn is not None:
-            conn.autocommit = False
-            with conn.cursor() as cur:
-                cur.execute(
-                    """INSERT INTO ck.credit_grants (org_id, grant_type, period, seconds)
-                       VALUES (%s, 'monthly', %s, %s)
-                       ON CONFLICT (org_id, grant_type, period) DO NOTHING
-                       RETURNING org_id""",
-                    (org_id, period, seconds),
-                )
-                won = cur.fetchone() is not None
-                if won:
-                    _change_with_cursor(cur, org_id, "monthly", CREDIT_RATIO, contributed=seconds)
-            conn.commit()
-            return won
-
-    # Dev/test fallback: the JSON path is single-process anyway, so a
-    # naive in-memory dedupe key is sufficient.
-    from .database import get_storage
-
-    storage = get_storage()
-    ledger = storage.get_setting("credit_grants", {})
-    key = f"{org_id}:monthly:{period}"
-    if key in ledger:
-        return False
-    ledger[key] = {
-        "org_id": org_id,
-        "grant_type": "monthly",
-        "period": period,
-        "seconds": seconds,
-        "granted_at": time.time(),
-    }
-    storage.set_setting("credit_grants", ledger)
-    add_contributed(org_id, seconds, kind="monthly")
-    return True
+    with _pg_conn() as conn:
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO ck.credit_grants (org_id, grant_type, period, seconds)
+                   VALUES (%s, 'monthly', %s, %s)
+                   ON CONFLICT (org_id, grant_type, period) DO NOTHING
+                   RETURNING org_id""",
+                (org_id, period, seconds),
+            )
+            won = cur.fetchone() is not None
+            if won:
+                _change_with_cursor(cur, org_id, "monthly", CREDIT_RATIO, contributed=seconds)
+        conn.commit()
+        return won
 
 
 def monthly_grant_orgs() -> tuple[list[str], int]:
