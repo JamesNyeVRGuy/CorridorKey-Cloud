@@ -48,6 +48,20 @@ def test_alpha_hint_image_upload_types(tmp_path, monkeypatch, ext):
     assert cv2.imread(str(root / "AlphaHint" / "000000.png"), cv2.IMREAD_GRAYSCALE).shape == (4, 5)
 
 
+def test_painted_alpha_hint_takes_the_matte_from_alpha(tmp_path, monkeypatch):
+    # What the in-app painter sends: opaque colored paint on a fully transparent background.
+    painted = np.zeros((6, 8, 4), dtype=np.uint8)
+    painted[1:4, 2:6] = (85, 45, 255, 255)
+    ok, encoded = cv2.imencode(".png", painted)
+    assert ok
+    root = tmp_path / "shot"
+    root.mkdir()
+    result = _upload(monkeypatch, root, "alpha-hint.png", encoded.tobytes())
+    assert result.kind == "image" and (result.width, result.height) == (8, 6)
+    matte = cv2.imread(str(root / "AlphaHint" / "000000.png"), cv2.IMREAD_UNCHANGED)
+    np.testing.assert_array_equal(matte, painted[:, :, 3])
+
+
 def test_alpha_hint_zip_upload_and_zip_slip_rejection(tmp_path, monkeypatch):
     root = tmp_path / "shot"
     root.mkdir()

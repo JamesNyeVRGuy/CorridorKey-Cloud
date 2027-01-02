@@ -13,6 +13,9 @@ export interface ConfirmDialogProps {
 	danger?: boolean;
 	/** When set, the user must type this exact string before confirming. */
 	typedConfirm?: string;
+	/** Room for a picture; scrolls on small screens. */
+	wide?: boolean;
+	confirmDisabled?: boolean;
 	onCancel: () => void;
 	onConfirm: () => void | Promise<void>;
 }
@@ -25,6 +28,8 @@ export default function ConfirmDialog({
 	cancelLabel = 'Cancel',
 	danger = false,
 	typedConfirm,
+	wide = false,
+	confirmDisabled = false,
 	onCancel,
 	onConfirm,
 }: ConfirmDialogProps) {
@@ -47,7 +52,7 @@ export default function ConfirmDialog({
 	});
 
 	async function handleConfirm() {
-		if (busy || !typedReady) return;
+		if (busy || !typedReady || confirmDisabled) return;
 		setBusy(true);
 		setError(null);
 		try {
@@ -66,7 +71,7 @@ export default function ConfirmDialog({
 		<div className={styles.backdrop} onClick={handleCancel}>
 			<div
 				ref={dialogRef}
-				className={styles.dialog}
+				className={wide ? `${styles.dialog} ${styles.wide}` : styles.dialog}
 				role={role}
 				aria-modal="true"
 				aria-labelledby={titleId}
@@ -109,7 +114,7 @@ export default function ConfirmDialog({
 						type="button"
 						className={danger ? styles.danger : styles.confirm}
 						onClick={handleConfirm}
-						disabled={busy || !typedReady}
+						disabled={busy || !typedReady || confirmDisabled}
 					>
 						{busy ? 'Working...' : confirmLabel}
 					</button>

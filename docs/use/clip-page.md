@@ -34,7 +34,11 @@ The range includes both ends. Output files keep the frame numbers of the source.
 
 A matte is a black and white image that says what to keep. An alpha hint is a rough matte that you make yourself to guide the model. The model does not need one.
 
-1. Choose **Upload** and pick a matte image, a matte video, or a ZIP of matte frames. It must have the same resolution as the clip.
+You can paint a hint on the page, or upload one.
+
+To upload:
+
+1. Choose **Upload** and pick a matte image for the first frame, or a full matte sequence (a video or a ZIP of frames). It must have the same resolution as the clip.
 2. Turn on **Use alpha hint**.
 
 | Setting | What it does |
@@ -44,6 +48,22 @@ A matte is a black and white image that says what to keep. An alpha hint is a ro
 | **Carried** | How strongly the model trusts that carried matte. |
 
 A single image applies to the first frame that is keyed. A sequence must have as many frames as the clip, or as the selected range.
+
+### Mark the subject on the first frame
+
+This helps when a shot has more than one possible subject.
+
+1. Choose **Mark subject on first frame**. The first frame that will be keyed opens.
+2. Paint over what you want to keep, with a mouse or a finger. **Erase**, **Undo** and **Clear** fix mistakes. A rough shape is enough.
+3. Choose **Use as hint**. The hint is saved and switched on.
+
+If the clip already has an image hint, you can paint on top of it. Painting replaces a full matte sequence, and you are asked first.
+
+The hint belongs to the first frame that is keyed. If you change the in point later, mark the subject again. The page warns you about this only in the browser you painted in.
+
+Painting does not work yet on videos that are stored sideways, as some phone videos are. Export the video upright and upload it again.
+
+The model can lose track on long or crowded shots, or when the subject is blocked. A full matte sequence works better there.
 
 ## Despill
 

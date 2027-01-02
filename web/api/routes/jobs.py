@@ -317,7 +317,7 @@ def _submit_lock(request: Request):
 
 @router.post("/inference", response_model=JobBatchResponse, summary="Submit inference job")
 def submit_inference(req: InferenceJobRequest, request: Request):
-    """Submit CorridorKey inference for one or more clips. Requires alpha hints to be ready."""
+    """Submit CorridorKey inference for one or more clips."""
     _check_maintenance()
     from ..org_isolation import resolve_clips_dir
 
