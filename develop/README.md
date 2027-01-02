@@ -97,7 +97,7 @@ Auth is off by default. To turn it on:
 
 1. Set `CK_AUTH_ENABLED=true` in `.env`
 2. `./scripts/up.sh --auth`
-3. `./scripts/admin.sh you@example.com` to create the first admin user
+3. `./scripts/admin.sh you@example.com '<password>'` to create the first admin user (omit the password in a terminal to be asked for it twice without echo)
 
 The frontend talks to GoTrue through the API server (proxied `/api/auth/*`),
 so no frontend changes are needed.
