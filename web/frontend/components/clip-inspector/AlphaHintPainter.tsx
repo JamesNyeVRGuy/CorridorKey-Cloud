@@ -116,6 +116,48 @@ export default function AlphaHintPainter({
     return () => window.removeEventListener("beforeunload", warn);
   }, [dirty]);
 
+  // Back is a client-side navigation, which beforeunload never sees. While
+  // there are strokes, an extra history entry catches it. The entry is a copy
+  // of the current one, so the router's state stays intact.
+  const guardRef = useRef<string | null>(null);
+  const returningRef = useRef(false);
+  const latestRef = useRef({ dirty, onClose });
+  useEffect(() => {
+    latestRef.current = { dirty, onClose };
+    if (!dirty || guardRef.current) return;
+    window.history.pushState({ ...window.history.state }, "");
+    guardRef.current = window.location.href;
+  }, [dirty, onClose]);
+  // Subscribe once: the router re-renders during popstate, and a listener that
+  // is replaced then misses that very event.
+  useEffect(() => {
+    function back() {
+      if (returningRef.current) {
+        returningRef.current = false;
+        return;
+      }
+      const here = window.location.href === guardRef.current;
+      if (here && latestRef.current.dirty) {
+        if (!savingRef.current) setConfirmDiscard(true);
+        // Step forward again: pushing a new entry without a click could be skipped.
+        returningRef.current = true;
+        window.history.forward();
+      } else if (guardRef.current) {
+        guardRef.current = null;
+        if (here) latestRef.current.onClose();
+      }
+    }
+    window.addEventListener("popstate", back);
+    return () => window.removeEventListener("popstate", back);
+  }, []);
+  // Saving, closing and discarding all unmount: take the extra entry back out.
+  useEffect(
+    () => () => {
+      if (window.location.href === guardRef.current) window.history.back();
+    },
+    [],
+  );
+
   const ready = frameLoaded && !frameProblem && base !== "loading";
 
   const pointAt = useCallback(
