@@ -366,8 +366,8 @@ def _delete_clip_outputs(
     return freed
 
 
-def _delete_clip_full(clip_root: str, *, still_due: Callable[[], bool] | None = None) -> int:
-    """Delete entire clip directory. Cleans up empty project. Returns bytes freed."""
+def _delete_clip_full(clip_root: str, org_dir: str, *, still_due: Callable[[], bool] | None = None) -> int:
+    """Delete entire clip directory. Cleans up an empty project inside *org_dir*. Returns bytes freed."""
     freed = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fns in os.walk(clip_root) for f in fns)
     if still_due is not None and not still_due():
         return 0
@@ -378,19 +378,10 @@ def _delete_clip_full(clip_root: str, *, still_due: Callable[[], bool] | None = 
     if project is None or project_has_content(project):  # not a loose clip, or others remain
         return freed
 
-    # Clean up empty project folder
-    parent = os.path.dirname(clip_root)
-    if os.path.basename(parent) == "clips" and os.path.isdir(parent):
-        project_dir = os.path.dirname(parent)
-        remaining = [d for d in os.listdir(parent) if not d.startswith(".")]
-        folders = os.path.join(project_dir, "folders")
-        if os.path.isdir(folders):  # clips in folders keep the project too
-            remaining += [
-                c for f in os.scandir(folders) if f.is_dir() for c in os.listdir(f.path) if not c.startswith(".")
-            ]
-        if not remaining:
-            shutil.rmtree(project_dir)
-            logger.info(f"Removed empty project: {project_dir}")
+    # Clean up the empty project, but never the directory that holds all projects
+    if os.path.realpath(project).startswith(os.path.realpath(org_dir) + os.sep):
+        shutil.rmtree(project)
+        logger.info(f"Removed empty project: {project}")
 
     return freed
 
@@ -575,7 +566,7 @@ def cleanup_once(
                 if decision["deletes"] == "clip":
                     cache_root = os.path.join(clip.root_path, PREVIEW_CACHE_DIRNAME)
                     cache_bytes = 0 if os.path.islink(cache_root) else _dir_size_no_follow(cache_root)
-                    freed = _delete_clip_full(clip.root_path, still_due=still_due)
+                    freed = _delete_clip_full(clip.root_path, org_dir, still_due=still_due)
                     stats["cache_bytes_freed"] += cache_bytes if freed else 0
                 else:
                     cache_freed: list[int] = []

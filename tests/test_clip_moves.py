@@ -206,7 +206,7 @@ def _remove_last_loose_clip(how, root):
     elif how == "delete":
         clips_routes.delete_clip("a", None)
     else:
-        clip_retention._delete_clip_full(str(root / "p/clips/a"))
+        clip_retention._delete_clip_full(str(root / "p/clips/a"), str(root))
 
 
 @pytest.mark.parametrize("how", ["move", "delete", "cleanup"])
@@ -217,6 +217,39 @@ def test_last_loose_clip_leaving_keeps_folder_clips(root, how):
     _remove_last_loose_clip(how, root)
     assert (root / "p/folders/f/kept/.marker").is_file()
     assert not (root / "p/clips/a").exists()
+
+
+@pytest.mark.parametrize("how", ["move", "delete", "cleanup"])
+def test_projects_folder_that_is_a_project_itself_is_never_removed(root, how):
+    (root / "clips/a/Frames").mkdir(parents=True)
+    (root / "clips/a/Frames/f_0001.png").write_text("x")
+    _clip(root, "q", "other")
+    before = _tree(root)
+    if how == "move":
+        clips_routes.move_clip("a", "q", None, source_path=str(root / "clips/a"))
+        assert (root / "q/clips/a/Frames/f_0001.png").is_file()
+    elif how == "delete":
+        clips_routes.delete_clip("a", None, source_path=str(root / "clips/a"))
+    else:
+        clip_retention._delete_clip_full(str(root / "clips/a"), str(root))
+    assert not (root / "clips/a").exists()
+    assert _without(before, "clips/a/").items() <= _tree(root).items()
+
+
+def test_folder_delete_is_undone_when_a_cleanup_date_cannot_be_saved(root, monkeypatch):
+    for name in ("a", "b", "c"):
+        _clip(root, "p", name, folder="f")
+    before, calls = _tree(root), []
+
+    def hold(path):
+        calls.append(path)
+        if len(calls) == 2:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(projects_routes, "hold_retention_for_move", hold)
+    _refused(500, _delete_folder)
+    assert len(calls) == 2
+    assert _tree(root) == before
 
 
 @pytest.mark.parametrize("name", ["..", "x/y"])
@@ -258,7 +291,7 @@ def test_removing_a_clip_from_a_folder_called_clips_keeps_the_rest(root, how):
     if how == "delete":
         clips_routes.delete_clip("a", None, source_path=str(clip))
     else:
-        clip_retention._delete_clip_full(str(clip))
+        clip_retention._delete_clip_full(str(clip), str(root))
     assert _tree(root) == _without(before, "p/folders/clips/a/")
 
 

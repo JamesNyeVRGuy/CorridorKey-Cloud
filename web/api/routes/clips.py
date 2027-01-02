@@ -651,8 +651,8 @@ def move_clip(
         old_project = os.path.dirname(os.path.dirname(os.path.dirname(clip.root_path)))
     else:
         old_project = loose_clip_project(clip.root_path)
-        # A clips directory that is itself called "clips" holds flat clips, not a project's
-        if old_project and os.path.realpath(os.path.dirname(clip.root_path)) == os.path.realpath(clips_dir):
+        # The clips directory itself is never a project to clean up or remove
+        if old_project and not os.path.realpath(old_project).startswith(os.path.realpath(clips_dir) + os.sep):
             old_project = None
     same_project = old_project is not None and os.path.realpath(old_project) == os.path.realpath(target_dir)
 

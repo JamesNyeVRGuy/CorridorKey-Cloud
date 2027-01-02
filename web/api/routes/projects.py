@@ -249,6 +249,7 @@ def _folder_emptier(folder_name: str):
     def move(project_dir: str, clip_name: str, target_folder: str | None) -> None:
         old_path = os.path.join(project_dir, "folders", folder_name, clip_name)
         try:
+            hold_retention_for_move(old_path)
             new_path = move_clip_to_folder(project_dir, clip_name, target_folder, source_folder=folder_name)
         except (OSError, ValueError) as e:
             logger.error(f"Could not move '{clip_name}' out of folder '{folder_name}': {e}")
@@ -281,7 +282,6 @@ def delete_folder(project_name: str, folder_name: str, request: Request):
     for item in os.listdir(folder_path):
         item_path = os.path.join(folder_path, item)
         if os.path.isdir(item_path) and not item.startswith("."):
-            hold_retention_for_move(item_path)
             move_clip_to_folder(project_dir, item, None)
     # Remove the now-empty folder
     if os.path.isdir(folder_path):
