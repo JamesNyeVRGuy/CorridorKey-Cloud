@@ -23,12 +23,14 @@
 #                                    else proxied to web
 #   - Everything else (incl. HMR) -> {$CK_WEB_UPSTREAM:corridorkey-web:3000}
 #
-# Files host ({$CKWEB_FILE_BASE}):
+# Files host ({$CK_FILE_SITE_ADDRESS}):
 #   - /api/upload/*, /api/preview/* -> API upstream (same snippet)
 #   - /api/auth/media-cookie[/clear] -> API upstream (preview cookie for this host)
 #   - Everything else               -> 404
-#   Defaults to http://files.disabled.invalid so unset CKWEB_FILE_BASE stays
-#   on :80 and never triggers ACME.
+#   Defaults to http://files.disabled.invalid so unset CK_FILE_SITE_ADDRESS stays
+#   on :80 and never triggers ACME. Behind another HTTPS proxy with
+#   CK_SITE_ADDRESS=:80, set CK_FILE_SITE_ADDRESS=http://<file-host> to avoid
+#   redirect loops.
 {
 	servers {
 		trusted_proxies static {$CK_EDGE_TRUSTED_PROXIES:}
@@ -140,10 +142,11 @@
 }
 
 # Dedicated file transfer host (uploads + previews/downloads).
-# Example: CKWEB_FILE_BASE=files.corridorkey.cloud
+# Compose defaults CK_FILE_SITE_ADDRESS to CKWEB_FILE_BASE.
+# Example behind another HTTPS proxy: CK_FILE_SITE_ADDRESS=http://files.corridorkey.cloud
 #
 # Use `handle` (not `handle_path`) so the /api/... prefix is preserved.
-{$CKWEB_FILE_BASE:http://files.disabled.invalid} {
+{$CK_FILE_SITE_ADDRESS:http://files.disabled.invalid} {
 	handle /api/upload/* {
 		import api_proxy
 	}
