@@ -38,27 +38,19 @@ _STALL_TIMEOUT = int(os.environ.get("CK_STALL_TIMEOUT", "600"))
 
 
 def release_job(queue: JobState, job: GPUJob) -> JobStatus | None:
-    """Take a running job away from its node: back to the queue, or cancelled if the user asked."""
-    if queue.is_cancel_requested(job):
-        if queue.mark_cancelled(job) is False:
+    """Take a running job away from its node: back to the queue, or cancelled if the user asked.
+
+    Returns None, and changes nothing, if the job finished or changed hands in the meantime.
+    """
+    requeued = not queue.is_cancel_requested(job) and queue.requeue_job(job)
+    if not requeued:
+        # Ask again: requeue_job also refuses a job whose cancel came in after the first look.
+        if not queue.is_cancel_requested(job) or queue.mark_cancelled(job) is False:
             return None
         if job.org_id:
             from .credit_guard import charge_job
 
             charge_job(job, status=JobStatus.CANCELLED.value)
-    elif queue.requeue_job(job):
-        pass
-    elif queue.is_cancel_requested(job):
-        # The atomic requeue check found a cancellation requested after the
-        # initial check. Leave the flag intact and finish cancellation now.
-        if not queue.mark_cancelled(job):
-            return None
-        if job.org_id:
-            from .credit_guard import charge_job
-
-            charge_job(job, status=JobStatus.CANCELLED.value)
-    else:
-        return None
     if not is_verification(job):
         manager.send_job_status(job.id, job.status.value, org_id=job.org_id, clip_name=job.clip_name)
     elif job.status == JobStatus.CANCELLED:

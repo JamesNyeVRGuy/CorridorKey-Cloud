@@ -460,10 +460,15 @@ class GPUJobQueue:
             return True
 
     def requeue_job(self, job: GPUJob) -> bool:
-        """Return a running job to the front of its priority group (e.g. orphan reaper)."""
+        """Return a running job to the front of its priority group (e.g. orphan reaper).
+
+        Returns False, and changes nothing, if the job no longer runs for the same claimer or is being cancelled.
+        """
         with self._lock:
             current = next((running for running in self._running_jobs if running.id == job.id), None)
             if current is None or current.status != JobStatus.RUNNING or current.claimed_by != job.claimed_by:
+                return False
+            if current.is_cancelled:
                 return False
             job = current
             job.status = JobStatus.QUEUED

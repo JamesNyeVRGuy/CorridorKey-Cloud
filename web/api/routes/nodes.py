@@ -739,15 +739,12 @@ def _release_jobs_of_restarted_node(node_id: str) -> None:
     from ..reaper import release_job
 
     queue = get_queue()
-    released_any = False
     for job in list(queue.running_jobs):
         if job.status == JobStatus.RUNNING and job.claimed_by == node_id:
             outcome = release_job(queue, job)
             if outcome is not None:
-                released_any = True
                 logger.warning("Node %s restarted while running job %s; job is now %s", node_id, job.id, outcome.value)
-    if released_any:
-        get_node_state().set_idle(node_id)
+    get_node_state().set_idle(node_id)
 
 
 @router.post("/register")

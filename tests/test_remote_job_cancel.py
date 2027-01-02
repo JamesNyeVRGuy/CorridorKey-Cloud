@@ -152,6 +152,44 @@ def test_restarted_node_does_not_revive_a_cancelled_job(server):
     assert server.status(job) == JobStatus.CANCELLED
 
 
+def test_restarted_node_without_jobs_is_idle(server):
+    server.nodes.set_busy(NODE, "gone-job")
+    server.register(restarted=True)
+    assert server.nodes.get_node(NODE).status == "online"
+
+
+def _before_requeue(server, monkeypatch, action):
+    """Run *action* after release_job looked for a cancel and before the job goes back to the queue."""
+    requeue = server.jobs.requeue_job
+
+    def late(job):
+        action(server.jobs.find_job_by_id(job.id))
+        return requeue(job)
+
+    monkeypatch.setattr(server.jobs, "requeue_job", late)
+
+
+def test_job_finished_just_before_it_is_taken_away_stays_finished(server, monkeypatch):
+    sent = []
+    monkeypatch.setattr(reaper.manager, "send_job_status", lambda _id, status, **_k: sent.append(status))
+    job = server.start_job()
+    _before_requeue(server, monkeypatch, server.jobs.complete_job)
+    reaper._reap_once(server.jobs, SimpleNamespace(get_node=lambda _id: None))
+    assert server.status(job) == JobStatus.COMPLETED
+    assert server.jobs.queue_snapshot == []
+    assert sent == []
+    assert server.failures == []
+
+
+def test_cancel_just_before_the_requeue_still_cancels(server, monkeypatch):
+    job = server.start_job()
+    _before_requeue(server, monkeypatch, server.jobs.cancel_job)
+    # Also what the worker does when every GPU turned out to be busy.
+    assert reaper.release_job(server.jobs, job) == JobStatus.CANCELLED
+    assert server.status(job) == JobStatus.CANCELLED
+    assert server.jobs.running_jobs == []
+
+
 def test_reregistering_a_live_node_keeps_its_job(server):
     job = server.start_job()
     server.register()
