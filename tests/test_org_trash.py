@@ -40,7 +40,6 @@ DAY = 86400
 @pytest.fixture
 def env(migrated_postgres, tmp_path, monkeypatch):
     """Org store, job queue, node registry, and base clips dir on Postgres."""
-    is_pg = True
 
     monkeypatch.setattr(orgs_mod, "_org_store", None)
     monkeypatch.setattr(node_tokens, "_store", None)
@@ -82,7 +81,6 @@ def env(migrated_postgres, tmp_path, monkeypatch):
         nodes=nodes,
         base=tmp_path,
         audits=audits,
-        is_pg=is_pg,
     )
     orgs_mod._org_store = None
     node_tokens._store = None
