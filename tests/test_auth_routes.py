@@ -144,7 +144,7 @@ class FakeGoTrue:
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(migrated_postgres, tmp_path, monkeypatch):
     from web.api import rate_limit
 
     auth_routes._resend_cooldowns.clear()
@@ -1489,23 +1489,20 @@ def test_password_change_warns_when_the_cutoff_cannot_be_saved(browsers, monkeyp
     assert len(attempts) == 2
 
 
-def test_reset_password_refuses_every_earlier_token(browsers, monkeypatch):
-    import time
-    import types
-
-    from web.api import users
+def test_reset_password_refuses_every_earlier_token(browsers):
+    from web.api.database import get_pg_conn
 
     client, _fake, store, a, b, closed = browsers
-    # Backdate the cut-off, so the later sign-in needs no waiting.
-    past = time.time() - 10
-    monkeypatch.setattr(users, "time", types.SimpleNamespace(time=lambda: past))
     ticket = auth_routes._issue_reset_ticket(UID)
     r = client.post("/api/auth/reset-password", json={"reset_token": ticket, "new_password": "new-pw-1234"})
     assert r.json() == {"status": "ok", "other_sessions_revoked": True}
     assert closed == [((UID, 4001), {"keep_session": ""})]
     for token in (a, b):
         assert client.get("/api/thing", headers=_bearer(token)).json() == REVOKED
-    # Signing in again gives a token from after the cut-off.
+    # Backdate the cut-off so the later sign-in token is not in the future.
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE ck.users SET tokens_valid_after = tokens_valid_after - 10 WHERE user_id = %s", (UID,))
     newer = _access_token("sess-c", iat=int(store.get_user(UID).tokens_valid_after) + 1)
     assert client.get("/api/thing", headers=_bearer(newer)).status_code == 200
 
@@ -1550,16 +1547,19 @@ def test_reset_without_a_local_record_has_nothing_to_warn_about(env):
     assert client.post("/api/auth/reset-password", json=body).json()["other_sessions_revoked"] is True
 
 
-def test_cutoff_never_moves_back(env, monkeypatch):
-    import types
-
-    from web.api import users
+def test_cutoff_never_moves_back(env):
+    from web.api.database import get_pg_conn
 
     _, _fake, store = env
     store.record_signup(UID, "owner@example.com")
-    monkeypatch.setattr(users, "time", types.SimpleNamespace(time=lambda: 1000))
-    store.revoke_tokens(UID, "first")
-    monkeypatch.setattr(users, "time", types.SimpleNamespace(time=lambda: 910))  # a slow replica
+    # Seed a cut-off ahead of Postgres's clock_timestamp(), like a faster replica wrote.
+    future = 4_000_000_000
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ck.users SET tokens_valid_after = %s, kept_session_id = 'first' WHERE user_id = %s",
+                (future, UID),
+            )
     store.revoke_tokens(UID, "second")
     record = store.get_user(UID)
-    assert (record.tokens_valid_after, record.kept_session_id) == (1000, "second")
+    assert (record.tokens_valid_after, record.kept_session_id) == (future, "second")

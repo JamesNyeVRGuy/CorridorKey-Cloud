@@ -13,7 +13,7 @@ TOKEN = "tok-owner-1"
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(migrated_postgres, tmp_path, monkeypatch):
     from web.api import node_tokens
 
     store = UserStore()

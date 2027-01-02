@@ -107,7 +107,7 @@ def _clean_env(monkeypatch):
 
 
 @pytest.fixture
-def env(monkeypatch):
+def env(migrated_postgres, monkeypatch):
     from web.api import rate_limit
 
     store, gotrue = UserStore(), GoTrue()
