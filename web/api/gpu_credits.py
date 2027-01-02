@@ -36,6 +36,7 @@ def _pg_conn():
             raise RuntimeError(_PG_REQUIRED)
         yield conn
 
+
 # Starter credits granted to new orgs on user approval (GPU-seconds, 1:1).
 # Default 7200 = 2 hours. Set to 0 to disable.
 STARTER_CREDITS = float(os.environ.get("CK_STARTER_CREDITS", "7200").strip())
