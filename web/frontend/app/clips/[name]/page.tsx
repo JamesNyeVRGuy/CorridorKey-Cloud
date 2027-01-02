@@ -211,12 +211,14 @@ export default function ClipDetailPage() {
     if (next.frame_count > 0) setCostEstimates(estimates);
   }, []);
 
+  const listSeen = useRef("");
   const loadClip = useCallback(async () => {
     setError(null);
     try {
       const res = await fetchClip();
       applyClip(res.clip, res.estimates);
     } catch (e) {
+      listSeen.current = ""; // the next refresh of the clip list tries again
       setError(errMsg(e));
     } finally {
       setLoading(false);
@@ -254,7 +256,6 @@ export default function ClipDetailPage() {
   });
 
   // Refresh when the clips store reports a new state, preview revision or deletion date.
-  const listSeen = useRef("");
   useEffect(() => {
     if (allClips.length === 0 || loading || !clip) return;
     const updated = allClips.find((c) => c.name === clipName);

@@ -10,7 +10,8 @@ const signature = (clip: Shown) =>
  *
  * True at most once per change of the list entry, so a page that stays different
  * from the list (a newer date, or a failed load) cannot reload without end.
- * `seen` remembers the last list entry between calls.
+ * `seen` remembers the last list entry between calls. Clear it after a failed load,
+ * so the next read of the list tries again.
  */
 export function listNeedsReload(seen: { current: string }, listed: Shown | undefined, shown: Shown): boolean {
 	if (!listed) return false;
