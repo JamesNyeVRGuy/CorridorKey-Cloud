@@ -4,6 +4,7 @@ import { useEffect, useId, useRef } from 'react';
 import type { Job } from '@/lib/api';
 import type { NodeInfo } from '@/lib/stores/nodes';
 import {
+	formatAgentVersion,
 	formatRelativeHeartbeat,
 	getNodeStatus,
 	getNodeStatusLabel,
@@ -241,7 +242,7 @@ export default function NodeDetailPanel({ node, runningJobs, open = true, onClos
 						<div className={styles.metaPair}>
 							<span className={styles.metaLabel}>Version</span>
 							<span className={styles.metaValue}>
-								{node.agent_version?.substring(0, 8) || '—'}
+								{formatAgentVersion(node.agent_version)}
 								{isOutdated && <span className={styles.outdatedTag}>Outdated</span>}
 							</span>
 						</div>

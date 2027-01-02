@@ -528,3 +528,9 @@ export function buildGraphAriaLabel(nodes: GraphNodeInput[], nowSec: number = Da
 	}
 	return `Render farm 3D graph: ${online} nodes online, ${busy} busy, ${remote.length} total`;
 }
+
+/** Released nodes report a version (2.0.0), other builds a commit, which is shortened. */
+export function formatAgentVersion(version: string | undefined): string {
+	if (!version) return '—';
+	return version.includes('.') ? version : version.substring(0, 8);
+}

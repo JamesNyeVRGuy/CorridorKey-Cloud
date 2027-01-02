@@ -698,7 +698,7 @@ def get_node_setup_info(request: Request):
 
     return {
         "main_url": main_url,
-        "image": "ghcr.io/jamesnyevrguy/corridorkey-node:cloud",
+        "image": "ghcr.io/jamesnyevrguy/corridorkey-node:nvidia",
         "compose_template": "docker-compose.node-hardened.yml",
         "env_vars": {
             "CK_MAIN_URL": {"required": True, "desc": "Main server URL", "default": main_url},
