@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from backend import project as project_mod
 from backend.clip_state import scan_clips_dir
-from web.api import clip_retention
+from web.api import clip_retention, deps
 from web.api.routes import clips as clips_routes
 from web.api.routes import projects as projects_routes
 
@@ -21,7 +21,7 @@ def root(tmp_path, monkeypatch):
     base.mkdir()
     service = SimpleNamespace(scan_clips=lambda d: scan_clips_dir(d, allow_standalone_videos=False))
     monkeypatch.setattr(clips_routes, "get_service", lambda: service)
-    monkeypatch.setattr(clips_routes, "get_queue", lambda: SimpleNamespace(running_jobs=[]), raising=False)
+    monkeypatch.setattr(deps, "get_queue", lambda: SimpleNamespace(running_jobs=[]))
     for module in (clips_routes, projects_routes):
         monkeypatch.setattr(module, "resolve_clips_dir", lambda request: str(base))
     monkeypatch.setattr(clips_routes, "resolve_org_id", lambda request: None)
@@ -129,7 +129,7 @@ def test_running_job_blocks_folder_delete_and_move(root, monkeypatch):
     _clip(root, "p", "a", folder="f")
     (root / "p/folders/g").mkdir(parents=True)
     queue = SimpleNamespace(running_jobs=[SimpleNamespace(clip_name="a", org_id=None)])
-    monkeypatch.setattr(clips_routes, "get_queue", lambda: queue, raising=False)
+    monkeypatch.setattr(deps, "get_queue", lambda: queue)
     before = _tree(root)
     assert "processed" in _refused(409, _delete_folder)
     assert "processed" in _refused(409, _move, "a", "p", target_folder="g")

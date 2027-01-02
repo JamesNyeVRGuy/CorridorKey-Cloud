@@ -34,7 +34,7 @@ from backend.project import (
 
 from .. import media_sandbox
 from ..clip_retention import load_retention_context
-from ..deps import get_queue, get_service
+from ..deps import get_service
 from ..distributed import SharedLock
 from ..org_isolation import resolve_clips_dir, resolve_org_id
 from ..schemas import (
@@ -569,6 +569,8 @@ def _pick_clip(clips_dir: str, name: str, source_project: str | None, source_fol
 
 def is_processing(request: Request, name: str) -> bool:
     """True while a job is running on a clip of this name in the caller's org."""
+    from ..deps import get_queue
+
     org_id = resolve_org_id(request)
     return any(
         job.clip_name == name and (not org_id or not job.org_id or job.org_id == org_id)
