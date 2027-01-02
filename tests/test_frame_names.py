@@ -342,6 +342,7 @@ def test_end_to_end_node_range_with_outside_collision(tmp_path: Path, monkeypatc
     app = FastAPI()
     app.include_router(nodes_routes.router)
     app.dependency_overrides[nodes_routes._check_node_auth] = lambda: None
+    monkeypatch.setattr(nodes_routes, "_get_node_owner_id", lambda *_: None)
     client = TestClient(app)
 
     class Proxy:
@@ -450,6 +451,7 @@ def test_claim_payload_reports_trailing_for_normal_and_omits_for_shared(tmp_path
     app = FastAPI()
     app.include_router(nodes_routes.router)
     app.dependency_overrides[nodes_routes._check_node_auth] = lambda: None
+    monkeypatch.setattr(nodes_routes, "_get_node_owner_id", lambda *_: None)
     client = TestClient(app)
 
     http_job = GPUJob(JobType.INFERENCE, "shot")

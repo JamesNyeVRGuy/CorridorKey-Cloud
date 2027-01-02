@@ -15,7 +15,6 @@ from fastapi import BackgroundTasks, HTTPException
 
 from backend.job_queue import GPUJob, GPUJobQueue, JobStatus, JobType
 from tests.test_legacy_state_import_postgres import _rows, backend, downgrade_to  # noqa: F401  (fixture)
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import (
     clip_retention,
     credit_guard,
@@ -38,12 +37,10 @@ HOUR = 3600
 DAY = 86400
 
 
-@pytest.fixture(params=["json", "postgres"])
-def env(request, tmp_path, monkeypatch):
-    """Org store, job queue, node registry, and base clips dir on JSON and Postgres."""
-    is_pg = request.param == "postgres"
-    if is_pg:
-        request.getfixturevalue("backend")
+@pytest.fixture
+def env(migrated_postgres, tmp_path, monkeypatch):
+    """Org store, job queue, node registry, and base clips dir on Postgres."""
+    is_pg = True
 
     monkeypatch.setattr(orgs_mod, "_org_store", None)
     monkeypatch.setattr(node_tokens, "_store", None)

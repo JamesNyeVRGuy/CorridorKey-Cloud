@@ -16,16 +16,15 @@ atomic statement, eliminating the race. On first use, `_ensure_migrated`
 copies any legacy blob into ck.users and backfills missing users from
 auth.users so nothing is lost.
 
-A storage backend other than Postgres (the in-memory one used by tests)
-gets the single-process blob layout instead.
+Postgres is required; there is no JSON fallback.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -87,6 +86,18 @@ LEGACY_REJECTED_REASON = "Rejected in legacy approval queue"
 # 100 years matches what Supabase Studio's "ban forever" writes.
 _GOTRUE_BAN_INTERVAL = "100 years"
 _GOTRUE_BAN_SET = f"CASE WHEN %s THEN now() + interval '{_GOTRUE_BAN_INTERVAL}' ELSE NULL END"
+_PG_REQUIRED = "CorridorKey needs Postgres for user accounts: set CK_DATABASE_URL"
+
+
+@contextmanager
+def _pg_conn():
+    """Yield a Postgres connection or fail closed when Postgres is unavailable."""
+    from .database import get_pg_conn
+
+    with get_pg_conn() as conn:
+        if conn is None:
+            raise RuntimeError(_PG_REQUIRED)
+        yield conn
 
 
 def _gotrue_has_banned_until(cur) -> bool:
@@ -112,14 +123,7 @@ def _mirror_gotrue_ban(cur, user_ids: list[str], banned: bool) -> int:
     return cur.rowcount
 
 
-LEGACY_BLOB_KEY = "users_legacy_approvals"
 MIGRATION_MARKER_KEY = "auth_v2_migrated"
-
-
-def _record_from_dict(data: dict[str, Any]) -> UserRecord:
-    """Build a record from a blob dict, ignoring derived/unknown keys such as ``banned``."""
-    known = UserRecord.__dataclass_fields__
-    return UserRecord(**{k: v for k, v in data.items() if k in known})
 
 
 def _row_to_record(row: tuple) -> UserRecord:
@@ -143,15 +147,10 @@ def _row_to_record(row: tuple) -> UserRecord:
 
 
 class UserStore:
-    """Manages user records. Prefers ck.users when Postgres is available."""
+    """Manages user records in ck.users."""
 
     def __init__(self):
-        from .database import PostgresBackend, get_storage
-
-        self._storage = get_storage()
-        self._use_pg = isinstance(self._storage, PostgresBackend)
         self._migrated = False
-        self._blob_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Migration
@@ -164,7 +163,7 @@ class UserStore:
         NOTHING guards against duplicate inserts if multiple containers
         race the first call.
         """
-        if self._migrated or not self._use_pg:
+        if self._migrated:
             return
         from .database import get_pg_conn
 
@@ -443,87 +442,33 @@ class UserStore:
         return {uid for uid, legacy_tier in cur.fetchall() if legacy_tier == "rejected"}
 
     # ------------------------------------------------------------------
-    # Blob layout (non-Postgres storage backends, i.e. tests)
+    # Public API
     # ------------------------------------------------------------------
-
-    def _blob_snapshot_legacy(self, users: dict[str, dict]) -> None:
-        """Blob twin of ck.legacy_user_approvals: first snapshot per user wins."""
-        snap = self._storage.get_setting(LEGACY_BLOB_KEY, {}) or {}
-        added = False
-        for uid, rec in users.items():
-            if uid in snap or not isinstance(rec, dict):
-                continue
-            if rec.get("auth_v2_signup"):
-                continue
-            if rec.get("approved_at") or rec.get("approved_by") or rec.get("tier") in ("pending", "rejected"):
-                snap[uid] = {
-                    "user_id": uid,
-                    "email": rec.get("email"),
-                    "legacy_tier": rec.get("tier"),
-                    "signed_up_at": rec.get("signed_up_at") or 0.0,
-                    "approved_at": rec.get("approved_at") or 0.0,
-                    "approved_by": rec.get("approved_by") or "",
-                    "migrated_at": time.time(),
-                }
-                added = True
-        if added:
-            self._storage.set_setting(LEGACY_BLOB_KEY, snap)
 
     def get_legacy_approval(self, user_id: str) -> dict[str, Any] | None:
         """Read-only: the legacy approval snapshot for a user, or None."""
         self._ensure_migrated()
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    cur.execute(
-                        """SELECT user_id, email, legacy_tier, signed_up_at, approved_at, approved_by, migrated_at
-                           FROM ck.legacy_user_approvals WHERE user_id = %s""",
-                        (user_id,),
-                    )
-                    row = cur.fetchone()
-                    cur.close()
-                    if row is None:
-                        return None
-                    keys = (
-                        "user_id",
-                        "email",
-                        "legacy_tier",
-                        "signed_up_at",
-                        "approved_at",
-                        "approved_by",
-                        "migrated_at",
-                    )
-                    return dict(zip(keys, row, strict=True))
-        self._blob_load()
-        return (self._storage.get_setting(LEGACY_BLOB_KEY, {}) or {}).get(user_id)
-
-    def _blob_load(self) -> dict[str, dict]:
-        users = self._storage.get_setting("users", {})
-        # Same one-shot legacy migration as the Postgres path: snapshot, then
-        # rejected -> banned + pending. Never repeated, so it cannot keep
-        # snapshotting new accounts or re-ban an admin-unbanned user.
-        if self._storage.get_setting(MIGRATION_MARKER_KEY, None):
-            return users
-        self._blob_snapshot_legacy(users)
-        for rec in users.values():
-            if isinstance(rec, dict) and rec.get("tier") == "rejected":
-                rec["tier"] = "pending"
-                rec["banned_at"] = rec.get("banned_at") or time.time()
-                rec["banned_by"] = rec.get("banned_by") or "migration"
-                rec["ban_reason"] = rec.get("ban_reason") or LEGACY_REJECTED_REASON
-        self._storage.set_setting("users", users)
-        self._storage.set_setting(MIGRATION_MARKER_KEY, {"at": time.time()})
-        return users
-
-    def _blob_save(self, users: dict[str, dict]) -> None:
-        self._storage.set_setting("users", users)
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """SELECT user_id, email, legacy_tier, signed_up_at, approved_at, approved_by, migrated_at
+                   FROM ck.legacy_user_approvals WHERE user_id = %s""",
+                (user_id,),
+            )
+            row = cur.fetchone()
+            cur.close()
+            if row is None:
+                return None
+            keys = (
+                "user_id",
+                "email",
+                "legacy_tier",
+                "signed_up_at",
+                "approved_at",
+                "approved_by",
+                "migrated_at",
+            )
+            return dict(zip(keys, row, strict=True))
 
     def record_signup(
         self,
@@ -536,77 +481,41 @@ class UserStore:
     ) -> UserRecord:
         """Record a new user signup. Idempotent: returns existing record if present."""
         self._ensure_migrated()
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    cur.execute(
-                        f"""INSERT INTO ck.users ({_BASE_COLS})
-                            VALUES (%s, %s, 'pending', %s, %s, %s, %s, %s, 0, '')
-                            ON CONFLICT (user_id) DO NOTHING
-                            RETURNING {_COLS}""",
-                        (user_id, email, name, company, role, use_case, time.time()),
-                    )
-                    row = cur.fetchone()
-                    if row is None:
-                        cur.execute(f"SELECT {_COLS} FROM ck.users WHERE user_id = %s", (user_id,))
-                        row = cur.fetchone()
-                    cur.close()
-                    if row is not None:
-                        return _row_to_record(row)
-
-        # Blob fallback
-        users = self._blob_load()
-        if user_id in users:
-            return _record_from_dict(users[user_id])
-        record = UserRecord(
-            user_id=user_id,
-            email=email,
-            tier="pending",
-            name=name,
-            company=company,
-            role=role,
-            use_case=use_case,
-            signed_up_at=time.time(),
-        )
-        users[user_id] = record.to_dict()
-        users[user_id]["auth_v2_signup"] = True
-        self._blob_save(users)
-        return record
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"""INSERT INTO ck.users ({_BASE_COLS})
+                    VALUES (%s, %s, 'pending', %s, %s, %s, %s, %s, 0, '')
+                    ON CONFLICT (user_id) DO NOTHING
+                    RETURNING {_COLS}""",
+                (user_id, email, name, company, role, use_case, time.time()),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(f"SELECT {_COLS} FROM ck.users WHERE user_id = %s", (user_id,))
+                row = cur.fetchone()
+            cur.close()
+            if row is None:
+                raise RuntimeError(f"Could not record signup for user {user_id}")
+            return _row_to_record(row)
 
     def get_user(self, user_id: str) -> UserRecord | None:
         self._ensure_migrated()
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    cur.execute(f"SELECT {_COLS} FROM ck.users WHERE user_id = %s", (user_id,))
-                    row = cur.fetchone()
-                    cur.close()
-                    return _row_to_record(row) if row else None
-        data = self._blob_load().get(user_id)
-        return _record_from_dict(data) if data else None
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT {_COLS} FROM ck.users WHERE user_id = %s", (user_id,))
+            row = cur.fetchone()
+            cur.close()
+            return _row_to_record(row) if row else None
 
     def get_user_by_email(self, email: str) -> UserRecord | None:
         self._ensure_migrated()
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    cur.execute(f"SELECT {_COLS} FROM ck.users WHERE lower(email) = lower(%s) LIMIT 1", (email,))
-                    row = cur.fetchone()
-                    cur.close()
-                    return _row_to_record(row) if row else None
-        for data in self._blob_load().values():
-            if str(data.get("email", "")).lower() == email.lower():
-                return _record_from_dict(data)
-        return None
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT {_COLS} FROM ck.users WHERE lower(email) = lower(%s) LIMIT 1", (email,))
+            row = cur.fetchone()
+            cur.close()
+            return _row_to_record(row) if row else None
 
     def link_uuid(self, email: str, real_uuid: str) -> UserRecord | None:
         """Re-key an email-based signup record to the real Supabase UUID (CRKY-61).
@@ -615,40 +524,24 @@ class UserStore:
         mismatch where user_id was set to the email address.
         """
         self._ensure_migrated()
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    # Real UUID already present — nothing to do.
-                    cur.execute(f"SELECT {_COLS} FROM ck.users WHERE user_id = %s", (real_uuid,))
-                    row = cur.fetchone()
-                    if row:
-                        cur.close()
-                        return _row_to_record(row)
-                    # Re-key the email row if it exists.
-                    cur.execute(
-                        f"""UPDATE ck.users SET user_id = %s
-                            WHERE user_id = %s
-                            RETURNING {_COLS}""",
-                        (real_uuid, email),
-                    )
-                    row = cur.fetchone()
-                    cur.close()
-                    return _row_to_record(row) if row else None
-
-        users = self._blob_load()
-        if real_uuid in users:
-            return _record_from_dict(users[real_uuid])
-        email_record = users.get(email)
-        if not email_record:
-            return None
-        del users[email]
-        email_record["user_id"] = real_uuid
-        users[real_uuid] = email_record
-        self._blob_save(users)
-        return _record_from_dict(email_record)
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            # Real UUID already present — nothing to do.
+            cur.execute(f"SELECT {_COLS} FROM ck.users WHERE user_id = %s", (real_uuid,))
+            row = cur.fetchone()
+            if row:
+                cur.close()
+                return _row_to_record(row)
+            # Re-key the email row if it exists.
+            cur.execute(
+                f"""UPDATE ck.users SET user_id = %s
+                    WHERE user_id = %s
+                    RETURNING {_COLS}""",
+                (real_uuid, email),
+            )
+            row = cur.fetchone()
+            cur.close()
+            return _row_to_record(row) if row else None
 
     def list_users(
         self,
@@ -667,34 +560,21 @@ class UserStore:
         are excluded from pending and active; ``pending`` is "email not
         confirmed yet"). ``since`` keeps users who signed up at or after that
         epoch. ``limit`` and ``offset`` control pagination and are pushed
-        into the SQL query on the Postgres path. Pass ``limit=None`` for
-        "no limit" (retained so existing internal callers that want every
-        row don't break).
+        into the SQL query. Pass ``limit=None`` for "no limit" (retained so
+        existing internal callers that want every row don't break).
         """
         self._ensure_migrated()
         where, params = self._build_where(tier_filter, q, status, since)
-
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    sql = f"SELECT {_COLS} FROM ck.users{where} ORDER BY signed_up_at DESC"
-                    if limit is not None:
-                        sql += " LIMIT %s OFFSET %s"
-                        params = (*params, int(limit), int(offset))
-                    cur.execute(sql, params)
-                    rows = cur.fetchall()
-                    cur.close()
-                    return [_row_to_record(r) for r in rows]
-
-        records = [_record_from_dict(v) for v in self._blob_load().values()]
-        records = [r for r in records if self._matches(r, tier_filter, q, status, since)]
-        records.sort(key=lambda r: r.signed_up_at, reverse=True)
-        if limit is not None:
-            records = records[offset : offset + int(limit)]
-        return records
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            sql = f"SELECT {_COLS} FROM ck.users{where} ORDER BY signed_up_at DESC"
+            if limit is not None:
+                sql += " LIMIT %s OFFSET %s"
+                params = (*params, int(limit), int(offset))
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+            cur.close()
+            return [_row_to_record(r) for r in rows]
 
     def count_users(
         self,
@@ -707,21 +587,12 @@ class UserStore:
         """Count users matching the given tier/search/status filter."""
         self._ensure_migrated()
         where, params = self._build_where(tier_filter, q, status, since)
-
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    cur.execute(f"SELECT COUNT(*) FROM ck.users{where}", params)
-                    row = cur.fetchone()
-                    cur.close()
-                    return int(row[0] or 0)
-
-        return sum(
-            1 for v in self._blob_load().values() if self._matches(_record_from_dict(v), tier_filter, q, status, since)
-        )
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT COUNT(*) FROM ck.users{where}", params)
+            row = cur.fetchone()
+            cur.close()
+            return int(row[0] or 0)
 
     @staticmethod
     def _build_where(
@@ -749,74 +620,34 @@ class UserStore:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, tuple(params)
 
-    @staticmethod
-    def _matches(
-        r: UserRecord, tier_filter: str | None, q: str | None, status: str | None = None, since: float | None = None
-    ) -> bool:
-        if tier_filter and r.tier != tier_filter:
-            return False
-        if status == "banned" and not r.banned:
-            return False
-        if status == "pending" and (r.tier != "pending" or r.banned):
-            return False
-        if status == "active" and (r.tier == "pending" or r.banned):
-            return False
-        if since is not None and r.signed_up_at < since:
-            return False
-        if q:
-            needle = q.lower()
-            if (
-                needle not in (r.email or "").lower()
-                and needle not in (r.name or "").lower()
-                and needle not in (r.company or "").lower()
-            ):
-                return False
-        return True
-
     def set_tier(self, user_id: str, tier: str, approved_by: str = "") -> UserRecord | None:
         """Update a user's tier. Also mirrors to Supabase auth.users."""
         self._ensure_migrated()
-        result: UserRecord | None = None
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    if tier == "pending":
-                        cur.execute(
-                            f"""UPDATE ck.users SET tier = %s
-                                WHERE user_id = %s
-                                RETURNING {_COLS}""",
-                            (tier, user_id),
-                        )
-                    else:
-                        # approved_at / approved_by record the first approval
-                        # and are never overwritten or cleared by a later
-                        # tier change.
-                        cur.execute(
-                            f"""UPDATE ck.users
-                                SET tier = %s,
-                                    approved_at = CASE WHEN COALESCE(approved_at, 0) = 0 THEN %s ELSE approved_at END,
-                                    approved_by = CASE WHEN COALESCE(approved_by, '') = '' THEN %s ELSE approved_by END
-                                WHERE user_id = %s
-                                RETURNING {_COLS}""",
-                            (tier, time.time(), approved_by, user_id),
-                        )
-                    row = cur.fetchone()
-                    cur.close()
-                    result = _row_to_record(row) if row else None
-        else:
-            users = self._blob_load()
-            if user_id in users:
-                users[user_id]["tier"] = tier
-                if tier != "pending":
-                    if not users[user_id].get("approved_at"):
-                        users[user_id]["approved_at"] = time.time()
-                    if not users[user_id].get("approved_by"):
-                        users[user_id]["approved_by"] = approved_by
-                self._blob_save(users)
-                result = _record_from_dict(users[user_id])
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            if tier == "pending":
+                cur.execute(
+                    f"""UPDATE ck.users SET tier = %s
+                        WHERE user_id = %s
+                        RETURNING {_COLS}""",
+                    (tier, user_id),
+                )
+            else:
+                # approved_at / approved_by record the first approval
+                # and are never overwritten or cleared by a later
+                # tier change.
+                cur.execute(
+                    f"""UPDATE ck.users
+                        SET tier = %s,
+                            approved_at = CASE WHEN COALESCE(approved_at, 0) = 0 THEN %s ELSE approved_at END,
+                            approved_by = CASE WHEN COALESCE(approved_by, '') = '' THEN %s ELSE approved_by END
+                        WHERE user_id = %s
+                        RETURNING {_COLS}""",
+                    (tier, time.time(), approved_by, user_id),
+                )
+            row = cur.fetchone()
+            cur.close()
+            result = _row_to_record(row) if row else None
 
         _update_supabase_tier(user_id, tier)
         return result
@@ -830,37 +661,20 @@ class UserStore:
         approved_by are only filled in when still empty.
         """
         self._ensure_migrated()
-        result: UserRecord | None = None
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    cur.execute(
-                        f"""UPDATE ck.users
-                            SET tier = 'member',
-                                approved_at = CASE WHEN COALESCE(approved_at, 0) = 0 THEN %s ELSE approved_at END,
-                                approved_by = CASE WHEN COALESCE(approved_by, '') = '' THEN %s ELSE approved_by END
-                            WHERE user_id = %s AND tier = 'pending'
-                            RETURNING {_COLS}""",
-                        (time.time(), activated_by, user_id),
-                    )
-                    row = cur.fetchone()
-                    cur.close()
-                    result = _row_to_record(row) if row else None
-        else:
-            with self._blob_lock:
-                users = self._blob_load()
-                rec = users.get(user_id)
-                if rec is not None and rec.get("tier") == "pending":
-                    rec["tier"] = "member"
-                    if not rec.get("approved_at"):
-                        rec["approved_at"] = time.time()
-                    if not rec.get("approved_by"):
-                        rec["approved_by"] = activated_by
-                    self._blob_save(users)
-                    result = _record_from_dict(rec)
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"""UPDATE ck.users
+                    SET tier = 'member',
+                        approved_at = CASE WHEN COALESCE(approved_at, 0) = 0 THEN %s ELSE approved_at END,
+                        approved_by = CASE WHEN COALESCE(approved_by, '') = '' THEN %s ELSE approved_by END
+                    WHERE user_id = %s AND tier = 'pending'
+                    RETURNING {_COLS}""",
+                (time.time(), activated_by, user_id),
+            )
+            row = cur.fetchone()
+            cur.close()
+            result = _row_to_record(row) if row else None
 
         if result is not None:
             _update_supabase_tier(user_id, "member")
@@ -873,42 +687,29 @@ class UserStore:
         so a banned user is refused at sign-in and token refresh as well as by this API.
         """
         self._ensure_migrated()
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    params = (banned_at, banned_by if banned_at else None, reason if banned_at else None, user_id)
-                    update_ck = f"""UPDATE ck.users
-                            SET banned_at = %s, banned_by = %s, ban_reason = %s
-                            WHERE user_id = %s
-                            RETURNING {_COLS}"""
-                    if _gotrue_has_banned_until(cur):
-                        # One statement, so the two tables cannot disagree.
-                        cur.execute(
-                            f"""WITH u AS ({update_ck}),
-                                g AS (
-                                    UPDATE auth.users SET banned_until = {_GOTRUE_BAN_SET}
-                                    WHERE id::text IN (SELECT user_id FROM u)
-                                )
-                                SELECT {_COLS} FROM u""",
-                            (*params, banned_at is not None),
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            params = (banned_at, banned_by if banned_at else None, reason if banned_at else None, user_id)
+            update_ck = f"""UPDATE ck.users
+                    SET banned_at = %s, banned_by = %s, ban_reason = %s
+                    WHERE user_id = %s
+                    RETURNING {_COLS}"""
+            if _gotrue_has_banned_until(cur):
+                # One statement, so the two tables cannot disagree.
+                cur.execute(
+                    f"""WITH u AS ({update_ck}),
+                        g AS (
+                            UPDATE auth.users SET banned_until = {_GOTRUE_BAN_SET}
+                            WHERE id::text IN (SELECT user_id FROM u)
                         )
-                    else:
-                        cur.execute(update_ck, params)
-                    row = cur.fetchone()
-                    cur.close()
-                    return _row_to_record(row) if row else None
-
-        users = self._blob_load()
-        if user_id not in users:
-            return None
-        users[user_id]["banned_at"] = banned_at or 0.0
-        users[user_id]["banned_by"] = banned_by if banned_at else ""
-        users[user_id]["ban_reason"] = reason if banned_at else ""
-        self._blob_save(users)
-        return _record_from_dict(users[user_id])
+                        SELECT {_COLS} FROM u""",
+                    (*params, banned_at is not None),
+                )
+            else:
+                cur.execute(update_ck, params)
+            row = cur.fetchone()
+            cur.close()
+            return _row_to_record(row) if row else None
 
     def ban_user(self, user_id: str, banned_by: str, reason: str = "") -> UserRecord | None:
         """Ban a user without touching their tier. Returns None if the user does not exist."""
@@ -920,28 +721,17 @@ class UserStore:
 
     def update_name(self, user_id: str, name: str) -> UserRecord | None:
         self._ensure_migrated()
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    cur.execute(
-                        f"""UPDATE ck.users SET name = %s
-                            WHERE user_id = %s
-                            RETURNING {_COLS}""",
-                        (name, user_id),
-                    )
-                    row = cur.fetchone()
-                    cur.close()
-                    return _row_to_record(row) if row else None
-
-        users = self._blob_load()
-        if user_id not in users:
-            return None
-        users[user_id]["name"] = name
-        self._blob_save(users)
-        return _record_from_dict(users[user_id])
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"""UPDATE ck.users SET name = %s
+                    WHERE user_id = %s
+                    RETURNING {_COLS}""",
+                (name, user_id),
+            )
+            row = cur.fetchone()
+            cur.close()
+            return _row_to_record(row) if row else None
 
     def revoke_tokens(self, user_id: str, keep_session: str = "") -> bool:
         """Refuse access tokens issued until now. Returns False if there is no such user.
@@ -950,52 +740,29 @@ class UserStore:
         moves back. The kept session is always the latest change's.
         """
         self._ensure_migrated()
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    cur.execute(
-                        """UPDATE ck.users SET
-                               tokens_valid_after = GREATEST(
-                                   COALESCE(tokens_valid_after, 0), FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))
-                               ),
-                               kept_session_id = %s
-                           WHERE user_id = %s""",
-                        (keep_session, user_id),
-                    )
-                    changed = cur.rowcount > 0
-                    cur.close()
-                    return changed
-
-        users = self._blob_load()
-        if user_id not in users:
-            return False
-        users[user_id]["tokens_valid_after"] = max(users[user_id].get("tokens_valid_after") or 0, int(time.time()))
-        users[user_id]["kept_session_id"] = keep_session
-        self._blob_save(users)
-        return True
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """UPDATE ck.users SET
+                       tokens_valid_after = GREATEST(
+                           COALESCE(tokens_valid_after, 0), FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))
+                       ),
+                       kept_session_id = %s
+                   WHERE user_id = %s""",
+                (keep_session, user_id),
+            )
+            changed = cur.rowcount > 0
+            cur.close()
+            return changed
 
     def delete_user(self, user_id: str) -> bool:
         self._ensure_migrated()
-        if self._use_pg:
-            from .database import get_pg_conn
-
-            with get_pg_conn() as conn:
-                if conn is not None:
-                    cur = conn.cursor()
-                    cur.execute("DELETE FROM ck.users WHERE user_id = %s", (user_id,))
-                    deleted = cur.rowcount > 0
-                    cur.close()
-                    return deleted
-
-        users = self._blob_load()
-        if user_id not in users:
-            return False
-        del users[user_id]
-        self._blob_save(users)
-        return True
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM ck.users WHERE user_id = %s", (user_id,))
+            deleted = cur.rowcount > 0
+            cur.close()
+            return deleted
 
 
 def _update_supabase_tier(user_id: str, tier: str) -> None:

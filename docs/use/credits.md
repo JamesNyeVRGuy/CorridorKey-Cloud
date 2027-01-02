@@ -57,4 +57,10 @@ By default the site deletes the **keyed results** after a number of days. Your u
 | member | 30 |
 | contributor, org_admin | 90 |
 
-The days count from when the **project** was created, not from when you add or key a clip. A clip that you add to an old project can be cleared soon. The clip page shows the date, so check it, and download what you need.
+The days count from when you added the clip, and start again each time a keying of it succeeds. Keying a part of the clip counts too. A failed or cancelled job does not, and neither does opening or downloading. Moving or renaming a clip never makes its date earlier.
+
+A clip that was added before the site started to keep these dates counts from when its **project** was created, or for a clip in a folder, from when the folder of the clip last changed. Key it again to start the days again.
+
+The site does not clear a clip while a job for it is waiting or running. A job that has waited or run for 7 days no longer counts.
+
+The clip page shows the date once there are results. Check it, and download what you need.

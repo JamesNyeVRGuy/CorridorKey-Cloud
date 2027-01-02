@@ -21,7 +21,6 @@ from starlette.requests import Request
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.service import CorridorKeyService
 from tests.test_legacy_state_import_postgres import backend  # noqa: F401
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401
 from web.api import credit_guard as cg
 from web.api import database, distributed, redis_state, worker
 from web.api import gpu_credits as gc
@@ -539,24 +538,18 @@ def test_fix8_migration_019_downgrade_preserves_available_hours(backend, postgre
     assert after == before
 
 
-# --- 9. JSON settle keeps owner's granted_seconds ---
+# --- 9. Settle keeps owner's granted_seconds ---
 
 
-def test_fix9_json_settle_keeps_granted_seconds():
-    blob = {
-        "gpu_credits": {
-            "home": {"contributed_seconds": 7200, "consumed_seconds": 0, "free_seconds": 0, "granted_seconds": 7200},
-            "team": {"contributed_seconds": 0, "consumed_seconds": 0, "free_seconds": 0, "granted_seconds": 0},
-        }
-    }
-    st = SimpleNamespace(
-        get_setting=lambda k, d: json.loads(json.dumps(blob.get(k, d))),
-        set_setting=lambda k, v: blob.__setitem__(k, v),
-    )
-    assert gc._from_blob("home", blob["gpu_credits"]["home"]).own_allowance(2.0) == 7200.0
-    gc._settle_in_storage(st, "team", "home", 2.0)
-    assert blob["gpu_credits"]["home"]["granted_seconds"] == 7200
-    assert gc._from_blob("home", blob["gpu_credits"]["home"]).own_allowance(2.0) == 7200.0
+def test_fix9_settle_keeps_granted_seconds(migrated_postgres):
+    gc.add_contributed("home", 7200, kind="admin")
+    assert gc.get_org_credits("home").own_allowance(2.0) == 7200.0
+    gc.add_contributed("team", 3600, kind="monthly")
+    assert gc.settle_deleted_org("team", "home", 2.0) is True
+    home = gc.get_org_credits("home")
+    assert home.granted_seconds == 7200.0
+    assert home.own_allowance(2.0) == 7200.0
+    assert home.free_seconds == 3600.0
 
 
 # --- 10. Failed charge is logged with job id and amount and does not abort ---

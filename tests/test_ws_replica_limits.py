@@ -291,7 +291,7 @@ class TestCloseUserPubSub:
         assert json.loads(msg["data"]) == {"user_id": "u1", "code": 4003}
         pubsub.close()
 
-    def test_ban_user_by_admin_publishes_close_user(self, monkeypatch):
+    def test_ban_user_by_admin_publishes_close_user(self, migrated_postgres, monkeypatch):
         server = fakeredis.FakeServer()
         pub_client = fakeredis.FakeRedis(server=server, decode_responses=True)
         sub_client = fakeredis.FakeRedis(server=server, decode_responses=True)

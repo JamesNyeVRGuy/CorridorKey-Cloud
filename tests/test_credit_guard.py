@@ -8,8 +8,8 @@ from web.api.auth import UserContext
 
 
 @pytest.fixture
-def credit_env(tmp_path, monkeypatch):
-    """Set up credit enforcement environment."""
+def credit_env(migrated_postgres, monkeypatch):
+    """Set up credit enforcement environment on Postgres."""
 
     # Reset org store singleton
     import web.api.orgs as orgs_mod
@@ -23,6 +23,8 @@ def credit_env(tmp_path, monkeypatch):
 
 def _make_request(user: UserContext | None = None) -> MagicMock:
     request = MagicMock()
+    request.headers = {}
+    request.query_params = {}
     request.state.user = user
     return request
 

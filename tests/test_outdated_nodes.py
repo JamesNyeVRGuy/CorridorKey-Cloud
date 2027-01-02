@@ -41,7 +41,6 @@ def server(request, monkeypatch):
     queue = _Queue()
     monkeypatch.setattr(nodes_routes, "get_node_state", lambda: state)
     monkeypatch.setattr(nodes_routes, "get_queue", lambda: queue)
-    monkeypatch.setattr(nodes_routes, "_check_node_auth", lambda _request: None)
     monkeypatch.setattr(nodes_routes, "_check_node_identity", lambda _request, _node_id: None)
     monkeypatch.setattr(nodes_routes, "_get_node_owner_id", lambda _request, _node_id: None)
     monkeypatch.setattr(nodes_routes, "_restore_node_config", lambda _node: None)
@@ -49,6 +48,7 @@ def server(request, monkeypatch):
     monkeypatch.setattr(version, "MIN_NODE_BUILD", V2_BUILD)
     app = FastAPI()
     app.include_router(nodes_routes.router)
+    app.dependency_overrides[nodes_routes._check_node_auth] = lambda: None
     return SimpleNamespace(http=TestClient(app), queue=queue)
 
 
