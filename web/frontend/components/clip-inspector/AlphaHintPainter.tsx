@@ -244,7 +244,9 @@ export default function AlphaHintPainter({
                 type="button"
                 size="sm"
                 variant="ghost"
-                disabled={!dirty}
+                // Not `disabled`: that drops focus out of the dialog and Escape stops.
+                aria-disabled={!dirty}
+                className="aria-disabled:opacity-50"
                 onClick={() => setOps((all) => all.slice(0, -1))}
               >
                 <Undo2 aria-hidden="true" />
@@ -254,8 +256,12 @@ export default function AlphaHintPainter({
                 type="button"
                 size="sm"
                 variant="ghost"
-                disabled={!dirty && base !== "ready"}
-                onClick={() => setOps((all) => [...all, "clear"])}
+                aria-disabled={!dirty && base !== "ready"}
+                className="aria-disabled:opacity-50"
+                onClick={() => {
+                  if (dirty || base === "ready")
+                    setOps((all) => [...all, "clear"]);
+                }}
               >
                 <Trash2 aria-hidden="true" />
                 Clear
