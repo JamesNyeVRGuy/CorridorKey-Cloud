@@ -185,7 +185,8 @@ class TestWithoutPostgres:
         monkeypatch.setattr(users, "get_user_store", UserStore)
         monkeypatch.setattr(tier_limits, "AUTH_ENABLED", True)
 
-        assert auth.is_banned("u1") is True
+        with pytest.raises(auth.AccountStoreUnavailable):
+            auth.is_banned("u1")
         assert auth.effective_tier("u1", {"app_metadata": {"tier": "platform_admin"}}) == "pending"
         with pytest.raises(RuntimeError, match="needs Postgres for user accounts"):
             tier_limits.get_user_concurrent_limit("u1")

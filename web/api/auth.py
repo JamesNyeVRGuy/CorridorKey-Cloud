@@ -235,7 +235,8 @@ def is_banned(user: Any) -> bool:
     """True if the user carries a ban.
 
     ``user`` is either a user record (checked directly) or a user id (looked
-    up in the local store; fails closed on store errors).
+    up in the local store). Raises AccountStoreUnavailable if the store cannot
+    be read: callers must refuse, but that is not a ban.
     """
     if user is None or user == "":
         return False
@@ -246,8 +247,8 @@ def is_banned(user: Any) -> bool:
 
         record = get_user_store().get_user(user)
     except Exception as e:
-        logger.warning("Ban check failed closed for user %s: %s", user, type(e).__name__)
-        return True
+        logger.warning("User store unavailable: %s", type(e).__name__)
+        raise AccountStoreUnavailable from e
     return bool(record is not None and getattr(record, "banned_at", 0))
 
 

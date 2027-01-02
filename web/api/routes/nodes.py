@@ -424,7 +424,7 @@ def _check_node_auth(request: Request) -> None:
         if node_token:
             # A banned owner cannot run nodes. The ban is read live on every
             # request, so unbanning restores the same token without re-issue.
-            if node_token.created_by and server_auth.is_banned(node_token.created_by):
+            if node_token.created_by and _is_user_banned(node_token.created_by):
                 raise HTTPException(
                     status_code=403,
                     detail="Node token owner is suspended",
@@ -522,9 +522,13 @@ def _reject_node_takeover(request: Request, node_id: str) -> None:
 
 
 def _is_user_banned(owner_id: str) -> bool:
-    from ..auth import is_banned
+    from ..auth import AccountStoreUnavailable, is_banned
 
-    return is_banned(owner_id)
+    try:
+        return is_banned(owner_id)
+    except AccountStoreUnavailable as e:
+        # Nodes retry after a 503. After a 403 they drop the result of a finished job.
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable. Please try again.") from e
 
 
 def _get_node_owner_id(request: Request, node_id: str) -> str | None:
