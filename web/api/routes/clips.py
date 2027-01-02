@@ -20,14 +20,14 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile
 
-from backend.clip_state import scan_project_clips
+from backend.clip_state import scan_clips_dir
 from backend.frame_numbers import FRAME_EXTS, SUPPORTED_FRAMES_TEXT, is_sidecar_file, list_names
 from backend.project import (
     clip_places,
     compute_clip_preview_rev,
     is_image_file,
-    is_plain_name,
     is_v2_project,
+    loose_clip_project,
     move_clip_dir,
     project_has_content,
 )
@@ -37,6 +37,7 @@ from ..clip_retention import load_retention_context
 from ..deps import get_service
 from ..distributed import SharedLock
 from ..org_isolation import resolve_clips_dir, resolve_org_id
+from ..path_security import child_dir
 from ..schemas import (
     AlphaHintInfo,
     ClipAssetSchema,
@@ -538,24 +539,18 @@ def get_clip(name: str, request: Request):
     raise HTTPException(status_code=404, detail=f"Clip '{name}' not found")
 
 
-def _pick_clip(clips_dir: str, name: str, source_project: str | None, source_folder: str | None):
-    """The one clip the caller means. Refuses to guess between clips with the same name."""
-    service = get_service()
-    found = []
+def _pick_clip(clips_dir: str, name: str, source_path: str | None):
+    """The one clip the caller means. Refuses to guess between clips with the same name.
+
+    *source_path* is the clip's root_path as the API listed it. It only picks
+    among the clips found here and is never opened as given.
+    """
     try:
-        for item in sorted(os.listdir(clips_dir)):
-            path = os.path.join(clips_dir, item)
-            if not item.startswith((".", "_")) and os.path.isdir(path) and is_v2_project(path):
-                found += [c for c in scan_project_clips(path) if c.name == name]
-        if source_project is not None:
-            found = [c for c in found if c.project_name == source_project]
-        if source_folder is not None:
-            found = [c for c in found if (c.folder_name or "") == source_folder]
-        if not found and source_project is None and source_folder is None:
-            # Older layouts without a clips/ directory
-            found = [c for c in service.scan_clips(clips_dir) if c.name == name][:1]
+        found = [c for c in scan_clips_dir(clips_dir, keep_duplicates=True) if c.name == name]
     except Exception as e:
         raise HTTPException(status_code=500, detail="Internal server error") from e
+    if source_path is not None:
+        found = [c for c in found if c.root_path == source_path]
 
     if not found:
         raise HTTPException(status_code=404, detail=f"Clip '{name}' not found")
@@ -579,14 +574,14 @@ def is_processing(request: Request, name: str) -> bool:
 
 
 @router.delete("/{name}")
-def delete_clip(name: str, request: Request, source_project: str | None = None, source_folder: str | None = None):
+def delete_clip(name: str, request: Request, source_path: str | None = None):
     """Delete a clip and its entire project directory.
 
     Removes the clip's root_path. If this was the only clip in a v2 project,
     removes the entire project folder too.
     """
     clips_dir = resolve_clips_dir(request)
-    clip = _pick_clip(clips_dir, name, source_project, source_folder)
+    clip = _pick_clip(clips_dir, name, source_path)
 
     clip_root = clip.root_path
     if not os.path.isdir(clip_root):
@@ -603,12 +598,14 @@ def delete_clip(name: str, request: Request, source_project: str | None = None, 
         logger.info(f"Deleted clip directory: {clip_root}")
 
         # If that was the last clip in the project, remove the project too
-        clips_parent = os.path.dirname(clip_root)  # .../clips/
-        if os.path.basename(clips_parent) == "clips" and os.path.isdir(clips_parent):
-            project_dir = os.path.dirname(clips_parent)
-            if os.path.realpath(project_dir).startswith(abs_clips + os.sep) and not project_has_content(project_dir):
-                shutil.rmtree(project_dir)
-                logger.info(f"Deleted empty project directory: {project_dir}")
+        project_dir = loose_clip_project(clip_root)
+        if (
+            project_dir
+            and os.path.realpath(project_dir).startswith(abs_clips + os.sep)
+            and not project_has_content(project_dir)
+        ):
+            shutil.rmtree(project_dir)
+            logger.info(f"Deleted empty project directory: {project_dir}")
     except Exception as e:
         raise HTTPException(status_code=500, detail="Failed to delete") from e
 
@@ -621,42 +618,42 @@ def move_clip(
     target_project: str,
     request: Request,
     target_folder: str | None = None,
-    source_project: str | None = None,
-    source_folder: str | None = None,
+    source_path: str | None = None,
 ):
     """Move a clip to a project, optionally into a folder.
 
     The clip directory is physically moved into the target project's clips/ dir
     (or folders/{target_folder}/ if specified).
-    source_project and source_folder ("" for no folder) say which clip is meant
-    when several have the same name.
+    source_path (the clip's root_path) says which clip is meant when several have
+    the same name.
     Updates project.json in both source and target projects.
     """
     from backend.project import read_project_json, write_project_json
 
     clips_dir = resolve_clips_dir(request)
-    clip = _pick_clip(clips_dir, name, source_project, source_folder)
+    clip = _pick_clip(clips_dir, name, source_path)
 
     # Find target project
-    target_dir = os.path.join(clips_dir, target_project)
-    if not is_plain_name(target_project) or not os.path.isdir(target_dir) or not is_v2_project(target_dir):
+    target_dir = child_dir(clips_dir, target_project, "Target project")
+    if not os.path.isdir(target_dir) or not is_v2_project(target_dir):
         raise HTTPException(status_code=404, detail=f"Target project '{target_project}' not found")
 
     target_clips_dir = os.path.join(target_dir, "clips")
     if target_folder:
-        target_clips_dir = os.path.join(target_dir, "folders", target_folder)
-        if not is_plain_name(target_folder) or os.path.islink(target_clips_dir) or not os.path.isdir(target_clips_dir):
+        target_clips_dir = child_dir(os.path.join(target_dir, "folders"), target_folder, "Folder")
+        if os.path.islink(target_clips_dir) or not os.path.isdir(target_clips_dir):
             raise HTTPException(status_code=404, detail=f"Folder '{target_folder}' not found")
     clip_basename = os.path.basename(clip.root_path)
     dest = os.path.join(target_clips_dir, clip_basename)
 
     # The project the clip is in now (None for older layouts)
-    parent = os.path.dirname(clip.root_path)
-    old_project = None
     if clip.folder_name:
-        old_project = os.path.dirname(os.path.dirname(parent))
-    elif os.path.basename(parent) == "clips" and os.path.realpath(parent) != os.path.realpath(clips_dir):
-        old_project = os.path.dirname(parent)
+        old_project = os.path.dirname(os.path.dirname(os.path.dirname(clip.root_path)))
+    else:
+        old_project = loose_clip_project(clip.root_path)
+        # A clips directory that is itself called "clips" holds flat clips, not a project's
+        if old_project and os.path.realpath(os.path.dirname(clip.root_path)) == os.path.realpath(clips_dir):
+            old_project = None
     same_project = old_project is not None and os.path.realpath(old_project) == os.path.realpath(target_dir)
 
     if os.path.realpath(dest) == os.path.realpath(clip.root_path):

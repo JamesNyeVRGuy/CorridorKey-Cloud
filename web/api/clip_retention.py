@@ -178,10 +178,9 @@ def _get_org_tier(org_id: str) -> str | None:
 
 def _find_project_dir(clip_root: str) -> str | None:
     """Find the project directory for a clip (parent of clips/ dir)."""
-    parent = os.path.dirname(clip_root)
-    if os.path.basename(parent) == "clips":
-        return os.path.dirname(parent)
-    return None
+    from backend.project import loose_clip_project
+
+    return loose_clip_project(clip_root)
 
 
 def retention_policy_for_tier(tier: str, policy: RetentionPolicy) -> dict | None:
@@ -300,12 +299,10 @@ def _delete_clip_full(clip_root: str) -> int:
     # Clean up empty project folder (clips in folders/ keep it)
     from backend.project import project_has_content
 
-    parent = os.path.dirname(clip_root)
-    if os.path.basename(parent) == "clips" and os.path.isdir(parent):
-        project_dir = os.path.dirname(parent)
-        if not project_has_content(project_dir):
-            shutil.rmtree(project_dir)
-            logger.info(f"Removed empty project: {project_dir}")
+    project_dir = _find_project_dir(clip_root)
+    if project_dir and os.path.isdir(project_dir) and not project_has_content(project_dir):
+        shutil.rmtree(project_dir)
+        logger.info(f"Removed empty project: {project_dir}")
 
     return freed
 

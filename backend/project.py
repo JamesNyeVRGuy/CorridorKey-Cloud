@@ -369,6 +369,20 @@ def is_v2_project(project_dir: str) -> bool:
     return os.path.isdir(os.path.join(project_dir, "clips"))
 
 
+def loose_clip_project(clip_root: str) -> str | None:
+    """The project of a clip that sits in <project>/clips/, else None.
+
+    A folder may itself be called "clips": <project>/folders/clips/<clip> is not loose.
+    """
+    parent = os.path.dirname(clip_root)
+    project_dir = os.path.dirname(parent)
+    if os.path.basename(parent) != "clips":
+        return None
+    if os.path.basename(project_dir) == "folders" and is_v2_project(os.path.dirname(project_dir)):
+        return None
+    return project_dir
+
+
 def create_folder(project_dir: str, folder_name: str) -> str:
     """Create a named folder inside a project. Returns the folder path."""
     folders_dir = os.path.join(project_dir, "folders")

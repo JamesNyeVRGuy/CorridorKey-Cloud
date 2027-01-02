@@ -13,8 +13,10 @@ from pydantic import BaseModel
 from backend.clip_state import scan_project_clips
 from backend.project import (
     _dedupe_path,
+    get_display_name,
     has_visible_entries,
     is_v2_project,
+    loose_clip_project,
     move_clip_dir,
     move_clip_to_folder,
     projects_root,
@@ -60,7 +62,7 @@ class RenameProjectRequest(BaseModel):
 def _serialize_clip(clip, retention_ctx, project_dir: str, project_data: dict) -> dict:
     if retention_ctx is None:
         retention = None
-    elif os.path.basename(os.path.dirname(clip.root_path)) == "clips":
+    elif loose_clip_project(clip.root_path):
         retention = retention_ctx.for_clip(clip.root_path, project_dir=project_dir, project_data=project_data)
     else:
         retention = retention_ctx.for_clip(clip.root_path)
@@ -233,7 +235,7 @@ def _check_folder_can_be_emptied(request: Request, project_dir: str, folder_path
                 problem = f"'{entry.name}' in this folder is not a clip."
             elif os.path.lexists(os.path.join(project_dir, "clips", entry.name)):
                 problem = f"A clip named '{entry.name}' is already outside this folder. Move or delete one first."
-            elif is_processing(request, entry.name):
+            elif is_processing(request, entry.name) or is_processing(request, get_display_name(entry.path)):
                 problem = f"'{entry.name}' is being processed. Try again when the job is done."
             else:
                 continue
@@ -245,20 +247,21 @@ def _folder_emptier(folder_name: str):
     moved: list[tuple[str, str]] = []
 
     def move(project_dir: str, clip_name: str, target_folder: str | None) -> None:
+        old_path = os.path.join(project_dir, "folders", folder_name, clip_name)
         try:
             new_path = move_clip_to_folder(project_dir, clip_name, target_folder, source_folder=folder_name)
         except (OSError, ValueError) as e:
             logger.error(f"Could not move '{clip_name}' out of folder '{folder_name}': {e}")
-            for path, old_path in reversed(moved):
+            for path, back_to in reversed(moved):
                 try:
-                    os.makedirs(os.path.dirname(old_path), exist_ok=True)
-                    move_clip_dir(path, old_path)
+                    os.makedirs(os.path.dirname(back_to), exist_ok=True)
+                    move_clip_dir(path, back_to)
                 except OSError:
-                    logger.error(f"Could not move {path} back to {old_path}", exc_info=True)
+                    logger.error(f"Could not move {path} back to {back_to}", exc_info=True)
             raise HTTPException(
                 status_code=500, detail=f"Could not move '{clip_name}'. The folder was not deleted."
             ) from e
-        moved.append((new_path, os.path.join(project_dir, "folders", folder_name, clip_name)))
+        moved.append((new_path, old_path))
 
     return move
 

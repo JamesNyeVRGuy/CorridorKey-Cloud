@@ -163,7 +163,7 @@ def test_move_onto_a_taken_name_is_refused(root, target, folder):
     else:
         _clip(root, "q", "a", folder=folder, mark="theirs")
     before = _tree(root)
-    _refused(409, _move, "a", target, target_folder=folder, source_project="p", source_folder="src")
+    _refused(409, _move, "a", target, target_folder=folder, source_path=str(root / "p/folders/src/a"))
     assert _tree(root) == before
 
 
@@ -183,9 +183,9 @@ def test_move_takes_the_clip_that_was_named(root):
     _clip(root, "r", "other")
     before = _tree(root)
     _refused(409, _move, "a", "r")
-    _refused(409, _move, "a", "r", source_project="q")
+    _refused(404, _move, "a", "r", source_path=str(root / "r/clips/a"))
     assert _tree(root) == before
-    _move("a", "r", source_project="q", source_folder="g")
+    _move("a", "r", source_path=str(root / "q/folders/g/a"))
     assert (root / "r/clips/a/.marker").read_text() == "q-g"
     assert (root / "p/clips/a/.marker").read_text() == "p-loose"
     assert (root / "q/folders/f/a/.marker").read_text() == "q-f"
@@ -195,7 +195,7 @@ def test_delete_takes_the_clip_that_was_named(root):
     _clip(root, "p", "a")
     _clip(root, "q", "a")
     _refused(409, clips_routes.delete_clip, "a", None)
-    clips_routes.delete_clip("a", None, source_project="q", source_folder="")
+    clips_routes.delete_clip("a", None, source_path=str(root / "q/clips/a"))
     assert (root / "p/clips/a/.marker").is_file()
     assert not (root / "q").exists()
 
@@ -236,3 +236,92 @@ def test_backend_move_takes_the_clip_from_the_named_folder(tmp_path):
     project_mod.move_clip_to_folder(project, "a", "g", source_folder="f")
     assert (tmp_path / "p/folders/g/a/.marker").read_text() == "f"
     assert (tmp_path / "p/clips/a/.marker").read_text() == "loose"
+
+
+def _without(tree, prefix):
+    return {path: text for path, text in tree.items() if not path.startswith(prefix)}
+
+
+def _folder_called_clips(root):
+    for project in ("p", "q"):
+        _clip(root, project, "z")
+    _clip(root, "p", "a", folder="clips")
+    _clip(root, "p", "b", folder="g")
+    (root / "p/project.json").write_text('{"version": 2, "created": "2001-01-01T00:00:00"}')
+    return root / "p/folders/clips/a"
+
+
+@pytest.mark.parametrize("how", ["delete", "cleanup"])
+def test_removing_a_clip_from_a_folder_called_clips_keeps_the_rest(root, how):
+    clip = _folder_called_clips(root)
+    before = _tree(root)
+    if how == "delete":
+        clips_routes.delete_clip("a", None, source_path=str(clip))
+    else:
+        clip_retention._delete_clip_full(str(clip))
+    assert _tree(root) == _without(before, "p/folders/clips/a/")
+
+
+def test_clip_in_a_folder_called_clips_has_no_project_date(root):
+    clip = _folder_called_clips(root)
+    assert clip_retention._find_project_dir(str(clip)) is None
+    assert clip_retention._find_project_dir(str(root / "p/clips/z")) == str(root / "p")
+
+
+def _flat_and_project_clip(root):
+    (root / "a/Frames").mkdir(parents=True)
+    (root / "a/Frames/f_0001.png").write_text("flat")
+    _clip(root, "p", "a", mark="project")
+    _clip(root, "q", "other")
+    assert clips_routes._pick_clip(str(root), "other", None).project_name == "q"
+
+
+@pytest.mark.parametrize("how", ["delete", "move"])
+def test_flat_clip_counts_as_a_second_match(root, how):
+    _flat_and_project_clip(root)
+    before = _tree(root)
+    if how == "delete":
+        _refused(409, clips_routes.delete_clip, "a", None)
+        assert _tree(root) == before
+        clips_routes.delete_clip("a", None, source_path=str(root / "a"))
+        assert _tree(root) == _without(before, "a/")
+    else:
+        _refused(409, _move, "a", "q")
+        assert _tree(root) == before
+        _move("a", "q", source_path=str(root / "a"))
+        assert (root / "q/clips/a/Frames/f_0001.png").read_text() == "flat"
+        assert (root / "p/clips/a/.marker").read_text() == "project"
+
+
+def test_clips_with_one_shown_name_in_one_place_can_be_told_apart(root):
+    for directory in ("one", "two"):
+        (_clip(root, "p", directory, mark=directory) / "clip.json").write_text('{"display_name": "Shot"}')
+    before = _tree(root)
+    _refused(409, clips_routes.delete_clip, "Shot", None)
+    clips_routes.delete_clip("Shot", None, source_path=str(root / "p/clips/two"))
+    assert _tree(root) == _without(before, "p/clips/two/")
+
+
+def test_clip_in_a_project_one_level_deeper_can_be_deleted(root):
+    _clip(root, "org/p", "a")
+    _clip(root, "org/p", "b")
+    before = _tree(root)
+    clips_routes.delete_clip("a", None, source_path=str(root / "org/p/clips/a"))
+    assert _tree(root) == _without(before, "org/p/clips/a/")
+
+
+def test_source_path_outside_the_clips_directory_matches_nothing(root, tmp_path):
+    _clip(root, "p", "a")
+    outside = _clip(tmp_path, "elsewhere", "a")
+    before = _tree(tmp_path)
+    _refused(404, clips_routes.delete_clip, "a", None, source_path=str(outside))
+    assert _tree(tmp_path) == before
+
+
+def test_running_job_under_the_shown_name_blocks_folder_delete(root, monkeypatch):
+    (_clip(root, "p", "a", folder="f") / "clip.json").write_text('{"display_name": "My shot"}')
+    queue = SimpleNamespace(running_jobs=[SimpleNamespace(clip_name="My shot", org_id=None)])
+    monkeypatch.setattr(deps, "get_queue", lambda: queue)
+    before = _tree(root)
+    assert "processed" in _refused(409, _delete_folder)
+    assert _tree(root) == before
