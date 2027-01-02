@@ -178,7 +178,7 @@ def test_report_job_progress_legacy_and_cancel_check(monkeypatch):
     assert saved is not None
     assert saved.current_frame == 42
     assert saved.total_frames == 100
-    assert saved.phase == ""
+    assert saved.phase == "keying"
     assert saved.phase_current == 0
     assert saved.phase_total == 0
     assert ws_calls[-1]["phase"] is None

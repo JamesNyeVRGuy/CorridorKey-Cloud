@@ -49,6 +49,9 @@ class UserRecord:
     banned_at: float = 0.0
     banned_by: str = ""
     ban_reason: str = ""
+    # Access tokens issued at or before this are refused, except kept_session_id's.
+    tokens_valid_after: float = 0.0
+    kept_session_id: str = ""
 
     @property
     def banned(self) -> bool:
@@ -74,7 +77,7 @@ class UserRecord:
 
 
 _BASE_COLS = "user_id, email, tier, name, company, role, use_case, signed_up_at, approved_at, approved_by"
-_COLS = _BASE_COLS + ", banned_at, banned_by, ban_reason"
+_COLS = _BASE_COLS + ", banned_at, banned_by, ban_reason, tokens_valid_after, kept_session_id"
 
 _STATUSES = ("all", "pending", "active", "banned")
 _BANNED_SQL = "(banned_at IS NOT NULL AND banned_at > 0)"
@@ -134,6 +137,8 @@ def _row_to_record(row: tuple) -> UserRecord:
         banned_at=float(row[10] or 0),
         banned_by=row[11] or "",
         ban_reason=row[12] or "",
+        tokens_valid_after=float(row[13] or 0),
+        kept_session_id=row[14] or "",
     )
 
 
@@ -938,6 +943,40 @@ class UserStore:
         self._blob_save(users)
         return _record_from_dict(users[user_id])
 
+    def revoke_tokens(self, user_id: str, keep_session: str = "") -> bool:
+        """Refuse access tokens issued until now. Returns False if there is no such user.
+
+        The time is the database's, so all API hosts agree, and the cut-off never
+        moves back. The kept session is always the latest change's.
+        """
+        self._ensure_migrated()
+        if self._use_pg:
+            from .database import get_pg_conn
+
+            with get_pg_conn() as conn:
+                if conn is not None:
+                    cur = conn.cursor()
+                    cur.execute(
+                        """UPDATE ck.users SET
+                               tokens_valid_after = GREATEST(
+                                   COALESCE(tokens_valid_after, 0), FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))
+                               ),
+                               kept_session_id = %s
+                           WHERE user_id = %s""",
+                        (keep_session, user_id),
+                    )
+                    changed = cur.rowcount > 0
+                    cur.close()
+                    return changed
+
+        users = self._blob_load()
+        if user_id not in users:
+            return False
+        users[user_id]["tokens_valid_after"] = max(users[user_id].get("tokens_valid_after") or 0, int(time.time()))
+        users[user_id]["kept_session_id"] = keep_session
+        self._blob_save(users)
+        return True
+
     def delete_user(self, user_id: str) -> bool:
         self._ensure_migrated()
         if self._use_pg:
@@ -1025,7 +1064,7 @@ def activate_user(user_id: str, *, actor: str = "", warnings: list[str] | None =
             from .gpu_credits import STARTER_CREDITS, add_contributed
 
             if STARTER_CREDITS > 0:
-                add_contributed(personal_org.org_id, STARTER_CREDITS)
+                add_contributed(personal_org.org_id, STARTER_CREDITS, kind="starter")
         except Exception:
             logger.exception("activate_user: starter credit grant failed for %s", user_id)
             warnings.append("starter_credits_failed")

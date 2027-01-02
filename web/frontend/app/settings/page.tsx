@@ -1,29 +1,38 @@
 'use client';
 
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { Suspense, useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
 import InferenceForm from '@/components/InferenceForm';
+import { authFetch } from '@/lib/api';
 import { getActiveOrgId, getStoredUser } from '@/lib/auth';
 import {
 	useAutoExtractFrames,
 	useDefaultOutputConfig,
 	useDefaultParams,
 } from '@/lib/stores/settings';
-import styles from './page.module.css';
+import { Button } from '@/components/ui/button';
+import { Card, CardColumn, CardGrid, Page, PageHeader, Row, Rows, Tabs, ToggleRow } from '@/components/page';
+import AccountSettings from './AccountSettings';
 
 type Tab = 'processing' | 'account';
 
 const subscribeNoop = () => () => {};
 
-function cx(...names: (string | false | null | undefined)[]): string {
-	return names.filter(Boolean).join(' ');
-}
+const SHORTCUTS = [
+	['?', 'Show keyboard shortcuts'],
+	['← →', 'Previous / next frame'],
+	['Space', 'Play / pause video preview'],
+	['W', 'Toggle wipe comparison mode'],
+	['1-5', 'Switch output pass'],
+];
 
-export default function SettingsPage() {
+function Settings() {
+	const router = useRouter();
+	const activeTab: Tab = useSearchParams().get('tab') === 'account' ? 'account' : 'processing';
 	// Persisted stores and the stored user are only readable on the client;
 	// render nothing until hydration is done to avoid a mismatch.
 	const mounted = useSyncExternalStore(subscribeNoop, () => true, () => false);
-	const [activeTab, setActiveTab] = useState<Tab>('processing');
 	const [allowSharedNodes, setAllowSharedNodes] = useState(true);
 	const [activeOrgId, setActiveOrgId] = useState('');
 
@@ -37,10 +46,7 @@ export default function SettingsPage() {
 				const orgId = getActiveOrgId() || '';
 				setActiveOrgId(orgId);
 				if (!orgId) return;
-				const token = localStorage.getItem('ck:auth_token');
-				const res = await fetch(`/api/orgs/${orgId}/preferences`, {
-					headers: token ? { Authorization: `Bearer ${token}` } : {},
-				});
+				const res = await authFetch(`/api/orgs/${orgId}/preferences`);
 				if (res.ok) {
 					const data = await res.json();
 					setAllowSharedNodes(data.allow_shared_nodes ?? true);
@@ -56,10 +62,9 @@ export default function SettingsPage() {
 		setAllowSharedNodes(value);
 		if (!activeOrgId) return;
 		try {
-			const token = localStorage.getItem('ck:auth_token');
-			await fetch(`/api/orgs/${activeOrgId}/preferences`, {
+			await authFetch(`/api/orgs/${activeOrgId}/preferences`, {
 				method: 'PUT',
-				headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ allow_shared_nodes: value }),
 			});
 		} catch {
@@ -69,141 +74,95 @@ export default function SettingsPage() {
 
 	if (!mounted) return null;
 
-	const user = getStoredUser();
-	const isAdmin = user?.tier === 'platform_admin';
-	const userName = user?.name || '';
-	const userEmail = user?.email || '';
-	const userTier = user?.tier || '';
+	const isAdmin = getStoredUser()?.tier === 'platform_admin';
 
 	return (
-		<div className={styles.page}>
-			<div className={styles['page-header']}>
-				<h1 className={styles['page-title']}>Settings</h1>
-			</div>
+		<Page>
+			<PageHeader
+				title="Settings"
+				actions={
+					isAdmin && (
+						<Button asChild variant="outline">
+							<Link href="/admin/system">Server settings</Link>
+						</Button>
+					)
+				}
+			/>
+			<Tabs
+				label="Settings sections"
+				tabs={[
+					{ value: 'processing', label: 'Processing' },
+					{ value: 'account', label: 'Account' },
+				]}
+				value={activeTab}
+				onChange={(tab) => router.replace(tab === 'account' ? '/settings?tab=account' : '/settings', { scroll: false })}
+			/>
 
-			{/* Tabs */}
-			<div className={styles.tabs}>
-				<button
-					type="button"
-					className={cx(styles.tab, 'mono', activeTab === 'processing' && styles.active)}
-					onClick={() => setActiveTab('processing')}
-				>
-					Processing
-				</button>
-				<button
-					type="button"
-					className={cx(styles.tab, 'mono', activeTab === 'account' && styles.active)}
-					onClick={() => setActiveTab('account')}
-				>
-					Account
-				</button>
-				{isAdmin && (
-					<Link href="/admin/system" className={cx(styles.tab, 'mono', styles['tab-link'])}>
-						Server Config &rarr;
-					</Link>
-				)}
-			</div>
-
-			<div className={styles['tab-content']}>
-				{activeTab === 'processing' ? (
-					<>
-						{/* Upload & processing behavior */}
-						<section className={styles.card}>
-							<h2 className={cx(styles['card-title'], 'mono')}>PROCESSING</h2>
-							<label className={styles['toggle-field']}>
-								<input
-									type="checkbox"
+			{activeTab === 'processing' ? (
+				<CardGrid>
+					<CardColumn>
+						<Card title="Processing">
+							<Rows>
+								<ToggleRow
+									label="Extract frames on upload"
+									hint="Uploading a video queues frame extraction right away."
 									checked={autoExtractFrames}
-									onChange={(e) => useAutoExtractFrames.setState(e.target.checked)}
-									className={styles.toggle}
+									onChange={(checked) => useAutoExtractFrames.setState(checked)}
 								/>
-								<div className={styles['toggle-label']}>
-									<span>Auto-extract frames on video upload</span>
-									<span className={styles['toggle-hint']}>Uploading a video automatically queues frame extraction.</span>
-								</div>
-							</label>
-							<label className={styles['toggle-field']}>
-								<input
-									type="checkbox"
+								<ToggleRow
+									label="Allow shared community nodes"
+									hint="When off, only your organization's own nodes process your jobs."
 									checked={allowSharedNodes}
-									onChange={(e) => saveSharedNodesPref(e.target.checked)}
-									className={styles.toggle}
+									onChange={saveSharedNodesPref}
 								/>
-								<div className={styles['toggle-label']}>
-									<span>Allow shared community nodes</span>
-									<span className={styles['toggle-hint']}>Your jobs can be processed by community-contributed GPU nodes. Disable to only use your org&apos;s private nodes.</span>
-								</div>
-							</label>
-						</section>
+							</Rows>
+						</Card>
+						<Card title="Help">
+							<Rows>
+								<Row label="Guided tour" hint="Take the short walkthrough again.">
+									<Button
+										variant="outline"
+										onClick={() => {
+											localStorage.removeItem('ck:tour');
+											router.push('/clips');
+										}}
+									>
+										Restart tour
+									</Button>
+								</Row>
+							</Rows>
+						</Card>
+						<Card title="Keyboard shortcuts">
+							<Rows>
+								{SHORTCUTS.map(([key, action]) => (
+									<Row key={key} label={action}>
+										<kbd className="rounded-[5px] border border-(--border) bg-(--surface-4) px-2 py-0.5 font-sans text-[13px]">{key}</kbd>
+									</Row>
+								))}
+							</Rows>
+						</Card>
+					</CardColumn>
+					<Card title="Default parameters" hint="New jobs start with these. You can change them on each clip.">
+						<InferenceForm
+							params={defaultParams}
+							outputConfig={defaultOutputConfig}
+							onParamsChange={(p) => useDefaultParams.setState(p)}
+							onOutputConfigChange={(oc) => useDefaultOutputConfig.setState(oc)}
+							allowSetDefault={true}
+						/>
+					</Card>
+				</CardGrid>
+			) : (
+				<AccountSettings />
+			)}
+		</Page>
+	);
+}
 
-						{/* Default parameters */}
-						<section className={cx(styles.card, styles['card-tall'])}>
-							<h2 className={cx(styles['card-title'], 'mono')}>DEFAULT PARAMETERS</h2>
-							<p className={styles['card-desc']}>Pre-fill values for the inference form.</p>
-							<InferenceForm
-								params={defaultParams}
-								outputConfig={defaultOutputConfig}
-								onParamsChange={(p) => useDefaultParams.setState(p)}
-								onOutputConfigChange={(oc) => useDefaultOutputConfig.setState(oc)}
-								allowSetDefault={true}
-							/>
-						</section>
-
-						{/* Help */}
-						<section className={styles.card}>
-							<h2 className={cx(styles['card-title'], 'mono')}>HELP</h2>
-							<div className={styles['help-row']}>
-								<div className={styles['help-info']}>
-									<span className={styles['help-label']}>Welcome Guide</span>
-									<span className={styles['help-hint']}>Show the pipeline walkthrough again.</span>
-								</div>
-								<button
-									type="button"
-									className={cx(styles['btn-secondary'], 'mono')}
-									onClick={() => {
-										localStorage.removeItem('ck:tour');
-										window.location.reload();
-									}}
-								>
-									Restart Tour
-								</button>
-							</div>
-						</section>
-					</>
-				) : (
-					<>
-						<section className={styles.card}>
-							<h2 className={cx(styles['card-title'], 'mono')}>PROFILE</h2>
-							<div className={styles['profile-rows']}>
-								<div className={styles['profile-row']}>
-									<span className={styles['profile-label']}>Name</span>
-									<span className={styles['profile-value']}>{userName || '—'}</span>
-								</div>
-								<div className={styles['profile-row']}>
-									<span className={styles['profile-label']}>Email</span>
-									<span className={cx(styles['profile-value'], 'mono')}>{userEmail || '—'}</span>
-								</div>
-								<div className={styles['profile-row']}>
-									<span className={styles['profile-label']}>Tier</span>
-									<span className={cx(styles['tier-badge'], 'mono')} data-tier={userTier}>{userTier}</span>
-								</div>
-							</div>
-							<Link href="/profile" className={cx(styles['btn-secondary'], 'mono')}>Edit Profile</Link>
-						</section>
-
-						<section className={styles.card}>
-							<h2 className={cx(styles['card-title'], 'mono')}>KEYBOARD SHORTCUTS</h2>
-							<div className={cx(styles['shortcut-list'], 'mono')}>
-								<div className={styles['shortcut-row']}><span className={styles['shortcut-key']}>?</span><span>Show keyboard shortcuts</span></div>
-								<div className={styles['shortcut-row']}><span className={styles['shortcut-key']}>← →</span><span>Previous / next frame</span></div>
-								<div className={styles['shortcut-row']}><span className={styles['shortcut-key']}>Space</span><span>Play / pause video preview</span></div>
-								<div className={styles['shortcut-row']}><span className={styles['shortcut-key']}>W</span><span>Toggle wipe comparison mode</span></div>
-								<div className={styles['shortcut-row']}><span className={styles['shortcut-key']}>1-5</span><span>Switch output pass</span></div>
-							</div>
-						</section>
-					</>
-				)}
-			</div>
-		</div>
+export default function SettingsPage() {
+	return (
+		<Suspense>
+			<Settings />
+		</Suspense>
 	);
 }

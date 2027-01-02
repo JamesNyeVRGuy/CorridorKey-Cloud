@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { PerspectiveCamera, Raycaster, Vector2, Vector3 } from 'three';
 import {
 	RING_BASE_RADIUS,
 	RING_SPACING,
 	buildGraphAriaLabel,
 	computeOrbitLayouts,
+	computePanelViewOffset,
 	distributeLedsAcrossUnits,
+	formatAgentVersion,
 	formatRelativeHeartbeat,
 	getNodeGpuCount,
 	getNodePositionAtTime,
@@ -250,4 +253,67 @@ test('buildGraphAriaLabel summarizes online and busy remote nodes', () => {
 		NOW,
 	);
 	assert.equal(label, 'Render farm 3D graph: 2 nodes online, 1 busy, 3 total');
+});
+
+test('computePanelViewOffset handles closed, desktop, narrow desktop, 768 px limit, and partial factor', () => {
+	// Closed and non-positive factors
+	assert.deepEqual(computePanelViewOffset(1440, 900, 0), { offsetX: 0, offsetY: 0 });
+	assert.deepEqual(computePanelViewOffset(1440, 900, -0.5), { offsetX: 0, offsetY: 0 });
+
+	// 768 px limit and narrower viewports
+	assert.deepEqual(computePanelViewOffset(768, 900, 1), { offsetX: 0, offsetY: 0 });
+	assert.deepEqual(computePanelViewOffset(390, 844, 1), { offsetX: 0, offsetY: 0 });
+	assert.deepEqual(computePanelViewOffset(769, 900, 1), { offsetX: 186, offsetY: 0 });
+
+	// Desktop and narrow desktop
+	assert.deepEqual(computePanelViewOffset(1440, 900, 1), { offsetX: 186, offsetY: 0 });
+	assert.deepEqual(computePanelViewOffset(900, 700, 1), { offsetX: 186, offsetY: 0 });
+
+	// Partial easing factor
+	assert.deepEqual(computePanelViewOffset(1200, 800, 0.5), { offsetX: 93, offsetY: 0 });
+	assert.deepEqual(computePanelViewOffset(1200, 800, 0.25), { offsetX: 46.5, offsetY: 0 });
+});
+
+test('camera view offset centres the hub in the free area and preserves raycast picking', () => {
+	const width = 1200;
+	const height = 800;
+	const camera = new PerspectiveCamera(44, width / height, 0.2, 160);
+	camera.position.set(0, 0, 17.6);
+	camera.lookAt(0, 0, 0);
+	camera.updateMatrixWorld();
+
+	const hub = new Vector3(0, 0, 0);
+	const nodePos = new Vector3(3.5, 1.2, -1.0);
+	const toPx = (ndc) => ((ndc.x + 1) / 2) * width;
+
+	const unshiftedHubX = toPx(hub.clone().project(camera));
+	assert.ok(Math.abs(unshiftedHubX - width / 2) < 1e-6);
+
+	const { offsetX, offsetY } = computePanelViewOffset(width, height, 1);
+	camera.setViewOffset(width, height, offsetX, offsetY, width, height);
+
+	// Free area left of the panel (360px wide, 12px from right edge) is [0, 828], centre is 414 px
+	const shiftedHubX = toPx(hub.clone().project(camera));
+	assert.ok(Math.abs(shiftedHubX - (width - 372) / 2) < 1e-6);
+
+	// Raycasting through a shifted node's screen position still hits that node
+	const projectedNode = nodePos.clone().project(camera);
+	const raycaster = new Raycaster();
+	raycaster.setFromCamera(new Vector2(projectedNode.x, projectedNode.y), camera);
+	const t = (nodePos.z - raycaster.ray.origin.z) / raycaster.ray.direction.z;
+	const hit = raycaster.ray.origin.clone().addScaledVector(raycaster.ray.direction, t);
+	assert.ok(hit.distanceTo(nodePos) < 1e-6);
+
+	// Clearing the offset restores the hub to canvas centre
+	camera.clearViewOffset();
+	const clearedHubX = toPx(hub.clone().project(camera));
+	assert.ok(Math.abs(clearedHubX - width / 2) < 1e-6);
+});
+
+test('formatAgentVersion shows versions whole and shortens commits', () => {
+	assert.equal(formatAgentVersion('2.0.0'), '2.0.0');
+	assert.equal(formatAgentVersion('2.1.0-beta.1'), '2.1.0-beta.1');
+	assert.equal(formatAgentVersion('0123456789abcdef'), '01234567');
+	assert.equal(formatAgentVersion(''), '—');
+	assert.equal(formatAgentVersion(undefined), '—');
 });

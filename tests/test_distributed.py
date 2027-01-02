@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import time
 
 import fakeredis
@@ -16,9 +17,19 @@ from web.api.distributed import LockTimeout, LockUnavailable, SharedLock, Shared
 
 @pytest.fixture
 def replicas():
-    """Two Redis clients, as two API replicas would have, over one server."""
+    """Two Redis clients, as two API replicas would have, over one server.
+
+    Garbage collection is off while the test runs. With the whole suite loaded,
+    one full collection stops every thread for 200-300 ms, which is long enough
+    for the 0.3 s leases used here to expire before they are renewed.
+    """
     server = fakeredis.FakeServer()
-    return [fakeredis.FakeRedis(server=server, decode_responses=True) for _ in range(2)]
+    gc.collect()
+    gc.disable()
+    try:
+        yield [fakeredis.FakeRedis(server=server, decode_responses=True) for _ in range(2)]
+    finally:
+        gc.enable()
 
 
 def _wait_for(predicate, timeout: float = 3.0) -> bool:
@@ -249,10 +260,10 @@ class TestRoutesAcrossReplicas:
         from web.api import storage_quota
 
         user = SimpleNamespace(user_id="u1", is_admin=False)
-        orgs = SimpleNamespace(list_user_orgs=lambda _: [SimpleNamespace(org_id="o1")])
         monkeypatch.setattr(storage_quota, "AUTH_ENABLED", True)
         monkeypatch.setattr(storage_quota, "get_current_user", lambda _: user)
-        monkeypatch.setattr(storage_quota, "get_org_store", lambda: orgs)
+        monkeypatch.setattr(storage_quota, "resolve_org_id", lambda _: "o1")
+        monkeypatch.setattr(storage_quota, "get_quota_orgs", lambda _: ["o1"])
         monkeypatch.setattr(storage_quota, "get_org_disk_usage", lambda _: 0)
         monkeypatch.setattr(storage_quota, "get_org_quota", lambda _: 100)
 

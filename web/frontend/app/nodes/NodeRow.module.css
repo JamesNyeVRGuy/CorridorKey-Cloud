@@ -1,0 +1,36 @@
+.section { display: flex; flex-direction: column; gap: var(--sp-2); }
+/* Focus lands here from the anchor and after an action; a ring round the whole section is noise. */
+.section:focus { outline: none; }
+.heading { display: flex; align-items: center; gap: var(--sp-2); }
+.title { font-size: var(--text-section); font-weight: 600; color: var(--text-primary); }
+.list { list-style: none; display: flex; flex-direction: column; gap: var(--sp-2); }
+.row {
+	display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3); min-width: 0;
+	background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius-md);
+	overflow-wrap: anywhere;
+}
+.row:hover { border-color: var(--border-active); }
+.selected { box-shadow: 0 0 0 1px var(--accent); }
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.right { margin-left: auto; }
+.label { font-size: 15px; font-weight: 600; color: var(--text-primary); min-width: 0; }
+.actions { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: var(--sp-2); font-size: 13px; }
+.nodeName { font-weight: 400; color: var(--text-tertiary); }
+.facts dt { color: var(--text-tertiary); }
+.facts dd { color: var(--text-secondary); }
+.facts dd[data-status="online"] { color: var(--state-complete); }
+.facts dd[data-status="busy"] { color: var(--accent); }
+.facts dd[data-status="outdated"] { color: var(--state-error); }
+.alert {
+	display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3);
+	border: 1px solid var(--state-raw); border-radius: var(--radius-sm); font-size: 13px; color: var(--text-primary);
+}
+.alert p { white-space: pre-line; }
+.empty { font-size: 14px; color: var(--text-secondary); }
+.empty a { color: var(--accent); text-decoration: underline; }
+.toggle {
+	align-self: flex-start; background: none; border: none; cursor: pointer; padding: var(--sp-1) 0;
+	font-size: 13px; color: var(--text-tertiary);
+}
+.toggle:hover { color: var(--text-secondary); }

@@ -197,10 +197,17 @@ def frame_psnr(path: str, limits: Limits, *, other: str) -> float | None:
     b = cv2.imread(other, cv2.IMREAD_UNCHANGED)
     if a is None or b is None or a.shape != b.shape:
         return None
+    if np.issubdtype(a.dtype, np.floating) or np.issubdtype(b.dtype, np.floating):
+        # EXR: values sit around 0-1 and highlights are unbounded. Compare the
+        # visible range; NaN or infinity can't be scored, so it never matches.
+        if not (np.isfinite(a).all() and np.isfinite(b).all()):
+            return None
+        a, b, max_val = np.clip(a, 0.0, 1.0), np.clip(b, 0.0, 1.0), 1.0
+    else:
+        max_val = 255.0 if a.dtype == np.uint8 else 65535.0
     mse = np.mean((a.astype(float) - b.astype(float)) ** 2)
     if mse == 0:
         return float("inf")
-    max_val = 255.0 if a.dtype == np.uint8 else 65535.0
     return float(10 * np.log10(max_val**2 / mse))
 
 

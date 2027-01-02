@@ -21,27 +21,6 @@ def _make_agent() -> NodeAgent:
 
 
 class TestVerifyOutputProduced:
-    def test_legacy_gvm_job_requires_v2_outputs(self, tmp_path):
-        clip_dir = tmp_path / "clip"
-        clip_dir.mkdir()
-        with pytest.raises(RuntimeError, match="no output"):
-            _make_agent()._verify_output_produced("gvm_alpha", str(clip_dir))
-
-    def test_legacy_gvm_with_v2_output_passes(self, tmp_path):
-        clip_dir = tmp_path / "clip"
-        processed = clip_dir / "Output" / "Processed"
-        processed.mkdir(parents=True)
-        (processed / "frame_0001.exr").write_bytes(b"OpenEXR")
-        _make_agent()._verify_output_produced("gvm_alpha", str(clip_dir))
-
-    def test_legacy_videomama_job_uses_v2_output(self, tmp_path):
-        clip_dir = tmp_path / "clip"
-        clip_dir.mkdir()
-        processed = clip_dir / "Output" / "Processed"
-        processed.mkdir(parents=True)
-        (processed / "frame_0001.exr").write_bytes(b"OpenEXR")
-        _make_agent()._verify_output_produced("videomama_alpha", str(clip_dir))
-
     def test_inference_any_output_pass_is_ok(self, tmp_path):
         clip_dir = tmp_path / "clip"
         out = clip_dir / "Output"

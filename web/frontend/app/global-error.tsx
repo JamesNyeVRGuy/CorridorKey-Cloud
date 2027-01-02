@@ -69,7 +69,7 @@ export default function GlobalError({
 								cursor: 'pointer',
 							}}
 						>
-							RELOAD
+							Reload
 						</button>
 						<button
 							type="button"
@@ -86,7 +86,7 @@ export default function GlobalError({
 								cursor: 'pointer',
 							}}
 						>
-							TRY AGAIN
+							Try again
 						</button>
 					</div>
 				</main>

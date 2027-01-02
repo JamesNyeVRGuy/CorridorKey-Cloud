@@ -32,6 +32,8 @@ import uuid
 from collections import OrderedDict
 from datetime import datetime
 
+from .frame_numbers import FRAME_EXTS
+
 logger = logging.getLogger(__name__)
 
 _VIDEO_EXTS = frozenset(
@@ -50,7 +52,6 @@ _VIDEO_EXTS = frozenset(
         ".m2ts",
     }
 )
-_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".exr", ".tif", ".tiff", ".bmp", ".dpx"})
 VIDEO_FILE_FILTER = (
     "Video Files (*.mp4 *.mov *.avi *.mkv *.mxf *.webm *.m4v *.r3d *.braw *.ari *.ts *.m2ts);;All Files (*)"
 )
@@ -558,7 +559,7 @@ def is_video_file(filename: str) -> bool:
 
 def is_image_file(filename: str) -> bool:
     """Check if a filename has an image extension."""
-    return os.path.splitext(filename)[1].lower() in _IMAGE_EXTS
+    return os.path.splitext(filename)[1].lower() in FRAME_EXTS
 
 
 _PASS_REV_CACHE: OrderedDict[str, tuple[int, str, int, int, str]] = OrderedDict()

@@ -4,6 +4,7 @@ import { useEffect, useId, useRef } from 'react';
 import type { Job } from '@/lib/api';
 import type { NodeInfo } from '@/lib/stores/nodes';
 import {
+	formatAgentVersion,
 	formatRelativeHeartbeat,
 	getNodeStatus,
 	getNodeStatusLabel,
@@ -38,11 +39,11 @@ function scoreBar(label: string, kind: 'success' | 'speed' | 'uptime' | 'transfe
 	const pct = Math.min(100, Math.max(0, (value / max) * 100));
 	return (
 		<div className={styles.scoreBarRow}>
-			<span className={`${styles.scoreBarLabel} mono`}>{label}</span>
+			<span className={styles.scoreBarLabel}>{label}</span>
 			<div className={styles.scoreBar}>
 				<div className={`${styles.scoreBarFill} ${styles[kind]}`} style={{ width: `${pct}%` }} />
 			</div>
-			<span className={`${styles.scoreBarValue} mono`}>
+			<span className={styles.scoreBarValue}>
 				{value}/{max}
 			</span>
 		</div>
@@ -109,7 +110,7 @@ export default function NodeDetailPanel({ node, runningJobs, open = true, onClos
 				<div className={styles.headerMeta}>
 					<div className={styles.titleRow}>
 						<h2 id={titleId} className={styles.title}>{node.name}</h2>
-						<span className={`${styles.statusPill} ${styles[status]} mono`}>
+						<span className={`${styles.statusPill} ${styles[status]}`}>
 							<span className={styles.statusDot} />
 							{getNodeStatusLabel(status)}
 						</span>
@@ -123,12 +124,12 @@ export default function NodeDetailPanel({ node, runningJobs, open = true, onClos
 
 			<div className={styles.body}>
 				<section className={styles.section} aria-label="Current activity">
-					<h3 className={`${styles.sectionTitle} mono`}>Current activity</h3>
+					<h3 className={styles.sectionTitle}>Current activity</h3>
 					<div className={styles.activityCard}>
 						<div className={styles.activityTop}>
-							<span className={`${styles.phaseBadge} ${styles[phaseKey]} mono`}>{activity.label}</span>
+							<span className={`${styles.phaseBadge} ${styles[phaseKey]}`}>{activity.label}</span>
 							{activity.progressRatio !== null && (
-								<span className={`${styles.progressPct} mono`}>{Math.round(activity.progressRatio * 100)}%</span>
+								<span className={styles.progressPct}>{Math.round(activity.progressRatio * 100)}%</span>
 							)}
 						</div>
 						{activity.phase && activity.progressRatio !== null && (
@@ -140,13 +141,13 @@ export default function NodeDetailPanel({ node, runningJobs, open = true, onClos
 							</div>
 						)}
 						{activity.clipName && (
-							<div className={`${styles.metaPair} mono`}>
+							<div className={styles.metaPair}>
 								<span className={styles.metaLabel}>Clip</span>
 								<span className={styles.metaValue}>{activity.clipName}</span>
 							</div>
 						)}
 						{activity.jobId && (
-							<div className={`${styles.metaPair} mono`}>
+							<div className={styles.metaPair}>
 								<span className={styles.metaLabel}>Job</span>
 								<span className={styles.metaValue}>{activity.jobId}</span>
 							</div>
@@ -155,7 +156,7 @@ export default function NodeDetailPanel({ node, runningJobs, open = true, onClos
 				</section>
 
 				<section className={styles.section} aria-label="GPUs">
-					<h3 className={`${styles.sectionTitle} mono`}>GPUs</h3>
+					<h3 className={styles.sectionTitle}>GPUs</h3>
 					<div className={styles.gpuList}>
 						{node.gpus?.length > 0 ? (
 							node.gpus.map((gpu) => {
@@ -164,14 +165,14 @@ export default function NodeDetailPanel({ node, runningJobs, open = true, onClos
 								return (
 									<div key={gpu.index} className={styles.gpuItem}>
 										<div className={styles.gpuTop}>
-											<span className={`${styles.gpuName} mono`}>{gpu.name}</span>
-											<span className={`${styles.slotState} ${styles[slotBadge] ?? ''} mono`}>{slotBadge}</span>
+											<span className={styles.gpuName}>{gpu.name}</span>
+											<span className={`${styles.slotState} ${styles[slotBadge] ?? ''}`}>{slotBadge}</span>
 										</div>
 										<div className={styles.vramRow}>
 											<div className={styles.vramBar}>
 												<div className={styles.vramFill} style={{ width: `${vramPct(gpu.vram_total_gb, gpu.vram_free_gb)}%` }} />
 											</div>
-											<span className={`${styles.vramText} mono`}>
+											<span className={styles.vramText}>
 												{used.toFixed(1)} / {gpu.vram_total_gb.toFixed(1)} GB
 											</span>
 										</div>
@@ -181,30 +182,30 @@ export default function NodeDetailPanel({ node, runningJobs, open = true, onClos
 						) : node.gpu_name ? (
 							<div className={styles.gpuItem}>
 								<div className={styles.gpuTop}>
-									<span className={`${styles.gpuName} mono`}>{node.gpu_name}</span>
-									<span className={`${styles.slotState} mono`}>{status}</span>
+									<span className={styles.gpuName}>{node.gpu_name}</span>
+									<span className={styles.slotState}>{status}</span>
 								</div>
 								<div className={styles.vramRow}>
 									<div className={styles.vramBar}>
 										<div className={styles.vramFill} style={{ width: `${vramPct(node.vram_total_gb, node.vram_free_gb)}%` }} />
 									</div>
-									<span className={`${styles.vramText} mono`}>
+									<span className={styles.vramText}>
 										{Math.max(0, node.vram_total_gb - node.vram_free_gb).toFixed(1)} / {node.vram_total_gb.toFixed(1)} GB
 									</span>
 								</div>
 							</div>
 						) : (
-							<span className={`${styles.metaValue} mono`}>No GPUs reported</span>
+							<span className={styles.metaValue}>No GPUs reported</span>
 						)}
 					</div>
 				</section>
 
 				<section className={styles.section} aria-label="Reputation">
-					<h3 className={`${styles.sectionTitle} mono`}>Reputation</h3>
+					<h3 className={styles.sectionTitle}>Reputation</h3>
 					<div className={styles.repRow}>
 						<div className={styles.repScoreBox}>
-							<span className={`${styles.repScore} mono`}>{node.reputation?.score ?? '—'}</span>
-							<span className={`${styles.repSub} mono`}>Score</span>
+							<span className={styles.repScore}>{node.reputation?.score ?? '—'}</span>
+							<span className={styles.repSub}>Score</span>
 						</div>
 						<div className={styles.scoreBars}>
 							{scoreBar('Success', 'success', bd?.success?.points, 45)}
@@ -213,8 +214,8 @@ export default function NodeDetailPanel({ node, runningJobs, open = true, onClos
 							{scoreBar('Transfer', 'transfer', bd?.transfer?.points, 10)}
 							{!!bd?.security_penalty?.points && (
 								<div className={styles.scoreBarRow}>
-									<span className={`${styles.scoreBarLabel} mono`}>Penalty</span>
-									<span className={`${styles.scoreBarValue} ${styles.penalty} mono`}>{bd.security_penalty.points}</span>
+									<span className={styles.scoreBarLabel}>Penalty</span>
+									<span className={`${styles.scoreBarValue} ${styles.penalty}`}>{bd.security_penalty.points}</span>
 								</div>
 							)}
 						</div>
@@ -222,8 +223,8 @@ export default function NodeDetailPanel({ node, runningJobs, open = true, onClos
 				</section>
 
 				<section className={styles.section} aria-label="System">
-					<h3 className={`${styles.sectionTitle} mono`}>System</h3>
-					<div className={`${styles.sysGrid} mono`}>
+					<h3 className={styles.sectionTitle}>System</h3>
+					<div className={styles.sysGrid}>
 						{hasCpu && (
 							<>
 								<div className={styles.metaPair}>
@@ -241,7 +242,7 @@ export default function NodeDetailPanel({ node, runningJobs, open = true, onClos
 						<div className={styles.metaPair}>
 							<span className={styles.metaLabel}>Version</span>
 							<span className={styles.metaValue}>
-								{node.agent_version?.substring(0, 8) || '—'}
+								{formatAgentVersion(node.agent_version)}
 								{isOutdated && <span className={styles.outdatedTag}>Outdated</span>}
 							</span>
 						</div>
@@ -272,7 +273,7 @@ export default function NodeDetailPanel({ node, runningJobs, open = true, onClos
 			</div>
 
 			<footer className={styles.footer}>
-				<button type="button" className={`${styles.manageBtn} mono`} onClick={() => onManageNode(node.node_id)}>
+				<button type="button" className={styles.manageBtn} onClick={() => onManageNode(node.node_id)}>
 					Manage node
 				</button>
 			</footer>

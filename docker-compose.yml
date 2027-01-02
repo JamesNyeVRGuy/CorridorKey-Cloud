@@ -53,11 +53,11 @@ services:
       - NVIDIA_DRIVER_CAPABILITIES=${NVIDIA_DRIVER_CAPABILITIES:-compute,utility,video}
       # Set CK_MAIN_URL to the deployed edge/API URL (e.g. http://<host>:3000).
       - CK_MAIN_URL=${CK_MAIN_URL:-http://corridorkey-web:3000}
+      # Per-node token from Nodes → Add Node; required when login is on.
+      - CK_AUTH_TOKEN=${CK_AUTH_TOKEN:-}
       - CK_NODE_NAME=${CK_NODE_NAME:-docker-node}
       - CK_NODE_GPUS=${CK_NODE_GPUS:-auto}
       - CK_SHARED_STORAGE=${CK_SHARED_STORAGE:-/app/Projects}
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
       - ./CorridorKeyModule/checkpoints:/app/CorridorKeyModule/checkpoints
-      - ./gvm_core/weights:/app/gvm_core/weights
-      - ./VideoMaMaInferenceModule/checkpoints:/app/VideoMaMaInferenceModule/checkpoints

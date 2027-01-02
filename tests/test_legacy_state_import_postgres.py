@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 
 import psycopg2
 import pytest
@@ -21,6 +22,7 @@ from web.api.legacy_state_import import (
     main,
 )
 from web.api.migrate import run_migrations
+from web.api.node_tokens import hash_token
 
 
 @pytest.fixture
@@ -40,10 +42,27 @@ def backend(postgres_dsn, monkeypatch):  # noqa: F811
     pg._pool.closeall()
 
 
+def downgrade_to(revision: str) -> None:
+    """Take the test database back to an older schema, through the real migrations."""
+    from alembic import command
+    from alembic.config import Config
+
+    command.downgrade(Config(str(Path(__file__).resolve().parents[1] / "alembic.ini")), revision)
+
+
 def _rows(sql: str) -> list[tuple]:
     with database.get_pg_conn() as conn, conn.cursor() as cur:
         cur.execute(sql)
         return cur.fetchall()
+
+
+def _tokens() -> list[str]:
+    """Stored token hashes, in order."""
+    return [row[0] for row in _rows("SELECT token_hash FROM ck.node_tokens ORDER BY token_hash")]
+
+
+def _hashes(*tokens: str) -> list[str]:
+    return sorted(hash_token(t) for t in tokens)
 
 
 def _run_import(tmp_path, backend, state, *, age: float = -60) -> list[str]:
@@ -52,6 +71,25 @@ def _run_import(tmp_path, backend, state, *, age: float = -60) -> list[str]:
     mtime = time.time() - age
     os.utime(path, (mtime, mtime))
     return import_legacy_state(str(tmp_path), backend)
+
+
+def test_imported_grants_are_marked_free_and_dated(tmp_path, backend):
+    grant = {"org_id": "o1", "grant_type": "monthly", "period": "2026-11", "seconds": 3600}
+    _run_import(
+        tmp_path,
+        backend,
+        {
+            "gpu_credits": {"o1": {"contributed_seconds": 9000, "consumed_seconds": 5}},
+            "credit_grants": {"o1:monthly:2026-11": grant, "x": {**grant, "org_id": "o2"}},
+        },
+    )
+    # Pre-019 exports mark free credits at 1x; importing multiplies free_seconds
+    # (and its share of contributed_seconds) by CK_CREDIT_RATIO (default 2.0).
+    assert _rows("SELECT org_id, contributed_seconds, free_seconds FROM ck.gpu_credits") == [("o1", 12600, 7200)]
+    assert _rows("SELECT day::text, org_id FROM ck.usage_daily ORDER BY org_id") == [
+        ("2026-11-01", "o1"),
+        ("2026-11-01", "o2"),
+    ]
 
 
 def test_every_table_copy_runs(tmp_path, backend):
@@ -87,14 +125,16 @@ def test_every_table_copy_runs(tmp_path, backend):
 def test_existing_setting_still_merges_missing_rows(tmp_path, backend):
     backend.set_setting("node_tokens", {"kept": {"label": "old blob"}})
     with database.get_pg_conn() as conn, conn.cursor() as cur:
-        cur.execute("INSERT INTO ck.node_tokens (token, org_id, label) VALUES ('kept', 'o1', 'current')")
+        cur.execute(
+            "INSERT INTO ck.node_tokens (token_hash, org_id, label) VALUES (%s, 'o1', 'current')", (hash_token("kept"),)
+        )
 
     state = {"node_tokens": {"kept": {"org_id": "o2", "label": "file"}, "added": {"org_id": "o1", "label": "file"}}}
     assert _run_import(tmp_path, backend, state) == ["node_tokens"]
 
-    assert _rows("SELECT token, org_id, label FROM ck.node_tokens ORDER BY token") == [
+    assert _rows("SELECT token_preview, org_id, label FROM ck.node_tokens ORDER BY label") == [
+        ("", "o1", "current"),
         ("added", "o1", "file"),
-        ("kept", "o1", "current"),
     ]
     assert backend.get_setting("node_tokens") == {"kept": {"label": "old blob"}}
 
@@ -131,7 +171,7 @@ def test_stale_file_does_not_restore_a_token_when_no_settings_blob_exists(tmp_pa
     # A deployment that has only ever run on Postgres: rows, but no node_tokens blob.
     backend.set_setting("vram_limit_gb", 12)
     with database.get_pg_conn() as conn, conn.cursor() as cur:
-        cur.execute("INSERT INTO ck.node_tokens (token, org_id) VALUES ('current', 'o1')")
+        cur.execute("INSERT INTO ck.node_tokens (token_hash, org_id) VALUES (%s, 'o1')", (hash_token("current"),))
         cur.execute("INSERT INTO ck.invite_tokens (token, data) VALUES ('current', '{}')")
 
     state = {
@@ -141,7 +181,7 @@ def test_stale_file_does_not_restore_a_token_when_no_settings_blob_exists(tmp_pa
     }
     assert _run_import(tmp_path, backend, state, age=3600) == ["node_configs"]
 
-    assert _rows("SELECT token FROM ck.node_tokens") == [("current",)]
+    assert _tokens() == _hashes("current")
     assert _rows("SELECT token FROM ck.invite_tokens") == [("current",)]
     assert not backend.has_setting("node_tokens")
 
@@ -210,7 +250,7 @@ def test_counts_orphaned_memberships_and_allowlist_entries(tmp_path, backend, ca
 def test_cli_summarizes_held_keys_and_a_touched_file_merges(tmp_path, backend, caplog):
     backend.set_setting("vram_limit_gb", 24)
     with database.get_pg_conn() as conn, conn.cursor() as cur:
-        cur.execute("INSERT INTO ck.node_tokens (token, org_id) VALUES ('current', 'o1')")
+        cur.execute("INSERT INTO ck.node_tokens (token_hash, org_id) VALUES (%s, 'o1')", (hash_token("current"),))
     path = tmp_path / STATE_FILE
     path.write_text(json.dumps({"node_tokens": {"older": {"org_id": "o1"}}, "vram_limit_gb": 12}), encoding="utf-8")
     os.utime(path, (time.time() - 3600,) * 2)
@@ -224,7 +264,7 @@ def test_cli_summarizes_held_keys_and_a_touched_file_merges(tmp_path, backend, c
         f"{STATE_FILE}.imported back to {STATE_FILE}, `touch` it "
         "and run `python -m web.api.legacy_state_import --force`"
     ) in summary
-    assert _rows("SELECT token FROM ck.node_tokens") == [("current",)]
+    assert _tokens() == _hashes("current")
     assert backend.has_setting(IMPORTED_MARKER)
 
     # Without --force, rerunning is refused even after touching the file.
@@ -234,7 +274,7 @@ def test_cli_summarizes_held_keys_and_a_touched_file_merges(tmp_path, backend, c
     with caplog.at_level(logging.INFO, logger="web.api.legacy_state_import"):
         assert main(["--clips-dir", str(tmp_path)]) == 1
     assert "--force" in caplog.text
-    assert _rows("SELECT token FROM ck.node_tokens") == [("current",)]
+    assert _tokens() == _hashes("current")
 
     # Following the instructions with --force treats the file as live.
     caplog.clear()
@@ -242,7 +282,7 @@ def test_cli_summarizes_held_keys_and_a_touched_file_merges(tmp_path, backend, c
         assert main(["--clips-dir", str(tmp_path), "--force"]) == 0
 
     assert "NOT imported" not in caplog.text
-    assert _rows("SELECT token FROM ck.node_tokens ORDER BY token") == [("current",), ("older",)]
+    assert _tokens() == _hashes("current", "older")
     assert backend.get_setting("vram_limit_gb") == 24
 
 
@@ -267,3 +307,78 @@ def test_marker_prevents_restoring_deleted_rows_unless_forced(tmp_path, backend)
     assert import_legacy_state(str(tmp_path), backend, force=True) == ["users"]
     assert _rows("SELECT user_id FROM ck.users") == [("u1",)]
     assert backend.get_setting(IMPORTED_MARKER) == marker
+
+
+_GRANT = {"org_id": "o1", "grant_type": "monthly", "period": "2026-11", "seconds": 3600}
+_GRANTS = {"o1:monthly:2026-11": _GRANT}
+
+
+def _file_credits(contributed: float = 7200, **extra) -> dict:
+    return {"o1": {"contributed_seconds": contributed, "consumed_seconds": 0, **extra}}
+
+
+def _db_credits(contributed: float, free: float) -> None:
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO ck.gpu_credits (org_id, contributed_seconds, free_seconds) VALUES ('o1', %s, %s)",
+            (contributed, free),
+        )
+
+
+def _balances() -> list[tuple]:
+    return _rows("SELECT contributed_seconds, consumed_seconds, free_seconds FROM ck.gpu_credits")
+
+
+def test_recorded_free_seconds_are_not_counted_twice(tmp_path, backend):
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(free_seconds=3600), "credit_grants": _GRANTS})
+    assert _balances() == [(7200, 0, 3600)]
+
+
+def test_recorded_free_seconds_survive_without_grants(tmp_path, backend):
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(free_seconds=3600)})
+    assert _balances() == [(7200, 0, 3600)]
+
+
+def test_new_grant_leaves_an_existing_balance_alone(tmp_path, backend):
+    _db_credits(7200, 3600)
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(free_seconds=3600), "credit_grants": _GRANTS})
+    assert _balances() == [(7200, 0, 3600)]
+    assert _rows("SELECT org_id, seconds FROM ck.credit_grants") == [("o1", 3600)]
+
+
+def test_known_grant_leaves_an_existing_balance_alone(tmp_path, backend):
+    _db_credits(7200, 3600)
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO ck.credit_grants (org_id, grant_type, period, seconds)"
+            " VALUES ('o1', 'monthly', '2026-11', 3600)"
+        )
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(free_seconds=3600), "credit_grants": _GRANTS})
+    assert _balances() == [(7200, 0, 3600)]
+
+
+@pytest.mark.parametrize("recorded", [{"free_seconds": 3600}, {}], ids=["current", "legacy"])
+def test_earned_hours_in_the_database_stay_earned(tmp_path, backend, recorded):
+    _db_credits(3600, 0)
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(**recorded), "credit_grants": _GRANTS})
+    assert _balances() == [(3600, 0, 0)]
+
+
+@pytest.mark.parametrize("free, expected", [(9000, 7200), (-5, 0)])
+def test_imported_free_seconds_are_clamped(tmp_path, backend, free, expected):
+    _run_import(tmp_path, backend, {"gpu_credits": _file_credits(free_seconds=free)})
+    assert _balances() == [(7200, 0, expected)]
+
+
+def test_rerun_after_a_rejected_grant_still_marks_free_hours(tmp_path, backend):
+    credits = _file_credits(9000)
+    with pytest.raises(MigrationConflict):
+        _run_import(tmp_path, backend, {"gpu_credits": credits, "credit_grants": {"g": {"seconds": 1}}})
+    _run_import(tmp_path, backend, {"gpu_credits": credits, "credit_grants": _GRANTS})
+    assert _balances() == [(12600, 0, 7200)]
+
+
+def test_unreadable_grants_do_not_drop_the_balances(tmp_path, backend):
+    state = {"gpu_credits": _file_credits(), "credit_grants": {"g": {**_GRANT, "seconds": "many"}}}
+    assert _run_import(tmp_path, backend, state) == ["gpu_credits"]
+    assert _balances() == [(7200, 0, 0)]

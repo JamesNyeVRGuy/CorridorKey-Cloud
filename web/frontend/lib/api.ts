@@ -68,6 +68,17 @@ async function handle401(method: string, path: string, opts: RequestInit): Promi
 	return fetch(`${BASE}${path}`, { ...opts, headers: retryHeaders });
 }
 
+/** fetch() with the sign-in and org headers, refreshing an expired sign-in like the api calls do. */
+export async function authFetch(path: string, init: RequestInit = {}): Promise<Response> {
+	const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
+	await attachAuth(headers);
+	const opts: RequestInit = { ...init, headers };
+	const res = await fetch(`${BASE}${path}`, opts);
+	if (res.status !== 401) return res;
+	// If sign-in can't be renewed, callers still get the 401 and its message.
+	return (await handle401(opts.method ?? 'GET', path, opts)) ?? res;
+}
+
 /** Request failure that keeps the HTTP status and any Retry-After (seconds). */
 export class ApiError extends Error {
 	constructor(
@@ -173,6 +184,8 @@ async function sendUpload<T>(path: string, form: FormData, onProgress?: UploadPr
 }
 
 // --- Types ---
+import type { ClipRetention, RetentionPolicy } from '@/lib/retention';
+import { tokenPath, type MyNode, type OpenAlert } from '@/lib/myNodes';
 
 export interface ClipAsset {
 	path: string;
@@ -202,6 +215,7 @@ export interface Clip {
 	width: number | null;
 	height: number | null;
 	fps: number | null;
+	retention?: ClipRetention | null;
 }
 
 export interface AlphaHintInfo { present: boolean; kind: 'image' | 'sequence' | null; frames: number; width: number; height: number; filename: string | null; uploaded_at: number | null }
@@ -210,6 +224,7 @@ export interface AlphaHintParams { enabled: boolean; strength: number; internal_
 export interface ClipListResponse {
 	clips: Clip[];
 	clips_dir: string;
+	retention_policy?: RetentionPolicy | null;
 }
 
 export type JobPhase = '' | 'downloading' | 'first_pass' | 'keying' | 'uploading';
@@ -245,6 +260,11 @@ export interface JobListResponse {
 	running: Job[];
 	queued: Job[];
 	history: Job[];
+}
+
+export interface JobBatch {
+	queued: Job[];
+	left_out: { clip_name: string; reason: string }[];
 }
 
 export interface InferenceParams {
@@ -357,7 +377,7 @@ export const api = {
 			output_config?: Partial<OutputConfig>,
 			frame_range?: [number, number] | null
 		) =>
-			request<Job[]>('POST', '/api/jobs/inference', {
+			request<JobBatch>('POST', '/api/jobs/inference', {
 				clip_names,
 				params: params ?? {},
 				output_config: output_config ?? {},
@@ -365,20 +385,18 @@ export const api = {
 			}),
 		submitPipeline: (
 			clip_names: string[],
-			alpha_method = 'gvm',
 			params?: Partial<InferenceParams>,
 			output_config?: Partial<OutputConfig>
 		) =>
-			request<Job[]>('POST', '/api/jobs/pipeline', {
+			request<JobBatch>('POST', '/api/jobs/pipeline', {
 				clip_names,
-				alpha_method,
 				params: params ?? {},
 				output_config: output_config ?? {}
 			}),
 		submitExtract: (clip_names: string[]) =>
-			request<Job[]>('POST', '/api/jobs/extract', { clip_names }),
+			request<JobBatch>('POST', '/api/jobs/extract', { clip_names }),
 		estimate: (jobType: string, frameCount: number, numShards = 1) =>
-			request<{ estimated_gpu_minutes: number; estimated_wall_clock_seconds: number; avg_seconds_per_frame: number; based_on_history: number }>(
+			request<{ estimated_gpu_minutes: number; estimated_gpu_seconds?: number; estimated_wall_clock_seconds: number; avg_seconds_per_frame: number; based_on_history: number }>(
 				'GET', `/api/jobs/estimate?job_type=${jobType}&frame_count=${frameCount}&num_shards=${numShards}`),
 		getLog: (jobId: string) => request<Record<string, unknown>>('GET', `/api/jobs/${jobId}/log`),
 		cancel: (jobId: string) => request<unknown>('DELETE', `/api/jobs/${jobId}`),
@@ -514,6 +532,15 @@ export const api = {
 					clip_name?: string;
 				}[];
 			}>('GET', `/api/farm/${encodeURIComponent(nodeId)}/metrics`)
+	},
+	myNodes: {
+		list: () => request<{ nodes: MyNode[] }>('GET', '/api/farm/my-nodes'),
+		alerts: () => request<{ alerts: OpenAlert[] }>('GET', '/api/farm/my-nodes/alerts'),
+		reroll: (preview: string) => request<{ token: string }>('POST', `${tokenPath(preview)}/reroll`),
+		/** `at` is the shown alert's, unchanged; 409 when something newer has arrived since. */
+		dismissAlert: (preview: string, at: number) =>
+			request<{ status: string }>('POST', `${tokenPath(preview)}/alert/dismiss`, { at }),
+		revoke: (preview: string) => request<{ status: string }>('DELETE', tokenPath(preview)),
 	},
 	previewCache: {
 		stats: () => request<CacheStats>('GET', '/api/admin/preview-cache'),

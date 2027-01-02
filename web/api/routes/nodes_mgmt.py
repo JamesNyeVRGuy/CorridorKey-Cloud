@@ -2,29 +2,33 @@
 
 Org-scoped node visibility with role-based management actions.
 Uses JWT auth (via middleware). Separate from the node agent endpoints
-in nodes.py which use CK_AUTH_TOKEN.
+in nodes.py, which use per-node tokens.
 
 - Members see nodes belonging to their org (read-only)
 - Org admins can manage nodes (pause, schedule, remove, accepted types)
 - Platform admins see and manage all nodes
+- Everyone manages the node tokens they created themselves
 """
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import re
+from collections.abc import Callable
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from ..auth import AUTH_ENABLED, UserContext, get_current_user
 from ..deps import get_node_state
-from ..node_tokens import get_node_token_store
+from ..node_tokens import NodeToken, get_node_token_store
 from ..nodes import NodeInfo, NodeSchedule
-from ..orgs import get_org_store
+from ..orgs import Org, get_org_store
 from ..replica_liveness import is_local_claimer
+from ..result_verification import public_job_type
 from ..tier_guard import require_member
 from ..ws import manager
 
@@ -283,7 +287,8 @@ def get_node_metrics(node_id: str, request: Request):
         fps = j.total_frames / duration if duration > 0 and j.total_frames > 0 else 0
         entry: dict = {
             "job_id": j.id,
-            "job_type": j.job_type.value,
+            # A check must look like any other job to the node's owner.
+            "job_type": public_job_type(j),
             "status": j.status.value,
             "total_frames": j.total_frames,
             "duration_seconds": round(duration, 1),
@@ -391,10 +396,17 @@ def set_node_visibility(node_id: str, req: SetVisibilityRequest, request: Reques
 def unregister_node(node_id: str, request: Request):
     """Remove a node — requires org admin."""
     node = _require_node_access(request, node_id, manage=True)
-    oid = node.org_id
-    get_node_state().unregister(node_id, dismiss=True)
-    manager.send_node_offline(node_id, org_id=oid)
+    _remove_node(node)
     return {"status": "unregistered"}
+
+
+def _remove_node(node: NodeInfo) -> None:
+    """The reaper puts the node's running jobs back in the queue."""
+    from ..node_config_store import delete_node_config
+
+    delete_node_config(node.node_id)
+    get_node_state().unregister(node.node_id, dismiss=True)
+    manager.send_node_offline(node.node_id, org_id=node.org_id)
 
 
 # --- Node Tokens (per-node auth) ---
@@ -433,9 +445,12 @@ def list_node_tokens(request: Request, org_id: str | None = None):
         raise HTTPException(status_code=401, detail="Authentication required")
     token_store = get_node_token_store()
     if user.is_admin and not org_id:
-        tokens = token_store.list_all()
+        live_orgs = {o.org_id for o in get_org_store().list_orgs()}
+        tokens = [t for t in token_store.list_all() if t.org_id in live_orgs]
     elif org_id:
         org_store = get_org_store()
+        if not org_store.get_org(org_id):
+            raise HTTPException(status_code=404, detail="Org not found")
         if not user.is_admin and not org_store.is_org_admin(org_id, user.user_id):
             raise HTTPException(status_code=403, detail="Only org admins can view tokens")
         tokens = token_store.list_for_org(org_id)
@@ -447,31 +462,223 @@ def list_node_tokens(request: Request, org_id: str | None = None):
         for o in user_orgs:
             if org_store.is_org_admin(o.org_id, user.user_id) or (o.personal and o.owner_id == user.user_id):
                 tokens.extend(token_store.list_for_org(o.org_id))
-    return {"tokens": [t.to_safe_dict() for t in tokens]}
+    return {"tokens": [t.to_safe_dict(include_ips=user.is_admin) for t in tokens]}
+
+
+def _signed_in_user(request: Request) -> UserContext:
+    user = _get_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return user
+
+
+def _is_my_token(user: UserContext, token: NodeToken) -> bool:
+    """I created it, and its live org is still mine or has me as a member."""
+    if not token.created_by or token.created_by != user.user_id:
+        return False
+    store = get_org_store()
+    org = store.get_org(token.org_id)
+    if org is None:
+        return False
+    return (org.personal and org.owner_id == user.user_id) or store.is_member(org.org_id, user.user_id)
+
+
+def _can_revoke_token(user: UserContext, token: NodeToken) -> bool:
+    if user.is_admin:
+        return True
+    store = get_org_store()
+    org = store.get_org(token.org_id, include_deleted=True)
+    # The owner of a personal or a deleted org may revoke without a membership check.
+    if org is not None and org.owner_id == user.user_id and (org.personal or org.deleted_at is not None):
+        return True
+    return store.is_org_admin(token.org_id, user.user_id) or _is_my_token(user, token)
+
+
+def _find_token(token_preview: str, allowed: Callable[[NodeToken], bool]) -> NodeToken:
+    """The token with this preview, a live one first. Raises 404.
+
+    A token the user may not touch gives the same 404, so previews cannot be probed.
+    """
+    wanted = token_preview.encode()
+    matches = [t for t in get_node_token_store().list_all() if hmac.compare_digest(t.token_preview.encode(), wanted)]
+    for token in sorted(matches, key=lambda t: t.revoked):
+        if allowed(token):
+            return token
+    raise _token_not_found()
+
+
+def _token_not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="Token not found")
+
+
+def _audit_token(action: str, request: Request, token: NodeToken, **details: str) -> None:
+    from ..audit import audit_from_request
+
+    audit_from_request(
+        action,
+        request,
+        target_type="node_token",
+        target_id=token.token_preview,
+        details={
+            "label": token.label,
+            "org_id": token.org_id,
+            "created_by": token.created_by,
+            "node_id": token.node_id,
+            **details,
+        },
+    )
+
+
+def _revoke(token: NodeToken, request: Request) -> None:
+    get_node_token_store().revoke(token.token_hash)
+    if not token.revoked:
+        _audit_token("node_token.revoked", request, token)
+
+
+def remove_nodes_of_user(user_id: str, request: Request, *, org_id: str | None = None) -> None:
+    """Revoke a user's node tokens and remove their nodes, in one org or in all. Safe to repeat."""
+    from ..node_config_store import delete_node_config
+
+    # Tokens first, so that a node cannot register again.
+    for token in get_node_token_store().list_for_creator(user_id):
+        if not token.revoked and org_id in (None, token.org_id):
+            _revoke(token, request)
+            if token.node_id:
+                delete_node_config(token.node_id)
+    for node in list(get_node_state().list_nodes()):
+        if node.owner_user_id == user_id and org_id in (None, node.org_id):
+            _remove_node(node)
 
 
 @router.delete("/tokens/{token_preview}")
 def revoke_node_token(token_preview: str, request: Request):
-    """Revoke a node token by its preview (first 8 chars). Requires org admin."""
-    user = _get_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Authentication required")
-    token_store = get_node_token_store()
-    # Find the full token by preview
-    all_tokens = token_store.list_all()
-    target = next((t for t in all_tokens if t.token[:8] == token_preview), None)
-    if not target:
-        raise HTTPException(status_code=404, detail="Token not found")
-    # Check permission: org admin, platform admin, or personal org owner
-    # Return 404 (not 403) to prevent cross-org token enumeration
-    if not user.is_admin:
-        org_store = get_org_store()
-        org = org_store.get_org(target.org_id)
-        is_personal_owner = org and org.personal and org.owner_id == user.user_id
-        if not org_store.is_org_admin(target.org_id, user.user_id) and not is_personal_owner:
-            raise HTTPException(status_code=404, detail="Token not found")
-    token_store.revoke(target.token)
+    """Revoke a node token by its preview (first 8 chars). For its creator and org admins."""
+    user = _signed_in_user(request)
+    target = _find_token(token_preview, lambda t: _can_revoke_token(user, t))
+    _revoke(target, request)
     return {"status": "revoked"}
+
+
+@router.post("/tokens/{token_preview}/reroll")
+def reroll_node_token(token_preview: str, request: Request):
+    """Replace a node token. The old one stops working at once; the new one is shown only here.
+
+    Only for the token's creator: the new token still counts as theirs, so nobody
+    else may receive it. Admins revoke it and create their own.
+    """
+    user = _signed_in_user(request)
+    target = _find_token(token_preview, lambda t: not t.revoked and _is_my_token(user, t))
+    token = get_node_token_store().reroll(target.token_hash)
+    if token is None:
+        raise _token_not_found()
+    _audit_token("node_token.rerolled", request, target, new_token_preview=token.token_preview)
+    return token.to_dict()
+
+
+class DismissAlertRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    at: float | None = None  # the alert's "at" as the user received it
+
+
+@router.post("/tokens/{token_preview}/alert/dismiss")
+def dismiss_node_token_alert(token_preview: str, request: Request, req: DismissAlertRequest | None = None):
+    """Close the new-address alert on one of my own tokens ("This was me").
+
+    With an at, the alert stays open and gives 409 if an address was added since.
+    """
+    user = _signed_in_user(request)
+    # Only the creator can vouch for an address; an org admin revokes or re-rolls instead.
+    target = _find_token(token_preview, lambda t: not t.revoked and _is_my_token(user, t))
+    dismissed = get_node_token_store().dismiss_alert(target.token_hash, req.at if req else None)
+    if dismissed is None:
+        raise _token_not_found()
+    if not dismissed:
+        raise HTTPException(
+            status_code=409,
+            detail="This node was used from another new address in the meantime. Reload the page and check it.",
+        )
+    return {"status": "dismissed"}
+
+
+# --- My nodes ---
+
+
+def _my_orgs(user: UserContext) -> dict[str, Org]:
+    store = get_org_store()
+    orgs = {o.org_id: o for o in store.list_user_orgs(user.user_id)}
+    personal = store.get_personal_org(user.user_id)
+    if personal:
+        orgs[personal.org_id] = personal
+    return orgs
+
+
+def _node_of_token(token: NodeToken) -> NodeInfo | None:
+    """The node registered with this token, unless its id has since moved to someone else."""
+    node = get_node_state().get_node(token.node_id) if token.node_id else None
+    if node is None or node.org_id != token.org_id or node.owner_user_id not in (None, token.created_by):
+        return None
+    return node
+
+
+def _my_node_status(token: NodeToken, node: NodeInfo | None) -> str | None:
+    if not token.node_id:
+        return None
+    # After a re-roll the same node runs on the new token, not on this one.
+    if token.revoked or node is None or not node.is_alive:
+        return "offline"
+    return "busy" if node.status == "busy" else "online"
+
+
+@router.get("/my-nodes")
+def list_my_nodes(request: Request):
+    """The node tokens I created, newest first, each with the node that uses it."""
+    user = _signed_in_user(request)
+    orgs = _my_orgs(user)
+    result = []
+    for token in get_node_token_store().list_for_creator(user.user_id):
+        org = orgs.get(token.org_id)
+        if org is None:
+            continue
+        node = _node_of_token(token)
+        result.append(
+            {
+                "token_preview": token.token_preview,
+                "label": token.label,
+                "org_id": org.org_id,
+                "org_name": org.name,
+                "personal": org.personal,
+                "created_at": token.created_at,
+                "last_used_at": token.last_used_at,
+                "node_id": token.node_id,
+                "node_name": node.name if node else None,
+                "node_status": _my_node_status(token, node),
+                "last_ip": token.last_ip,
+                "revoked": token.revoked,
+                "alert": token.alert_dict(),
+            }
+        )
+    return {"nodes": result}
+
+
+@router.get("/my-nodes/alerts")
+def list_my_node_alerts(request: Request):
+    """Open new-address alerts on my live node tokens."""
+    user = _signed_in_user(request)
+    alerts = []
+    for token in get_node_token_store().list_for_creator(user.user_id, open_alerts_only=True):
+        if not _is_my_token(user, token):
+            continue
+        node = _node_of_token(token)
+        alerts.append(
+            {
+                "token_preview": token.token_preview,
+                "label": token.label,
+                "node_name": node.name if node else None,
+                **(token.alert_dict() or {}),
+            }
+        )
+    return {"alerts": alerts}
 
 
 @router.get("/setup")
@@ -491,11 +698,11 @@ def get_node_setup_info(request: Request):
 
     return {
         "main_url": main_url,
-        "image": "ghcr.io/jamesnyevrguy/corridorkey-node:cloud",
+        "image": "ghcr.io/jamesnyevrguy/corridorkey-node:nvidia",
         "compose_template": "docker-compose.node-hardened.yml",
         "env_vars": {
             "CK_MAIN_URL": {"required": True, "desc": "Main server URL", "default": main_url},
-            "CK_AUTH_TOKEN": {"required": True, "desc": "Node auth token (generate above)"},
+            "CK_AUTH_TOKEN": {"required": True, "desc": "Per-node token (generate above)"},
             "CK_NODE_NAME": {"required": False, "desc": "Display name for this node"},
             "CK_NODE_GPUS": {"required": False, "desc": "'auto', '0', or '0,1'"},
             "CK_SHARED_STORAGE": {"required": False, "desc": "Shared mount path (skip HTTP transfer)"},

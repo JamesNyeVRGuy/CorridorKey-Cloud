@@ -5,7 +5,8 @@ Disabled by default (CK_AUTH_ENABLED=false) for backward compatibility
 with single-user local deployments.
 
 When enabled, every request (except /api/auth/* and static assets)
-must carry a valid Authorization: Bearer <JWT> header.
+must carry a valid Authorization: Bearer <JWT> header or the HttpOnly
+session cookie (see session_cookies.py).
 """
 
 from __future__ import annotations
@@ -21,8 +22,10 @@ import jwt
 from fastapi import HTTPException, Request
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp
 
 from .pii import mask_email
+from .session_cookies import bad_origin, has_bearer, session_token, warn_if_domain_does_not_fit
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +53,7 @@ PUBLIC_PATHS = {
     "/api/auth/signup",
     "/api/auth/register",
     "/api/auth/refresh",
+    "/api/auth/logout",  # must work with an expired access token
     "/api/auth/media-cookie/clear",
     "/api/auth/callback",
     "/api/auth/forgot-password",
@@ -92,7 +96,7 @@ PUBLIC_PREFIXES = (
     "/_app/",  # SvelteKit static assets
     "/ws",  # WebSocket (has its own auth, CRKY-13)
     "/api/auth/invite/validate",  # Invite validation (pre-signup, unauthenticated)
-    "/api/nodes/",  # Nodes use CK_AUTH_TOKEN, not JWT
+    "/api/nodes/",  # Nodes use per-node tokens, not JWT
     "/api/system/weights/",  # Weight sync for nodes
 )
 
@@ -169,6 +173,26 @@ class AccountStoreUnavailable(Exception):
     """The user store can't be read, so nobody can be admitted or called banned."""
 
 
+class TokenRevoked(Exception):
+    """The token was issued before the user's password last changed."""
+
+
+SESSION_REVOKED_DETAIL = "Session ended. Please sign in again."
+
+
+def token_revoked(record: Any, claims: dict) -> bool:
+    """True if the user's cut-off covers this token."""
+    cutoff = getattr(record, "tokens_valid_after", 0) or 0
+    if not cutoff:
+        return False
+    keep = getattr(record, "kept_session_id", "")
+    if keep and claims.get("session_id") == keep:
+        return False
+    # A media cookie is judged by the token behind it, not by when it was minted.
+    # iat has one-second resolution, so the same second counts as older.
+    return float(claims.get("token_iat", claims.get("iat")) or 0) <= cutoff
+
+
 def account_state(user_id: str, claims: dict) -> tuple[str, bool]:
     """Resolve ``(tier, banned)`` with a single local-store lookup.
 
@@ -176,6 +200,7 @@ def account_state(user_id: str, claims: dict) -> tuple[str, bool]:
     bootstraps users with no local record (e.g. created via create-admin.sh).
     If the store raises, fail closed with AccountStoreUnavailable: it cannot
     prove that the account is safe to admit, but that is not a ban either.
+    Raises TokenRevoked for a token from before a password change; a ban wins.
     """
     jwt_tier = (claims.get("app_metadata") or {}).get("tier", "pending")
     try:
@@ -188,6 +213,9 @@ def account_state(user_id: str, claims: dict) -> tuple[str, bool]:
     if local_user is None:
         return jwt_tier, False
     banned = bool(getattr(local_user, "banned_at", 0))
+    # Without a sub there is no token to judge (the login tier overlay).
+    if not banned and claims.get("sub") and token_revoked(local_user, claims):
+        raise TokenRevoked
     return (local_user.tier or jwt_tier), banned
 
 
@@ -242,7 +270,7 @@ def _decode_jwt(token: str) -> dict[str, Any]:
     # Check cache first (avoids HMAC verification on every request)
     with _jwt_cache_lock:
         cached = _jwt_cache.get(token)
-        if cached and now - cached[0] < _JWT_CACHE_TTL:
+        if cached and now - cached[0] < _JWT_CACHE_TTL and now < cached[1].get("exp", float("inf")):
             return cached[1]
 
     try:
@@ -273,8 +301,10 @@ def _decode_jwt(token: str) -> dict[str, Any]:
 def _encode_media_token(user: UserContext, now: int | None = None) -> str:
     """Create a short-lived token containing only the claims media access needs."""
     issued_at = int(time.time()) if now is None else now
+    session_id = user.raw_claims.get("session_id")
     return jwt.encode(
         {
+            **({"session_id": session_id} if session_id else {}),
             "sub": user.user_id,
             "email": user.email,
             "app_metadata": {"tier": user.tier, "org_ids": list(user.org_ids)},
@@ -282,6 +312,7 @@ def _encode_media_token(user: UserContext, now: int | None = None) -> str:
             "aud": "ck_media",
             "iss": MEDIA_COOKIE_ISSUER,
             "iat": issued_at,
+            "token_iat": user.raw_claims.get("iat", issued_at),
             "exp": issued_at + MEDIA_COOKIE_TTL,
         },
         JWT_SECRET,
@@ -308,6 +339,27 @@ def _decode_media_token(token: str) -> dict[str, Any]:
     return claims
 
 
+def _resolve_user(claims: dict[str, Any]) -> tuple[UserContext, bool]:
+    """Build ``(user, banned)`` from verified claims.
+
+    Supabase JWTs contain: sub (user_id), email, role, app_metadata, user_metadata.
+    Raises HTTPException, TokenRevoked or AccountStoreUnavailable.
+    """
+    user_id = claims.get("sub", "")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid token: missing subject")
+    email = claims.get("email", "")
+
+    # Re-key a legacy email-keyed signup record to the real UUID (CRKY-61)
+    # BEFORE resolving the tier, so the first request already sees the
+    # local tier instead of the JWT one.
+    _link_legacy_record(user_id, email)
+
+    tier, banned = account_state(user_id, claims)
+    org_ids = claims.get("app_metadata", {}).get("org_ids", [])
+    return UserContext(user_id=user_id, email=email, tier=tier, org_ids=org_ids, raw_claims=claims), banned
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     """FastAPI middleware that validates JWTs and injects user context.
 
@@ -318,6 +370,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
     except for public paths (auth endpoints, static assets, health).
     """
 
+    def __init__(self, app: ASGIApp) -> None:
+        super().__init__(app)
+        if AUTH_ENABLED:
+            warn_if_domain_does_not_fit()
+
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         request.state.user = None
 
@@ -325,6 +382,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         path = request.url.path
+
+        # Before the public paths, so it covers login, refresh and sign-out too.
+        if bad_origin(request):
+            return JSONResponse(
+                status_code=403, content={"detail": "This request came from another site.", "code": "bad_origin"}
+            )
 
         # Skip auth for public paths
         if path in PUBLIC_PATHS or any(path.startswith(p) for p in PUBLIC_PREFIXES):
@@ -343,10 +406,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
         _DOCS_PATHS = {"/docs", "/redoc", "/openapi.json"}
         if path in _DOCS_PATHS:
             # Try to populate user context (best-effort) but don't block
-            auth_header = request.headers.get("Authorization", "")
-            if auth_header.startswith("Bearer "):
+            token, _ = session_token(request)
+            if token:
                 try:
-                    claims = _decode_jwt(auth_header[7:])
+                    claims = _decode_jwt(token)
                     app_metadata = claims.get("app_metadata", {})
                     tier, banned = account_state(claims.get("sub", ""), claims)
                     if not banned:
@@ -366,55 +429,39 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         # Browser media elements cannot set Authorization headers, so GETs
-        # under /api/preview accept the narrowly scoped HttpOnly media cookie.
-        # Other routes and methods continue to require the session Bearer token.
-        auth_header = request.headers.get("Authorization", "")
-        media_cookie = False
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:]
-        elif request.method == "GET" and path.startswith("/api/preview/"):
-            token = request.cookies.get(MEDIA_COOKIE_NAME, "")
-            media_cookie = bool(token)
+        # under /api/preview also accept the narrowly scoped HttpOnly media cookie.
+        # Other routes and methods require the session itself.
+        token, _ = session_token(request)
+        credentials = [(_decode_jwt, token)] if token else []
+        if request.method == "GET" and path.startswith("/api/preview/") and not has_bearer(request):
+            # Also tried when the session cookie turns out to be unusable.
+            media_token = request.cookies.get(MEDIA_COOKIE_NAME, "")
+            if media_token:
+                credentials.append((_decode_media_token, media_token))
+
+        refused = None
+        for decode, credential in credentials:
+            try:
+                user, banned = _resolve_user(decode(credential))
+                break
+            except HTTPException as e:
+                response = JSONResponse(status_code=e.status_code, content={"detail": e.detail})
+            except TokenRevoked:
+                response = JSONResponse(
+                    status_code=401, content={"detail": SESSION_REVOKED_DETAIL, "code": "session_revoked"}
+                )
+            except AccountStoreUnavailable:
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": "Service temporarily unavailable. Please try again."},
+                    headers={"Retry-After": "2"},
+                )
+            refused = refused or response
         else:
-            token = ""
+            return refused or JSONResponse(status_code=401, content={"detail": "Missing Authorization header"})
 
-        if not token:
-            return JSONResponse(status_code=401, content={"detail": "Missing Authorization header"})
-        try:
-            claims = _decode_media_token(token) if media_cookie else _decode_jwt(token)
-        except HTTPException as e:
-            return JSONResponse(status_code=e.status_code, content={"detail": e.detail})
-
-        # Build user context from JWT claims
-        # Supabase JWTs contain: sub (user_id), email, role, app_metadata, user_metadata
-        app_metadata = claims.get("app_metadata", {})
-
-        user_id = claims.get("sub", "")
-        if not user_id:
-            return JSONResponse(status_code=401, content={"detail": "Invalid token: missing subject"})
-        email = claims.get("email", "")
-
-        # Re-key a legacy email-keyed signup record to the real UUID (CRKY-61)
-        # BEFORE resolving the tier, so the first request already sees the
-        # local tier instead of the JWT one.
-        _link_legacy_record(user_id, email)
-
-        try:
-            tier, banned = account_state(user_id, claims)
-        except AccountStoreUnavailable:
-            return JSONResponse(
-                status_code=503,
-                content={"detail": "Service temporarily unavailable. Please try again."},
-                headers={"Retry-After": "2"},
-            )
-
-        request.state.user = UserContext(
-            user_id=user_id,
-            email=email,
-            tier=tier,
-            org_ids=app_metadata.get("org_ids", []),
-            raw_claims=claims,
-        )
+        request.state.user = user
+        user_id, email, tier = user.user_id, user.email, user.tier
 
         # Block banned users at the middleware level (tier is untouched)
         if banned:
@@ -447,7 +494,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                         from .gpu_credits import STARTER_CREDITS, add_contributed
 
                         if STARTER_CREDITS > 0:
-                            add_contributed(personal_org.org_id, STARTER_CREDITS)
+                            add_contributed(personal_org.org_id, STARTER_CREDITS, kind="starter")
                     logger.info("Auto-created personal org for user_id=%s", user_id)
             except Exception:
                 logger.warning("Auto-registration failed for user_id=%s", user_id, exc_info=True)

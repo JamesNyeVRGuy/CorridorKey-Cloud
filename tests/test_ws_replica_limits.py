@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from types import SimpleNamespace
 
@@ -111,6 +112,21 @@ class TestSharedUserConnectionCap:
             assert len(released) == 1
 
         asyncio.run(exercise())
+
+    def test_slot_is_free_while_a_client_does_not_answer_the_close(self):
+        rep, client = _make_replica(fakeredis.FakeServer())
+        slots_while_closing = []
+
+        class _Silent(_FakeWS):
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                slots_while_closing.append(_slot_count(client, "u1"))
+
+        async def exercise():
+            assert await rep.connect(_Silent(), user_id="u1")
+            await rep.close_user("u1", 4001)
+
+        asyncio.run(exercise())
+        assert slots_while_closing == [0]
 
     def test_close_user_and_close_all_release_slots(self):
         server = fakeredis.FakeServer()
@@ -365,6 +381,258 @@ class TestCloseUserPubSub:
             await redis_pubsub._handle_close_user({})
             assert sock.closed is None
             await redis_pubsub._handle_close_user({"user_id": "u1"})
+            await asyncio.gather(*redis_pubsub._close_tasks)
             assert sock.closed == (4003, "Account suspended")
 
         asyncio.run(exercise())
+
+
+class TestPasswordChangeClosesSockets:
+    def _auth_socket(self, monkeypatch, record):
+        """Serve one socket of session "old" whose user record is *record*."""
+        mgr = ws.ConnectionManager()
+        monkeypatch.setattr(ws, "manager", mgr)
+        monkeypatch.setattr(auth, "AUTH_ENABLED", True)
+        monkeypatch.setattr(ws, "ACCOUNT_RECHECK_SECONDS", 0.01)
+        claims = {"sub": "u1", "iat": 100, "exp": time.time() + 60, "session_id": "old", "app_metadata": {}}
+        monkeypatch.setattr(ws, "_validate_ws_token", lambda _t: claims)
+        monkeypatch.setattr(users, "get_user_store", lambda: SimpleNamespace(get_user=lambda _uid: record))
+        return mgr
+
+    def _record(self, **changes):
+        return SimpleNamespace(**{"tier": "member", "banned_at": 0, "tokens_valid_after": 0} | changes)
+
+    def test_keep_session_is_left_open(self):
+        mgr = ws.ConnectionManager()
+
+        async def exercise():
+            kept, other, legacy = _FakeWS(), _FakeWS(), _FakeWS()
+            assert await mgr.connect(kept, user_id="u1", session_id="sess-a")
+            assert await mgr.connect(other, user_id="u1", session_id="sess-b")
+            assert await mgr.connect(legacy, user_id="u1")
+            await mgr.close_user("u1", 4001, keep_session="sess-a")
+            assert kept.closed is None
+            assert other.closed == legacy.closed == (4001, "Session ended")
+            assert mgr.connection_count == 1
+
+        asyncio.run(exercise())
+
+    def test_keep_session_reaches_other_replicas(self, monkeypatch):
+        server = fakeredis.FakeServer()
+        client = fakeredis.FakeRedis(server=server, decode_responses=True)
+        monkeypatch.setattr(distributed, "shared_client", lambda: client)
+        pubsub = client.pubsub()
+        pubsub.subscribe("ck:ws:close_user")
+        pubsub.get_message(timeout=1)
+        mgr = ws.ConnectionManager()
+        mgr.close_user_sync("u1", 4001, keep_session="sess-a")
+        data = json.loads(pubsub.get_message(timeout=1)["data"])
+
+        rep_b = ws.ConnectionManager()
+        monkeypatch.setattr(ws, "manager", rep_b)
+
+        async def exercise():
+            kept, other = _FakeWS(), _FakeWS()
+            assert await rep_b.connect(kept, user_id="u1", session_id="sess-a")
+            assert await rep_b.connect(other, user_id="u1", session_id="sess-b")
+            await redis_pubsub._handle_close_user(data)
+            await asyncio.gather(*redis_pubsub._close_tasks)
+            assert kept.closed is None
+            assert other.closed == (4001, "Session ended")
+
+        asyncio.run(exercise())
+
+    @pytest.mark.parametrize(
+        "change, closed",
+        [
+            ({"tokens_valid_after": 100, "kept_session_id": "new"}, (4001, "Session ended")),
+            ({"banned_at": 1}, (4003, "Account suspended")),
+        ],
+    )
+    def test_open_socket_is_rechecked_without_redis(self, monkeypatch, change, closed):
+        record = self._record()
+        self._auth_socket(monkeypatch, record)
+
+        class Sock(_FakeWS):
+            messages = 0
+
+            async def receive_text(self):
+                self.messages += 1
+                if self.messages == 1:
+                    return await super().receive_text()
+                vars(record).update(change)  # changed on another replica, nothing published
+                for _ in range(200):
+                    if self.closed:
+                        break
+                    await asyncio.sleep(0.01)
+                raise ws.WebSocketDisconnect()
+
+        sock = Sock(token="tok")
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert sock.closed == closed
+
+    def test_exempt_socket_stays_open(self, monkeypatch):
+        self._auth_socket(monkeypatch, self._record(tokens_valid_after=100, kept_session_id="old"))
+
+        class Sock(_FakeWS):
+            messages = 0
+
+            async def receive_text(self):
+                self.messages += 1
+                if self.messages == 1:
+                    return await super().receive_text()
+                await asyncio.sleep(0.1)
+                raise ws.WebSocketDisconnect()
+
+        sock = Sock(token="tok")
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert sock.closed is None
+
+    def test_revoked_token_cannot_connect(self, monkeypatch):
+        mgr = self._auth_socket(monkeypatch, self._record(tokens_valid_after=100, kept_session_id="new"))
+        sock = _FakeWS(token="tok")
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert sock.closed == (4001, "Session ended")
+        assert mgr.connection_count == 0
+
+    def test_change_during_registration_closes_socket(self, monkeypatch):
+        mgr = self._auth_socket(monkeypatch, self._record())
+        states = [("member", False)]
+
+        def state(*_):
+            if states:
+                return states.pop()
+            raise auth.TokenRevoked
+
+        monkeypatch.setattr(auth, "account_state", state)
+        sock = _FakeWS(token="tok")
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert sock.closed == (4001, "Session ended")
+        assert mgr.connection_count == 0
+
+    def test_silent_sockets_are_dropped_at_once_and_closed_together(self, monkeypatch):
+        mgr = ws.ConnectionManager()
+        monkeypatch.setattr(ws, "manager", mgr)
+        monkeypatch.setattr(ws, "_USER_CLOSE_TIMEOUT", 0.2)
+        started = []
+
+        class Silent(_FakeWS):
+            async def close(self, code=1000, reason=""):
+                started.append(mgr.connection_count)
+                await asyncio.sleep(60)
+
+        async def exercise():
+            for _ in range(3):
+                assert await mgr.connect(Silent(), user_id="u1")
+            begin = time.monotonic()
+            await redis_pubsub._handle_close_user({"user_id": "u1", "code": 4001})
+            assert time.monotonic() - begin < 0.1  # the subscriber is not held up
+            await asyncio.wait_for(asyncio.gather(*redis_pubsub._close_tasks), 0.5)  # not 3 * 0.2
+            assert started == [0, 0, 0]
+
+        asyncio.run(exercise())
+
+    def test_changing_browser_keeps_its_socket_from_connect_to_close(self, monkeypatch):
+        """session_id reaches the connection, and close_user_sync spares it locally."""
+        mgr = self._auth_socket(monkeypatch, self._record())
+        monkeypatch.setattr(ws, "ACCOUNT_RECHECK_SECONDS", 30)
+        monkeypatch.setattr(distributed, "shared_client", lambda: None)
+
+        class Sock(_FakeWS):
+            messages = 0
+
+            async def receive_text(self):
+                self.messages += 1
+                if self.messages == 1:
+                    return await super().receive_text()
+                mgr.set_loop(asyncio.get_running_loop())
+                mgr.close_user_sync("u1", 4001, keep_session="old")
+                await asyncio.sleep(0.05)
+                assert mgr.connection_count == 1
+                raise ws.WebSocketDisconnect()
+
+        sock = Sock(token="tok")
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert sock.messages == 2 and sock.closed is None
+
+    def test_recheck_skips_a_store_outage_and_carries_on(self, monkeypatch):
+        self._auth_socket(monkeypatch, self._record())
+        # Connect, after registration, two rechecks during an outage, then revoked.
+        outcomes = [None, None, auth.AccountStoreUnavailable, auth.AccountStoreUnavailable, auth.TokenRevoked]
+        seen = []
+
+        def state(*_):
+            outcome = outcomes.pop(0)
+            seen.append(sock.closed)
+            if outcome:
+                raise outcome
+            return "member", False
+
+        monkeypatch.setattr(auth, "account_state", state)
+
+        class Sock(_FakeWS):
+            messages = 0
+
+            async def receive_text(self):
+                self.messages += 1
+                if self.messages == 1:
+                    return await super().receive_text()
+                for _ in range(200):
+                    if self.closed:
+                        break
+                    await asyncio.sleep(0.01)
+                raise ws.WebSocketDisconnect()
+
+        sock = Sock(token="tok")
+        asyncio.run(ws.websocket_endpoint(sock))
+        assert seen == [None] * 5  # still open at every check, through the outage
+        assert sock.closed == (4001, "Session ended")
+
+    def test_rechecks_start_at_random_and_run_three_at_a_time(self, monkeypatch):
+        self._auth_socket(monkeypatch, self._record())
+        monkeypatch.setattr(ws.manager, "MAX_CONNECTIONS_PER_USER", 0)
+        ranges, running, peak, done = [], 0, 0, 0
+        lock = threading.Lock()
+
+        def uniform(low, high):
+            ranges.append((low, high))
+            return 0.5  # long enough for all 8 to sign in first, also on a slow machine
+
+        def state(*_):
+            nonlocal running, peak, done
+            if len(ranges) < 8:
+                return "member", False  # signing in
+            with lock:
+                running += 1
+                peak = max(peak, running)
+            time.sleep(0.02)
+            with lock:
+                running -= 1
+                done += 1
+            return "member", False
+
+        monkeypatch.setattr(ws.random, "uniform", uniform)
+        monkeypatch.setattr(ws, "ACCOUNT_RECHECK_SECONDS", 30)
+        monkeypatch.setattr(auth, "account_state", state)
+
+        class Sock(_FakeWS):
+            messages = 0
+
+            async def receive_text(self):
+                self.messages += 1
+                if self.messages == 1:
+                    return await super().receive_text()
+                deadline = time.monotonic() + 10
+                while done < 8 and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                raise ws.WebSocketDisconnect()
+
+        async def exercise():
+            await asyncio.gather(*(ws.websocket_endpoint(Sock(token="tok")) for _ in range(8)))
+
+        for _ in range(2):  # a second event loop gets its own semaphore
+            ranges.clear()
+            peak = done = 0
+            asyncio.run(exercise())
+            assert ranges == [(0, 30)] * 8
+            assert peak == 3

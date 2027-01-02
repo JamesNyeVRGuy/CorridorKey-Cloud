@@ -14,9 +14,13 @@ guarantees:
 
 from __future__ import annotations
 
-import pytest
+import logging
 
-from web.api.app import _resolve_cors_origins
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from web.api.app import _add_cors, _resolve_cors_origins
 
 
 @pytest.fixture(autouse=True)
@@ -150,3 +154,26 @@ class TestEndToEnd:
             "http://localhost:3000",
             "http://127.0.0.1:3000",
         ]
+
+
+class TestCredentials:
+    def _get(self, origin):
+        app = FastAPI()
+        app.get("/x")(lambda: {})
+        _add_cors(app)
+        return TestClient(app).get("/x", headers={"Origin": origin, "Cookie": "ck_media=1"}).headers
+
+    def test_wildcard_never_allows_credentials(self, monkeypatch, caplog):
+        monkeypatch.setenv("CK_CORS_ORIGINS", "https://a.example,*")
+        with caplog.at_level(logging.WARNING):
+            headers = self._get("https://evil.example")
+        assert "access-control-allow-credentials" not in headers
+        assert headers["access-control-allow-origin"] == "*"
+        assert "CK_CORS_ORIGINS" in caplog.text
+
+    def test_listed_origin_keeps_credentials(self, monkeypatch):
+        monkeypatch.setenv("CK_CORS_ORIGINS", "https://a.example")
+        headers = self._get("https://a.example")
+        assert headers["access-control-allow-origin"] == "https://a.example"
+        assert headers["access-control-allow-credentials"] == "true"
+        assert "access-control-allow-origin" not in self._get("https://evil.example")

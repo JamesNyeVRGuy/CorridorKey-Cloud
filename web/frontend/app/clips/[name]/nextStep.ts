@@ -44,7 +44,7 @@ function formatUploadBytes(bytes: number): string {
 export const ERROR_FALLBACK_MESSAGE = 'Processing failed. No error details were recorded.';
 
 export function getNextStep(
-	clip: Pick<Clip, 'state' | 'has_outputs' | 'error_message'>,
+	clip: Pick<Clip, 'state' | 'has_outputs' | 'error_message'> & Partial<Pick<Clip, 'frame_count'>>,
 	activeJob: Pick<
 		Job,
 		'status' | 'job_type' | 'current_frame' | 'total_frames' | 'queue_position' | 'phase' | 'phase_current' | 'phase_total' | 'fps'
@@ -99,13 +99,13 @@ export function getNextStep(
 		const msg = clip.error_message?.trim() || ERROR_FALLBACK_MESSAGE;
 		return {
 			kind: 'error',
-			title: 'Processing failed',
+			title: clip.frame_count === 0 ? 'Cannot key this clip' : 'Processing failed',
 			description: `${msg} Delete the clip and upload it again.`,
 			estimateTypes: [],
 		};
 	}
 	if (clip.has_outputs) {
-		return { kind: 'download', title: 'Outputs ready', description: 'Download the processed EXR sequence.', estimateTypes: [] };
+		return { kind: 'download', title: 'Outputs ready', description: 'Download the processed EXR sequence.', estimateTypes: ['inference'] };
 	}
 	switch (clip.state) {
 		case 'EXTRACTING':
@@ -159,4 +159,10 @@ export function advancedSteps(flags: ActionFlags, primaryKind: NextStepKind): St
 	if (flags.hasOutputs && flags.canRunPipeline) steps.push('pipeline');
 	const primary = primaryStepId(primaryKind);
 	return steps.filter((s) => s !== primary);
+}
+
+/** The step behind the Re-run button next to Download (null = no button). */
+export function rerunStep(steps: StepId[], primaryKind: NextStepKind): StepId | null {
+	if (primaryKind !== 'download') return null;
+	return steps.find((step) => step !== 'extract') ?? null;
 }

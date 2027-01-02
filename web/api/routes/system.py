@@ -180,9 +180,10 @@ def get_vram():
             name=smi["name"],
             available=True,
         )
-    # Fallback to PyTorch (only sees its own allocations)
-    service = get_service()
-    info = service.get_vram_info()
+    # Fallback to PyTorch (only sees its own allocations). GPU jobs run in worker
+    # processes, so their last report comes first.
+    info = gpu_sandbox.current_vram_info() if gpu_sandbox.enabled() else None
+    info = info or get_service().get_vram_info()
     if not info:
         return VRAMResponse(available=False)
     return VRAMResponse(
@@ -204,10 +205,10 @@ def get_vram_limit_setting():
 
 @router.post("/vram-limit", dependencies=[Depends(require_admin)])
 def set_vram_limit_setting(vram_limit_gb: float):
-    from ..worker import set_vram_limit
+    from ..worker import get_vram_limit, set_vram_limit
 
     set_vram_limit(vram_limit_gb)
-    return {"status": "ok", "vram_limit_gb": vram_limit_gb}
+    return {"status": "ok", "vram_limit_gb": get_vram_limit()}
 
 
 @router.get("/local-gpu")
@@ -244,10 +245,10 @@ def get_claim_delay_setting():
 
 @router.post("/claim-delay", dependencies=[Depends(require_admin)])
 def set_claim_delay_setting(seconds: float):
-    from ..worker import set_local_claim_delay
+    from ..worker import get_local_claim_delay, set_local_claim_delay
 
     set_local_claim_delay(seconds)
-    return {"status": "ok", "seconds": seconds}
+    return {"status": "ok", "seconds": get_local_claim_delay()}
 
 
 @router.get("/schedule-tz", summary="Get the timezone used for node schedules")
@@ -301,7 +302,7 @@ def get_weights(engine: str | None = None):
     return info
 
 
-# --- Weight sync for nodes (no auth — nodes use CK_AUTH_TOKEN, not JWT) ---
+# --- Weight sync for nodes (no auth on purpose: public model weights) ---
 # Separate router without require_member so nodes can access weights.
 weights_router = APIRouter(prefix="/api/system", tags=["system"])
 

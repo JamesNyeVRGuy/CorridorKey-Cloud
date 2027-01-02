@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from backend.clip_state import ClipAsset, ClipState
 from backend.errors import CorridorKeyError, JobCancelledError
 from backend.ffmpeg_tools import extract_frames
-from backend.job_queue import GPUJob, JobStatus, JobType
+from backend.job_queue import OWN_NODES_ONLY, GPUJob, JobStatus, JobType
 from backend.project import is_video_file
 from backend.service import CorridorKeyService
 from web.shared.gpu_job import run_engine_job
@@ -44,7 +44,6 @@ def cancel_local_job(job_id: str) -> bool:
 _CPU_JOB_TYPES = {JobType.VIDEO_EXTRACT, JobType.VIDEO_STITCH}
 
 # Minimum free VRAM (GB) required to start a local GPU job.
-# GVM needs ~8GB, inference needs ~4GB. Default 6GB covers both with margin.
 # Set to 0 to disable the check (always allow).
 _vram_limit_gb: float = float(os.environ.get("CK_VRAM_LIMIT_GB", "6.0").strip())
 _vram_lock = threading.Lock()
@@ -62,6 +61,21 @@ _logged_gpu_unavailable_reason: str | None = None
 # Claim delay: local worker waits this many seconds before claiming a GPU job,
 # giving remote nodes a head start. 0 = no delay (claim immediately).
 _local_claim_delay: float = 0.0
+
+_SETTINGS_CACHE_TTL = 5.0
+_settings_lock = threading.Lock()
+_settings_loaded_at: float | None = None
+_settings_refreshing = False
+_setting_versions: dict[str, int] = {
+    "local_gpu_enabled": 0,
+    "vram_limit_gb": 0,
+    "local_claim_delay": 0,
+}
+_setting_writes_in_flight: dict[str, int] = {
+    "local_gpu_enabled": 0,
+    "vram_limit_gb": 0,
+    "local_claim_delay": 0,
+}
 
 
 def _probe_local_gpu_capability() -> tuple[bool, str | None]:
@@ -131,14 +145,94 @@ def _wait_for_job_claim(stop_event: threading.Event) -> None:
     stop_event.wait(0.5)
 
 
+def _refresh_settings(force: bool = False) -> None:
+    """Refresh cached worker admin settings from storage when stale.
+
+    Does nothing before restore_settings() has run so tests that patch module
+    globals directly keep working.
+    """
+    global _settings_loaded_at, _settings_refreshing, _local_gpu_enabled, _vram_limit_gb, _local_claim_delay
+    with _settings_lock:
+        if not force:
+            if _settings_loaded_at is None:
+                return
+            if (time.monotonic() - _settings_loaded_at) < _SETTINGS_CACHE_TTL:
+                return
+            if _settings_refreshing:
+                return
+            _settings_refreshing = True
+        snap_versions = dict(_setting_versions)
+        snap_in_flight = dict(_setting_writes_in_flight)
+
+    capability_changed = False
+    try:
+        try:
+            from .database import get_storage
+
+            storage = get_storage()
+            fetched = {
+                "local_gpu_enabled": bool(storage.get_setting("local_gpu_enabled", True, strict=True)),
+                "vram_limit_gb": max(0.0, float(storage.get_setting("vram_limit_gb", 0.0, strict=True))),
+                "local_claim_delay": max(0.0, float(storage.get_setting("local_claim_delay", 0.0, strict=True))),
+            }
+        except Exception as exc:
+            logger.warning("Failed to refresh worker settings from storage: %s", exc)
+            with _settings_lock:
+                _settings_loaded_at = time.monotonic()
+            return
+
+        with _settings_lock:
+
+            def _can_apply(key: str) -> bool:
+                return (
+                    snap_in_flight[key] == 0
+                    and _setting_writes_in_flight[key] == 0
+                    and _setting_versions[key] == snap_versions[key]
+                )
+
+            if _can_apply("local_gpu_enabled"):
+                new_enabled = fetched["local_gpu_enabled"]
+                if new_enabled != _local_gpu_enabled:
+                    _local_gpu_enabled = new_enabled
+                    capability_changed = True
+            if _can_apply("vram_limit_gb"):
+                new_vram = fetched["vram_limit_gb"]
+                if new_vram != _vram_limit_gb:
+                    _vram_limit_gb = new_vram
+                    capability_changed = True
+            if _can_apply("local_claim_delay"):
+                _local_claim_delay = fetched["local_claim_delay"]
+            _settings_loaded_at = time.monotonic()
+    finally:
+        if not force:
+            with _settings_lock:
+                _settings_refreshing = False
+
+    if capability_changed:
+        invalidate_local_gpu_capability()
+
+
+def _persist_setting(key: str, value: object) -> None:
+    try:
+        from .database import get_storage
+
+        get_storage().set_setting(key, value)
+    finally:
+        with _settings_lock:
+            _setting_versions[key] += 1
+            _setting_writes_in_flight[key] -= 1
+
+
 def set_local_gpu_enabled(enabled: bool) -> None:
     global _local_gpu_enabled
-    _local_gpu_enabled = enabled
+    enabled = bool(enabled)
+    with _settings_lock:
+        _local_gpu_enabled = enabled
+        _setting_versions["local_gpu_enabled"] += 1
+        _setting_writes_in_flight["local_gpu_enabled"] += 1
     invalidate_local_gpu_capability()
     logger.info(f"Local GPU processing {'enabled' if enabled else 'disabled (remote-only)'}")
-    from .database import get_storage
-
-    get_storage().set_setting("local_gpu_enabled", enabled)
+    _persist_setting("local_gpu_enabled", enabled)
 
 
 def local_gpu_allowed() -> bool:
@@ -147,52 +241,61 @@ def local_gpu_allowed() -> bool:
 
 
 def get_local_gpu_enabled() -> bool:
-    return _local_gpu_enabled and local_gpu_allowed()
+    _refresh_settings()
+    with _settings_lock:
+        enabled = _local_gpu_enabled
+    return enabled and local_gpu_allowed()
 
 
 def set_local_claim_delay(seconds: float) -> None:
     global _local_claim_delay
-    _local_claim_delay = max(0.0, seconds)
-    logger.info(f"Local claim delay set to {_local_claim_delay:.1f}s")
-    from .database import get_storage
-
-    get_storage().set_setting("local_claim_delay", seconds)
+    clamped = max(0.0, seconds)
+    with _settings_lock:
+        _local_claim_delay = clamped
+        _setting_versions["local_claim_delay"] += 1
+        _setting_writes_in_flight["local_claim_delay"] += 1
+    logger.info(f"Local claim delay set to {clamped:.1f}s")
+    _persist_setting("local_claim_delay", clamped)
 
 
 def get_local_claim_delay() -> float:
-    return _local_claim_delay
+    _refresh_settings()
+    with _settings_lock:
+        return _local_claim_delay
 
 
 def set_vram_limit(gb: float) -> None:
     global _vram_limit_gb
-    _vram_limit_gb = max(0.0, gb)
+    clamped = max(0.0, gb)
+    with _settings_lock:
+        _vram_limit_gb = clamped
+        _setting_versions["vram_limit_gb"] += 1
+        _setting_writes_in_flight["vram_limit_gb"] += 1
     invalidate_local_gpu_capability()
-    logger.info(f"VRAM limit set to {_vram_limit_gb:.1f} GB")
-    from .database import get_storage
-
-    get_storage().set_setting("vram_limit_gb", gb)
+    logger.info(f"VRAM limit set to {clamped:.1f} GB")
+    _persist_setting("vram_limit_gb", clamped)
 
 
 def restore_settings() -> None:
     """Restore persisted settings on startup."""
-    global _local_gpu_enabled, _vram_limit_gb, _local_claim_delay
-    from .database import get_storage
-
-    storage = get_storage()
-    _local_gpu_enabled = storage.get_setting("local_gpu_enabled", True)
-    _vram_limit_gb = storage.get_setting("vram_limit_gb", 0.0)
+    _refresh_settings(force=True)
     invalidate_local_gpu_capability()
-    if not _local_gpu_enabled:
+    with _settings_lock:
+        enabled = _local_gpu_enabled
+        vram = _vram_limit_gb
+        delay = _local_claim_delay
+    if not enabled:
         logger.info("Restored setting: local GPU processing disabled (remote-only)")
-    if _vram_limit_gb > 0:
-        logger.info(f"Restored setting: VRAM limit {_vram_limit_gb:.1f} GB")
-    _local_claim_delay = storage.get_setting("local_claim_delay", 0.0)
-    if _local_claim_delay > 0:
-        logger.info(f"Restored setting: local claim delay {_local_claim_delay:.1f}s")
+    if vram > 0:
+        logger.info(f"Restored setting: VRAM limit {vram:.1f} GB")
+    if delay > 0:
+        logger.info(f"Restored setting: local claim delay {delay:.1f}s")
 
 
 def get_vram_limit() -> float:
-    return _vram_limit_gb
+    _refresh_settings()
+    with _settings_lock:
+        return _vram_limit_gb
 
 
 def _get_free_vram_gb() -> float | None:
@@ -220,16 +323,15 @@ def _can_start_gpu_job() -> bool:
     can run simultaneously with no throttle. MLX unified memory checking
     is not yet implemented.
     """
-    if _vram_limit_gb <= 0:
+    limit = get_vram_limit()
+    if limit <= 0:
         return True  # no limit set
     free = _get_free_vram_gb()
     if free is None:
         return True  # non-CUDA (e.g. MLX) — can't check, allow it
-    can = free >= _vram_limit_gb
+    can = free >= limit
     if not can:
-        logger.warning(
-            f"VRAM check: {free:.1f} GB free < {_vram_limit_gb:.1f} GB required — waiting for VRAM to free up"
-        )
+        logger.warning(f"VRAM check: {free:.1f} GB free < {limit:.1f} GB required — waiting for VRAM to free up")
     return can
 
 
@@ -241,7 +343,7 @@ def _friendly_error(e: Exception) -> str:
     if "cuda" in msg and ("out of memory" in msg or "oom" in msg):
         return "GPU ran out of memory. Try a shorter clip or wait for a larger GPU."
     if "no alpha" in msg or "alphahint" in msg and "not found" in msg:
-        return "No alpha hints found. Run GVM Alpha first, or use Run Full Pipeline."
+        return "No alpha hints found. Check the clip's alpha hint settings and try again."
     if "not found" in msg and "clip" in msg:
         return "Clip not found. It may have been deleted or moved."
     if "codec" in msg or "decode" in msg or "corrupt" in msg:
@@ -262,6 +364,16 @@ def _find_clip(service: CorridorKeyService, clips_dir: str, clip_name: str):
     return None
 
 
+class _JobCancelEvent:
+    """A job's cancel flag in the form extract_frames() polls."""
+
+    def __init__(self, job: GPUJob):
+        self._job = job
+
+    def is_set(self) -> bool:
+        return self._job.is_cancelled
+
+
 def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
     """Extract frames from a video clip."""
     video_path = None
@@ -279,25 +391,25 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
         raise CorridorKeyError(f"No video file found for clip '{clip.name}'")
     frames_dir = os.path.join(clip.root_path, "Frames")
 
-    cancel_event = threading.Event()
-
     def on_progress(current: int, total: int) -> None:
         job.current_frame = current
         job.total_frames = total
         manager.send_job_progress(job.id, clip.name, current, total, org_id=job.org_id)
-        if job.is_cancelled:
-            cancel_event.set()
 
     # Rejects a mislabelled file or an oversized stream before anything is decoded.
     info = media_sandbox.probe_video(video_path)
+    total_frames = info.get("frame_count", 0)
     count = extract_frames(
         video_path,
         frames_dir,
         input_format=media_sandbox.validate_video(video_path),
-        total_frames=info.get("frame_count", 0),
+        total_frames=total_frames,
         on_progress=on_progress,
-        cancel_event=cancel_event,
+        cancel_event=_JobCancelEvent(job),
+        # An interrupted extraction starts over, so a long clip must fit in one run.
+        timeout=max(600, total_frames / 2),
     )
+    job.check_cancelled()
     logger.info(f"Extracted {count} frames for clip '{clip.name}'")
 
     try:
@@ -319,11 +431,36 @@ def _execute_extraction(job: GPUJob, clip, clips_dir: str) -> None:
     manager.send_clip_state_changed(clip.name, "RAW", org_id=job.org_id)
 
 
-def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, queue: JobState | None = None) -> None:
-    """Execute a GPU job (inference, GVM, VideoMaMa)."""
+def verify_clip_frame_count(job: GPUJob, clip) -> str | None:
+    """Return an error message if a clip is missing or its frame count changed after submission."""
+    if job.job_type != JobType.INFERENCE:
+        return None
+    if job.billable_frames is None or job.billable_frames <= 0:
+        return None
+    if clip is None or clip.input_asset is None:
+        return f"Clip '{job.clip_name}' is missing or has no input frames. Please resubmit."
+    actual = int(clip.input_asset.frame_count or 0)
+    raw_expected = (job.params or {}).get("_clip_frame_count")
+    expected = int(raw_expected) if raw_expected is not None else int(job.billable_frames)
+    if expected > 0 and actual != expected:
+        return (
+            f"Clip '{job.clip_name}' changed after submission "
+            f"(expected {expected} frames, found {actual}). Please resubmit."
+        )
+    return None
+
+
+def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, queue: JobState | None = None) -> int:
+    """Execute a GPU inference job. Returns the clip's frame count."""
     clip = _find_clip(service, clips_dir, job.clip_name)
     if clip is None:
         raise CorridorKeyError(f"Clip '{job.clip_name}' not found")
+    if clip.input_asset is None and clip.error_message:  # refused source; a worker would not know
+        raise CorridorKeyError(clip.error_message)
+    mismatch = verify_clip_frame_count(job, clip)
+    if mismatch:
+        raise CorridorKeyError(mismatch)
+    clip_frames = int(clip.input_asset.frame_count or 0) if clip.input_asset else 0
     sandboxed = gpu_sandbox.enabled()
 
     def check_cancelled() -> None:
@@ -331,6 +468,8 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, q
             job.check_cancelled()
 
     def on_progress(clip_name: str, current: int, total: int) -> None:
+        if current > 0 and job.phase in ("", "downloading", "first_pass"):
+            job.phase = "keying"
         job.current_frame = current
         job.total_frames = total
         if sandboxed and queue is not None:
@@ -391,12 +530,19 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, q
         pass
 
     manager.send_clip_state_changed(job.clip_name, state, org_id=job.org_id)
+    return clip_frames
 
 
 def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, service: CorridorKeyService) -> None:
     """If this was a pipeline job, submit the next step."""
     if not job.params.get("pipeline"):
         return
+    if job.org_id:
+        from .orgs import get_org_store
+
+        if get_org_store().get_org(job.org_id) is None:
+            logger.info("Pipeline chain skipped for '%s': org %s is deleted or missing", job.clip_name, job.org_id)
+            return
 
     # Re-scan the clip to get its current state after this step completed
     clip = _find_clip(service, clips_dir, job.clip_name)
@@ -434,39 +580,136 @@ def _chain_next_pipeline_step(job: GPUJob, queue: JobState, clips_dir: str, serv
             return
 
     next_jobs: list[GPUJob] = []
-    frame_count = clip.input_asset.frame_count if clip.input_asset else 0
+    frame_count = int(clip.input_asset.frame_count or 0) if clip.input_asset else 0
+    frame_range = params.get("frame_range")
+    next_params = dict(params)
+    if not (isinstance(frame_range, (list, tuple)) and len(frame_range) == 2):
+        inf_params = params.get("inference_params") or {}
+        fs, fe = inf_params.get("frame_start"), inf_params.get("frame_end")
+        if fs is not None or fe is not None:
+            start = 0 if fs is None else int(fs)
+            end = frame_count - 1 if fe is None else int(fe)
+            if frame_count <= 0 or start < 0 or start > end or end >= frame_count:
+                logger.warning(
+                    "Pipeline chain: invalid frame range %s..%s for '%s' (%d frames)",
+                    start,
+                    end,
+                    job.clip_name,
+                    frame_count,
+                )
+                manager.send_job_warning(
+                    job.id,
+                    f"Pipeline stopped: invalid frame range {start}..{end} for {frame_count} frames.",
+                    org_id=job.org_id,
+                    clip_name=job.clip_name,
+                )
+                return
+            frame_range = [start, end]
+            next_params["frame_range"] = frame_range
+    if isinstance(frame_range, (list, tuple)) and len(frame_range) == 2:
+        selected_frames = max(0, int(frame_range[1]) - int(frame_range[0]) + 1)
+    else:
+        selected_frames = frame_count
+    next_params["_clip_frame_count"] = frame_count
     if state in ("RAW", "MASKED", "READY") and job.job_type != JobType.INFERENCE:
-        next_jobs = [GPUJob(job_type=JobType.INFERENCE, clip_name=job.clip_name, params=params)]
-
-    # Check credit balance before chaining (the initial pipeline submission
-    # estimated the full cost, but the estimate may have been wrong)
-    if next_jobs and job.org_id:
-        try:
-            from .credit_guard import check_credit_balance_by_org, estimate_gpu_seconds
-
-            est = sum(estimate_gpu_seconds(j.job_type.value, frame_count) for j in next_jobs)
-            check_credit_balance_by_org(job.org_id, est)
-        except Exception as e:
-            logger.warning(f"Pipeline chain: credit check failed for '{job.clip_name}': {e}")
-            manager.send_job_warning(
-                job.id,
-                "Pipeline stopped: insufficient GPU credits for next step.",
-                org_id=job.org_id,
+        next_jobs = [
+            GPUJob(
+                job_type=JobType.INFERENCE,
                 clip_name=job.clip_name,
+                params=next_params,
+                billable_frames=selected_frames,
             )
-            return
+        ]
+
+    from .credit_guard import (
+        check_credit_balance_by_org,
+        job_price_for_job,
+        owner_credit_lock,
+        restrict_to_own_nodes,
+    )
+    from .routes.clips import set_job_min_vram
 
     for next_job in next_jobs:
         next_job.org_id = job.org_id
         next_job.submitted_by = job.submitted_by
+        set_job_min_vram(next_job, clip)
         # Pin to the same node for single (non-sharded) jobs only
         if len(next_jobs) == 1 and job.claimed_by and not is_local_claimer(job.claimed_by):
             next_job.preferred_node = job.claimed_by
-        if queue.submit(next_job):
-            logger.info(
-                f"Pipeline chain: {job.job_type.value} → {next_job.job_type.value} "
-                f"for '{job.clip_name}' (pinned to {next_job.preferred_node or 'any'})"
+
+    if not next_jobs:
+        return
+
+    from .distributed import LockTimeout, LockUnavailable
+
+    lock = None
+    for attempt in range(3):
+        # Short: a node waits for this answer, and its request times out after 30 s.
+        candidate = owner_credit_lock(job.org_id, timeout=5.0)
+        try:
+            candidate.__enter__()
+            lock = candidate
+            break
+        except (LockTimeout, LockUnavailable) as exc:
+            logger.warning(
+                "Pipeline chain: credit lock busy/unavailable for '%s' (attempt %d/3): %s",
+                job.clip_name,
+                attempt + 1,
+                exc,
             )
+            if attempt < 2:
+                time.sleep(0.1 * (attempt + 1))
+
+    if lock is None:
+        manager.send_job_warning(
+            job.id,
+            "Pipeline stopped: could not verify GPU credits right now.",
+            org_id=job.org_id,
+            clip_name=job.clip_name,
+        )
+        return
+
+    try:
+        # Check credit balance before chaining (the initial pipeline submission
+        # estimated the cost, but the balance or clip frame count may have changed)
+        if job.params.get(OWN_NODES_ONLY):
+            # Already limited to the owner's GPUs; this only adds the message for the user.
+            try:
+                for next_job in next_jobs:
+                    restrict_to_own_nodes(next_job, job.org_id)
+            except Exception:
+                logger.exception("Pipeline chain: could not look up own nodes for '%s'", job.clip_name)
+        elif job.org_id:
+            problem: Exception | None = None
+            try:
+                est = sum(job_price_for_job(j, status="queued") for j in next_jobs)
+                check_credit_balance_by_org(job.org_id, est, exclude_job_ids={job.id})
+            except ValueError as e:  # out of credits
+                try:
+                    if not all(restrict_to_own_nodes(j, job.org_id) for j in next_jobs):
+                        problem = e
+                except Exception as lookup_error:
+                    problem = lookup_error
+            except Exception as e:
+                problem = e
+            if problem is not None:
+                logger.warning(f"Pipeline chain: credit check failed for '{job.clip_name}': {problem}")
+                manager.send_job_warning(
+                    job.id,
+                    "Pipeline stopped: insufficient GPU credits for next step.",
+                    org_id=job.org_id,
+                    clip_name=job.clip_name,
+                )
+                return
+
+        for next_job in next_jobs:
+            if queue.submit(next_job):
+                logger.info(
+                    f"Pipeline chain: {job.job_type.value} → {next_job.job_type.value} "
+                    f"for '{job.clip_name}' (pinned to {next_job.preferred_node or 'any'})"
+                )
+    finally:
+        lock.__exit__(None, None, None)
 
 
 def _run_job(service: CorridorKeyService, job: GPUJob, queue: JobState, clips_dir: str) -> None:
@@ -486,14 +729,15 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
 
     # Use org-scoped clips dir if the job has an org_id
     job_clips_dir = clips_dir
-    if job.org_id:
-        from .org_isolation import resolve_node_clips_dir
-
-        scoped = resolve_node_clips_dir(job.org_id)
-        if scoped:
-            job_clips_dir = scoped
 
     try:
+        if job.org_id:
+            from .org_isolation import resolve_node_clips_dir
+
+            scoped = resolve_node_clips_dir(job.org_id)
+            if scoped:
+                job_clips_dir = scoped
+        clip_frames: int | None = None
         if job.job_type == JobType.VIDEO_EXTRACT:
             clip = _find_clip(service, job_clips_dir, job.clip_name)
             if clip is None:
@@ -502,10 +746,14 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         elif job.job_type in _CPU_JOB_TYPES:
             raise CorridorKeyError(f"CPU job type '{job.job_type.value}' not yet implemented")
         else:
-            _execute_gpu_job(service, job, job_clips_dir, queue=queue)
+            clip_frames = _execute_gpu_job(service, job, job_clips_dir, queue=queue)
 
         if queue.complete_job(job) is False:
             return
+        if job.org_id:
+            from .credit_guard import charge_job
+
+            charge_job(job, status=JobStatus.COMPLETED.value, clip_frame_count=clip_frames)
         manager.send_job_status(job.id, JobStatus.COMPLETED.value, org_id=job.org_id, clip_name=job.clip_name)
 
         # Auto-chain next pipeline step
@@ -514,19 +762,17 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         if queue.mark_cancelled(job) is False:
             return
         manager.send_job_status(job.id, JobStatus.CANCELLED.value, org_id=job.org_id, clip_name=job.clip_name)
-        # Credit partial GPU time consumed before cancellation
-        if job.started_at > 0 and job.org_id:
-            import time as _t
+        # Charge only for frames really completed before cancellation
+        if job.org_id:
+            from .credit_guard import charge_job
 
-            elapsed = _t.time() - job.started_at
-            if elapsed > 0:
-                from .gpu_credits import add_consumed
+            charge_job(job, status=JobStatus.CANCELLED.value)
+        try:
+            from .app import _save_history_snapshot
 
-                add_consumed(job.org_id, elapsed)
-                logger.info(f"Credit tracking (cancelled): {elapsed:.1f}s consumed by org {job.org_id}")
-        from .app import _save_history_snapshot
-
-        _save_history_snapshot(queue)
+            _save_history_snapshot(queue)
+        except Exception:
+            logger.warning("Failed to save job history snapshot", exc_info=True)
     except Exception as e:
         error_msg = str(e)
         logger.exception(f"Job {job.id} failed: {error_msg}")
@@ -534,6 +780,9 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
         client_msg = _friendly_error(e)
         if queue.fail_job(job, error_msg) is False:  # full detail in server-side history
             return
+        from .usage_log import record_failed_job
+
+        record_failed_job(job.org_id, time.time() - job.started_at if job.started_at else 0)
         manager.send_job_status(
             job.id, JobStatus.FAILED.value, error=client_msg, org_id=job.org_id, clip_name=job.clip_name
         )
@@ -572,6 +821,8 @@ def worker_loop(
     this process on a single GPU, or in GPUWorkerPool subprocesses on several.
     """
     global _running_gpu_count
+
+    from .routes.admin import is_maintenance_active
 
     gpu_allowed = local_gpu_allowed()
     if not gpu_allowed:
@@ -617,6 +868,8 @@ def worker_loop(
             job = queue.find_job_by_id(job_id)
             oid = job.org_id if job else None
             if job:
+                if current > 0 and (phase is None or phase == "") and job.phase in ("", "downloading", "first_pass"):
+                    job.phase = "keying"
                 if current > 0 or total > 0:
                     job.current_frame = current
                     job.total_frames = total
@@ -649,6 +902,10 @@ def worker_loop(
                 oid = job.org_id
                 if queue.complete_job(job) is False:
                     return
+                if oid:
+                    from .credit_guard import charge_job
+
+                    charge_job(job, status=JobStatus.COMPLETED.value)
                 manager.send_job_status(job_id, JobStatus.COMPLETED.value, org_id=oid, clip_name=clip_name)
                 manager.send_clip_state_changed(clip_name, clip_state, org_id=oid)
                 # Use org-scoped clips dir for pipeline chaining
@@ -656,7 +913,11 @@ def worker_loop(
                 if oid:
                     from .org_isolation import resolve_node_clips_dir
 
-                    scoped = resolve_node_clips_dir(oid)
+                    try:
+                        scoped = resolve_node_clips_dir(oid)
+                    except ValueError:
+                        logger.info("Pipeline chain skipped for '%s': org %s is deleted or missing", clip_name, oid)
+                        return
                     if scoped:
                         sp_clips_dir = scoped
                 _chain_next_pipeline_step(job, queue, sp_clips_dir, service)
@@ -709,6 +970,10 @@ def worker_loop(
             stop_event.wait(0.5)
             continue
 
+        if is_maintenance_active():  # running jobs finish, queued ones wait
+            stop_event.wait(2.0)
+            continue
+
         # Always try CPU jobs first — they never block on GPU availability
         cpu_job = queue.claim_job(local_claimer_id(), accepted_types=_cpu_types)
         if cpu_job:
@@ -726,7 +991,7 @@ def worker_loop(
             stop_event.wait(0.5)
             continue
 
-        if not (gpu_allowed and _local_gpu_enabled):
+        if not (gpu_allowed and get_local_gpu_enabled()):
             stop_event.wait(1.0)
             continue
 
@@ -737,8 +1002,9 @@ def worker_loop(
             continue
 
         # Claim delay: give remote nodes a head start on GPU jobs
-        if _local_claim_delay > 0:
-            stop_event.wait(_local_claim_delay)
+        claim_delay = get_local_claim_delay()
+        if claim_delay > 0:
+            stop_event.wait(claim_delay)
             # Re-check if job was claimed by a node during the delay
             if queue.next_job() is not peeked:
                 continue
@@ -755,7 +1021,26 @@ def worker_loop(
             if job is None:
                 _wait_for_job_claim(stop_event)
                 continue
-            if not gpu_subprocess_pool.submit(job, clips_dir):
+            pool_clips_dir = clips_dir
+            try:
+                if job.org_id:
+                    from .org_isolation import resolve_node_clips_dir
+
+                    pool_clips_dir = resolve_node_clips_dir(job.org_id) or clips_dir
+                problem = verify_clip_frame_count(job, _find_clip(service, pool_clips_dir, job.clip_name))
+            except ValueError:
+                problem = f"Organization '{job.org_id}' is deleted or missing"
+            except Exception:
+                # Anything escaping here would end the dispatcher thread for good.
+                logger.exception("Could not check clip '%s' for job %s", job.clip_name, job.id)
+                problem = f"Could not read clip '{job.clip_name}'. Please resubmit."
+            if problem:
+                if queue.fail_job(job, problem) is not False:
+                    manager.send_job_status(
+                        job.id, JobStatus.FAILED.value, error=problem, org_id=job.org_id, clip_name=job.clip_name
+                    )
+                continue
+            if not gpu_subprocess_pool.submit(job, pool_clips_dir):
                 # All GPUs busy (race), requeue
                 queue.requeue_job(job)
                 stop_event.wait(0.5)

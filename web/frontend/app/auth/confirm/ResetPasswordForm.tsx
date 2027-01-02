@@ -2,7 +2,8 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
-import styles from './ResetPasswordForm.module.css';
+import { Button } from '@/components/ui/button';
+import styles from '@/components/auth/auth.module.css';
 
 const ERRORS: Record<string, string> = {
 	weak_password: 'That password is too weak. Use a longer, harder-to-guess password.',
@@ -11,18 +12,13 @@ const ERRORS: Record<string, string> = {
 };
 
 /** New-password form for a recovery link (single-use reset ticket). Calls /api/auth/reset-password. */
-export default function ResetPasswordForm({
-	resetToken,
-	onSuccess,
-}: {
-	resetToken: string;
-	onSuccess: () => void;
-}) {
+export default function ResetPasswordForm({ resetToken, onSuccess }: { resetToken: string; onSuccess: () => void }) {
 	const [newPassword, setNewPassword] = useState('');
 	const [confirmPassword, setConfirmPassword] = useState('');
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState('');
 	const [expired, setExpired] = useState(false);
+	const [warning, setWarning] = useState('');
 
 	async function submit() {
 		if (!newPassword) {
@@ -50,6 +46,13 @@ export default function ResetPasswordForm({
 				setError(ERRORS[data.code] ?? data.detail ?? 'Could not update password');
 				return;
 			}
+			const data = await res.json().catch(() => ({}));
+			if (data.other_sessions_revoked === false) {
+				setWarning(
+					'Password updated. Other devices may still be signed in. Sign in and change your password again on the profile page to sign them out.',
+				);
+				return;
+			}
 			onSuccess();
 		} catch {
 			setError('Could not update password');
@@ -60,35 +63,46 @@ export default function ResetPasswordForm({
 
 	return (
 		<div className={styles['auth-form']}>
-			{error && <div className={`${styles['auth-error']} mono`}>{error}</div>}
-			{expired ? (
-				<Link href="/login" className={styles.retry}>
+			{error && <div className={styles['auth-error']}>{error}</div>}
+			{warning ? (
+				<>
+					<div className={styles['auth-error']} role="alert">
+						{warning}
+					</div>
+					<button className={styles['auth-btn']} onClick={onSuccess}>
+						Continue to sign in
+					</button>
+				</>
+			) : expired ? (
+				<Link href="/login" className={styles['auth-link']}>
 					Request a new reset link
 				</Link>
 			) : (
 				<>
 					<label className={styles['auth-field']}>
-						<span className={`${styles['field-label']} mono`}>NEW PASSWORD</span>
+						<span className={styles['field-label']}>New password</span>
 						<input
 							type="password"
+							className={styles['auth-input']}
 							value={newPassword}
 							onChange={(e) => setNewPassword(e.target.value)}
 							placeholder="••••••••"
 						/>
 					</label>
 					<label className={styles['auth-field']}>
-						<span className={`${styles['field-label']} mono`}>CONFIRM PASSWORD</span>
+						<span className={styles['field-label']}>Confirm password</span>
 						<input
 							type="password"
+							className={styles['auth-input']}
 							value={confirmPassword}
 							onChange={(e) => setConfirmPassword(e.target.value)}
 							placeholder="••••••••"
 							onKeyDown={(e) => e.key === 'Enter' && submit()}
 						/>
 					</label>
-					<button className={styles['auth-btn']} onClick={submit} disabled={busy}>
-						{busy ? 'Updating...' : 'Set New Password'}
-					</button>
+					<Button size="xl" onClick={submit} disabled={busy}>
+						{busy ? 'Updating...' : 'Set new password'}
+					</Button>
 				</>
 			)}
 		</div>

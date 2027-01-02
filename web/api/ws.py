@@ -1,8 +1,9 @@
 """WebSocket endpoint and connection manager for real-time updates.
 
 Supports JWT authentication (CRKY-13): when auth is enabled, the client's
-first message must be {"type": "auth", "token": "<JWT>"}. The token is never
-read from the URL, which ends up in proxy and access logs. Connections
+first message must be {"type": "auth", "token": "<JWT>"}. An empty token means
+"use my session cookie", which is accepted only from our own pages. The token is
+never read from the URL, which ends up in proxy and access logs. Connections
 without a valid token are closed. When auth is disabled, all connections
 are accepted (backward compatible).
 
@@ -19,6 +20,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -48,10 +50,29 @@ MAX_TOTAL_CONNECTIONS = int(os.environ.get("CK_MAX_WS_CONNECTIONS", "500").strip
 AUTH_TIMEOUT_SECONDS = 5.0
 
 
+# How often an open socket rechecks its account, in case no close message arrives
+ACCOUNT_RECHECK_SECONDS = 30.0
+
+# Rechecks share the database pool, which fails when empty instead of waiting
+_MAX_CONCURRENT_RECHECKS = 3
+_recheck_slots: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+
+
+def _recheck_semaphore() -> asyncio.Semaphore:
+    """The semaphore of the running loop; one cannot be shared between loops."""
+    global _recheck_slots
+    loop = asyncio.get_running_loop()
+    if _recheck_slots is None or _recheck_slots[0] is not loop:
+        _recheck_slots = (loop, asyncio.Semaphore(_MAX_CONCURRENT_RECHECKS))
+    return _recheck_slots[1]
+
+
 # RFC 6455 "service restart": the client should reconnect.
 CLOSE_SERVICE_RESTART = 1012
 RESTART_REASON = "Service restart"
 _CLOSE_TIMEOUT = 5.0
+# Shorter when closing one user's sockets: a client that never answers is not waited for
+_USER_CLOSE_TIMEOUT = 2.0
 
 
 @dataclass
@@ -65,6 +86,7 @@ class AuthenticatedConnection:
     expires_at: float = 0  # JWT exp claim — 0 means no expiry check
     topics: set[str] = field(default_factory=set)
     ws_slot: str | None = None
+    session_id: str = ""  # GoTrue session, which survives token refreshes
 
 
 class ConnectionManager:
@@ -112,6 +134,7 @@ class ConnectionManager:
         is_admin: bool = False,
         expires_at: float = 0,
         accepted: bool = False,
+        session_id: str = "",
     ) -> bool:
         """Register a WebSocket, accepting it unless already accepted. Returns False if rejected."""
         if is_draining():
@@ -148,6 +171,7 @@ class ConnectionManager:
                 is_admin=is_admin,
                 expires_at=expires_at,
                 ws_slot=ws_slot,
+                session_id=session_id,
             )
             self._connections.append(conn)
         except BaseException:
@@ -195,46 +219,85 @@ class ConnectionManager:
                 return sorted(conn.topics)
         return []
 
-    async def close_user(self, user_id: str, code: int = 4003) -> None:
-        """Close every active socket owned by a user."""
-        matches = [c for c in self._connections if c.user_id == user_id]
-        for conn in matches:
-            try:
-                await conn.ws.close(code=code, reason="Account suspended")
-            except Exception:
-                logger.debug("Could not close banned user's WebSocket", exc_info=True)
-            await self.disconnect_async(conn.ws)
+    async def close_user(self, user_id: str, code: int = 4003, keep_session: str = "") -> None:
+        """Close a user's active sockets, except those of keep_session."""
+        matches = [
+            c for c in self._connections if c.user_id == user_id and not (keep_session and c.session_id == keep_session)
+        ]
+        reason = "Session ended" if code == 4001 else "Account suspended"
+        # Removed first, so nothing more is sent to them while a close waits for its reply.
+        closing = {id(c) for c in matches}
+        self._connections = [c for c in self._connections if id(c) not in closing]
+        await self._close_removed(matches, code, reason, _USER_CLOSE_TIMEOUT)
 
     async def close_all(self, code: int = CLOSE_SERVICE_RESTART, reason: str = RESTART_REASON) -> None:
         """Close every socket, so clients reconnect to another replica."""
         connections, self._connections = self._connections, []
+        await self._close_removed(connections, code, reason, _CLOSE_TIMEOUT)
+
+    async def _close_removed(
+        self, connections: list[AuthenticatedConnection], code: int, reason: str, timeout: float
+    ) -> None:
+        """Close, all at once, connections already taken off the list."""
 
         async def _close(conn: AuthenticatedConnection) -> None:
-            try:
-                await asyncio.wait_for(conn.ws.close(code=code, reason=reason), _CLOSE_TIMEOUT)
-            except Exception:
-                logger.debug("Could not close WebSocket", exc_info=True)
+            # Freed first: a client that never answers must not keep the user from reconnecting.
             if conn.ws_slot is not None:
                 slot, conn.ws_slot = conn.ws_slot, None
                 await asyncio.to_thread(self._release_user_slot, conn.user_id, slot)
+            try:
+                await asyncio.wait_for(conn.ws.close(code=code, reason=reason), timeout)
+            except Exception:
+                logger.debug("Could not close WebSocket", exc_info=True)
 
         if connections:
             await asyncio.gather(*(_close(c) for c in connections))
             logger.info(f"Closed {len(connections)} WebSocket(s) with code {code}")
 
-    def close_user_sync(self, user_id: str, code: int = 4003) -> None:
-        """Schedule close_user from synchronous admin routes and notify other replicas."""
+    def close_user_sync(self, user_id: str, code: int = 4003, keep_session: str = "") -> None:
+        """Schedule close_user from synchronous routes and notify other replicas."""
         if self._loop is not None and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(self.close_user(user_id, code), self._loop)
-        self._publish_close_user(user_id, code)
+            asyncio.run_coroutine_threadsafe(self.close_user(user_id, code, keep_session), self._loop)
+        self._publish_close_user(user_id, code, keep_session)
 
-    def _publish_close_user(self, user_id: str, code: int = 4003) -> None:
+    def refresh_org_members_local(self, user_ids: list[str]) -> None:
+        """Reload cached org_ids for local connections belonging to *user_ids*."""
+        targets = set(user_ids)
+        if not targets:
+            return
+        from .orgs import get_org_store
+
+        org_store = get_org_store()
+        by_user: dict[str, list[str]] = {}
+        for conn in list(self._connections):
+            if conn.user_id not in targets:
+                continue
+            if conn.user_id not in by_user:
+                by_user[conn.user_id] = [o.org_id for o in org_store.list_user_orgs(conn.user_id)]
+            conn.org_ids = list(by_user[conn.user_id])
+
+    def refresh_org_members_sync(self, user_ids: list[str]) -> None:
+        """Refresh org_ids for connected members locally and across replicas."""
+        if not user_ids:
+            return
+        self.refresh_org_members_local(user_ids)
+        try:
+            r = distributed.shared_client()
+            if r is not None:
+                r.publish("ck:ws:refresh_org", json.dumps({"user_ids": list(user_ids)}))
+        except Exception:
+            logger.debug("Redis pub/sub refresh_org publish failed", exc_info=True)
+
+    def _publish_close_user(self, user_id: str, code: int = 4003, keep_session: str = "") -> None:
         """Publish a close_user event so other replicas close the user's sockets."""
         try:
             r = distributed.shared_client()
             if r is None:
                 return
-            r.publish("ck:ws:close_user", json.dumps({"user_id": user_id, "code": code}))
+            event = {"user_id": user_id, "code": code}
+            if keep_session:
+                event["keep_session"] = keep_session
+            r.publish("ck:ws:close_user", json.dumps(event))
         except Exception:
             logger.debug("Redis pub/sub close_user publish failed", exc_info=True)
 
@@ -488,30 +551,33 @@ def _handle_client_message(ws: WebSocket, raw: str) -> str | None:
 _pending_auth = 0
 
 
-async def _receive_auth_token(ws: WebSocket) -> str:
-    """Read the first message. Returns "" if it is not a usable auth message."""
+async def _receive_auth_token(ws: WebSocket) -> str | None:
+    """Read the first message. Returns None if it is not a usable auth message."""
     try:
         message = json.loads(await asyncio.wait_for(ws.receive_text(), AUTH_TIMEOUT_SECONDS))
     except (TimeoutError, ValueError, KeyError):  # KeyError: binary frame
-        return ""
+        return None
     if not isinstance(message, dict) or message.get("type") != "auth":
-        return ""
+        return None
     token = message.get("token")
-    return token if isinstance(token, str) else ""
+    return token if isinstance(token, str) else None
 
 
 async def websocket_endpoint(ws: WebSocket) -> None:
     """WebSocket endpoint with optional JWT authentication.
 
     When CK_AUTH_ENABLED=true, requires an auth message carrying a JWT
-    within AUTH_TIMEOUT_SECONDS. When disabled, accepts all connections.
+    (or an empty token plus the session cookie) within AUTH_TIMEOUT_SECONDS.
+    When disabled, accepts all connections.
     """
-    from .auth import AUTH_ENABLED, AccountStoreUnavailable, account_state
+    from .auth import AUTH_ENABLED, AccountStoreUnavailable, TokenRevoked, account_state
+    from .session_cookies import access_cookie_name, origin_allowed
 
     user_id = ""
     org_ids: list[str] = []
     tier = ""
     expires_at: float = 0
+    session_id = ""
 
     if AUTH_ENABLED:
         global _pending_auth
@@ -526,6 +592,8 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             return
         finally:
             _pending_auth -= 1
+        if token == "" and origin_allowed(ws):
+            token = ws.cookies.get(access_cookie_name(), "")
         if not token:
             logger.debug("WebSocket rejected: no auth message")
             await ws.close(code=4001, reason="Missing token")
@@ -540,9 +608,13 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             await ws.close(code=4001, reason="Invalid token")
             return
         expires_at = claims.get("exp", 0)
+        session_id = claims.get("session_id", "")
         app_metadata = claims.get("app_metadata", {})
         try:
             tier, banned = account_state(user_id, claims)
+        except TokenRevoked:
+            await ws.close(code=4001, reason="Session ended")
+            return
         except AccountStoreUnavailable:
             await ws.close(code=1013, reason="Try again later")  # clients reconnect
             return
@@ -566,15 +638,18 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         is_admin=is_admin,
         expires_at=expires_at,
         accepted=AUTH_ENABLED,
+        session_id=session_id,
     ):
         return  # Connection was rejected (limit reached)
 
-    # A ban can land after the first account-state check and before connect()
-    # registers the socket. Recheck after registration to close that window.
+    # A ban or password change can land after the first account-state check and
+    # before connect() registers the socket. Recheck after registration to close that window.
     if AUTH_ENABLED:
         code, reason = 4003, "Account suspended"
         try:
             _, banned = account_state(user_id, claims)
+        except TokenRevoked:
+            banned, code, reason = True, 4001, "Session ended"
         except AccountStoreUnavailable:
             banned, code, reason = True, 1013, "Try again later"
         if banned:
@@ -585,11 +660,13 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             return
 
     async def _expiry_watchdog():
-        """Close connection when JWT expires."""
+        """Close connection when the JWT expires or the account no longer accepts it."""
         if expires_at <= 0:
             return
         import time
 
+        # Random first wait, so sockets that connected together do not recheck together.
+        wait = random.uniform(0, ACCOUNT_RECHECK_SECONDS)
         while True:
             remaining = expires_at - time.time()
             if remaining <= 0:
@@ -598,7 +675,25 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 except Exception:
                     pass
                 return
-            await asyncio.sleep(min(remaining, 30.0))
+            await asyncio.sleep(min(remaining, wait))
+            wait = ACCOUNT_RECHECK_SECONDS
+            if not AUTH_ENABLED:
+                continue
+            try:
+                async with _recheck_semaphore():
+                    _, banned = await asyncio.to_thread(account_state, user_id, claims)
+                if not banned:
+                    continue
+                code, reason = 4003, "Account suspended"
+            except TokenRevoked:
+                code, reason = 4001, "Session ended"
+            except AccountStoreUnavailable:
+                continue
+            try:
+                await ws.close(code=code, reason=reason)
+            except Exception:
+                pass
+            return
 
     watchdog = asyncio.create_task(_expiry_watchdog()) if expires_at > 0 else None
     try:

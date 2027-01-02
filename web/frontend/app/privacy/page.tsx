@@ -13,7 +13,7 @@ export default function PrivacyPage() {
 				← Back
 			</Link>
 			<h1>Privacy Policy</h1>
-			<p className={`${styles.updated} mono`}>Last updated: March 25, 2026</p>
+			<p className={styles.updated}>Last updated: January 1, 2027</p>
 
 			<h2>1. What We Collect</h2>
 			<p>
@@ -32,8 +32,9 @@ export default function PrivacyPage() {
 			</p>
 			<p>
 				<strong>Node data:</strong> If you run a GPU node — IP address, GPU
-				model, processing statistics. Used for job dispatch and reputation
-				scoring.
+				model, processing statistics. Used for job dispatch, reputation
+				scoring, and to tell you on the site and by email when a node token is
+				used from a new address.
 			</p>
 
 			<h2>2. How We Use It</h2>
@@ -75,9 +76,9 @@ export default function PrivacyPage() {
 				filesystem. All data is hosted in the United States.
 			</p>
 			<p>
-				Processed output is automatically deleted after your retention period
-				(14-90 days depending on tier). You can delete your clips manually at
-				any time.
+				Processed output, or the whole clip, is automatically deleted after the
+				retention period for your account. The deletion date is shown on each
+				clip, and you can delete your clips manually at any time.
 			</p>
 
 			<h2>5. Data Sharing</h2>

@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import smtplib
+from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
@@ -187,6 +188,31 @@ def send_password_reset_email(to: str, link: str) -> bool:
         "If you did not request this, you can ignore this message.",
     )
     return send_email(to, "Reset your CorridorKey password", html, text)
+
+
+def send_node_address_email(
+    to: str, *, label: str, addresses: list[str], more: int, previous_ip: str, at: datetime
+) -> bool:
+    """Tell a node token's creator that it was used from a new address. *at* is in UTC.
+
+    The node's own name stays out: whoever holds the token chooses it.
+    """
+    label = " ".join(label.split())[:80]
+    token = f'Your node token "{label}"' if label else "One of your node tokens"
+    new = f"New address: {addresses[0]}." if len(addresses) == 1 else f"New addresses: {', '.join(addresses)}"
+    if len(addresses) > 1:
+        new += f" and {more} more." if more else "."
+    html, text = _button_mail(
+        "Node used from a new address",
+        f"{token} was used from a new address on {at:%Y-%m-%d} at {at:%H:%M} UTC. {new} "
+        f"Previous address: {previous_ip}. "
+        "If you moved this node or your internet address changed, you can ignore this. "
+        "If not, re-roll or revoke the token.",
+        "Open my nodes",
+        f"{site_url()}/nodes#my-nodes",
+        "The token keeps working until you re-roll or revoke it.",
+    )
+    return send_email(to, "A CorridorKey node was used from a new address", html, text)
 
 
 def send_password_changed_email(to: str, *, sessions_revoked: bool = True) -> bool:

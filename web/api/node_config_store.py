@@ -74,3 +74,22 @@ def load_node_config(node_id: str) -> dict[str, Any] | None:
 
     configs = get_storage().get_setting("node_configs", {})
     return configs.get(node_id)
+
+
+def delete_node_config(node_id: str) -> None:
+    """Forget a removed node's settings, so the next node with its name starts private."""
+    from .database import get_pg_conn
+
+    with get_pg_conn() as conn:
+        if conn is not None:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM ck.node_configs WHERE node_id = %s", (node_id,))
+            cur.close()
+            return
+
+    from .database import get_storage
+
+    storage = get_storage()
+    configs = storage.get_setting("node_configs", {})
+    if configs.pop(node_id, None) is not None:
+        storage.set_setting("node_configs", configs)

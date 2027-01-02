@@ -43,9 +43,9 @@ def test_aliases_keep_order_and_frame_numbers_and_drop_hidden_files():
     names = ["._Acme_1001.png", "Acme_1001.PNG", "Acme_1002.PNG", "Acme_final.png", "notes.AcmeCo"]
     aliases = node_file_aliases(names)
     assert aliases == {
-        "000000_1001.PNG": "Acme_1001.PNG",
-        "000001_1002.PNG": "Acme_1002.PNG",
-        "000002x.png": "Acme_final.png",
+        "000000_0.PNG": "Acme_1001.PNG",
+        "000001_1.PNG": "Acme_1002.PNG",
+        "000002_2.png": "Acme_final.png",
         "000003x.bin": "notes.AcmeCo",
     }
 
@@ -349,6 +349,7 @@ def farm(tmp_path, monkeypatch):
     agent.main_url = "http://testserver"
     agent.tray = None
     agent._gpu_indices = [0]
+    agent._job_runs = {}
     return SimpleNamespace(
         agent=agent,
         client=client,

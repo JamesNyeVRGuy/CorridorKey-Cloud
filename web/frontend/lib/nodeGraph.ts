@@ -90,8 +90,16 @@ export interface NodeVramSummary {
 	usedPct: number;
 }
 
+export interface PanelViewOffset {
+	offsetX: number;
+	offsetY: number;
+}
+
 export const HEARTBEAT_TIMEOUT_SEC = 60;
 export const IDLE_ORBIT_DELAY_MS = 8000;
+export const PANEL_BREAKPOINT_PX = 768;
+export const PANEL_MAX_WIDTH_PX = 360;
+export const PANEL_RIGHT_MARGIN_PX = 12;
 export const CENTER_RADIUS = 1.65;
 export const RING_BASE_RADIUS = 5.6;
 export const RING_SPACING = 3.2;
@@ -492,6 +500,23 @@ export function getPhaseAnimationState(
 	};
 }
 
+/** View offset that keeps the hub centred in the canvas area left of the detail panel. */
+export function computePanelViewOffset(
+	width: number,
+	height: number,
+	panelOpenFactor: number,
+): PanelViewOffset {
+	void height;
+	if (width <= PANEL_BREAKPOINT_PX || panelOpenFactor <= 0) {
+		return { offsetX: 0, offsetY: 0 };
+	}
+	const panelWidth = Math.min(PANEL_MAX_WIDTH_PX, width - PANEL_RIGHT_MARGIN_PX * 2);
+	return {
+		offsetX: ((panelWidth + PANEL_RIGHT_MARGIN_PX) / 2) * panelOpenFactor,
+		offsetY: 0,
+	};
+}
+
 export function buildGraphAriaLabel(nodes: GraphNodeInput[], nowSec: number = Date.now() / 1000): string {
 	const remote = nodes.filter((n) => !isLocalGpuNode(n));
 	let online = 0;
@@ -502,4 +527,10 @@ export function buildGraphAriaLabel(nodes: GraphNodeInput[], nowSec: number = Da
 		if (st === 'busy') busy += 1;
 	}
 	return `Render farm 3D graph: ${online} nodes online, ${busy} busy, ${remote.length} total`;
+}
+
+/** Released nodes report a version (2.0.0), other builds a commit, which is shortened. */
+export function formatAgentVersion(version: string | undefined): string {
+	if (!version) return '—';
+	return version.includes('.') ? version : version.substring(0, 8);
 }

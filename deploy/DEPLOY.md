@@ -6,6 +6,10 @@
 > the update; follow [Breaking change: Postgres-only storage](#breaking-change-postgres-only-storage)
 > before starting the new version.
 
+> **Breaking change: per-node tokens required.** With `CK_AUTH_ENABLED=true` the server no longer accepts
+> the shared `CK_AUTH_TOKEN` from nodes. If any node still uses it, follow
+> [Breaking change: per-node tokens required](#breaking-change-per-node-tokens-required) **before** upgrading.
+
 Email confirmation is **on by default in production** (`docker-compose.web.yml`)
 and off in the dev and reload stacks. With it on, new accounts stay `pending`
 until the user opens the emailed link (`/auth/confirm`). It requires
@@ -28,7 +32,7 @@ sh scripts/generate-keys.sh --update-env
 
 # 4. Start the stack (creates Projects/ and weights/ as you, then builds and starts)
 ./dev-up.sh
-#    or manually: mkdir -p Projects weights/corridorkey weights/gvm weights/videomama && \
+#    or manually: mkdir -p Projects weights/corridorkey && \
 #    docker compose -f docker-compose.dev.yml --env-file .env up -d --build
 
 # 5. Create the first admin user
@@ -85,6 +89,7 @@ duration strings:
 - `CK_EDGE_READ_TIMEOUT` (default `0`): read timeout (`0` disables it for large uploads/downloads).
 - `CK_EDGE_WRITE_TIMEOUT` (default `0`): write timeout (`0` disables it for large uploads).
 - `CK_EDGE_RESPONSE_HEADER_TIMEOUT` (default `0`): wait time for API response headers (`0` disables it).
+- `CK_EDGE_STATIC_KEEP_HOURS` (default `48`): hours to keep previous builds' `/_next/static` files in the `edge-static` named volume mounted at `/srv/static/_next/static` on `caddy-edge`. Must be digits only; invalid values log a message and fall back to `48`. On startup, `web/edge-entrypoint.sh` copies `/srv/static-image/_next/static` into `/srv/static/_next/static`, refreshes their modification times, deletes older files from previous builds, and removes empty directories. Nothing is copied or deleted when `CK_EDGE_STATIC=false`. Brand files in `/srv/static` still come directly from the image. If an old edge container runs longer than `CK_EDGE_STATIC_KEEP_HOURS` without restarting, a new container starting on the same volume will remove the old container's files during cleanup.
 
 ### Edge-to-API mTLS and trusted proxies
 
@@ -277,6 +282,16 @@ chunk of 8 frames in normal mode (13.94 × 1.1 + 0.3 ≈ 15.6 GB); larger
 windows fall back to smaller chunks or low-VRAM mode. The selection is
 logged per clip ("Auto VRAM: ...") — no operator action is required.
 
+Node registration and job routing use the following minimums (with a 0.3 GB
+tolerance for cards reporting slightly under nominal VRAM):
+
+- `CK_MIN_NODE_VRAM_GB` (default `4`, set to `0` to disable): minimum VRAM for
+  at least one GPU on a registering node.
+- Inference jobs require 4 GB up to 2560×1440 total pixels (independent of
+  orientation), and 6 GB above that or when resolution is unknown.
+- Multi-GPU nodes send `gpu_index` on `/next-job`; older nodes or unknown
+  indices fall back to the smallest registered GPU.
+
 
 ## Architecture
 
@@ -302,7 +317,7 @@ logged per clip ("Auto VRAM: ...") — no operator action is required.
                 └──────────────────────┘
 ```
 
-- **caddy-edge**: Caddy 2 reverse proxy built from `web/Dockerfile.web` (`target: edge`) with `deploy/Caddyfile`, `.next/static`, and `public/` baked in. It serves `/_next/static/*` (immutable cache) and brand assets (1d + 7d SWR) directly, returns `404` for `/metrics`, and authenticates to `corridorkey-api:3443` with mTLS over the internal `api-proxy` network.
+- **caddy-edge**: Caddy 2 reverse proxy built from `web/Dockerfile.web` (`target: edge`) with `deploy/Caddyfile`, `.next/static` (copied into `/srv/static-image/_next/static` and synced into the `edge-static` volume at startup), and `public/` baked in. It serves `/_next/static/*` (immutable cache) and brand assets (1d + 7d SWR) directly, returns `404` for `/metrics`, and authenticates to `corridorkey-api:3443` with mTLS over the internal `api-proxy` network.
 - **corridorkey-web**: Next.js standalone server on internal port 3000 (no published ports, no full `node_modules`). Renders pages only; API calls, uploads, WebSockets, and static assets never pass through Node.
 - **corridorkey-api**: FastAPI served by `web/api/serve.py` with an mTLS edge listener on `:3443` and a plain-HTTP internal listener on `:3001` (healthcheck and Prometheus `/metrics`). Owns GPU access, Projects and model-weight mounts, and API environment settings.
 - **supabase-db**: Postgres 15 with Supabase extensions. Stores auth users and CK app state.
@@ -373,6 +388,54 @@ How the migration treats existing data: data already in Postgres is never overwr
 
 Fresh installs with no JSON file skip step 1 (apart from having Postgres).
 
+## Breaking change: per-node tokens required
+
+With `CK_AUTH_ENABLED=true`, every node request needs a per-node token. The server rejects the shared `CK_AUTH_TOKEN` secret and requests without a token with a 401, and logs a warning at startup if `CK_AUTH_TOKEN` is still set on the API. With auth disabled nothing changes.
+
+### Updating to this release
+
+Do these in order:
+
+1. **If sign-in is on, give every node that uses the shared secret its own token.** Open **Nodes → Add Node**, generate one token per node, set it as `CK_AUTH_TOKEN` in that node's own environment (`node.env`, compose file or `.env`) and restart the node. The current server already accepts per-node tokens, so you can do one node at a time. Stop a node for a minute before switching it: the server does not let a token take over a node ID that is still online under the shared secret. Then remove `CK_AUTH_TOKEN` from the server's `.env`.
+2. **Back up the database.**
+3. **Docker Swarm: set the API service's update failure action to `pause`, not `rollback`.** The old image cannot start on the new database schema, so an automatic rollback leaves the API down. In the stack file set `deploy.update_config.failure_action: pause` on `corridorkey-api`, or run `docker service update --update-failure-action pause <stack>_corridorkey-api`.
+4. **Turn on maintenance mode and wait for running jobs to finish.** In the web UI open **Admin → System**, and under **Maintenance mode** leave both times empty and choose **Enable**. This stops new submissions and stops nodes from taking jobs. Jobs already queued can still start on the server's own GPU, so wait until no job is running.
+5. **Update** the server. Nodes show errors for a minute or two while old and new replicas run side by side, then recover by themselves. Update the nodes as well: older agents can lose a job that is running during a later update.
+6. **Turn maintenance mode off** (**Admin → System → Maintenance mode → Disable**).
+
+**Tokens are now stored as hashes.** Migration 021 replaces each stored token with its SHA-256 hash and an 8-character preview. Existing tokens keep working, but:
+
+- Once the migration has run, replicas still on the old version answer every node request with an error.
+- The migration cannot be reversed while any token exists. To roll back, restore the backup from step 2.
+- Database backups and WAL archives from before the upgrade still contain raw tokens, as do any `corridorkey_server_state.json.imported*` files. Delete them when you no longer need them, or revoke and reissue the tokens.
+- A database first set up before node tokens had their own table may still hold old raw tokens on disk in `ck.settings`. Run `VACUUM FULL ck.settings;` once after the update to remove them. It locks that table for a moment.
+
+### Node token lifetime
+
+A node token works until someone revokes or re-rolls it. It does not expire, and a node whose container or volumes were deleted can register again with the same token.
+
+- **Revoke** stops the token at once.
+- **Re-roll** stops the token at once and shows a new one with the same label and organization. Set it as `CK_AUTH_TOKEN` on the node and restart it. With the same `CK_NODE_NAME` the node keeps its name, schedule and visibility. The new token also works for a renamed node. Wait until the node is idle: a running job is started again elsewhere.
+
+People can do both for the tokens they created, as long as they belong to the organization. Organization admins can also revoke all tokens of their organization, and platform admins all tokens. They cannot re-roll someone else's token, because the new one would still count as its creator's. A node belongs to the person whose token it uses. To use its name with your own token, first revoke the old token and remove the node on the **Nodes** page. Both actions write an audit entry (`node_token.revoked`, `node_token.rerolled`).
+
+When someone leaves an organization or is removed from it, the node tokens they created for it are revoked and their nodes are removed. A job running on such a node goes back to the queue. Deleting a user does the same for all their tokens and nodes. Removing a node also deletes its saved settings (paused, sharing, schedule, job types).
+
+### New-address alerts
+
+The server knows up to 20 addresses for each token (IPv6 by /64 network). When a token is used from an address it has not seen before, its owner gets an alert on the site and an email. The token keeps working.
+
+- The first address of a token never alerts, and neither does an address that is already known. Migration 022 starts with the last address of each token.
+- The alert lists up to 5 new addresses, always including the first one, and how many more there were. They stay new until someone confirms them.
+- **This was me** closes the alert and makes the listed addresses known. If another new address was added in the meantime, the alert stays open. Only the token's creator can close it.
+- At most one email per token per day, and at most 5 per person per day. A later or failed one is delayed, not lost: it goes out with a request of the node once it is allowed, if the alert is still open. A failed one is tried again after an hour. Without SMTP there is only the alert on the site.
+- The email goes to the person who created the token. Its link uses `CK_SITE_URL` (or `SITE_URL`).
+- The alert also says when the old and the new address are both in use, which usually means two machines share the token.
+- Each new address writes a `node_token.ip_changed` audit entry, at most one per hour per token.
+- Addresses are shown to the token's creator and to platform admins, not to other organization admins.
+
+The address is only the node's real one when the API can see client addresses (the mTLS edge listener, or nodes connecting directly). Behind any other proxy it is the proxy's address, and copied tokens are not detected.
+
 ## Upgrading from the `server.js` layout
 
 `corridorkey-web` now runs Next.js standalone on internal port 3000 (pages only), and `corridorkey-edge` (`caddy-edge`) owns all public ports, static assets, and API/WebSocket proxying. Upgrade an existing split deployment like this:
@@ -386,7 +449,7 @@ Fresh installs with no JSON file skip step 1 (apart from having Postgres).
 
 Note: `deploy/Caddyfile` no longer forwards `/auth/*` or `/rest/*` to Supabase because `/auth/confirm` is a Next.js page. The backend talks to GoTrue/PostgREST internally.
 
-Unchanged: browser and render-node URLs (host port 3000, or 80/443 with TLS), the Projects data, and the database. To roll back, pin `corridorkey-web` and `corridorkey-api` to the previous tag/digest and restore the old compose files.
+Unchanged: browser and render-node URLs (host port 3000, or 80/443 with TLS), the Projects data, and the database. To roll back, pin `corridorkey-web` and `corridorkey-api` to the previous tag/digest and restore the old compose files. If the newer release added a database migration, the older API still serves requests, but `/api/health` returns 503 ("Can't locate revision"), so an orchestrator may treat it as failed.
 
 ## First-Time Setup
 
@@ -420,6 +483,26 @@ This creates the first `platform_admin` user via GoTrue's admin API, bypassing G
 3. Share the link with your team
 4. Approve users in the Admin → Users → Pending section
 
+## Releasing
+
+This is for the hosted site, corridorkey.cloud. The site and the nodes share one version number.
+Merge everything into `main`, then start **Actions → Release → Run workflow** with a new version, or:
+
+```bash
+gh workflow run deploy.yml -f tag=v2.1.0
+```
+
+It builds the latest commit of `main`, tags it, deploys the site, and publishes the nodes once the site is healthy. Do not push version tags yourself.
+
+| Version | Site | Docker nodes | Windows nodes |
+|---|---|---|---|
+| New, `v2.1.0` | Deployed | `corridorkey-node:v2.1.0-nvidia` and `-amd`; `:nvidia` and `:amd` move to it | Update by themselves |
+| Pre-release, `v2.1.0-beta.1` | Deployed | Only `corridorkey-node:v2.1.0-beta.1-nvidia` and `-amd` | Not built |
+| Existing, `v2.0.0` | Deployed again | Not changed | Not changed |
+
+- If a build or the deploy fails, nodes are not changed. Fix the cause and choose **Re-run failed jobs**, so that the nodes are still published.
+- If the release notes ask for maintenance mode, turn it on and wait for running jobs before you start the release.
+
 ## Node Release Signing
 
 The Windows node auto-updater (`web/node/updater.py`) only installs a release
@@ -428,8 +511,8 @@ that verifies against a public key built into the node
 mirrors the files, so someone who takes over the Hugging Face account or the
 `HF_TOKEN` secret still can't push code to nodes.
 
-For each `node-v*` tag, `.github/workflows/release-node.yml` writes
-`release.json` (tag, plus SHA-256 and size of every file) and signs it with
+For each new final version, the Release workflow (`.github/workflows/deploy.yml`) writes
+`release.json` (tag `node-v<version>`, plus SHA-256 and size of every file) and signs it with
 Ed25519. It uploads `release.json` and `release.json.sig` after the binaries.
 The node checks that:
 
@@ -564,8 +647,10 @@ same-origin.
    CI default (`files.corridorkey.cloud`); any other hostname requires a local
    build.
 4. Restart `caddy-edge`. The provided `Caddyfile` adds a second vhost for
-   `{$CKWEB_FILE_BASE}` that proxies `/api/upload/*` and `/api/preview/*`
-   directly to the API upstream and returns `404` on every other path.
+   `{$CKWEB_FILE_BASE}` that proxies `/api/upload/*`, `/api/preview/*` and
+   `/api/auth/media-cookie` (plus `/api/auth/media-cookie/clear`) directly to
+   the API upstream and returns `404` on every other path. If you use your own
+   proxy for this host, pass the same paths, or previews and downloads fail.
 
 ### Behavior after enabling
 
@@ -574,9 +659,11 @@ same-origin.
   host.
 - CORS is handled automatically at startup: the file origin is appended
   to `allow_origins` so preflights succeed without extra config.
-- Authentication travels as a Bearer token in the `Authorization` header
-  (uploads) or as a query-string `token=` (preview URLs). No cookies
-  means no SameSite interactions with the split origin.
+- Uploads send a Bearer token in the `Authorization` header. Previews and
+  downloads use the `ck_media` cookie, which the browser gets from the file
+  host itself. The cookie is `SameSite=Lax`, so the file host must be on the
+  same registrable domain as the main site (`files.example.com` for
+  `example.com`).
 
 ### WAF / bot-rule caveat
 
@@ -627,22 +714,34 @@ the API process either. Each GPU has one worker process:
 - its environment is an allowlist (system paths, `CUDA_*`, `NVIDIA_*`, ROCm
   settings, `CK_WEIGHTS_DIR`, `CK_VMS_DIR`, media limits), so it holds no
   database, Redis, JWT, GoTrue, SMTP, storage, webhook or Hugging Face secret;
-- Landlock limits it to one organization's clips, the model weights, the Python
-  and system libraries, the GPU devices and a private scratch directory. It
+- Landlock limits it to one clip (with sign-in off, the whole clips folder),
+  the model weights, the Python and system libraries, the GPU devices and a
+  private scratch directory. It
   cannot create symlinks or special files among the clips, and it may execute
   only `ffmpeg`;
 - a seccomp filter denies every socket family except creating Unix stream and
   seqpacket sockets (which CUDA needs), denies `connect`, and blocks new
-  namespaces, ptrace and access to other processes' memory;
+  namespaces, ptrace, access to other processes' memory and leaving the
+  worker's process group;
 - input headers are checked (type, dimensions, size) before the engine opens a
   file.
 
-The worker keeps the model loaded and serves following jobs of the same
-organization. A job for another organization gets a new process, which loads
-the model again (seconds to tens of seconds, depending on the disk). On a
-server where organizations alternate often, expect that cost per switch. A
-failed job also replaces the worker. A job with no organization on a
-multi-tenant server is limited to its own clip.
+The worker keeps the model loaded for following jobs it is allowed to serve.
+With sign-in on, that means jobs on the same clip (retries, pipeline steps,
+shards). A job on another clip gets a new process, so that an upload which takes
+over a worker through a decoder flaw can touch only its own clip. A failed or
+stopped job also replaces the worker. With sign-in off there is one trust
+domain, and one worker serves every clip.
+
+The cost is loading the model once per clip: about 15 seconds on an RTX 4070,
+longer from a slow disk. At 1.5 seconds per frame that adds about 3% to a
+300-frame clip, and much more to very short clips.
+
+`CK_LOCAL_GPU_SCOPE=org` lets one worker serve all of an organization's clips,
+and replaces it only when a job belongs to another organization. It is faster,
+but a malicious upload can then read and change every clip in that organization,
+including later jobs of other users. A job with no organization is still limited
+to its own clip.
 
 Limits of this protection:
 
@@ -651,21 +750,40 @@ Limits of this protection:
   (so NVIDIA MPS, which connects to a control daemon, requires
   `CK_LOCAL_GPU_SANDBOX=off`).
 - The worker shares the GPU and its driver with the host, and may read `/sys`.
-- There is no memory or CPU time limit on the worker; use container limits.
+- GPU memory, disk use and the number of processes are not limited. There is no
+  separate CPU time limit; the time limit below covers it.
+- The memory limit below counts process memory. It does not see files held in
+  memory (`memfd`, tmpfs). Give the API container a memory limit (`mem_limit`
+  in compose) to cover those too.
 - Without Landlock (Linux older than 5.13) the file restrictions are absent and
   a warning is logged.
-- Clips must be real files below the organization folder. Projects that
-  reference a video elsewhere (`original_path`) cannot run while the sandbox is
-  on.
+- Clips must be real files below the folder the worker may read (see above).
+  Projects that reference a video elsewhere (`original_path`) cannot run while
+  the sandbox is on.
+- The clip that carried the exploit, and later jobs on it, are not protected.
 - Worker log lines go to the container log, not the admin log viewer.
 
+A sandboxed job always ends. The API kills its worker, and starts a new one for
+the next job, when:
+
+- the worker has not stopped 30 seconds after a cancel;
+- the job runs longer than 1800 seconds plus `CK_LOCAL_GPU_SECONDS_PER_FRAME`
+  for each frame, at most 24 hours;
+- the worker and its child processes together hold more host memory, including
+  swap, than `CK_LOCAL_GPU_MEMORY_MB`. It is checked once a second;
+- the worker or a child process lowers its `oom_score_adj`. The worker is the
+  kernel OOM killer's first choice.
+
 `CK_LOCAL_GPU_SANDBOX=off` runs GPU jobs as before, with the API's secrets
-within reach of a decoder exploit. A warning is logged.
+within reach of a decoder exploit and without these limits. A warning is logged.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CK_MEDIA_SANDBOX` | `on` | `off` decodes in the API process. Local development and tests only. |
 | `CK_LOCAL_GPU_SANDBOX` | `on` | `off` runs local GPU jobs unconfined. |
+| `CK_LOCAL_GPU_SCOPE` | `clip` | What a local GPU worker can touch with sign-in on. `org` reuses it across an organization's clips. Any other value means `clip`. |
+| `CK_LOCAL_GPU_SECONDS_PER_FRAME` | `30` | Time allowed per frame of a local GPU job, on top of 1800 seconds. `0` turns the limit off. |
+| `CK_LOCAL_GPU_MEMORY_MB` | `0` | Host memory for a local GPU job. `0` means 75% of the host or container limit, divided by the number of local GPUs. |
 | `CK_MEDIA_SANDBOX_WORKERS` | `4` | Concurrent decode workers per API process. |
 | `CK_MEDIA_SANDBOX_MEMORY_MB` | `8192` | Address space limit per decode or ffmpeg run. |
 | `CK_MEDIA_SANDBOX_TIMEOUT` | `60` | Seconds allowed per image. |
@@ -676,20 +794,95 @@ within reach of a decoder exploit. A warning is logged.
 A file whose content does not match its extension (for example a JPEG saved as
 `.png`) is now rejected, even though OpenCV used to open it.
 
+## Checking Results From Untrusted Nodes
+
+A node owner can run a modified agent that returns altered frames. The server
+therefore renders a random share of jobs a second time, on a node with a
+different owner and organization, and compares a few random frames. The nodes
+can't tell a check from a normal job.
+
+- Only jobs finished by untrusted nodes are checked. An organization's own nodes
+  and platform admins' nodes are trusted.
+- Checks follow the same rules as normal jobs: organizations that opted out of
+  shared nodes stay opted out. The second node sees the same footage as the first.
+- A check renders the whole job again. The organization isn't charged; the node
+  that does the work earns its usual credits.
+- Results are at `GET /api/admin/verifications` (platform admins), optionally
+  with `?status=failed`. `failed` means the two nodes disagree, not which one is
+  wrong. It is also logged as a warning. No node is paused or penalized for it.
+- `inconclusive` means there was nothing fair to compare: the inputs changed, the
+  second render failed, or no other node was available.
+- Honest nodes don't match exactly: the engine sizes its frame window to the
+  GPU's free memory. The default threshold allows for that, so it catches wrong,
+  blank, swapped or degraded frames, but not a small or subtle edit. Look at
+  `worst_psnr` in passed checks before raising it.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CK_VERIFY_PERCENT` | `5` | Share of eligible jobs to check. `0` turns it off. |
+| `CK_VERIFY_FRAMES` | `8` | Frames compared per output pass. |
+| `CK_VERIFY_PSNR_THRESHOLD` | `30` | Lowest PSNR (dB) that still counts as a match. |
+| `CK_VERIFY_MAX_WAIT_HOURS` | `24` | Give up when no other node takes the check. |
+
 ## Custom Domain and CORS
 
-`CK_SITE_URL` drives most of the "what is my site's URL" logic (password
+`SITE_URL` drives most of the "what is my site's URL" logic (password
 reset links, invite emails, OAuth redirects). Set it once in `.env`:
 
 ```
-CK_SITE_URL=https://vfx.mystudio.com
+SITE_URL=https://vfx.mystudio.com
 ```
 
-The CORS origin list is derived from `CK_SITE_URL` automatically, plus
+The compose files pass it to the API as `CK_SITE_URL`. Setting `CK_SITE_URL` in
+`.env` has no effect.
+
+The CORS origin list is derived from `SITE_URL` automatically, plus
 `http://localhost:3000` and `http://127.0.0.1:3000` for local dev. If you
 need a different allow-list, set `CK_CORS_ORIGINS` explicitly as a
 comma-separated list; it overrides the derived default. The
 `CKWEB_FILE_BASE` value is always appended if set.
+
+Avoid `CK_CORS_ORIGINS=*`. Any site can then call the API, but without cookies,
+so previews on a separate file host stop loading. The API logs a warning.
+
+### Session cookies
+
+The API supports two sign-in styles:
+
+- **Cookies**, for browsers. A client that sends `X-CK-Session: cookie` gets its
+  session in HttpOnly cookies, and no token in the response body.
+- **Bearer tokens**, for scripts. Without that header, `/api/auth/login` returns
+  the tokens in the body and sets no cookie.
+
+| Cookie | Holds | Lasts | Sent to |
+| ------ | ----- | ----- | ------- |
+| `ck_access_<id>` | Access token | Until the token expires (1 hour by default) | The site, and its subdomains when a domain applies |
+| `ck_refresh_<id>` | Refresh token | 30 days, renewed on each refresh | `/api/auth` on the site's own host only |
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `CK_COOKIE_SECURE` | empty | `true` or `false` forces the `Secure` flag. Empty sets it on https and not on http |
+| `CK_COOKIE_DOMAIN` | empty | Domain that receives the access cookie, for example `example.com`. Empty uses the `CK_SITE_URL` host when the `CKWEB_FILE_BASE` host is a subdomain of it, and no domain otherwise |
+| `CK_MEDIA_COOKIE_SECURE` | empty | Like `CK_COOKIE_SECURE`, used only when that one is empty |
+
+- `<id>` is a short hash of the `CK_SITE_URL` host. It keeps a second deployment
+  on a subdomain, such as `beta.example.com`, apart from the main one. Give each
+  deployment its own site URL, and all replicas of one deployment the same one.
+  Changing the host signs everyone out once.
+- With a domain, **every service on that domain and its subdomains receives the
+  access token**. Use one only if you control all of them.
+- If the file host is not a subdomain of the site (`files.example.com` and
+  `www.example.com`), set `CK_COOKIE_DOMAIN=example.com`. The API logs a warning
+  at startup when no domain covers both hosts, or when `CK_COOKIE_DOMAIN` does
+  not contain the site.
+- On a host outside the domain, such as a LAN address, the cookies are limited
+  to that host, so sign-in still works there.
+- A request that changes something and uses a cookie must come from the site
+  itself or from an origin in the CORS list. Otherwise the API answers 403
+  `bad_origin`. If every such request fails, a proxy is changing the `Host`
+  header: pass the original one on, or add the site to `CK_CORS_ORIGINS`.
+- Cookies ignore the port, so two local stacks on `localhost` sign each other
+  out. Open one of them on `127.0.0.1`.
 
 ## Docker Swarm Deployment
 
@@ -798,6 +991,8 @@ volumes:
 ```
 
 NFS is fine for project files (`CK_PROJECTS_DIR`) and model weights.
+
+Each Swarm node has its own local `edge-static` volume. Files from previous builds are kept per node, so if a client fetches a cached page from one node and an old chunk from another node that never ran that build, it can still get a `404`.
 
 **Swarm volumes survive `docker stack rm`.** To truly reset the DB:
 
@@ -969,7 +1164,10 @@ services:
       CK_API_TLS_PORT: "3443"
       CK_WEB_UPSTREAM: corridorkey-web:3000
       CK_EDGE_STATIC: "true"
+      CK_EDGE_STATIC_KEEP_HOURS: "48"
       CK_EDGE_TRUSTED_PROXIES: ""
+    volumes:
+      - edge-static:/srv/static/_next/static
     secrets:
       - source: ck_edge_ca_crt
         target: /certs/ca.crt
@@ -1002,6 +1200,8 @@ volumes:
   supabase-db-data:
     driver: local
   redis-data:
+    driver: local
+  edge-static:
     driver: local
   projects:
 networks:

@@ -7,11 +7,12 @@ tier management (approve/reject), and user deletion.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 
 from .. import gotrue_admin
 from ..audit import audit_from_request
@@ -20,6 +21,7 @@ from ..orgs import get_org_store
 from ..tier_guard import require_admin
 from ..users import activate_user, get_user_store
 from .auth import heal_legacy_user_id
+from .nodes_mgmt import remove_nodes_of_user
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)])
@@ -85,7 +87,8 @@ def list_users(
         tier   - filter by tier (pending, member, contributor, org_admin,
                  platform_admin). Omit for all non-pending users.
         q      - case-insensitive substring match against email, name, company.
-        status - all (default), pending (email not confirmed), active, banned.
+        status - all (default), pending (email not confirmed), active, banned,
+                 flagged (looks suspicious; most reasons first).
         limit  - page size (default 50, max 200).
         offset - page offset (default 0).
 
@@ -96,15 +99,25 @@ def list_users(
     if page is not None:
         offset = (max(1, page) - 1) * limit
     offset = max(0, int(offset or 0))
-    if status not in (None, "all", "pending", "active", "banned"):
-        raise HTTPException(status_code=400, detail="status must be one of: all, pending, active, banned")
+    if status not in (None, "all", "pending", "active", "banned", "flagged"):
+        raise HTTPException(status_code=400, detail="status must be one of: all, pending, active, banned, flagged")
     status = None if status == "all" else status
 
     store = get_user_store()
     org_store = get_org_store()
 
-    total = store.count_users(tier_filter=tier, q=q, status=status)
-    users = store.list_users(tier_filter=tier, q=q, status=status, limit=limit, offset=offset)
+    if status == "flagged":
+        from .admin_users import flagged_accounts
+
+        reasons = {rec.user_id: len(flags) for rec, flags in flagged_accounts(store)[0]}
+        matches = [u for u in store.list_users(tier_filter=tier, q=q) if u.user_id in reasons]
+        # The sort is stable, so ties keep the store's newest-first order.
+        matches.sort(key=lambda u: reasons[u.user_id], reverse=True)
+        total = len(matches)
+        users = matches[offset : offset + limit]
+    else:
+        total = store.count_users(tier_filter=tier, q=q, status=status)
+        users = store.list_users(tier_filter=tier, q=q, status=status, limit=limit, offset=offset)
 
     enriched = []
     for u in users:
@@ -182,7 +195,7 @@ def set_user_tier(user_id: str, req: SetTierRequest, request: Request):
         from ..gpu_credits import STARTER_CREDITS, add_contributed
 
         if STARTER_CREDITS > 0:
-            add_contributed(personal_org.org_id, STARTER_CREDITS)
+            add_contributed(personal_org.org_id, STARTER_CREDITS, kind="starter")
         _confirm_gotrue_email(user_id, user.email, [])
 
     audit_from_request(
@@ -196,11 +209,16 @@ def set_user_tier(user_id: str, req: SetTierRequest, request: Request):
 
 
 @router.delete("/users/{user_id}")
-def delete_user(user_id: str):
-    """Delete a user record. Does not delete the Supabase auth account."""
+def delete_user(user_id: str, request: Request):
+    """Delete a user record. Does not delete the Supabase auth account.
+
+    Also revokes the user's node tokens and removes their nodes.
+    """
     user_store = get_user_store()
-    if not user_store.delete_user(user_id):
+    if user_store.get_user(user_id) is None:
         raise HTTPException(status_code=404, detail="User not found")
+    remove_nodes_of_user(user_id, request)
+    user_store.delete_user(user_id)
     return {"status": "deleted"}
 
 
@@ -251,16 +269,16 @@ def grant_credits(req: GrantCreditsRequest, request: Request):
         raise HTTPException(status_code=404, detail="Org not found")
 
     seconds = req.hours * 3600
-    add_contributed(req.org_id, seconds)
+    add_contributed(req.org_id, seconds, kind="admin")
 
     action = "credits.granted" if req.hours > 0 else "credits.revoked"
     audit_from_request(
         action, request, target_type="org", target_id=req.org_id, details={"hours": req.hours, "seconds": seconds}
     )
 
-    from ..gpu_credits import get_org_credits
+    from ..credit_guard import org_credits_with_available
 
-    return get_org_credits(req.org_id).to_dict()
+    return org_credits_with_available(req.org_id)
 
 
 @router.post("/credits/grant/bulk")
@@ -274,7 +292,8 @@ def grant_credits_bulk(req: BulkGrantCreditsRequest, request: Request):
     can surface individual errors to the operator and retry just the
     failures.
     """
-    from ..gpu_credits import add_contributed, get_org_credits
+    from ..credit_guard import org_credits_with_available
+    from ..gpu_credits import add_contributed
 
     if req.hours == 0:
         raise HTTPException(status_code=400, detail="Hours must be non-zero")
@@ -308,8 +327,8 @@ def grant_credits_bulk(req: BulkGrantCreditsRequest, request: Request):
             continue
 
         try:
-            add_contributed(org_id, seconds)
-            credits = get_org_credits(org_id).to_dict()
+            add_contributed(org_id, seconds, kind="admin")
+            credits = org_credits_with_available(org_id)
             results.append({"org_id": org_id, "ok": True, "balance": credits})
             granted += 1
         except Exception as e:
@@ -344,9 +363,11 @@ def list_all_credits():
     credits = get_all_credits()
     result = []
     for c in credits:
-        org = org_store.get_org(c.org_id)
+        org = org_store.get_org(c.org_id, include_deleted=True)
         data = c.to_dict()
         data["org_name"] = org.name if org else ""
+        if org and org.deleted_at is not None:
+            data["deleted"] = True
         result.append(data)
     return {"credits": result}
 
@@ -413,6 +434,35 @@ def get_platform_stats():
     }
 
 
+@router.get("/usage")
+def get_usage(by: Literal["day", "month"] = "day", count: int = Query(30, ge=1, le=366)):
+    """GPU hours granted, earned and used per UTC day or month, plus signups. Platform admin only."""
+    from .. import gpu_credits, usage_log
+
+    series = usage_log.usage_series(by, count)
+    signups = Counter(
+        datetime.fromtimestamp(u.signed_up_at, timezone.utc).strftime("%Y-%m-%d" if by == "day" else "%Y-%m-01")
+        for u in get_user_store().list_users()
+        if u.signed_up_at
+    )
+    for bucket in series:
+        bucket["signups"] = signups[bucket["start"]]
+
+    last_month, this_month = usage_log.usage_series("month", 2)
+    eligible, _ = gpu_credits.monthly_grant_orgs()
+    per_account = max(0.0, gpu_credits.MONTHLY_CREDITS) / 3600
+    return {
+        "series": series,
+        "this_month": this_month,
+        "last_month": last_month,
+        "monthly_grant": {
+            "accounts": len(eligible),
+            "hours_each": round(per_account, 2),
+            "hours_total": round(len(eligible) * per_account, 2),
+        },
+    }
+
+
 @router.get("/users/{user_id}/activity")
 def get_user_activity(user_id: str):
     """Get activity summary for a specific user. Platform admin only."""
@@ -423,33 +473,46 @@ def get_user_activity(user_id: str):
 
     org_store = get_org_store()
     user_orgs = org_store.list_user_orgs(user_id)
+    deleted_owned = org_store.list_deleted_orgs(owner_id=user_id)
+    activity_orgs = list(user_orgs) + deleted_owned
 
+    from .. import credit_guard
     from ..deps import get_queue
-    from ..gpu_credits import get_org_credits
 
-    # Aggregate credits across all user's orgs
+    # Aggregate credits across all user's orgs (including soft-deleted ones they own)
     total_contributed = 0.0
     total_consumed = 0.0
     org_credits = []
-    for org in user_orgs:
-        credits = get_org_credits(org.org_id)
+    for org in activity_orgs:
+        budget = credit_guard.get_budget(org.org_id)
+        credits = budget.org
         total_contributed += credits.contributed_seconds
         total_consumed += credits.consumed_seconds
-        org_credits.append({**credits.to_dict(), "org_name": org.name})
+        entry = {
+            **credits.to_dict(),
+            "org_name": org.name,
+            "personal": org.personal,
+            "available_seconds": credit_guard.available_seconds(budget),
+        }
+        if org.deleted_at is not None:
+            entry["deleted"] = True
+        org_credits.append(entry)
 
     # Count user's jobs
     queue = get_queue()
     all_jobs = queue.running_jobs + list(queue.queue_snapshot) + list(queue.history_snapshot)
     user_jobs = [j for j in all_jobs if j.submitted_by == user_id]
 
+    org_entries = [
+        {"org_id": o.org_id, "name": o.name, "role": "owner" if o.owner_id == user_id else "member"} for o in user_orgs
+    ] + [{"org_id": o.org_id, "name": o.name, "role": "owner", "deleted": True} for o in deleted_owned]
+
     return {
         "user": user.to_dict(),
         "legacy_approval": user_store.get_legacy_approval(user_id),
-        "orgs": [
-            {"org_id": o.org_id, "name": o.name, "role": "owner" if o.owner_id == user_id else "member"}
-            for o in user_orgs
-        ],
+        "orgs": org_entries,
         "credits": org_credits,
+        "credit_ratio": credit_guard.CREDIT_RATIO,
         "totals": {
             "contributed_hours": round(total_contributed / 3600, 2),
             "consumed_hours": round(total_consumed / 3600, 2),
@@ -459,11 +522,23 @@ def get_user_activity(user_id: str):
             "completed": len([j for j in user_jobs if j.status.value == "completed"]),
             "failed": len([j for j in user_jobs if j.status.value == "failed"]),
             "running": len([j for j in user_jobs if j.status.value == "running"]),
+            "frames": sum(int(j.total_frames if j.status.value == "completed" else j.current_frame) for j in user_jobs),
         },
     }
 
 
 # --- Server version ---
+
+
+@router.get("/verifications")
+def list_result_verifications(status: str | None = None, limit: Annotated[int, Query(ge=1, le=500)] = 100):
+    """Results of re-rendering jobs from untrusted nodes, newest first.
+
+    A ``failed`` check means two nodes disagreed, not which one was wrong.
+    """
+    from ..result_verification import list_verifications
+
+    return {"verifications": list_verifications(status=status, limit=limit)}
 
 
 @router.get("/version")
@@ -618,7 +693,7 @@ def get_audit_log(
 
 class RetentionPolicyUpdate(BaseModel):
     enabled: bool | None = None
-    retention_days: dict[str, int] | None = None
+    retention_days: dict[str, StrictInt] | None = None
     delete_mode: str | None = None
     check_interval: int | None = None
 
@@ -646,6 +721,8 @@ def update_retention(req: RetentionPolicyUpdate):
     if req.enabled is not None:
         policy.enabled = req.enabled
     if req.retention_days is not None:
+        if any(days < -1 for days in req.retention_days.values()):
+            raise HTTPException(status_code=400, detail="retention_days values must be >= -1")
         policy.retention_days = req.retention_days
     if req.delete_mode is not None:
         if req.delete_mode not in ("outputs_only", "full"):

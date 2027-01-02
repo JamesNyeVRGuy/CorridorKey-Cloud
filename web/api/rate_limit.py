@@ -121,7 +121,7 @@ EXEMPT_PREFIXES = (
     "/api/health",
     "/api/auth/status",
     "/api/auth/me",
-    "/api/nodes/",  # Node agent endpoints (auth via CK_AUTH_TOKEN, not JWT)
+    "/api/nodes/",  # Node agent endpoints (auth via per-node tokens, not JWT)
     "/api/system/vram",  # VRAM polling (every 10s)
     "/api/farm",  # Node list refresh on WS events
     "/api/status",  # Public status page (CRKY-51)
@@ -160,8 +160,9 @@ def _redis_eval(script: str, keys: list[str], args: list[object]):
 class _SlidingWindow:
     """Thread-safe sliding window counter with automatic stale key cleanup."""
 
-    def __init__(self, namespace: str = "default"):
+    def __init__(self, namespace: str = "default", stale_after: float = _STALE_KEY_AGE):
         self.namespace = namespace
+        self._stale_after = stale_after  # must cover the longest window used
         self._lock = threading.Lock()
         # {key: [timestamp, timestamp, ...]}
         self._windows: dict[str, list[float]] = defaultdict(list)
@@ -239,7 +240,7 @@ class _SlidingWindow:
 
     def _cleanup_locked(self, now: float) -> None:
         """Remove keys with no recent entries. Must be called under self._lock."""
-        cutoff = now - _STALE_KEY_AGE
+        cutoff = now - self._stale_after
         stale_keys = [k for k, v in self._windows.items() if not v or v[-1] < cutoff]
         if stale_keys:
             for k in stale_keys:

@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from .errors import ClipScanError, InvalidStateTransitionError
+from .frame_numbers import SUPPORTED_FRAMES_TEXT, unsupported_images
 from .natural_sort import natsorted
 from .project import is_image_file as _is_image_file
 from .project import is_video_file as _is_video_file
@@ -79,6 +80,16 @@ _video_frame_counter = None
 def set_video_frame_counter(counter) -> None:
     global _video_frame_counter
     _video_frame_counter = counter
+
+
+# The API installs a check so clip metadata cannot point it at other files on the server.
+_original_path_checker = None
+
+
+def set_original_path_checker(checker) -> None:
+    """``checker(clip_root, path)`` says whether a clip may use ``path`` as its source video."""
+    global _original_path_checker
+    _original_path_checker = checker
 
 
 @dataclass
@@ -303,9 +314,13 @@ class ClipEntry:
             return None
         source = data.get("source", {})
         path = source.get("original_path")
-        if path and os.path.isfile(path):
-            return path
-        return None
+        if not path or not isinstance(path, str) or "\0" in path:
+            return None
+        # Checked first, so the message does not tell whether the file exists.
+        if _original_path_checker is not None and not _original_path_checker(self.root_path, path):
+            self.error_message = "The source video is outside your organization's folder. Upload it again."
+            return None
+        return path if os.path.isfile(path) else None
 
     def find_assets(self, *, use_display_name: bool = True) -> None:
         """Scan the clip directory for Input, AlphaHint, and mask assets.
@@ -336,7 +351,7 @@ class ClipEntry:
                 original = self._resolve_original_path()
                 if original:
                     self.input_asset = ClipAsset(original, "video")
-                else:
+                elif not self.error_message:  # a refused path keeps the clip listed
                     raise ClipScanError(f"Clip '{self.name}': 'Source' dir has no video.")
         else:
             candidates = glob_module.glob(os.path.join(self.root_path, "[Ii]nput.*"))
@@ -377,7 +392,10 @@ class ClipEntry:
         self.in_out_range = load_in_out_range(self.root_path)
 
         # Determine initial state
-        self._resolve_state()
+        if self.input_asset is None and self.error_message:
+            self.state = ClipState.ERROR
+        else:
+            self._resolve_state()
 
     def _resolve_state(self) -> None:
         """Set state based on what assets are present on disk.
@@ -395,6 +413,16 @@ class ClipEntry:
         # Check COMPLETE first: outputs exist and cover all input frames.
         # v2 note: alpha_asset is no longer required — v2 inference needs only
         # an input asset, so completed outputs alone mark the clip COMPLETE.
+        # An older upload may hold only frames the engine cannot read: say so on the clip.
+        asset = self.input_asset
+        if asset is not None and asset.asset_type == "sequence" and asset.frame_count == 0:
+            bad = unsupported_images(os.listdir(asset.path))
+            if bad:
+                formats = ", ".join(sorted({os.path.splitext(f)[1].lower() for f in bad}))
+                self.state = ClipState.ERROR
+                self.error_message = f"{formats} frames can't be keyed. {SUPPORTED_FRAMES_TEXT}"
+                return
+
         if self.input_asset is not None:
             completed = self.completed_stems()
             if completed and len(completed) >= self.input_asset.frame_count:

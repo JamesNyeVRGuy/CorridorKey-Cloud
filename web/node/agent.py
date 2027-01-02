@@ -31,6 +31,11 @@ _mp = multiprocessing.get_context("spawn")
 
 logger = logging.getLogger(__name__)
 
+_REFUSAL_LOG_SECONDS = 600
+# A job result is retried for this long before the node gives up on it.
+_RESULT_RETRY_SECONDS = 300
+_RESULT_RETRY_MAX_DELAY = 30
+
 
 def _load_embedded_version() -> dict[str, str]:
     """Load version info from _version.env (embedded by CI in frozen builds)."""
@@ -60,13 +65,17 @@ _EMBEDDED_VERSION = _load_embedded_version()
 def _get_local_version() -> str:
     """Detect version: embedded semver tag > embedded commit > git (dev) > unknown.
 
-    The release tag (e.g. node-v0.0.43) is the actionable version for users,
+    The release tag (v2.0.0, or node-v2.0.0 in Windows builds) is the actionable version for users,
     so it's preferred when present. Non-release frozen builds and source runs
     fall back to a commit hash.
     """
-    tag = _EMBEDDED_VERSION.get("CK_BUILD_TAG", "").strip()
+    tag = os.environ.get("CK_BUILD_TAG", "").strip() or _EMBEDDED_VERSION.get("CK_BUILD_TAG", "").strip()
     if tag:
-        return tag.removeprefix("node-v")
+        return tag.removeprefix("node-").removeprefix("v")
+
+    commit = os.environ.get("CK_BUILD_COMMIT", "").strip()
+    if commit:
+        return commit
 
     v = _EMBEDDED_VERSION.get("CK_BUILD_COMMIT")
     if v:
@@ -130,6 +139,7 @@ class NodeAgent:
         self._dismissed = False  # Set when server returns 410 (explicitly removed)
         self._gpu_indices = self._resolve_gpus()
         self._busy_gpus: set[int] = set()  # GPU indices currently processing
+        self._job_runs: dict[str, int] = {}  # job id -> thread of its newest run
         self._busy_lock = threading.Lock()
         # Engine guard: one service must not run mixed-engine jobs concurrently.
 
@@ -181,6 +191,8 @@ class NodeAgent:
             elapsed = _time.monotonic() - t0
             logger.info(f"Model pre-warmed in {elapsed:.1f}s (compiled={self._model_compiled})")
         except Exception as e:
+            self._prewarmed_service = None
+            self._release_gpu_memory()
             logger.warning(f"Pre-warm failed (will load on first job): {e}")
 
     @staticmethod
@@ -214,6 +226,30 @@ class NodeAgent:
             headers["Authorization"] = f"Bearer {config.AUTH_TOKEN}"
         with httpx.Client(timeout=30, headers=headers) as client:
             return getattr(client, method)(f"{self.main_url}{path}", **kwargs)
+
+    def _note_auth(self, source: str, response: httpx.Response) -> None:
+        """Say why the server refuses this node, without repeating it on every request."""
+        if response.status_code not in (200, 401, 403):
+            return
+        with self.__dict__.setdefault("_auth_log_lock", threading.Lock()):
+            refused = self.__dict__.setdefault("_refused_sources", set())
+            logged_at = self.__dict__.get("_refusal_logged_at")
+            if response.status_code == 200:
+                refused.discard(source)
+                if not refused and logged_at is not None:
+                    self._refusal_logged_at = None
+                    logger.info("The server accepts this node again")
+                return
+            refused.add(source)
+            now = time.monotonic()
+            if logged_at is not None and now - logged_at < _REFUSAL_LOG_SECONDS:
+                return
+            self._refusal_logged_at = now
+            try:
+                detail = response.json()["detail"]
+            except Exception:
+                detail = response.text[:200]
+            logger.error(f"The server refuses this node ({response.status_code}): {detail}")
 
     def _register(self, *, restarted: bool = False) -> bool:
         """Register this node with the main server.
@@ -256,7 +292,7 @@ class NodeAgent:
                 "hardened": os.environ.get("CK_NODE_HARDENED", "").strip().lower() in ("true", "1"),
                 "uid": getattr(os, "getuid", lambda: -1)(),
                 "read_only_fs": not os.access("/", os.W_OK),
-                "agent_version": os.environ.get("CK_BUILD_COMMIT", "").strip() or _get_local_version(),
+                "agent_version": _get_local_version(),
                 "build_number": int(os.environ.get("CK_BUILD_NUMBER", "0").strip() or "0") or _get_local_build_number(),
             },
         }
@@ -324,6 +360,7 @@ class NodeAgent:
                     "cpu_stats": cpu.to_dict(),
                 },
             )
+            self._note_auth("heartbeat", r)
             if r.status_code == 410:
                 # Node was explicitly removed via UI — shut down gracefully
                 logger.warning("Node was removed by an administrator — shutting down")
@@ -343,10 +380,12 @@ class NodeAgent:
         if not self._check_gpu_ready(gpu_index):
             return None
         try:
-            r = self._api("get", f"/api/nodes/{self.node_id}/next-job")
+            params = {"gpu_index": gpu_index} if gpu_index is not None else None
+            r = self._api("get", f"/api/nodes/{self.node_id}/next-job", params=params)
             if r.status_code == 404:
                 # Not registered — heartbeat will handle re-registration
                 return None
+            self._note_auth("poll", r)
             r.raise_for_status()
             data = r.json()
             if data.get("reason") == "engine_unavailable":
@@ -424,15 +463,58 @@ class NodeAgent:
                 self.tray.job_failed(job_id, error or "Unknown error")
             else:
                 self.tray.set_status("idle")
-        try:
-            payload: dict = {"job_id": job_id, "status": status, "error_message": error}
-            if download_mbps > 0:
-                payload["download_mbps"] = round(download_mbps, 2)
-            if upload_mbps > 0:
-                payload["upload_mbps"] = round(upload_mbps, 2)
-            self._api("post", f"/api/nodes/{self.node_id}/job-result", json=payload)
-        except Exception as e:
-            logger.error(f"Failed to report result for {job_id}: {e}")
+        payload: dict = {"job_id": job_id, "status": status, "error_message": error}
+        if download_mbps > 0:
+            payload["download_mbps"] = round(download_mbps, 2)
+        if upload_mbps > 0:
+            payload["upload_mbps"] = round(upload_mbps, 2)
+        self._send_result(job_id, payload)
+
+    def _send_result(self, job_id: str, payload: dict) -> None:
+        """Deliver a job result, riding out a server restart or update. Never raises.
+
+        Runs on the job's own thread, so heartbeats carry on and the GPU stays
+        taken until the server has the result.
+        """
+        deadline = time.monotonic() + _RESULT_RETRY_SECONDS
+        delay = 2
+        while True:
+            # The server may have given this job to another GPU of this node
+            # meanwhile. It would take this result as the newer run's.
+            if self._job_runs.get(job_id, threading.get_ident()) != threading.get_ident():
+                logger.warning(f"Not reporting job {job_id}: this node is running it again")
+                return
+            try:
+                r = self._api("post", f"/api/nodes/{self.node_id}/job-result", json=payload)
+            except Exception as e:
+                problem = type(e).__name__
+            else:
+                if r.status_code == 200:
+                    logger.info(f"Reported job {job_id} as {payload['status']}")
+                    return
+                problem = f"HTTP {r.status_code}"
+                if r.status_code != 401 and r.status_code < 500:
+                    logger.error(f"The server rejected the result of job {job_id} ({problem}); not retrying")
+                    return
+            if time.monotonic() + delay > deadline or self._stop.is_set():
+                break
+            logger.warning(f"Could not report job {job_id} ({problem}), retrying in {delay}s")
+            if self._stop.wait(delay):
+                break
+            delay = min(delay * 2, _RESULT_RETRY_MAX_DELAY)
+        logger.error(f"Gave up reporting the result of job {job_id} ({problem})")
+
+    def _poll_for_gpus(self, gpu_indices: list[int]) -> tuple[int, dict | None]:
+        """Ask for a job for each GPU in turn, stopping at the first one offered.
+
+        The server only offers jobs that fit the GPU asked for, so a small card
+        without a suitable job must not keep a bigger one from asking.
+        """
+        for gpu_index in gpu_indices:
+            job_data = self._poll_job(gpu_index)
+            if job_data:
+                return gpu_index, job_data
+        return gpu_indices[0], None
 
     def _process_job_on_gpu(self, job_data: dict, gpu_index: int) -> None:
         """Process a job on a specific GPU, then release the GPU slot."""
@@ -440,6 +522,7 @@ class NodeAgent:
 
         from .file_transfer import TransferCancelled
 
+        self._job_runs[job_data["id"]] = threading.get_ident()
         try:
             self._process_job(job_data, gpu_index)
         except TransferCancelled:
@@ -455,6 +538,8 @@ class NodeAgent:
             # A failed job's traceback keeps its tensors alive until here.
             self._release_gpu_memory()
             with self._busy_lock:
+                if self._job_runs.get(job_data["id"]) == threading.get_ident():
+                    del self._job_runs[job_data["id"]]
                 self._busy_gpus.discard(gpu_index)
 
     def _verify_output_produced(self, job_type: str, clip_dir: str) -> None:
@@ -466,7 +551,7 @@ class NodeAgent:
         input frames. Without this guard those jobs ride the normal completion
         path and show up as "completed 0 frames" in the user's UI.
         """
-        if job_type == "inference" or job_type in ("gvm_alpha", "videomama_alpha"):
+        if job_type == "inference":
             # Inference writes at least one of FG/Matte/Comp/Processed. Consider
             # the run successful if any of these has content.
             candidates = [os.path.join(clip_dir, "Output", sub) for sub in ("Processed", "Matte", "FG", "Comp")]
@@ -517,7 +602,10 @@ class NodeAgent:
                 if dl_stats.mbps > 0:
                     logger.info(f"Download complete: {dl_stats.mbps:.1f} MB/s")
                 if job_data.get("params", {}).get("frame_range"):
-                    job_data = {**job_data, "params": {**job_data["params"], "_frame_range_subset": True}}
+                    extra = {"_frame_range_subset": True}
+                    if job_data.get("frame_numbering"):
+                        extra["_frame_numbering"] = job_data["frame_numbering"]
+                    job_data = {**job_data, "params": {**job_data["params"], **extra}}
 
             if len(self._gpu_indices) == 1:
                 self._run_single_gpu(job_data, clips_dir)
@@ -618,10 +706,6 @@ class NodeAgent:
             # AlphaHint is clip-scoped: transfer all hint files so a single image
             # remains available for non-zero frame ranges and sequences are complete.
             passes = [("input", fr), ("alpha", None)]
-        elif job_type == "gvm_alpha":
-            passes = [("input", fr)]
-        elif job_type == "videomama_alpha":
-            passes = [("input", None), ("mask", None)]
 
         job_id = job_data["id"]
 
@@ -756,7 +840,6 @@ class NodeAgent:
             output_map = {k: v for k, v in all_passes.items() if k != "comp"}
             logger.info("Skipping comp pass upload (server generates previews on demand)")
 
-        # Only upload alpha hints for jobs that generate them (GVM/VideoMaMa)
         cancel_fn = (lambda: self._is_cancelled(job_id)) if job_id else None
 
         total_raw_bytes = 0
@@ -912,34 +995,6 @@ class NodeAgent:
                     output_config=output_config,
                     frame_range=tuple(frame_range) if frame_range else None,
                 )
-            elif job_type == JobType.GVM_ALPHA:
-                gvm_frame_range = params.get("frame_range")
-                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
-                if job_data.get("engine"):
-                    inf_params.engine = job_data["engine"]
-                service.run_gvm(
-                    clip,
-                    job=job,
-                    on_progress=on_progress,
-                    on_warning=on_warning,
-                    frame_range=tuple(gvm_frame_range) if gvm_frame_range else None,
-                    params=inf_params,
-                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
-                )
-            elif job_type == JobType.VIDEOMAMA_ALPHA:
-                chunk_size = params.get("chunk_size", 50)
-                inf_params = InferenceParams.from_dict(params.get("inference_params", {}))
-                if job_data.get("engine"):
-                    inf_params.engine = job_data["engine"]
-                service.run_videomama(
-                    clip,
-                    job=job,
-                    on_progress=on_progress,
-                    on_warning=on_warning,
-                    chunk_size=chunk_size,
-                    params=inf_params,
-                    output_config=OutputConfig.from_dict(params.get("output_config", {})),
-                )
 
             # Don't report completed here — _process_job reports after upload
         except JobCancelledError:
@@ -949,9 +1004,7 @@ class NodeAgent:
             # catches it and reports failed. Reporting "failed" inline
             # and falling through would let _process_job overwrite the
             # failed state with "completed" after running the upload
-            # step on zero output — the exact "COMPLETED 0 frames 0 fps"
-            # bug users saw when GVM crashed on PyInstaller metadata
-            # lookups like "No package metadata was found for imageio".
+            # step on zero output.
             logger.exception(f"Job {job_id} failed during GPU execution")
             raise
         finally:
@@ -1105,13 +1158,12 @@ class NodeAgent:
                 self._stop.wait(self.poll_interval)
                 continue
 
-            # Pick the first idle GPU that is actually free right now.
-            gpu_index = next((g for g in idle_gpus if self._check_gpu_ready(g)), None)
-            if gpu_index is None:
+            ready_gpus = [g for g in idle_gpus if self._check_gpu_ready(g)]
+            if not ready_gpus:
                 self._stop.wait(self.poll_interval)
                 continue
 
-            job_data = self._poll_job(gpu_index)
+            gpu_index, job_data = self._poll_for_gpus(ready_gpus)
             if job_data:
                 _idle_polls = 0  # reset backoff
                 with self._busy_lock:

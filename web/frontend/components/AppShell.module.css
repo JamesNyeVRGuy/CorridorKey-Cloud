@@ -48,11 +48,12 @@
 }
 
 .logo {
+	position: relative;
 	display: flex;
-	flex-direction: column;
-	align-items: flex-start;
-	gap: var(--sp-2);
-	padding: var(--sp-4);
+	align-items: center;
+	height: 76px;
+	flex-shrink: 0;
+	padding: 0 var(--sp-4);
 	border-bottom: 1px solid var(--border);
 	transition: background 0.2s;
 }
@@ -61,10 +62,21 @@
 	background: var(--surface-2);
 }
 
-.logo-img {
-	width: 150px;
-	height: auto;
-	filter: drop-shadow(0 0 4px rgba(255, 242, 3, 0.15));
+/* Stands in for the wordmark on the collapsed icon rail. */
+.logo-mark {
+	position: absolute;
+	left: 10px;
+	width: 36px;
+	height: 36px;
+	display: grid;
+	place-items: center;
+	border-radius: var(--radius-md);
+	background: var(--accent);
+	color: #0c0b08;
+	font-size: 17px;
+	font-weight: 700;
+	letter-spacing: -0.03em;
+	opacity: 0;
 }
 
 .org-switcher {
@@ -74,7 +86,7 @@
 
 .org-label {
 	padding: 6px var(--sp-4);
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-secondary);
 	border-bottom: 1px solid var(--border);
 	white-space: nowrap;
@@ -83,21 +95,7 @@
 }
 
 .logo-product {
-	font-size: 9px;
-	letter-spacing: 0.2em;
-	color: var(--text-tertiary);
-	font-weight: 500;
-}
-
-.beta-badge {
-	font-size: 8px;
-	letter-spacing: 0.1em;
-	padding: 1px 5px;
-	border-radius: 3px;
-	background: rgba(255, 242, 3, 0.12);
-	color: var(--accent);
-	border: 1px solid rgba(255, 242, 3, 0.2);
-	margin-left: 2px;
+	font-size: 23px;
 }
 
 .nav-links {
@@ -115,7 +113,7 @@
 	padding: 8px var(--sp-3);
 	border-radius: var(--radius-md);
 	color: var(--text-secondary);
-	font-size: 14px;
+	font-size: 15px;
 	font-weight: 500;
 	transition: all 0.15s ease;
 	position: relative;
@@ -184,17 +182,16 @@
 
 .device-label {
 	flex: 1;
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 }
 
 .conn-badge {
-	font-size: 11px;
-	letter-spacing: 0.08em;
+	font-size: 12px;
 	color: var(--state-error);
 	padding: 1px 5px;
 	border: 1px solid currentColor;
-	border-radius: 3px;
+	border-radius: var(--radius-sm);
 }
 
 .conn-badge.live {
@@ -210,11 +207,11 @@
 	align-items: center;
 	justify-content: center;
 	padding: 0 4px;
-	font-size: 11px;
+	font-size: 12px;
 	font-weight: 700;
 	background: var(--accent);
 	color: #000;
-	border-radius: 8px;
+	border-radius: var(--radius-md);
 }
 
 .content {
@@ -241,7 +238,7 @@
 	display: flex;
 	align-items: center;
 	gap: var(--sp-2);
-	font-size: 11px;
+	font-size: 12px;
 	white-space: nowrap;
 	flex-shrink: 0;
 }
@@ -249,8 +246,6 @@
 .activity-type {
 	color: var(--accent);
 	font-weight: 600;
-	text-transform: uppercase;
-	letter-spacing: 0.04em;
 }
 
 .activity-clip {
@@ -279,14 +274,14 @@
 	flex: 1;
 	height: 3px;
 	background: var(--surface-3);
-	border-radius: 2px;
+	border-radius: var(--radius-sm);
 	overflow: hidden;
 }
 
 .activity-fill {
 	height: 100%;
 	background: var(--accent);
-	border-radius: 2px;
+	border-radius: var(--radius-sm);
 	transition: width 0.3s ease-out;
 	box-shadow: 0 0 6px rgba(255, 242, 3, 0.2);
 }
@@ -366,13 +361,13 @@
 	background: rgba(255, 82, 82, 0.08);
 }
 .credit-icon {
-	font-size: 11px;
-	letter-spacing: 0.06em;
+	font-size: 12px;
 	color: var(--text-tertiary);
 }
 .credit-amt {
-	font-size: 12px;
+	font-size: 13px;
 	font-weight: 600;
+	font-variant-numeric: tabular-nums;
 }
 .credit-indicator.positive .credit-amt {
 	color: var(--state-complete);
@@ -384,7 +379,7 @@
 .site-banner {
 	padding: 8px 16px;
 	text-align: center;
-	font-size: 12px;
+	font-size: 13px;
 	font-weight: 500;
 	background: rgba(59, 130, 246, 0.12);
 	color: #60a5fa;
@@ -401,7 +396,6 @@
 	border-color: rgba(255, 82, 82, 0.2);
 }
 .banner-text {
-	letter-spacing: 0.02em;
 }
 
 .external-links {
@@ -412,8 +406,7 @@
 	display: flex;
 	align-items: center;
 	gap: 6px;
-	font-size: 12px;
-	letter-spacing: 0.06em;
+	font-size: 13px;
 	color: var(--text-tertiary);
 	padding: 6px 10px;
 	min-height: var(--control-h);
@@ -447,7 +440,7 @@
 	gap: var(--sp-2);
 	min-width: 0;
 	flex: 1;
-	font-size: 12px;
+	font-size: 13px;
 	color: var(--text-tertiary);
 	overflow: hidden;
 	text-overflow: ellipsis;
@@ -455,12 +448,11 @@
 }
 
 .logout-btn {
-	font-size: 11px;
-	letter-spacing: 0.08em;
+	font-size: 12px;
 	color: var(--text-tertiary);
 	background: none;
 	border: 1px solid var(--border-control);
-	border-radius: 3px;
+	border-radius: var(--radius-sm);
 	padding: 6px 10px;
 	min-height: 32px;
 	cursor: pointer;
@@ -494,7 +486,7 @@
 	border-radius: 50%;
 	background: var(--surface-4);
 	color: var(--text-primary);
-	font-size: 13px;
+	font-size: 14px;
 	font-weight: 600;
 }
 
@@ -515,9 +507,7 @@
 }
 
 .topbar-logo {
-	font-size: 12px;
-	letter-spacing: 0.2em;
-	color: var(--text-primary);
+	font-size: 22px;
 }
 
 .menu-btn {
@@ -610,20 +600,14 @@
 		transition-delay: 0.08s;
 	}
 
-	/* Collapsed: keep the logo mark and nav icons, fade everything else. */
-	.sidebar.rail .logo {
-		padding-left: 4px;
-		transition: padding 0.18s ease 0.2s, background 0.2s;
+	/* Collapsed: show the short logo mark and nav icons, fade everything else. */
+	.sidebar.rail .logo-mark {
+		opacity: 1;
+		transition: opacity 0.12s ease 0.2s;
 	}
 
-	/* At 125px the emblem is ~50px wide, so it fits the collapsed rail. */
-	.sidebar.rail .logo-img {
-		width: 125px;
-		transition: width 0.18s ease 0.2s;
-	}
-
-	.sidebar.rail:is(:hover, :has(:focus-visible), :has([data-slot='select-trigger'][data-state='open'])) .logo-img {
-		width: 150px;
+	.sidebar.rail:is(:hover, :has(:focus-visible), :has([data-slot='select-trigger'][data-state='open'])) .logo-mark {
+		opacity: 0;
 		transition-delay: 0.08s;
 	}
 
@@ -632,7 +616,7 @@
 		scrollbar-width: thin;
 	}
 
-	.sidebar.rail :is(.logo-product, .beta-badge, .org-switcher, .org-label, .sidebar-bottom),
+	.sidebar.rail :is(.logo-product, .org-switcher, .org-label, .sidebar-bottom),
 	.sidebar.rail .nav-link :global(.nav-label) {
 		opacity: 0;
 		visibility: hidden;
@@ -649,12 +633,7 @@
 		font-size: 0;
 	}
 
-	.sidebar.rail:is(:hover, :has(:focus-visible), :has([data-slot='select-trigger'][data-state='open'])) .logo {
-		padding-left: var(--sp-4);
-		transition-delay: 0.08s;
-	}
-
-	.sidebar.rail:is(:hover, :has(:focus-visible), :has([data-slot='select-trigger'][data-state='open'])) :is(.logo-product, .beta-badge, .org-switcher, .org-label, .sidebar-bottom),
+	.sidebar.rail:is(:hover, :has(:focus-visible), :has([data-slot='select-trigger'][data-state='open'])) :is(.logo-product, .org-switcher, .org-label, .sidebar-bottom),
 	.sidebar.rail:is(:hover, :has(:focus-visible), :has([data-slot='select-trigger'][data-state='open'])) .nav-link :global(.nav-label) {
 		opacity: 1;
 		visibility: visible;
@@ -666,7 +645,7 @@
 		min-width: 20px;
 		height: 18px;
 		padding: 0 4px;
-		font-size: 11px;
+		font-size: 12px;
 	}
 }
 

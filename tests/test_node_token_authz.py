@@ -68,16 +68,16 @@ def env(tmp_path, monkeypatch):
 
     tokens = {
         TOKEN_A: SimpleNamespace(
-            token=TOKEN_A, org_id="org-a", created_by="user-a", node_id="node-a", revoked=False, label="a"
+            token_hash=TOKEN_A, org_id="org-a", created_by="user-a", node_id="node-a", revoked=False, label="a"
         ),
         TOKEN_B: SimpleNamespace(
-            token=TOKEN_B, org_id="org-b", created_by="user-b", node_id="node-b", revoked=False, label="b"
+            token_hash=TOKEN_B, org_id="org-b", created_by="user-b", node_id="node-b", revoked=False, label="b"
         ),
     }
     store = SimpleNamespace(
-        validate=lambda t: tokens.get(t),
+        validate=lambda t, client_ip=None: tokens.get(t),
         list_all=lambda: list(tokens.values()),
-        mark_used_by_node=lambda token, node_id: setattr(tokens[token], "node_id", node_id),
+        mark_used_by_node=lambda token_hash, node_id: setattr(tokens[token_hash], "node_id", node_id),
     )
     monkeypatch.setattr(node_tokens, "get_node_token_store", lambda: store)
     monkeypatch.setattr(nodes_routes, "_AUTH_TOKEN", "")
@@ -409,6 +409,7 @@ def report_env(env, monkeypatch):
     env.credits, env.calls, env.sent = credits, calls, sent
     for job in (env.job_a, env.job_b):
         job.started_at = 1.0
+        job.billable_frames = 10
     return env
 
 
@@ -438,8 +439,14 @@ def test_job_result_from_non_claiming_node_changes_nothing(report_env, status, c
     assert env.credits == [] and env.calls == [] and env.sent == []
 
 
-def test_job_result_replay_does_not_double_charge(report_env):
+def test_job_result_replay_does_not_double_charge(report_env, monkeypatch):
+    # One org on both sides keeps the setup small; test_own_gpu.py covers that own jobs are free.
+    monkeypatch.setattr("web.api.credit_guard.is_own_gpu", lambda *_: False)
     env = report_env
+    # Record uploaded frames for the enabled output passes so completion is paid.
+    names = [f"frame_{i:04d}.png" for i in range(env.job_a.billable_frames)]
+    for pass_name in nodes_routes._enabled_output_passes(env.job_a):
+        nodes_routes._record_uploaded_frames(env.job_a, pass_name, names)
     body = {"job_id": env.job_a.id, "status": "completed"}
     hdr = {"Authorization": f"Bearer {TOKEN_A}"}
     assert env.client.post("/api/nodes/node-a/job-result", json=body, headers=hdr).json()["status"] == "ok"

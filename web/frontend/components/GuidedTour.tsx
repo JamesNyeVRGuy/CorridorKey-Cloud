@@ -1,224 +1,213 @@
 'use client';
 
-import { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import type { Ref } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { KeyboardEvent } from 'react';
 import { usePathname } from 'next/navigation';
+import { dockSide, placeCard, spotlightRect } from '@/lib/tourPlacement';
+import { pendingSteps, TOUR_STEPS, type TourStep } from '@/lib/tourSteps';
 import styles from './GuidedTour.module.css';
 
 const STORAGE_KEY = 'ck:tour';
+const PHONE = '(max-width: 767px)';
+/** How long the page must stop changing before the tour starts, and when to give up. */
+const SETTLE_MS = 500;
+const START_TIMEOUT_MS = 8000;
+const CLOSE_MS = 200;
 
-interface TourStep {
-	id: string;
-	selector: string; // CSS selector for the target element (data-tour attributes, stable across CSS-module hashing)
-	title: string;
-	text: string;
-	position: 'bottom' | 'right' | 'left' | 'top';
-	page?: string; // only show on this page (path prefix)
-}
-
-// All possible tour steps — shown contextually based on page
-const ALL_STEPS: TourStep[] = [
-	// Sidebar tour (shown on first login, any page)
-	{ id: 'nav-clips', selector: 'a[href="/clips"]', title: 'CLIPS', text: 'Your footage lives here. Upload videos or images to start keying.', position: 'right' },
-	{ id: 'nav-jobs', selector: 'a[href="/jobs"]', title: 'JOBS', text: 'Track processing progress. See running, queued, and completed jobs.', position: 'right' },
-	{ id: 'nav-nodes', selector: 'a[href="/nodes"]', title: 'NODES', text: 'Connect GPU nodes to the render farm. More GPUs = faster processing.', position: 'right' },
-	{ id: 'nav-settings', selector: 'a[href="/settings"]', title: 'SETTINGS', text: 'Configure inference parameters and output format defaults.', position: 'right' },
-
-	// Clips page
-	{ id: 'clips-upload', selector: '[data-tour~="clips-upload"]', title: 'UPLOAD', text: 'Drag & drop green screen footage here, or click to browse. Supports video (MP4, MOV), images (PNG, EXR, JPG), and ZIP archives.', position: 'bottom', page: '/clips' },
-
-	// Clip detail page — comprehensive walkthrough
-	{ id: 'clip-viewer', selector: '[data-tour~="clip-viewer"]', title: 'FRAME VIEWER', text: 'Preview your footage frame by frame. Use the scrubber to navigate. Switch between Input, Alpha, and Output passes.', position: 'bottom', page: '/clips/' },
-	{ id: 'clip-state', selector: '[data-tour~="clip-state"]', title: 'CLIP STATE', text: 'EXTRACTING = video frames not extracted yet (Run pipeline does both). RAW or READY = ready to key. COMPLETE = keyed, with output passes available. ERROR = the last job failed; the details show what went wrong.', position: 'left', page: '/clips/' },
-	{ id: 'clip-inference-form', selector: '[data-tour~="clip-inference-form"]', title: 'INFERENCE SETTINGS', text: 'Fine-tune keying: time awareness, frame range, alpha hint, despill and output passes. The defaults work well for most green screen footage.', position: 'left', page: '/clips/' },
-	{ id: 'clip-output-config', selector: '[data-tour~="clip-output-config"]', title: 'OUTPUT PASSES', text: 'Processed = premultiplied RGBA EXR (drop into Nuke/AE). Comp = PNG preview. FG/Matte are separate passes for advanced compositing.', position: 'left', page: '/clips/' },
-	{ id: 'clip-pipeline', selector: '[data-tour~="clip-pipeline"]', title: 'RUN PIPELINE', text: 'One click to extract frames when needed, then key the footage with CorridorKey 2.0.', position: 'left', page: '/clips/' },
-	{ id: 'clip-individual', selector: '[data-tour~="clip-individual"]', title: 'INDIVIDUAL STEPS', text: 'Run inference separately to key footage with CorridorKey 2.0.', position: 'left', page: '/clips/' },
-	{ id: 'clip-cost', selector: '[data-tour~="clip-cost"]', title: 'GPU COST ESTIMATE', text: 'Shows estimated processing time and GPU credit cost based on frame count and recent job history. Helps you plan before submitting.', position: 'left', page: '/clips/' },
-	{ id: 'clip-download', selector: '[data-tour~="clip-download"]', title: 'DOWNLOAD', text: 'After processing completes, download your keyed EXR sequence. Individual passes (FG, Matte, Comp) available as separate downloads.', position: 'left', page: '/clips/' },
-
-	// Jobs page — comprehensive walkthrough
-	{ id: 'jobs-sections', selector: '[data-tour~="jobs-sections"]', title: 'JOB DASHBOARD', text: 'All your processing jobs in one place. Organized into Running, Queued, and History sections.', position: 'bottom', page: '/jobs' },
-	{ id: 'jobs-running', selector: '[data-tour~="jobs-running"]', title: 'JOB PROGRESS', text: 'Running jobs show real-time frame progress, FPS, and duration. Click any job to expand its error log or details.', position: 'bottom', page: '/jobs' },
-	{ id: 'jobs-shards', selector: '[data-tour~="jobs-shards"]', title: 'SHARDED JOBS', text: 'Large clips are split across multiple GPUs. Click a shard group to expand and see each GPU\'s progress. The blue bar shows combined progress.', position: 'bottom', page: '/jobs' },
-	{ id: 'jobs-queue', selector: '[data-tour~="jobs-queue"]', title: 'QUEUE POSITION', text: 'Queued jobs show your position (#1, #2...) and estimated wait time based on recent processing speeds.', position: 'bottom', page: '/jobs' },
-	{ id: 'jobs-cancel', selector: '[data-tour~="jobs-cancel"]', title: 'CANCEL & MANAGE', text: 'Cancel running or queued jobs. Cancelled jobs still count GPU time used. Failed jobs can be retried.', position: 'bottom', page: '/jobs' },
-
-	// Nodes page — comprehensive walkthrough
-	{ id: 'nodes-overview', selector: '[data-tour~="nodes-overview"]', title: 'RENDER FARM', text: 'Your connected GPU nodes. Green = online and ready. Yellow = processing a job. Each node shows its GPU, reputation score, and status.', position: 'bottom', page: '/nodes' },
-	{ id: 'nodes-token', selector: '[data-tour~="nodes-token"]', title: 'SETUP GUIDE', text: 'Click to open the node setup guide. Generate a token, copy the docker-compose config, and spin up a node in minutes.', position: 'bottom', page: '/nodes' },
-	{ id: 'nodes-tokens', selector: '[data-tour~="nodes-tokens"]', title: 'NODE TOKENS', text: 'Each node needs a unique token to authenticate. Tokens are grouped by org. Revoke tokens to disconnect nodes.', position: 'bottom', page: '/nodes' },
-	{ id: 'nodes-local-gpu', selector: '[data-tour~="nodes-local-gpu"]', title: 'LOCAL GPU', text: 'Toggle whether this server\'s own GPU processes jobs. Disable to reserve it, or set a claim delay to give remote nodes priority.', position: 'bottom', page: '/nodes' },
-	{ id: 'nodes-reputation', selector: '[data-tour~="nodes-reputation"]', title: 'REPUTATION SCORE', text: 'Click any node\'s score to see the breakdown: success rate (50%), speed (20%), uptime (30%). Low scores mean the node drops jobs or goes offline frequently.', position: 'bottom', page: '/nodes' },
-
-	// Settings page
-	{ id: 'settings-outputs', selector: '[data-tour~="settings-outputs"]', title: 'DEFAULT SETTINGS', text: 'Set default inference parameters and output passes for all new jobs. These can be overridden per-clip on the clip detail page.', position: 'bottom', page: '/settings' },
-];
-
-/** Imperative handle mirroring the Svelte component's exported `reset()` function. */
-export interface GuidedTourHandle {
-	reset: () => void;
-}
-
-function loadDismissed(): Set<string> {
+function loadSeen(): Set<string> {
 	try {
-		const raw = localStorage.getItem(STORAGE_KEY);
-		return raw ? new Set<string>(JSON.parse(raw) as string[]) : new Set<string>();
+		return new Set(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '[]') as string[]);
 	} catch {
-		return new Set<string>();
+		return new Set();
 	}
 }
 
-function findVisibleTarget(selector: string): HTMLElement | null {
-	const candidates = Array.from(document.querySelectorAll(selector));
-	for (const candidate of candidates) {
-		const rect = candidate.getBoundingClientRect();
-		if (
-			rect.width > 0 &&
-			rect.height > 0 &&
-			rect.right > 0 &&
-			rect.left < window.innerWidth &&
-			rect.bottom > 0 &&
-			rect.top < window.innerHeight
-		) {
-			return candidate as HTMLElement;
-		}
+function markSeen(ids: string[]) {
+	try {
+		localStorage.setItem(STORAGE_KEY, JSON.stringify([...new Set([...loadSeen(), ...ids])]));
+	} catch {
+		// Storage is unavailable; the tour just shows again next time.
+	}
+}
+
+/** A rendered target that is on screen or can be scrolled to (a closed drawer is neither). */
+function findTarget(selector: string): HTMLElement | null {
+	for (const el of document.querySelectorAll<HTMLElement>(selector)) {
+		const r = el.getBoundingClientRect();
+		if (r.width > 0 && r.height > 0 && r.right > 0 && r.left < window.innerWidth && el.checkVisibility({ visibilityProperty: true })) return el;
 	}
 	return null;
 }
 
-export default function GuidedTour({ ref }: { ref?: Ref<GuidedTourHandle> }) {
+const isBlocked = () => document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]') !== null;
+
+export default function GuidedTour() {
 	const pathname = usePathname();
-	const [currentStep, setCurrentStep] = useState<TourStep | null>(null);
-	const [tooltipStyle, setTooltipStyle] = useState<{ top: string; left: string }>({
-		top: '0px',
-		left: '0px',
-	});
-	const dismissedRef = useRef<Set<string>>(new Set());
+	const [steps, setSteps] = useState<TourStep[]>([]);
+	const [index, setIndex] = useState(0);
+	const [closing, setClosing] = useState(false);
+	const spotRef = useRef<HTMLDivElement>(null);
+	const cardRef = useRef<HTMLDivElement>(null);
+	const nextRef = useRef<HTMLButtonElement>(null);
+	const returnFocus = useRef<HTMLElement | null>(null);
+	const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	const step = steps[index];
 
-	function saveDismissed() {
-		localStorage.setItem(STORAGE_KEY, JSON.stringify([...dismissedRef.current]));
-	}
-
-	const positionTooltip = useCallback((target: HTMLElement, position: string) => {
-		const rect = target.getBoundingClientRect();
-		const gap = 12;
-
-		let top = 0;
-		let left = 0;
-
-		if (position === 'right') {
-			top = rect.top + rect.height / 2;
-			left = rect.right + gap;
-		} else if (position === 'bottom') {
-			top = rect.bottom + gap;
-			left = rect.left + rect.width / 2;
-		} else if (position === 'left') {
-			top = rect.top + rect.height / 2;
-			left = rect.left - gap;
-		} else if (position === 'top') {
-			top = rect.top - gap;
-			left = rect.left + rect.width / 2;
-		}
-
-		setTooltipStyle({ top: `${top}px`, left: `${left}px` });
+	const finish = useCallback(() => {
+		setClosing(true);
+		clearTimeout(closeTimer.current);
+		closeTimer.current = setTimeout(() => {
+			setSteps([]);
+			setClosing(false);
+			returnFocus.current?.focus({ preventScroll: true });
+			returnFocus.current = null;
+		}, CLOSE_MS);
 	}, []);
 
-	const showNextStep = useCallback(() => {
-		const currentPath = pathname;
-
-		for (const step of ALL_STEPS) {
-			if (dismissedRef.current.has(step.id)) continue;
-			if (step.page && !currentPath.startsWith(step.page)) continue;
-
-			const el = findVisibleTarget(step.selector);
-			if (!el) continue;
-
-			setCurrentStep(step);
-			positionTooltip(el, step.position);
-			return;
-		}
-		setCurrentStep(null);
-	}, [pathname, positionTooltip]);
-
-	// Keep the latest showNextStep reachable from deferred timers
-	const showNextStepRef = useRef(showNextStep);
+	// Start once the page has loaded and its set of targets has stopped changing.
 	useEffect(() => {
-		showNextStepRef.current = showNextStep;
-	}, [showNextStep]);
-
-	useEffect(() => {
-		dismissedRef.current = loadDismissed();
-		// Small delay to ensure DOM is rendered
-		const t = setTimeout(() => showNextStepRef.current(), 500);
-		return () => clearTimeout(t);
-	}, []);
-
-	// Re-check when page changes — delay to let DOM render
-	const lastPathRef = useRef('');
-	useEffect(() => {
-		if (pathname !== lastPathRef.current) {
-			lastPathRef.current = pathname;
-			// Wait for page DOM to render before looking for elements
-			const t = setTimeout(() => showNextStepRef.current(), 600);
-			return () => clearTimeout(t);
-		}
+		const startedAt = Date.now();
+		let last = '';
+		let stableSince = startedAt;
+		const timer = setInterval(() => {
+			const now = Date.now();
+			const found = isBlocked() ? [] : pendingSteps(pathname, loadSeen(), (s) => findTarget(s) !== null);
+			const key = found.map((s) => s.id).join();
+			if (key !== last) {
+				last = key;
+				stableSince = now;
+			} else if (found.length > 0 && now - stableSince >= SETTLE_MS) {
+				clearInterval(timer);
+				returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+				setIndex(0);
+				setSteps(found);
+				return;
+			}
+			if (now - startedAt > START_TIMEOUT_MS) clearInterval(timer);
+		}, 100);
+		return () => {
+			clearInterval(timer);
+			clearTimeout(closeTimer.current);
+			setSteps([]);
+			setClosing(false);
+		};
 	}, [pathname]);
 
-	function dismissStep() {
-		if (currentStep) {
-			dismissedRef.current.add(currentStep.id);
-			saveDismissed();
-		}
-		// Find next undismissed step for current page
-		showNextStep();
+	// Follow the target for as long as the step is shown, whatever moves it
+	// (scrolling, resizing, content loading above it).
+	useLayoutEffect(() => {
+		const spot = spotRef.current;
+		const card = cardRef.current;
+		if (!step || !spot || !card) return;
+		let target = findTarget(step.selector);
+		const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		target?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: calm ? 'auto' : 'smooth' });
+		let frame = 0;
+		let previous = '';
+		const follow = () => {
+			frame = requestAnimationFrame(follow);
+			if (!target?.isConnected) target = findTarget(step.selector);
+			if (!target) return;
+			const view = { width: window.innerWidth, height: window.innerHeight };
+			const size = { width: card.offsetWidth, height: card.offsetHeight };
+			const at = spotlightRect(target.getBoundingClientRect(), view);
+			const phone = window.matchMedia(PHONE).matches;
+			const key = [at.left, at.top, at.width, at.height, size.width, size.height, view.width, view.height].join();
+			if (key === previous) return;
+			previous = key;
+			Object.assign(spot.style, {
+				transform: `translate(${at.left}px, ${at.top}px)`,
+				width: `${at.width}px`,
+				height: `${at.height}px`,
+			});
+			const pos = phone
+				? { left: 12, top: dockSide(at, size, view) === 'top' ? 12 : view.height - size.height - 12 }
+				: placeCard(at, size, view, step.side);
+			card.style.transform = `translate(${Math.round(pos.left)}px, ${Math.round(pos.top)}px)`;
+			// The first placement must not animate in from the corner.
+			if (!spot.dataset.ready) {
+				void spot.offsetWidth;
+				spot.dataset.ready = card.dataset.ready = 'true';
+			}
+		};
+		follow();
+		return () => cancelAnimationFrame(frame);
+	}, [step]);
+
+	useEffect(() => {
+		if (step) nextRef.current?.focus({ preventScroll: true });
+	}, [step]);
+
+	if (!step) return null;
+
+	const last = index === steps.length - 1;
+
+	function next() {
+		if (closing) return;
+		markSeen([step.id]);
+		if (last) finish();
+		else setIndex(index + 1);
 	}
 
-	function dismissAll() {
-		for (const step of ALL_STEPS) dismissedRef.current.add(step.id);
-		saveDismissed();
-		setCurrentStep(null);
+	function back() {
+		if (!closing && index > 0) setIndex(index - 1);
 	}
 
-	useImperativeHandle(ref, () => ({
-		reset() {
-			dismissedRef.current = new Set();
-			localStorage.removeItem(STORAGE_KEY);
-			setTimeout(() => showNextStepRef.current(), 100);
-		},
-	}));
+	function skip() {
+		markSeen(TOUR_STEPS.map((s) => s.id));
+		finish();
+	}
+
+	function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+		if (e.key === 'Escape') skip();
+		else if (e.key === 'ArrowRight') next();
+		else if (e.key === 'ArrowLeft') back();
+		else if (e.key === 'Tab') {
+			// Keep focus on the card while the page behind it is dimmed.
+			const buttons = [...e.currentTarget.querySelectorAll<HTMLElement>('button')];
+			const at = buttons.indexOf(document.activeElement as HTMLElement);
+			buttons[(at + (e.shiftKey ? buttons.length - 1 : 1)) % buttons.length]?.focus();
+		} else return;
+		e.preventDefault();
+		e.stopPropagation();
+	}
 
 	return (
-		<>
-			{currentStep && (
-				<div className={styles['tour-overlay']} onClick={dismissAll}>
-					<div
-						className={`${styles['tour-tooltip']} ${styles[currentStep.position]}`}
-						style={tooltipStyle}
-						onClick={(e) => e.stopPropagation()}
-					>
-						<div className={styles['tour-header']}>
-							<span className={`${styles['tour-title']} mono`}>{currentStep.title}</span>
-							<button type="button" className={`${styles['tour-skip']} mono`} onClick={dismissAll}>
-								SKIP TOUR
-							</button>
-						</div>
-						<p className={styles['tour-text']}>{currentStep.text}</p>
-						<button type="button" className={`${styles['tour-next']} mono`} onClick={dismissStep}>
-							GOT IT
-							<svg width="10" height="10" viewBox="0 0 14 14" fill="none">
-								<path
-									d="M3 7h8M8 4l3 3-3 3"
-									stroke="currentColor"
-									strokeWidth="1.5"
-									strokeLinecap="round"
-									strokeLinejoin="round"
-								/>
-							</svg>
-						</button>
-					</div>
+		<div className={styles.tour} data-closing={closing || undefined}>
+			<div className={styles.blocker} onClick={() => nextRef.current?.focus()} />
+			<div ref={spotRef} className={styles.spotlight} />
+			<div
+				ref={cardRef}
+				className={styles.card}
+				role="dialog"
+				aria-modal="true"
+				aria-labelledby="tour-title"
+				aria-describedby="tour-text"
+				onKeyDown={onKeyDown}
+			>
+				<div key={step.id} className={styles.body}>
+					<h2 id="tour-title" className={styles.title}>{step.title}</h2>
+					<p id="tour-text" className={styles.text}>{step.text}</p>
 				</div>
-			)}
-		</>
+				<div className={styles.footer}>
+					{steps.length > 1 && (
+						<span className={styles.count}>
+							<span className={styles['sr-only']}>Step </span>
+							{index + 1} of {steps.length}
+						</span>
+					)}
+					{!last && (
+						<button type="button" className={styles.quiet} onClick={skip}>Skip tour</button>
+					)}
+					<span className={styles.spacer} />
+					{index > 0 && (
+						<button type="button" className={styles.quiet} onClick={back}>Back</button>
+					)}
+					<button ref={nextRef} type="button" className={styles.next} onClick={next}>
+						{last ? 'Done' : 'Next'}
+					</button>
+				</div>
+			</div>
+		</div>
 	);
 }
