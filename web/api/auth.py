@@ -223,12 +223,10 @@ def effective_tier(user_id: str, claims: dict) -> str:
     """Resolve a user's tier. The single source of truth for middleware, /me, WS and docs.
 
     Bans are separate from tier, see ``is_banned`` / ``account_state``.
-    Fails closed to ``"pending"`` when the user store is unavailable.
+    Raises AccountStoreUnavailable when the user store cannot be read: answer
+    503, because "pending" would ask a confirmed member to confirm their email.
     """
-    try:
-        return account_state(user_id, claims)[0]
-    except AccountStoreUnavailable:
-        return "pending"
+    return account_state(user_id, claims)[0]
 
 
 def is_banned(user: Any) -> bool:

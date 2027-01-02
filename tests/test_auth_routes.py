@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from web.api import gotrue_admin
-from web.api.auth import is_banned
+from web.api.auth import AccountStoreUnavailable, is_banned
 from web.api.gotrue_admin import GoTrueError
 from web.api.routes import admin as admin_routes
 from web.api.routes import auth as auth_routes
@@ -278,6 +278,29 @@ def test_login_overlays_local_tier(env):
     fake.grants = [_grant("pending")]
     r = client.post("/api/auth/login", json=LOGIN)
     assert r.json()["user"]["app_metadata"]["tier"] == "member"
+
+
+def _tier_unreadable(monkeypatch):
+    """Only the last lookup, the one for the tier, hits an unreachable database."""
+
+    def unavailable(_user_id, _claims):
+        raise AccountStoreUnavailable
+
+    monkeypatch.setattr("web.api.auth.account_state", unavailable)
+
+
+def test_login_and_me_answer_503_when_the_tier_cannot_be_read(env, monkeypatch):
+    """Not "pending": that sends a confirmed member to the confirm-your-email page."""
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    store.set_tier(UID, "member")
+    fake.grants = [_grant("member")]
+    headers = _as_user(monkeypatch)
+    _tier_unreadable(monkeypatch)
+    login = client.post("/api/auth/login", json=LOGIN)
+    assert login.status_code == 503
+    assert "access_token" not in login.text
+    assert client.get("/api/auth/me", headers=headers).status_code == 503
 
 
 def test_approve_alias_activates_without_overwriting_approval(env):
@@ -1173,6 +1196,27 @@ def test_change_password_rotates_tokens_if_gotrue_invalidates_current_session(en
     assert body["status"] == "updated"
     assert body["access_token"] == "fresh-at"
     assert body["refresh_token"] == "fresh-rt"
+    assert fake.logout_calls == [("caller-token", "others"), ("fresh-at", "others")]
+
+
+def test_change_password_ends_other_sessions_even_if_the_tier_cannot_be_read(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    fake.grants = [
+        {"access_token": "temp-token", "user": {"id": UID}},
+        {"access_token": "fresh-at", "refresh_token": "fresh-rt", "user": {"id": UID, "app_metadata": {}}},
+    ]
+    fake.logout_exc = [GoTrueError(401, '{"msg":"session revoked"}'), None]
+    _tier_unreadable(monkeypatch)
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r.status_code == 200
+    assert r.json()["other_sessions_revoked"] is True
     assert fake.logout_calls == [("caller-token", "others"), ("fresh-at", "others")]
 
 
