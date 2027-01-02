@@ -33,7 +33,12 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { api } from "@/lib/api";
-import type { Clip, InferenceParams, OutputConfig } from "@/lib/api";
+import type {
+  AlphaHintInfo,
+  Clip,
+  InferenceParams,
+  OutputConfig,
+} from "@/lib/api";
 import {
   DOWNLOAD_LABELS,
   pickPrimaryDownloadPass,
@@ -221,6 +226,12 @@ export default function ClipDetailPage() {
       setLoading(false);
     }
   }, [fetchClip, applyClip]);
+
+  // Show the new hint at once: if the reload fails, the page and the next run are still right.
+  async function hintChanged(hint: AlphaHintInfo | null) {
+    setClip((c) => c && { ...c, alpha_hint: hint ?? { ...c.alpha_hint, present: false } });
+    await loadClip();
+  }
 
   useEffect(() => {
     setNow(Date.now() / 1000);
@@ -516,7 +527,7 @@ export default function ClipDetailPage() {
                 <AlphaHintSection
                   {...shared}
                   clip={clip}
-                  onHintChanged={loadClip}
+                  onHintChanged={hintChanged}
                 />
                 <DespillSection {...shared} />
                 <LinearSection

@@ -29,7 +29,8 @@ export default function AlphaHintSection({
   onHintChanged,
 }: ParamsSectionProps & {
   clip: Clip;
-  onHintChanged: () => Promise<void>;
+  /** Gets the clip's new hint, or null after removing it. */
+  onHintChanged: (hint: AlphaHintInfo | null) => Promise<void>;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [progress, setProgress] = useState<number | null>(null);
@@ -62,7 +63,7 @@ export default function AlphaHintSection({
       info.uploaded_at,
       referenceFrame,
     );
-    await onHintChanged();
+    await onHintChanged(info);
     setHint({ enabled: true });
     setPainter("closed");
   }
@@ -74,10 +75,10 @@ export default function AlphaHintSection({
     setError(null);
     setProgress(0);
     try {
-      await api.upload.alphaHint(clip.name, file, (loaded, total) =>
+      const info = await api.upload.alphaHint(clip.name, file, (loaded, total) =>
         setProgress(total > 0 ? Math.round((loaded / total) * 100) : 0),
       );
-      await onHintChanged();
+      await onHintChanged(info);
     } catch (err) {
       setError(errMsg(err));
     } finally {
@@ -92,7 +93,7 @@ export default function AlphaHintSection({
       // No settings write here: with no hint attached the switch reads off and
       // submit drops the hint, so there is nothing stale to overwrite.
       setConfirmRemove(false);
-      await onHintChanged();
+      await onHintChanged(null);
     } catch (err) {
       setError(errMsg(err));
       setConfirmRemove(false);
