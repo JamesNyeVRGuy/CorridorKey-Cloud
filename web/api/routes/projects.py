@@ -14,7 +14,6 @@ from backend.clip_state import scan_project_clips
 from backend.project import (
     _dedupe_path,
     has_visible_entries,
-    is_plain_name,
     is_v2_project,
     move_clip_dir,
     move_clip_to_folder,
@@ -26,6 +25,7 @@ from backend.project import (
 
 from ..clip_retention import load_retention_context
 from ..org_isolation import resolve_clips_dir, resolve_org_id
+from ..path_security import child_dir
 from ..tier_guard import require_member
 from .clips import _clip_to_schema, is_processing
 
@@ -170,7 +170,7 @@ def create_project_endpoint(req: CreateProjectRequest, request: Request):
 def rename_project(name: str, req: RenameProjectRequest, request: Request):
     """Rename a project's display name."""
     root = resolve_clips_dir(request)
-    project_dir = os.path.join(root, name)
+    project_dir = child_dir(root, name, "Project")
     if not os.path.isdir(project_dir):
         raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
 
@@ -182,7 +182,7 @@ def rename_project(name: str, req: RenameProjectRequest, request: Request):
 def delete_project(name: str, request: Request):
     """Delete a project and all its clips."""
     root = resolve_clips_dir(request)
-    project_dir = os.path.join(root, name)
+    project_dir = child_dir(root, name, "Project")
 
     if not os.path.isdir(project_dir):
         raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
@@ -215,7 +215,7 @@ def create_folder_endpoint(project_name: str, req: CreateFolderRequest, request:
     from backend.project import create_folder
 
     root = resolve_clips_dir(request)
-    project_dir = os.path.join(root, project_name)
+    project_dir = child_dir(root, project_name, "Project")
     if not os.path.isdir(project_dir):
         raise HTTPException(status_code=404, detail=f"Project '{project_name}' not found")
     folder_path = create_folder(project_dir, req.name.strip())
@@ -267,15 +267,9 @@ def _folder_emptier(folder_name: str):
 def delete_folder(project_name: str, folder_name: str, request: Request):
     """Delete a folder. Clips inside are moved to loose clips/."""
     root = resolve_clips_dir(request)
-    project_dir = os.path.join(root, project_name)
-    folder_path = os.path.join(project_dir, "folders", folder_name)
-    if not (
-        is_plain_name(project_name)
-        and is_plain_name(folder_name)
-        and os.path.isdir(folder_path)
-        and not os.path.islink(folder_path)
-        and os.path.realpath(folder_path).startswith(os.path.realpath(root) + os.sep)
-    ):
+    project_dir = child_dir(root, project_name, "Project")
+    folder_path = child_dir(os.path.join(project_dir, "folders"), folder_name, "Folder")
+    if not os.path.isdir(folder_path) or os.path.islink(folder_path):
         raise HTTPException(status_code=404, detail=f"Folder '{folder_name}' not found")
     _check_folder_can_be_emptied(request, project_dir, folder_path)
     # In this function the move takes the clip from this folder and can be undone.
