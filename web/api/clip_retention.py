@@ -27,8 +27,9 @@ import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from functools import partial
 
-from backend.project import read_project_json
+from backend.project import read_project_json, read_retention_stamp, stamp_retention
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +152,30 @@ def _get_clip_created_at(
         return None
 
 
+def _get_retention_start(
+    clip_root: str,
+    project_dir: str | None,
+    *,
+    project_data: dict | None = None,
+) -> float | None:
+    """The date the retention days count from: the project date, or a later add or keying."""
+    created_at = _get_clip_created_at(clip_root, project_dir, project_data=project_data)
+    if created_at is None:
+        return None
+    stamp = read_retention_stamp(clip_root)
+    return created_at if stamp is None else max(created_at, stamp)
+
+
+def hold_retention_for_move(clip_root: str) -> None:
+    """Save the clip's current start date, so moving it cannot bring its deletion forward.
+
+    Raises OSError if it cannot be saved.
+    """
+    start = _get_retention_start(clip_root, _find_project_dir(clip_root))
+    if start is not None and not stamp_retention(clip_root, start):
+        raise OSError(f"Could not save the cleanup date for {clip_root}")
+
+
 def _get_clip_age_days(clip_root: str, project_dir: str | None) -> float:
     """Get clip age in days. Uses project.json 'created' field, falls back to dir mtime."""
     created_at = _get_clip_created_at(clip_root, project_dir)
@@ -212,13 +237,19 @@ def get_clip_retention(
         return None
     if project_dir is None:
         project_dir = _find_project_dir(clip_root)
-    created_at = _get_clip_created_at(clip_root, project_dir, project_data=project_data)
-    if created_at is None:
+    start = _get_retention_start(clip_root, project_dir, project_data=project_data)
+    if start is None:
         return None
     return {
         "deletes": rule["deletes"],
-        "delete_at": created_at + rule["days"] * 86400,
+        "delete_at": start + rule["days"] * 86400,
     }
+
+
+def _is_due(clip_root: str, tier: str, policy: RetentionPolicy, project_dir: str | None) -> bool:
+    """Read the date again right before deleting: a keying may have finished during the sweep."""
+    decision = get_clip_retention(clip_root, tier, policy, project_dir=project_dir)
+    return decision is not None and time.time() > decision["delete_at"]
 
 
 class RetentionContext:
@@ -272,7 +303,11 @@ def load_retention_context(org_id: str | None = None) -> RetentionContext:
 
 
 def _delete_clip_outputs(
-    clip_root: str, *, base_clips_dir: str | None = None, cache_freed: list[int] | None = None
+    clip_root: str,
+    *,
+    base_clips_dir: str | None = None,
+    cache_freed: list[int] | None = None,
+    still_due: Callable[[], bool] | None = None,
 ) -> int:
     """Delete Output/ and output-pass preview caches. Returns bytes freed.
 
@@ -284,6 +319,8 @@ def _delete_clip_outputs(
     if not os.path.isdir(output_dir):
         return 0
     freed = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fns in os.walk(output_dir) for f in fns)
+    if still_due is not None and not still_due():
+        return 0
     shutil.rmtree(output_dir)
     cache_bytes = remove_output_preview_caches(clip_root, base_clips_dir=base_clips_dir)
     freed += cache_bytes
@@ -292,9 +329,11 @@ def _delete_clip_outputs(
     return freed
 
 
-def _delete_clip_full(clip_root: str) -> int:
+def _delete_clip_full(clip_root: str, *, still_due: Callable[[], bool] | None = None) -> int:
     """Delete entire clip directory. Cleans up empty project. Returns bytes freed."""
     freed = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fns in os.walk(clip_root) for f in fns)
+    if still_due is not None and not still_due():
+        return 0
     shutil.rmtree(clip_root)
 
     # Clean up empty project folder
@@ -469,17 +508,21 @@ def cleanup_once(
             if should_stop():
                 break
 
+            still_due = partial(_is_due, clip.root_path, tier, policy, project_dir)
+
             try:
                 if decision["deletes"] == "clip" or os.path.isdir(os.path.join(clip.root_path, "Output")):
                     stats["attempted"] += 1
                 if decision["deletes"] == "clip":
                     cache_root = os.path.join(clip.root_path, PREVIEW_CACHE_DIRNAME)
                     cache_bytes = 0 if os.path.islink(cache_root) else _dir_size_no_follow(cache_root)
-                    freed = _delete_clip_full(clip.root_path)
-                    stats["cache_bytes_freed"] += cache_bytes
+                    freed = _delete_clip_full(clip.root_path, still_due=still_due)
+                    stats["cache_bytes_freed"] += cache_bytes if freed else 0
                 else:
                     cache_freed: list[int] = []
-                    freed = _delete_clip_outputs(clip.root_path, base_clips_dir=base_clips_dir, cache_freed=cache_freed)
+                    freed = _delete_clip_outputs(
+                        clip.root_path, base_clips_dir=base_clips_dir, cache_freed=cache_freed, still_due=still_due
+                    )
                     stats["cache_bytes_freed"] += sum(cache_freed)
 
                 if freed > 0:

@@ -130,12 +130,11 @@ export function getRetentionText({
 	let policyHint: string | null = null;
 	if (policy && isValidDeletes(policy.deletes) && Number.isFinite(policy.days) && policy.days >= 0) {
 		const days = Math.floor(policy.days);
-		const whenAfter =
-			days === 0 ? 'soon after upload' : days === 1 ? '1 day after upload' : `${days} days after upload`;
+		const after = days === 0 ? 'soon after' : days === 1 ? '1 day after' : `${days} days after`;
 		policyHint =
 			policy.deletes === 'outputs'
-				? `Keyed results are deleted ${whenAfter}. Your source clips stay.`
-				: `Clips are deleted ${whenAfter}.`;
+				? `Keyed results are deleted ${after} the last keying. Your source clips stay.`
+				: `Clips are deleted ${after} upload or the last keying, whichever is later.`;
 	}
 
 	return { notice, badge, policyHint };

@@ -17,6 +17,7 @@ from backend.project import (
     is_image_file,
     is_video_file,
     sanitize_stem,
+    stamp_retention,
 )
 
 from .. import media_sandbox
@@ -256,6 +257,7 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
                 shutil.copy2(src, dst)
 
             write_clip_json(clip_dir, {"source": {"type": "uploaded_frames", "original_filename": safe_name}})
+            stamp_retention(clip_dir)
             write_project_json(
                 project_dir,
                 {
@@ -350,6 +352,7 @@ async def upload_images(
 
                 source_type = "uploaded_image" if len(saved_files) == 1 else "uploaded_frames"
                 write_clip_json(clip_dir, {"source": {"type": source_type, "file_count": len(saved_files)}})
+                stamp_retention(clip_dir)
             else:
                 # Create new project
                 from datetime import datetime
@@ -372,6 +375,7 @@ async def upload_images(
 
                 source_type = "uploaded_image" if len(saved_files) == 1 else "uploaded_frames"
                 write_clip_json(clip_dir, {"source": {"type": source_type, "file_count": len(saved_files)}})
+                stamp_retention(clip_dir)
                 write_project_json(
                     project_dir,
                     {

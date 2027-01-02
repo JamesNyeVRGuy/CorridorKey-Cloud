@@ -154,27 +154,27 @@ test('formats urgent notices (3, 2, 1, 0 days and past) and controls badge visib
 test('formats upload policy hints for plural, singular, zero days, and invalid inputs', () => {
 	assert.equal(
 		getRetentionText({ policy: { deletes: 'outputs', days: 30 }, ...OPTS }).policyHint,
-		'Keyed results are deleted 30 days after upload. Your source clips stay.',
+		'Keyed results are deleted 30 days after the last keying. Your source clips stay.',
 	);
 	assert.equal(
 		getRetentionText({ policy: { deletes: 'clip', days: 30 }, ...OPTS }).policyHint,
-		'Clips are deleted 30 days after upload.',
+		'Clips are deleted 30 days after upload or the last keying, whichever is later.',
 	);
 	assert.equal(
 		getRetentionText({ policy: { deletes: 'outputs', days: 1 }, ...OPTS }).policyHint,
-		'Keyed results are deleted 1 day after upload. Your source clips stay.',
+		'Keyed results are deleted 1 day after the last keying. Your source clips stay.',
 	);
 	assert.equal(
 		getRetentionText({ policy: { deletes: 'clip', days: 1 }, ...OPTS }).policyHint,
-		'Clips are deleted 1 day after upload.',
+		'Clips are deleted 1 day after upload or the last keying, whichever is later.',
 	);
 	assert.equal(
 		getRetentionText({ policy: { deletes: 'outputs', days: 0 }, ...OPTS }).policyHint,
-		'Keyed results are deleted soon after upload. Your source clips stay.',
+		'Keyed results are deleted soon after the last keying. Your source clips stay.',
 	);
 	assert.equal(
 		getRetentionText({ policy: { deletes: 'clip', days: 0 }, ...OPTS }).policyHint,
-		'Clips are deleted soon after upload.',
+		'Clips are deleted soon after upload or the last keying, whichever is later.',
 	);
 	assert.equal(getRetentionText({ policy: { deletes: 'clip', days: -1 }, ...OPTS }).policyHint, null);
 });

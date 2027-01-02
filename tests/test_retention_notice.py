@@ -6,21 +6,31 @@ import json
 import logging
 import os
 import time
+import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cv2
 import numpy as np
 import pytest
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, FastAPI
 from fastapi.testclient import TestClient
 
 from backend.clip_state import ClipEntry, ClipState
-from backend.project import write_project_json
+from backend.errors import JobCancelledError
+from backend.job_queue import GPUJob, GPUJobQueue, JobType
+from backend.project import (
+    RETENTION_STAMP_FILE,
+    add_clips_to_project,
+    read_retention_stamp,
+    stamp_retention,
+    write_project_json,
+)
 from web.api import auth as auth_mod
-from web.api import clip_retention
+from web.api import clip_retention, worker
 from web.api import org_isolation as iso_mod
 from web.api import tier_guard as tg_mod
 from web.api.clip_retention import (
@@ -30,9 +40,11 @@ from web.api.clip_retention import (
     load_retention_context,
     retention_policy_for_tier,
 )
+from web.api.nodes import NodeRegistry
 from web.api.orgs import Org, OrgStore
 from web.api.routes import admin as admin_routes
 from web.api.routes import clips as clips_routes
+from web.api.routes import nodes as nodes_routes
 from web.api.routes import projects as projects_routes
 from web.api.routes import upload as upload_routes
 from web.api.users import UserRecord, UserStore
@@ -503,3 +515,240 @@ def test_upload_images_includes_retention_notice(isolated_env, monkeypatch: pyte
     assert clip["retention"]["deletes"] == "outputs"
     assert clip["retention"]["delete_at"] > time.time()
     assert (base / org.org_id).is_dir()
+
+
+# --- The count restarts when a clip is added or keyed ---
+
+DAY = 86400
+_POLICY_30 = RetentionPolicy(enabled=True, retention_days={"member": 30}, delete_mode="outputs_only")
+
+
+def _delete_at(clip_dir: Path, policy: RetentionPolicy = _POLICY_30) -> float:
+    decision = get_clip_retention(str(clip_dir), "member", policy)
+    assert decision is not None
+    return decision["delete_at"]
+
+
+def _old_project_clip(org_dir: Path, clip_name: str = "shot", days: int = 29, **kwargs):
+    created = datetime.now().replace(microsecond=0) - timedelta(days=days)
+    project_dir, clip_dir, entry = _make_v2_clip(org_dir, "proj_old", clip_name, created=_local_iso(created), **kwargs)
+    return project_dir, clip_dir, entry, created.timestamp()
+
+
+def _run_cleanup(monkeypatch, base: Path, policy: RetentionPolicy, now: float | None = None, **kwargs) -> dict:
+    monkeypatch.setattr(clip_retention, "get_retention_policy", lambda: policy)
+    monkeypatch.setattr(clip_retention, "_get_org_tier", lambda _oid: "member")
+    monkeypatch.setattr("web.api.storage_quota.invalidate_usage_cache", lambda _oid: None)
+    monkeypatch.setattr("web.api.ws.manager.send_clip_deleted", lambda *a, **k: None)
+    with monkeypatch.context() as patched:
+        if now is not None:
+            patched.setattr(clip_retention.time, "time", lambda: now)
+        return cleanup_once(str(base), **kwargs)
+
+
+def test_upload_into_old_project_gets_full_window(isolated_env, monkeypatch: pytest.MonkeyPatch):
+    base, user_store, org_store = isolated_env
+    member = _add_user(user_store, "member_1", "member")
+    org = _add_org(org_store, "org_old", member.user_id)
+    project_dir, _, _, _ = _old_project_clip(base / org.org_id, "old_shot")
+    monkeypatch.setattr(clip_retention, "get_retention_policy", lambda: _POLICY_30)
+    monkeypatch.setattr("web.api.routes.upload.check_storage_quota", lambda _r: None)
+    monkeypatch.setattr("web.api.routes.upload.finish_upload", lambda _r: None)
+    ok, buf = cv2.imencode(".png", np.full((8, 8, 3), 128, dtype=np.uint8))
+    assert ok
+
+    before = time.time()
+    res = TestClient(_make_app([member])).post(
+        f"/api/upload/images?project={project_dir.name}&name=new_shot",
+        headers={"X-Org-Id": org.org_id},
+        files=[("files", ("frame_0001.png", buf.tobytes(), "image/png"))],
+    )
+    assert res.status_code == 200
+    new_clip = next(c for c in res.json()["clips"] if c["name"] == "new_shot")
+    delete_at = new_clip["retention"]["delete_at"]
+    assert before + 30 * DAY - 1 <= delete_at <= time.time() + 30 * DAY
+
+    clip_dir = project_dir / "clips" / "new_shot"
+    _write_png(clip_dir / "Output" / "Comp" / "frame_000000.png")
+    assert _delete_at(clip_dir) == delete_at
+    # The old clip goes on the project date; the new one waits for its own.
+    assert _run_cleanup(monkeypatch, base, _POLICY_30, delete_at - 1) == {org.org_id: ["old_shot"]}
+    assert (clip_dir / "Output").exists()
+    assert _run_cleanup(monkeypatch, base, _POLICY_30, delete_at + 1) == {org.org_id: ["new_shot"]}
+    assert not (clip_dir / "Output").exists()
+
+
+@pytest.mark.parametrize("source", ["video", "frames_zip"])
+def test_other_upload_paths_start_the_count(tmp_path: Path, source: str, isolated_env, monkeypatch):
+    base, user_store, org_store = isolated_env
+    member = _add_user(user_store, "member_1", "member")
+    org = _add_org(org_store, "org_src", member.user_id)
+    project_dir, _, _, _ = _old_project_clip(base / org.org_id, "old_shot")
+
+    before = time.time()
+    if source == "video":
+        video = tmp_path / "take.mp4"
+        video.write_bytes(b"video")
+        os.utime(video, (1_000_000, 1_000_000))  # a reused upload keeps an old file time
+        [clip_dir] = add_clips_to_project(str(project_dir), [str(video)])
+    else:
+        monkeypatch.setattr(clip_retention, "get_retention_policy", lambda: _POLICY_30)
+        monkeypatch.setattr("web.api.routes.upload.check_storage_quota", lambda _r: None)
+        monkeypatch.setattr("web.api.routes.upload.finish_upload", lambda _r: None)
+        archive = tmp_path / "take.zip"
+        _write_png(tmp_path / "frame_0001.png")
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.write(tmp_path / "frame_0001.png", "frame_0001.png")
+        res = TestClient(_make_app([member])).post(
+            "/api/upload/frames",
+            headers={"X-Org-Id": org.org_id},
+            files={"file": ("take.zip", archive.read_bytes(), "application/zip")},
+        )
+        assert res.status_code == 200
+        clip_dir = res.json()["clips"][0]["root_path"]
+
+    assert before - 1 <= read_retention_stamp(str(clip_dir)) <= time.time()
+    assert _delete_at(Path(clip_dir)) >= before + 30 * DAY - 1
+
+
+def test_clips_without_a_date_keep_their_old_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    base = tmp_path / "projects"
+    _, legacy, _, created = _old_project_clip(base / "org_a")
+    _, foldered, _ = _make_v2_clip(base / "org_a", "proj_loose", "no_date", folder_name="reels", mtime=1_700_000_000.0)
+    assert _delete_at(legacy) == created + 30 * DAY
+    assert _delete_at(foldered) == 1_700_000_000.0 + 30 * DAY
+    assert _run_cleanup(monkeypatch, base, _POLICY_30, created + 30 * DAY - 1) == {"org_a": ["no_date"]}
+    assert (legacy / "Output").exists()
+
+
+@pytest.mark.parametrize("content", ["99999999999", "1e400", "nan", "not a date", "", "-5"])
+def test_bad_date_file_never_shortens_or_keeps_forever(tmp_path: Path, content: str):
+    _, clip_dir, _, created = _old_project_clip(tmp_path / "org_a")
+    marker = clip_dir / RETENTION_STAMP_FILE
+    marker.write_text(content)
+    written = time.time() - 10 * DAY
+    os.utime(marker, (written, written))
+
+    start = _delete_at(clip_dir) - 30 * DAY
+    # A value that cannot be right counts as the day the file was written, and stays there.
+    assert start == pytest.approx(created if content == "-5" else written, abs=1)
+    assert start == _delete_at(clip_dir) - 30 * DAY
+
+
+def test_symlinked_date_file_is_ignored(tmp_path: Path):
+    _, clip_dir, _, created = _old_project_clip(tmp_path / "org_a")
+    target = tmp_path / "elsewhere"
+    target.write_text(repr(time.time()))
+    os.symlink(target, clip_dir / RETENTION_STAMP_FILE)
+    assert _delete_at(clip_dir) == created + 30 * DAY
+
+
+def test_saving_a_date_keeps_the_folder_time_and_never_lowers_it(tmp_path: Path):
+    _, clip_dir, _ = _make_v2_clip(tmp_path / "org_a", "p", "shot", folder_name="reels", mtime=1_700_000_000.0)
+    assert stamp_retention(str(clip_dir), 1_600_000_000.0)
+    assert os.stat(clip_dir).st_mtime == 1_700_000_000.0
+    assert _delete_at(clip_dir) == 1_700_000_000.0 + 30 * DAY
+    assert stamp_retention(str(clip_dir))
+    latest = read_retention_stamp(str(clip_dir))
+    assert stamp_retention(str(clip_dir), 1_600_000_000.0)
+    assert read_retention_stamp(str(clip_dir)) == latest
+
+
+@pytest.mark.parametrize("delete_mode", ["outputs_only", "full"])
+def test_keying_that_finishes_during_the_sweep_is_kept(tmp_path: Path, monkeypatch, delete_mode: str):
+    base = tmp_path / "projects"
+    _, clip_dir, _, _ = _old_project_clip(base / "org_a", days=40)
+    policy = RetentionPolicy(enabled=True, retention_days={"member": 30}, delete_mode=delete_mode)
+
+    calls = []
+
+    def finish_keying() -> bool:
+        calls.append(1)
+        if len(calls) == 2:  # after the clip was found expired, before it is deleted
+            stamp_retention(str(clip_dir))
+        return False
+
+    assert _run_cleanup(monkeypatch, base, policy, should_stop=finish_keying) == {}
+    assert (clip_dir / "Output").exists()
+
+
+@pytest.mark.parametrize(
+    "job_type,outcome,restarts",
+    [
+        (JobType.INFERENCE, "ok", True),
+        (JobType.INFERENCE, "failed", False),
+        (JobType.INFERENCE, "cancelled", False),
+        (JobType.PREVIEW_REPROCESS, "ok", False),
+        (JobType.VIDEO_EXTRACT, "ok", False),
+    ],
+)
+def test_only_a_successful_local_keying_restarts_the_count(tmp_path, monkeypatch, job_type, outcome, restarts):
+    _, clip_dir, entry, created = _old_project_clip(tmp_path / "org_a")
+
+    def run(*_args, **_kwargs):
+        if outcome == "failed":
+            raise RuntimeError("boom")
+        if outcome == "cancelled":
+            raise JobCancelledError(entry.name)
+        return 1
+
+    monkeypatch.setattr(worker, "_execute_gpu_job", run)
+    monkeypatch.setattr(worker, "_execute_extraction", run)
+    monkeypatch.setattr(worker, "_find_clip", lambda *_a: entry)
+    queue = GPUJobQueue()
+    queue.submit(GPUJob(job_type=job_type, clip_name=entry.name))
+    job = queue.claim_job(worker.local_claimer_id())
+    worker._run_job(None, job, queue, str(tmp_path))
+
+    if restarts:
+        assert _delete_at(clip_dir) == pytest.approx(time.time() + 30 * DAY, abs=30)
+    else:
+        assert _delete_at(clip_dir) == created + 30 * DAY
+
+
+@pytest.mark.parametrize("status,restarts", [("completed", True), ("failed", False), ("cancelled", False)])
+def test_only_a_successful_node_keying_restarts_the_count(tmp_path, monkeypatch, status, restarts):
+    _, clip_dir, entry, created = _old_project_clip(tmp_path / "org_a")
+    entry.input_asset = None  # no frame count, so the result is not checked for uploaded frames
+    queue = GPUJobQueue()
+    monkeypatch.setattr(nodes_routes, "get_queue", lambda: queue)
+    monkeypatch.setattr(nodes_routes, "get_node_state", lambda: NodeRegistry())
+    monkeypatch.setattr(nodes_routes, "get_service", lambda: SimpleNamespace(scan_clips=lambda _d: [entry]))
+    monkeypatch.setattr(nodes_routes, "_node_clips_dir", lambda *_a, **_k: str(tmp_path))
+    monkeypatch.setattr(nodes_routes, "_check_node_identity", lambda *_a: None)
+    monkeypatch.setattr(nodes_routes, "_get_node_owner_id", lambda *_a: None)
+    queue.submit(GPUJob(job_type=JobType.INFERENCE, clip_name=entry.name))
+    job = queue.claim_job("node-1")
+    if status == "cancelled":
+        queue.cancel_job(job)
+
+    result = nodes_routes.JobResultRequest(job_id=job.id, status=status)
+    assert nodes_routes.report_job_result("node-1", result, None, BackgroundTasks()) == {"status": "ok"}
+
+    if restarts:
+        assert _delete_at(clip_dir) == pytest.approx(time.time() + 30 * DAY, abs=30)
+    else:
+        assert _delete_at(clip_dir) == created + 30 * DAY
+
+
+def test_moving_and_renaming_do_not_bring_deletion_forward(isolated_env, monkeypatch: pytest.MonkeyPatch):
+    base, user_store, org_store = isolated_env
+    member = _add_user(user_store, "member_1", "member")
+    org = _add_org(org_store, "org_move", member.user_id)
+    org_dir = base / org.org_id
+    headers = {"X-Org-Id": org.org_id}
+    now = datetime.now().replace(microsecond=0)
+    new_project, clip_dir, entry = _make_v2_clip(org_dir, "proj_new", "shot", created=_local_iso(now))
+    old_project, _, _, _ = _old_project_clip(org_dir, "other")
+    # A clip in a folder is aged by its folder time, here newer than its project.
+    _, foldered, _ = _make_v2_clip(org_dir, "proj_old", "in_folder", folder_name="reels", mtime=now.timestamp() - DAY)
+    before = {"shot": _delete_at(clip_dir), "in_folder": _delete_at(foldered)}
+
+    client = TestClient(_make_app([member]))
+    with patch("web.api.routes.clips.get_service", return_value=SimpleNamespace(scan_clips=lambda _d: [entry])):
+        assert client.post(f"/api/clips/shot/move?target_project={old_project.name}", headers=headers).is_success
+    assert client.patch("/api/projects/proj_old", headers=headers, json={"display_name": "New"}).is_success
+    assert client.delete("/api/projects/proj_old/folders/reels", headers=headers).is_success
+
+    assert _delete_at(old_project / "clips" / "shot") == before["shot"]
+    assert _delete_at(old_project / "clips" / "in_folder") == pytest.approx(before["in_folder"])

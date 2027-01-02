@@ -17,8 +17,9 @@ from pydantic import BaseModel
 
 from backend.frame_numbers import resolve_frame_numbers, unique_trailing_numbers
 from backend.frame_ranges import inclusive_frame_slice
-from backend.job_queue import GPUJob, JobStatus, normalize_job_types
+from backend.job_queue import GPUJob, JobStatus, JobType, normalize_job_types
 from backend.natural_sort import natsorted
+from backend.project import stamp_retention
 
 from .. import result_verification as verification
 from ..deps import get_node_state, get_queue, get_service
@@ -1375,6 +1376,8 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
         finished = queue.complete_job(job) if effective_status == "completed" else queue.mark_cancelled(job)
         if finished is False:
             return _ignore_lost_claim(node_id, job)
+        if effective_status == "completed" and job.job_type == JobType.INFERENCE and clip is not None:
+            stamp_retention(clip.root_path)  # restarts the retention days
         status_val = JobStatus.COMPLETED.value if effective_status == "completed" else JobStatus.CANCELLED.value
         manager.send_job_status(job.id, status_val, org_id=oid, clip_name=job.clip_name)
 

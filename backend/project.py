@@ -23,11 +23,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
+import stat
 import sys
+import tempfile
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from datetime import datetime
@@ -102,6 +106,57 @@ def projects_root() -> str:
         root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Projects")
     os.makedirs(root, exist_ok=True)
     return root
+
+
+# Per-clip date (unix seconds) that automatic cleanup counts from: when the clip
+# was added or last keyed. Only the server writes it.
+RETENTION_STAMP_FILE = ".ck-retention"
+
+
+def read_retention_stamp(clip_root: str) -> float | None:
+    """Return the clip's cleanup date, or None if it has none.
+
+    A damaged or future value counts as the time the file was written, so it
+    can neither shorten the wait nor keep the files forever.
+    """
+    path = os.path.join(clip_root, RETENTION_STAMP_FILE)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    written = min(st.st_mtime, time.time())
+    try:
+        with open(path, "rb") as f:
+            value = float(f.read(64))
+    except (OSError, ValueError):
+        return written
+    return value if math.isfinite(value) and value <= written else written
+
+
+def stamp_retention(clip_root: str, when: float | None = None) -> bool:
+    """Raise the clip's cleanup date to *when* (default: now). Returns False if it could not be saved."""
+    when = time.time() if when is None else when
+    current = read_retention_stamp(clip_root)
+    if current is not None:
+        when = max(when, current)
+    try:
+        # Clips without a project date are aged by folder mtime, which this write must not move.
+        before = os.stat(clip_root)
+        fd, tmp_path = tempfile.mkstemp(dir=clip_root, prefix=RETENTION_STAMP_FILE + ".")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(repr(float(when)))
+            os.replace(tmp_path, os.path.join(clip_root, RETENTION_STAMP_FILE))
+        finally:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        os.utime(clip_root, ns=(before.st_atime_ns, before.st_mtime_ns))
+    except OSError:
+        logger.warning("Failed to save the cleanup date for %s", clip_root, exc_info=True)
+        return False
+    return True
 
 
 def sanitize_stem(filename: str, max_len: int = 60) -> str:
@@ -342,6 +397,7 @@ def _create_clip_folder(
             },
         },
     )
+    stamp_retention(clip_dir)
 
     return clip_name
 
