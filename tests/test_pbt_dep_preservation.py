@@ -42,8 +42,6 @@ KNOWN_V2_NON_TORCH_DEPS: list[str] = [
     "tqdm>=4.67",
     "utils3d @ git+https://github.com/EasternJournalist/utils3d.git@83bfa5bda008803f6521ce9547f94023b8afeddd",
     "setuptools",
-    "typer>=0.12",
-    "rich>=13",
     "httpx>=0.27",
     "python-dotenv>=1.0",
     "psutil>=5.9",

@@ -46,9 +46,6 @@ dependencies = [
     # `pip install -e .` can resolve it too — the node binary is built with pip.
     "utils3d @ git+https://github.com/EasternJournalist/utils3d.git@83bfa5bda008803f6521ce9547f94023b8afeddd",
     "setuptools",
-    # CLI framework + terminal output
-    "typer>=0.12",
-    "rich>=13",
     # Node agent (HTTP client, config, system stats)
     "httpx>=0.27",
     "python-dotenv>=1.0",
@@ -86,10 +83,6 @@ s3 = [
 
 [dependency-groups]
 dev = ["pytest", "pytest-cov", "ruff", "hypothesis", "fakeredis[lua]"]
-docs = ["zensical>=0.0.24"]
-
-[project.scripts]
-corridorkey = "corridorkey_cli:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -107,15 +100,11 @@ packages = ["corridorkey"]
 [tool.ruff]
 target-version = "py311"
 line-length = 120
-# Vendored upstream code — never lint or reformat: CorridorKey 2.0 and MoGe-2,
-# plus archived v1 dependencies retained in the source tree and the upstream downloader.
+# Vendored upstream code — never lint or reformat: CorridorKey 2.0, MoGe-2
+# and the upstream weight downloader.
 extend-exclude = [
     "corridorkey/",
     "third_party/",
-    "gvm_core/",
-    "VideoMaMaInferenceModule/",
-    "CorridorKeyModule/",
-    "BiRefNetModule/",
     "scripts/download_weights.py",
 ]
 
@@ -136,21 +125,19 @@ testpaths = ["tests"]
 markers = [
     "gpu: requires CUDA GPU (skipped in CI)",
     "slow: long-running test",
-    "mlx: requires Apple Silicon with MLX installed",
 ]
 env = ["OPENCV_IO_ENABLE_OPENEXR=1", ]
 addopts = "--tb=short"
 
 [tool.coverage.run]
 branch = true
-# "." covers root-level modules (clip_manager.py, corridorkey_cli.py) and backend/.
+# "." covers root-level modules (device_utils.py), backend/ and web/.
 # Vendored upstream code and non-library code is excluded via omit.
 source = ["."]
 omit = [
     "corridorkey/*",
     "third_party/*",
     "tests/*",
-    "test_vram.py", # manual GPU smoke test, not part of the pytest suite
 ]
 
 [tool.uv]

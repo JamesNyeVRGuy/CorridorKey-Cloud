@@ -180,8 +180,6 @@ class TestV2Dependencies:
         excludes = pyproject["tool"]["ruff"]["extend-exclude"]
         assert "corridorkey/" in excludes
         assert "third_party/" in excludes
-        assert "gvm_core/" in excludes
-        assert "VideoMaMaInferenceModule/" in excludes
 
 
 # ---------------------------------------------------------------------------
@@ -222,18 +220,3 @@ class TestDevDependencyGroup:
     def test_dev_group_contains_ruff(self, pyproject: dict) -> None:
         dev = pyproject["dependency-groups"]["dev"]
         assert "ruff" in dev
-
-
-# ---------------------------------------------------------------------------
-# Requirement 7.2: docs dependency group preserved
-# ---------------------------------------------------------------------------
-
-
-class TestDocsDependencyGroup:
-    """Validates: Requirements 7.2"""
-
-    def test_docs_group_contains_zensical(self, pyproject: dict) -> None:
-        docs = pyproject["dependency-groups"]["docs"]
-        zensical_entries = [d for d in docs if "zensical" in d]
-        assert len(zensical_entries) == 1
-        assert "zensical>=0.0.24" in zensical_entries[0]
