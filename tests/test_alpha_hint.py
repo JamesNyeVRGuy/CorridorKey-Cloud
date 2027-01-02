@@ -234,6 +234,70 @@ def test_alpha_hint_dimension_mismatch_returns_422(tmp_path, monkeypatch):
     assert "do not match clip dimensions" in error.value.detail
 
 
+def test_alpha_hint_accepts_displayed_size_for_rotated_video_clip(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg not installed")
+
+    base = tmp_path / "base.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x180:r=10:d=0.2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(base),
+        ],
+        check=True,
+    )
+    rotated = tmp_path / "rot90.mp4"
+    write = subprocess.run(
+        [ffmpeg, "-loglevel", "error", "-display_rotation:v:0", "90", "-i", str(base), "-c", "copy", str(rotated)],
+        capture_output=True,
+        text=True,
+    )
+    if write.returncode != 0:
+        pytest.skip(f"installed ffmpeg cannot write 90 degree rotation flag: {write.stderr.strip()}")
+
+    from backend.ffmpeg_tools import extract_frames
+
+    extracted_dir = tmp_path / "extracted"
+    assert extract_frames(str(rotated), str(extracted_dir)) > 0
+    extracted_h, extracted_w = cv2.imread(str(sorted(extracted_dir.glob("*.png"))[0])).shape[:2]
+    assert (extracted_w, extracted_h) == (180, 320)
+
+    root = tmp_path / "shot"
+    root.mkdir()
+    clip = _wire_clip(monkeypatch, root)
+    clip.input_asset = SimpleNamespace(asset_type="video", path=str(rotated), frame_count=2)
+
+    ok_right, right_bytes = cv2.imencode(".png", np.full((extracted_h, extracted_w), 128, dtype=np.uint8))
+    assert ok_right
+    result = clips_routes.upload_alpha_hint(
+        "shot", _request(), UploadFile(filename="hint.png", file=io.BytesIO(right_bytes.tobytes()))
+    )
+    assert result.present and result.width == extracted_w and result.height == extracted_h
+
+    ok_swapped, swapped_bytes = cv2.imencode(".png", np.full((extracted_w, extracted_h), 128, dtype=np.uint8))
+    assert ok_swapped
+    with pytest.raises(HTTPException) as error:
+        clips_routes.upload_alpha_hint(
+            "shot", _request(), UploadFile(filename="hint.png", file=io.BytesIO(swapped_bytes.tobytes()))
+        )
+    assert error.value.status_code == 422
+    assert "do not match clip dimensions" in error.value.detail
+
+
 def test_concurrent_alpha_hint_replacements_leave_one_complete_directory(tmp_path, monkeypatch):
     root = tmp_path / "shot"
     root.mkdir()

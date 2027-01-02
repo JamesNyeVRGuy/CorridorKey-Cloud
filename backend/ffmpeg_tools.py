@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -99,6 +100,33 @@ def _local_file_url(path: str) -> str:
     return Path(path).resolve().as_uri()
 
 
+def _display_rotation(video_stream: dict) -> float:
+    """Return the rotation angle reported by ffprobe, or 0 if absent/invalid.
+
+    Reads the display matrix entry in side_data_list first, then falls back to
+    the older tags.rotate field.
+    """
+    for side_data in video_stream.get("side_data_list") or ():
+        if not isinstance(side_data, dict):
+            continue
+        if side_data.get("side_data_type") == "Display Matrix" and "rotation" in side_data:
+            try:
+                angle = float(side_data["rotation"])
+                if math.isfinite(angle):
+                    return angle
+            except (ValueError, TypeError):
+                continue
+    tags = video_stream.get("tags")
+    if isinstance(tags, dict) and "rotate" in tags:
+        try:
+            angle = float(tags["rotate"])
+            if math.isfinite(angle):
+                return angle
+        except (ValueError, TypeError):
+            pass
+    return 0.0
+
+
 def probe_video(
     path: str,
     *,
@@ -109,7 +137,8 @@ def probe_video(
     """Probe a video file for metadata.
 
     Returns dict with keys: fps (float), width (int), height (int),
-    frame_count (int), codec (str), duration (float).
+    frame_count (int), codec (str), duration (float). Width and height reflect
+    the displayed frame size after applying rotation metadata.
     Raises RuntimeError if ffprobe fails.
     """
     ffprobe = find_ffprobe()
@@ -216,10 +245,15 @@ def probe_video(
         if duration > 0:
             frame_count = int(duration * fps)
 
+    width = int(video_stream.get("width", 0))
+    height = int(video_stream.get("height", 0))
+    if round(_display_rotation(video_stream)) % 360 in (90, 270):
+        width, height = height, width
+
     return {
         "fps": round(fps, 4),
-        "width": int(video_stream.get("width", 0)),
-        "height": int(video_stream.get("height", 0)),
+        "width": width,
+        "height": height,
         "frame_count": frame_count,
         "codec": video_stream.get("codec_name", "unknown"),
         "duration": float(video_stream.get("duration", 0) or data.get("format", {}).get("duration", 0)),

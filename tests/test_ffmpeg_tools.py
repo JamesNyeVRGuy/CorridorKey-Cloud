@@ -1,7 +1,9 @@
+import json
 import shutil
 import subprocess
 import threading
 
+import cv2
 import pytest
 
 from backend import ffmpeg_tools
@@ -191,3 +193,131 @@ def test_frames_appear_only_when_extraction_is_done(tmp_path):
     assert seen and not any(seen)
     assert len(list(out.iterdir())) == 120
     assert not (tmp_path / "Frames.partial").exists()
+
+
+@pytest.mark.parametrize(
+    "stream_extra, expected",
+    [
+        ({}, (320, 180)),
+        ({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": 0}]}, (320, 180)),
+        ({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": 90}]}, (180, 320)),
+        ({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": -90}]}, (180, 320)),
+        ({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": 180}]}, (320, 180)),
+        ({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": -180}]}, (320, 180)),
+        ({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": 270}]}, (180, 320)),
+        ({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": -270}]}, (180, 320)),
+        ({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": 360}]}, (320, 180)),
+        ({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": 450}]}, (180, 320)),
+        ({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": -450}]}, (180, 320)),
+        ({"tags": {"rotate": "0"}}, (320, 180)),
+        ({"tags": {"rotate": "90"}}, (180, 320)),
+        ({"tags": {"rotate": "-90"}}, (180, 320)),
+        ({"tags": {"rotate": "180"}}, (320, 180)),
+        ({"tags": {"rotate": "270"}}, (180, 320)),
+        ({"tags": {"rotate": "450"}}, (180, 320)),
+        ({"tags": {"rotate": "not-a-number"}}, (320, 180)),
+        (
+            {
+                "side_data_list": [{"side_data_type": "Display Matrix", "rotation": 0}],
+                "tags": {"rotate": "90"},
+            },
+            (320, 180),
+        ),
+        (
+            {
+                "side_data_list": [{"side_data_type": "Display Matrix", "rotation": "nan"}],
+                "tags": {"rotate": "90"},
+            },
+            (180, 320),
+        ),
+    ],
+)
+def test_probe_video_applies_rotation_metadata(monkeypatch, stream_extra, expected):
+    stream = {
+        "codec_type": "video",
+        "r_frame_rate": "24/1",
+        "nb_frames": "2",
+        "width": 320,
+        "height": 180,
+        "codec_name": "h264",
+        **stream_extra,
+    }
+    ffprobe_json = json.dumps({"streams": [stream], "format": {"duration": "0.1"}})
+    monkeypatch.setattr(ffmpeg_tools, "find_ffprobe", lambda: "ffprobe-test")
+    monkeypatch.setattr(
+        ffmpeg_tools.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, ffprobe_json, ""),
+    )
+    info = ffmpeg_tools.probe_video("/tmp/rotated.mp4")
+    assert (info["width"], info["height"]) == expected
+
+
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+def test_probe_video_matches_extracted_frame_size_for_rotation(tmp_path, angle):
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("ffmpeg/ffprobe not installed")
+
+    base = tmp_path / "base.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x180:r=10:d=0.2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(base),
+        ],
+        check=True,
+    )
+    rotated = tmp_path / f"rot_{angle}.mp4"
+    write = subprocess.run(
+        [
+            ffmpeg,
+            "-loglevel",
+            "error",
+            "-display_rotation:v:0",
+            str(angle),
+            "-i",
+            str(base),
+            "-c",
+            "copy",
+            str(rotated),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if write.returncode != 0:
+        pytest.skip(f"installed ffmpeg cannot write {angle} degree rotation flag: {write.stderr.strip()}")
+
+    raw = subprocess.run(
+        [ffprobe, "-v", "quiet", "-print_format", "json", "-show_streams", str(rotated)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    vstream = next(s for s in json.loads(raw.stdout)["streams"] if s.get("codec_type") == "video")
+    if angle != 0:
+        has_flag = any(
+            sd.get("side_data_type") == "Display Matrix" and "rotation" in sd
+            for sd in (vstream.get("side_data_list") or ())
+        ) or "rotate" in (vstream.get("tags") or {})
+        if not has_flag:
+            pytest.skip(f"installed ffmpeg did not write a {angle} degree rotation flag")
+
+    info = ffmpeg_tools.probe_video(str(rotated))
+    out_dir = tmp_path / f"frames_{angle}"
+    count = extract_frames(str(rotated), str(out_dir))
+    assert count > 0
+    frame = cv2.imread(str(sorted(out_dir.glob("*.png"))[0]))
+    assert frame is not None
+    extracted_h, extracted_w = frame.shape[:2]
+    assert (info["width"], info["height"]) == (extracted_w, extracted_h)
