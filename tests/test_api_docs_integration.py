@@ -6,6 +6,7 @@ generation, API version headers, and protected/public doc routes.
 
 import os
 import time
+from types import SimpleNamespace
 
 import jwt
 import pytest
@@ -71,6 +72,7 @@ def protected_docs_app(monkeypatch, tmp_path):
 
     importlib.reload(auth_mod)
 
+    monkeypatch.setattr("web.api.users.get_user_store", lambda: SimpleNamespace(get_user=lambda _uid: None))
     from web.api.app import create_app
 
     app = create_app()

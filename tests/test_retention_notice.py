@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import time
-from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -35,7 +34,7 @@ from web.api.routes import admin as admin_routes
 from web.api.routes import clips as clips_routes
 from web.api.routes import projects as projects_routes
 from web.api.routes import upload as upload_routes
-from web.api.users import UserRecord, UserStore
+from web.api.users import UserStore
 
 
 def _write_png(path: Path) -> None:
@@ -84,14 +83,8 @@ def _make_v2_clip(
 
 
 @pytest.fixture
-def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Set up auth-enabled TestClient with in-memory org and user stores."""
-    from tests._memory_storage import MemoryStorage
-
-    storage = MemoryStorage()
-    monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
-    monkeypatch.setattr("web.api.database.get_pg_conn", _null_pg_conn)
-
+def isolated_env(migrated_postgres, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Set up auth-enabled TestClient with Postgres-backed org and user stores."""
     user_store = UserStore()
     org_store = OrgStore()
     base = tmp_path / "projects"
@@ -112,11 +105,6 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return base, user_store, org_store
 
 
-@contextmanager
-def _null_pg_conn():
-    yield None
-
-
 def _make_app(current_user_box: list[auth_mod.UserContext]) -> FastAPI:
     app = FastAPI()
 
@@ -134,11 +122,11 @@ def _make_app(current_user_box: list[auth_mod.UserContext]) -> FastAPI:
 
 
 def _add_user(user_store: UserStore, user_id: str, tier: str) -> auth_mod.UserContext:
-    rec = UserRecord(user_id=user_id, email=f"{user_id}@example.com", tier=tier)
-    users = user_store._storage.get_setting("users", {})
-    users[user_id] = rec.to_dict()
-    user_store._storage.set_setting("users", users)
-    return auth_mod.UserContext(user_id=user_id, email=rec.email, tier=tier)
+    email = f"{user_id}@example.com"
+    user_store.record_signup(user_id, email)
+    if tier != "pending":
+        user_store.set_tier(user_id, tier)
+    return auth_mod.UserContext(user_id=user_id, email=email, tier=tier)
 
 
 def _add_org(org_store: OrgStore, org_name: str, owner_id: str, members: list[str] = ()) -> Org:

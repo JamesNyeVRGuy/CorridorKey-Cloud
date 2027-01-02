@@ -60,7 +60,6 @@ def test_ensure_migrated_commits_and_releases_user_locks(postgres_dsn, monkeypat
 
     monkeypatch.setattr(database, "get_pg_conn", get_test_pg_conn)
     store = UserStore()
-    store._use_pg = True
     try:
         store._ensure_migrated()
         assert store._migrated
@@ -122,7 +121,6 @@ def _pg_store(conn, monkeypatch) -> UserStore:
 
     monkeypatch.setattr(database, "get_pg_conn", get_test_pg_conn)
     store = UserStore()
-    store._use_pg = True
     store._migrated = True
     return store
 
