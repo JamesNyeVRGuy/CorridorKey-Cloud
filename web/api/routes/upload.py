@@ -86,6 +86,13 @@ def _refuse_unsupported_frames(names: list[str]) -> None:
         )
 
 
+def _scan_created_clips(project_dir: str, clip_dirs: list[str]) -> list:
+    """Scan *project_dir* and return only the clips created at *clip_dirs*."""
+    wanted = {os.path.realpath(p) for p in clip_dirs}
+    clips = get_service().scan_clips(project_dir)
+    return [c for c in clips if os.path.realpath(c.root_path) in wanted]
+
+
 @router.post("/video", summary="Upload video file")
 async def upload_video(
     file: UploadFile,
@@ -145,7 +152,7 @@ async def upload_video(
                         child_dir(os.path.join(project_dir, "folders"), folder, "Folder")
                     from backend.project import add_clips_to_project
 
-                    add_clips_to_project(project_dir, [tmp_path], copy_source=True, folder_name=folder)
+                    new_clip_dirs = add_clips_to_project(project_dir, [tmp_path], copy_source=True, folder_name=folder)
                 else:
                     project_dir = create_project(
                         tmp_path,
@@ -153,16 +160,16 @@ async def upload_video(
                         display_name=name,
                         root_dir=clips_dir,
                     )
+                    from backend.project import get_clip_dirs
+
+                    new_clip_dirs = get_clip_dirs(project_dir)
             except HTTPException:
                 raise
             except Exception as e:
                 raise HTTPException(status_code=500, detail="Failed to create project") from e
 
         # Scan the new clips
-        service = get_service()
-        clips_dir = resolve_clips_dir(request)
-        clips = service.scan_clips(clips_dir)
-        new_clips = [c for c in clips if c.root_path.startswith(project_dir)]
+        new_clips = _scan_created_clips(project_dir, new_clip_dirs)
 
         # Auto-submit extraction jobs for any clip with a video source
         extract_jobs = []
@@ -268,9 +275,7 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
                 },
             )
 
-        service = get_service()
-        clips = service.scan_clips(resolve_clips_dir(request))
-        new_clips = [c for c in clips if c.root_path.startswith(project_dir)]
+        new_clips = _scan_created_clips(project_dir, [clip_dir])
 
         retention_ctx = load_retention_context(resolve_org_id(request))
         return {
@@ -386,9 +391,7 @@ async def upload_images(
                     },
                 )
 
-        service = get_service()
-        clips = service.scan_clips(resolve_clips_dir(request))
-        new_clips = [c for c in clips if c.root_path.startswith(project_dir)]
+        new_clips = _scan_created_clips(project_dir, [clip_dir])
 
         retention_ctx = load_retention_context(resolve_org_id(request))
         return {
