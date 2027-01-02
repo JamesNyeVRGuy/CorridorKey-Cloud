@@ -51,6 +51,7 @@ import {
   formatCreditsLeft,
   scaleEstimateMinutes,
 } from "@/lib/credits";
+import { listNeedsReload } from "@/lib/clipRefresh";
 import { getRetentionText } from "@/lib/retention";
 import { refreshClips, useClips } from "@/lib/stores/clips";
 import { useCredits } from "@/lib/stores/credits";
@@ -253,17 +254,11 @@ export default function ClipDetailPage() {
   });
 
   // Refresh when the clips store reports a new state, preview revision or deletion date.
+  const listSeen = useRef("");
   useEffect(() => {
     if (allClips.length === 0 || loading || !clip) return;
     const updated = allClips.find((c) => c.name === clipName);
-    if (
-      updated &&
-      (updated.state !== clip.state ||
-        (updated.preview_rev ?? "") !== (clip.preview_rev ?? "") ||
-        updated.retention?.delete_at !== clip.retention?.delete_at)
-    ) {
-      void loadClip();
-    }
+    if (listNeedsReload(listSeen, updated, clip)) void loadClip();
   }, [allClips, loading, clip, clipName, loadClip]);
 
   const outputPasses = useMemo(() => resolveOutputPasses(clip), [clip]);

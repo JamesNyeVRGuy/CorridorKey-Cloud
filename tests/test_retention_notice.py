@@ -821,15 +821,15 @@ def test_sweep_leaves_a_clip_whose_job_arrives_just_before_deleting(tmp_path, mo
     _, clip_dir, _, _ = _old_project_clip(base / "org_a", days=40)
     queue = InMemoryJobState()
     _use_queue(monkeypatch, queue)
-    calls = []
+    real_size = os.path.getsize
 
-    def submit_keying() -> bool:
-        calls.append(1)
-        if len(calls) == 2:  # after the clip was found expired, before it is deleted
+    def submit_while_counting(path):
+        if not queue.queue_snapshot:  # after the first check of the jobs, before anything is deleted
             queue.submit(GPUJob(job_type=JobType.INFERENCE, clip_name="shot", org_id="org_a"))
-        return False
+        return real_size(path)
 
-    assert _run_cleanup(monkeypatch, base, _policy(delete_mode), should_stop=submit_keying) == {}
+    monkeypatch.setattr(os.path, "getsize", submit_while_counting)
+    assert _run_cleanup(monkeypatch, base, _policy(delete_mode)) == {}
     assert (clip_dir / "Output").exists()
 
 
@@ -843,16 +843,62 @@ def test_sweep_matches_jobs_by_organization(tmp_path, monkeypatch, org_id, kept)
     assert _run_cleanup(monkeypatch, base, _POLICY_30) == ({} if kept else {"org_a": ["shot"]})
 
 
-def test_a_job_that_never_starts_does_not_keep_files_forever(tmp_path, monkeypatch):
+def test_a_job_that_never_starts_does_not_keep_files_forever(tmp_path, monkeypatch, shared_queue):
     base = tmp_path / "projects"
     _old_project_clip(base / "org_a", days=40)
-    queue = InMemoryJobState()
-    _use_queue(monkeypatch, queue)
+    _use_queue(monkeypatch, shared_queue)
     job = GPUJob(job_type=JobType.INFERENCE, clip_name="shot", org_id="org_a", queued_at=time.time() - 6 * DAY)
-    queue.submit(job)
+    shared_queue.submit(job)
     assert _run_cleanup(monkeypatch, base, _POLICY_30) == {}
-    job.queued_at -= 2 * DAY
-    assert _run_cleanup(monkeypatch, base, _POLICY_30) == {"org_a": ["shot"]}
+    later = time.time() + 2 * DAY
+    assert _run_cleanup(monkeypatch, base, _POLICY_30, later) == {"org_a": ["shot"]}
+
+
+def test_a_job_saved_without_a_time_counts_from_when_cleanup_first_sees_it(tmp_path, monkeypatch, shared_queue):
+    from tests._memory_storage import MemoryStorage
+
+    storage = MemoryStorage()
+    monkeypatch.setattr("web.api.database.get_storage", lambda: storage)
+    base = tmp_path / "projects"
+    _old_project_clip(base / "org_a", days=40)
+    _use_queue(monkeypatch, shared_queue)
+    old = GPUJob(job_type=JobType.INFERENCE, clip_name="shot", org_id="org_a").to_dict()
+    del old["queued_at"]  # saved by the version before this one
+    job = GPUJob.from_dict(old)
+    shared_queue.submit(job)
+
+    first = time.time() + 40 * DAY  # however long it waited before
+    for now in (first, first + 6 * DAY):
+        assert _run_cleanup(monkeypatch, base, _POLICY_30, now) == {}
+    assert _run_cleanup(monkeypatch, base, _POLICY_30, first + 8 * DAY) == {"org_a": ["shot"]}
+
+
+def test_sweep_reads_an_unreadable_queue_once_and_only_for_clips_with_results(tmp_path, monkeypatch):
+    base = tmp_path / "projects"
+    for org in ("org_a", "org_b"):
+        _old_project_clip(base / org, days=40)
+        _make_v2_clip(base / org, "proj_old", "cleared", with_output=False)
+    reads, asked = [], []
+
+    def unreadable():
+        reads.append(len(asked))
+        raise TimeoutError
+
+    monkeypatch.setattr("web.api.deps.get_queue", unreadable)
+    stats: dict = {}
+    assert _run_cleanup(monkeypatch, base, _POLICY_30, stats=stats, should_stop=lambda: asked.append(1)) == {}
+    assert len(reads) == 1 and reads[0] >= 2  # should_stop came first
+    assert stats["errors"] == ["job queue unreadable"]
+
+    assert _run_cleanup(monkeypatch, base, _POLICY_30, should_stop=lambda: len(asked) > 0) == {}
+    assert len(reads) == 1
+
+
+def test_nothing_to_delete_means_no_queue_read(tmp_path, monkeypatch):
+    base = tmp_path / "projects"
+    _old_project_clip(base / "org_a", days=40, with_output=False)
+    monkeypatch.setattr("web.api.deps.get_queue", lambda: pytest.fail("queue read"))
+    assert _run_cleanup(monkeypatch, base, _POLICY_30) == {}
 
 
 @_BOTH_MODES
