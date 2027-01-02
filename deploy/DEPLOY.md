@@ -476,12 +476,13 @@ After the stack is up:
 
 This creates the first `platform_admin` user via GoTrue's admin API, bypassing GoTrue's disabled public signup.
 
-### 3. Invite Users
+### 3. Add Users
 
-1. Log in as admin at `http://localhost:3000/login`
-2. Go to Admin → Users → Generate Invite Link
-3. Share the link with your team
-4. Approve users in the Admin → Users → Pending section
+Signup is open: people create their own account at `http://localhost:3000/signup`. No approval is needed.
+
+- By default they must confirm their email address before they can log in. This needs `SMTP_HOST` and `SMTP_ADMIN_EMAIL` in `.env`. Set `CK_REQUIRE_EMAIL_CONFIRMATION=false` to skip it.
+- You can also share an invite link (Admin → Users). It is optional.
+- To limit automated signups, set `CK_TURNSTILE_SITE_KEY` and `CK_TURNSTILE_SECRET_KEY`.
 
 ## Releasing
 

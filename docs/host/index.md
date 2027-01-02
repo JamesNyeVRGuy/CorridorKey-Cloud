@@ -15,7 +15,7 @@ These pages are short. The [deployment guide](https://github.com/JamesNyeVRGuy/C
 ## Requirements
 
 - A Linux server with Docker and Compose.
-- An NVIDIA GPU with the NVIDIA Container Toolkit. The production Compose file asks Docker for one for the API container. To run without a GPU on the server, remove that part of the file and [add nodes](nodes.md).
+- An NVIDIA GPU with the NVIDIA Container Toolkit. The server asks for one by default. Without a GPU on the server, start it with `./prod-up.sh --no-gpu` (this adds `docker-compose.no-gpu.yml`) and [add nodes](nodes.md).
 - Disk space for clips, results and model files.
 - For a public server: a domain name and an SMTP server (a server that sends email).
 

@@ -7,7 +7,7 @@ Back up three things:
 1. The database. From the `deploy` folder:
 
     ```bash
-    POSTGRES_PASSWORD=$(grep '^POSTGRES_PASSWORD=' .env | cut -d= -f2-) ./backup-db.sh
+    ./backup-db.sh
     ```
 
     The file goes to `deploy/backups/`. Backups older than 30 days are deleted.
@@ -15,7 +15,17 @@ Back up three things:
 2. The projects folder (`CK_PROJECTS_DIR`), which holds clips and results.
 3. Your `.env` file. Keep it somewhere safe, because it holds your passwords and keys.
 
-`restore-db.sh` restores a database backup. It replaces the application data, so read the script first.
+The scripts read the database password from `.env`. `backup.sh` makes a copy of the whole database, in `/var/backups/corridorkey` unless you set `CK_BACKUP_DIR`.
+
+To restore a `backup-db.sh` file, stop the API first:
+
+```bash
+docker stop deploy-corridorkey-api-1
+./restore-db.sh backups/ck_backup_20260318_030000.sql.gz
+docker start deploy-corridorkey-api-1
+```
+
+It replaces the application data and all user accounts, and asks before it does. If it fails, the database stays as it was. On a new server, start the whole stack once before you restore.
 
 ## Updates
 
@@ -29,7 +39,7 @@ Back up three things:
     ./prod-up.sh
     ```
 
-    Add `--with-tls` if you use it.
+    Add `--with-tls` or `--no-gpu` if you use them.
 5. Disable maintenance mode and update your nodes.
 
 ## Monitoring

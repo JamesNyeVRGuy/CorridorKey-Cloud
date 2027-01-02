@@ -133,6 +133,23 @@ services:
       # Needs SMTP_HOST and SMTP_ADMIN_EMAIL; the API refuses to start without them.
       # Set CK_REQUIRE_EMAIL_CONFIRMATION=false in .env to skip confirmation.
       - CK_REQUIRE_EMAIL_CONFIRMATION=${CK_REQUIRE_EMAIL_CONFIRMATION:-true}
+      # Optional Cloudflare Turnstile check on signup. Empty means off.
+      - CK_TURNSTILE_SITE_KEY=${CK_TURNSTILE_SITE_KEY:-}
+      - CK_TURNSTILE_SECRET_KEY=${CK_TURNSTILE_SECRET_KEY:-}
+      # Credits, in GPU-seconds.
+      - CK_STARTER_CREDITS=${CK_STARTER_CREDITS:-7200}
+      - CK_MONTHLY_CREDITS=${CK_MONTHLY_CREDITS:-7200}
+      - CK_CREDIT_RATIO=${CK_CREDIT_RATIO:-2.0}
+      - CK_CREDIT_GRACE=${CK_CREDIT_GRACE:-3600}
+      - CK_CREDIT_SECONDS_PER_FRAME_INFERENCE=${CK_CREDIT_SECONDS_PER_FRAME_INFERENCE:-1.5}
+      # Storage and retention.
+      - CK_QUOTA_PERSONAL_GB=${CK_QUOTA_PERSONAL_GB:-50}
+      - CK_QUOTA_TEAM_GB=${CK_QUOTA_TEAM_GB:-200}
+      - CK_ORG_DELETE_GRACE_DAYS=${CK_ORG_DELETE_GRACE_DAYS:-7}
+      - CK_PREVIEW_CACHE_TTL_DAYS=${CK_PREVIEW_CACHE_TTL_DAYS:-7}
+      - CK_PREVIEW_CACHE_MAX_GB=${CK_PREVIEW_CACHE_MAX_GB:-20}
+      # Smallest GPU a node may register with. 0 turns the check off.
+      - CK_MIN_NODE_VRAM_GB=${CK_MIN_NODE_VRAM_GB:-4}
     volumes:
       - ${CK_PROJECTS_DIR:-./Projects}:/app/Projects
       - ${CK_WEIGHTS_DIR:-./weights}:/app/weights

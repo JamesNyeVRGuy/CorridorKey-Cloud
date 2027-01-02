@@ -6,6 +6,7 @@
 #   ./prod-up.sh --with-monitoring  # include Prometheus + Grafana + Loki
 #   ./prod-up.sh --with-tls         # include Caddy for HTTPS
 #   ./prod-up.sh --with-monitoring --with-tls  # both
+#   ./prod-up.sh --no-gpu           # server without an NVIDIA GPU (nodes do the keying)
 
 set -e
 cd "$(dirname "$0")"
@@ -18,6 +19,12 @@ fi
 
 # Base compose files
 COMPOSE_FILES="-f docker-compose.supabase.yml -f docker-compose.web.yml"
+
+# Server without an NVIDIA GPU
+if [[ " $* " == *" --no-gpu "* ]]; then
+    COMPOSE_FILES="$COMPOSE_FILES -f docker-compose.no-gpu.yml"
+    echo "Starting without a GPU on this server (jobs need nodes)"
+fi
 
 # Optional monitoring stack
 if [[ " $* " == *" --with-monitoring "* ]]; then
