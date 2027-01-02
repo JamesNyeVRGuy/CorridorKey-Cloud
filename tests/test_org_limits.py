@@ -10,7 +10,6 @@ import pytest
 from fastapi import HTTPException
 
 from tests.test_legacy_state_import_postgres import _rows, backend, downgrade_to  # noqa: F401  (fixture)
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import credit_guard, database, gpu_credits, org_isolation, storage_quota, usage_log
 from web.api import orgs as orgs_mod
 from web.api.auth import UserContext

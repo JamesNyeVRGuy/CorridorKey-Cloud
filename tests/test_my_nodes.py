@@ -17,7 +17,6 @@ from fastapi.testclient import TestClient
 
 from backend.job_queue import GPUJob, JobStatus, JobType
 from tests.test_legacy_state_import_postgres import backend  # noqa: F401  (fixture)
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import database, node_tokens, rate_limit
 from web.api import email as email_mod
 from web.api import orgs as orgs_mod

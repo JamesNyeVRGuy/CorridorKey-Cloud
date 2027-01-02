@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from tests.test_legacy_state_import_postgres import backend, downgrade_to  # noqa: F401
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401
 from web.api import clip_retention, credit_guard, database, gpu_credits
 from web.api import orgs as orgs_mod
 from web.api.gpu_credits import add_consumed, add_contributed, get_org_credits
