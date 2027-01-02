@@ -223,18 +223,19 @@ def effective_tier(user_id: str, claims: dict) -> str:
     """Resolve a user's tier. The single source of truth for middleware, /me, WS and docs.
 
     Bans are separate from tier, see ``is_banned`` / ``account_state``.
+    Fails closed to ``"pending"`` when the user store is unavailable.
     """
     try:
         return account_state(user_id, claims)[0]
     except AccountStoreUnavailable:
-        return (claims.get("app_metadata") or {}).get("tier", "pending")
+        return "pending"
 
 
 def is_banned(user: Any) -> bool:
     """True if the user carries a ban.
 
     ``user`` is either a user record (checked directly) or a user id (looked
-    up in the local store; fails open on store errors).
+    up in the local store; fails closed on store errors).
     """
     if user is None or user == "":
         return False
@@ -244,8 +245,9 @@ def is_banned(user: Any) -> bool:
         from .users import get_user_store
 
         record = get_user_store().get_user(user)
-    except Exception:
-        return False
+    except Exception as e:
+        logger.warning("Ban check failed closed for user %s: %s", user, type(e).__name__)
+        return True
     return bool(record is not None and getattr(record, "banned_at", 0))
 
 
