@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import type { ChangeEvent, CSSProperties, PointerEvent, SyntheticEvent } from 'react';
 import { api, authFetch, getFileTransferBase } from '@/lib/api';
 import {
@@ -22,6 +22,7 @@ import {
 	Clapperboard,
 	Columns2,
 	Download,
+	Film,
 	SlidersHorizontal,
 	Square,
 	SquareSplitHorizontal,
@@ -41,6 +42,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import Filmstrip from './Filmstrip';
 import styles from './FrameViewer.module.css';
 
 /** Keyboard shortcut hint shown at the end of a menu item. */
@@ -56,6 +58,7 @@ const OUTPUT_PASSES = new Set(['fg', 'matte', 'comp', 'processed']);
 const BG_MODES: BgMode[] = ['checker', 'black', 'white', 'green'];
 const BG_LABELS: Record<BgMode, string> = { checker: 'Checkerboard', black: 'Black', white: 'White', green: 'Green' };
 const RESET_VIEW = { zoom: 1, panX: 0, panY: 0 };
+const FILMSTRIP_STORAGE_KEY = 'corridorkey.filmstripOpen';
 
 // The original was fully client-rendered (adapter-static). Next.js dynamic
 // routes are server-rendered on demand, so everything that reads localStorage
@@ -214,7 +217,11 @@ export default function FrameViewer({
 	const [encodeCurrent, setEncodeCurrent] = useState(0);
 	const [encodeTotal, setEncodeTotal] = useState(0);
 	const [view, setView] = useState(RESET_VIEW);
+	const [settledStripKey, setSettledStripKey] = useState<string | null>(null);
+	const [filmstripOpen, setFilmstripOpen] = useState<boolean | null>(null);
+	const filmstripId = useId();
 	const mounted = useSyncExternalStore(subscribeNoop, () => true, () => false);
+	const stripKey = `${clipName}\0${selectedPass}\0${previewRev ?? ''}`;
 
 	// Non-rendered values: refs, not state (read only inside handlers/effects).
 	const wipeDragging = useRef(false);
@@ -302,6 +309,28 @@ export default function FrameViewer({
 		if (showHistogram) drawHistogram(histCanvasRef.current, e.currentTarget);
 	}
 
+	function onMainImgLoad(e: SyntheticEvent<HTMLImageElement>) {
+		onImgLoad(e);
+		setSettledStripKey(stripKey);
+	}
+
+	function onMainImgError() {
+		onImgError();
+		setSettledStripKey(stripKey);
+	}
+
+	function toggleFilmstrip() {
+		setFilmstripOpen((prev) => {
+			const next = !(prev ?? false);
+			try {
+				window.localStorage.setItem(FILMSTRIP_STORAGE_KEY, next ? '1' : '0');
+			} catch {
+				// ignore storage errors
+			}
+			return next;
+		});
+	}
+
 	function onVideoMetadata(e: SyntheticEvent<HTMLVideoElement>) {
 		const { videoWidth, videoHeight } = e.currentTarget;
 		if (videoWidth > 0 && videoHeight > 0) setFrameAspectRatio(videoWidth / videoHeight);
@@ -385,6 +414,20 @@ export default function FrameViewer({
 		updateViewportHeight();
 		window.addEventListener('resize', updateViewportHeight);
 		return () => window.removeEventListener('resize', updateViewportHeight);
+	}, [mounted]);
+
+	useEffect(() => {
+		if (!mounted) return;
+		try {
+			const saved = window.localStorage.getItem(FILMSTRIP_STORAGE_KEY);
+			if (saved === '1' || saved === '0') {
+				setFilmstripOpen(saved === '1');
+				return;
+			}
+		} catch {
+			// ignore storage errors
+		}
+		setFilmstripOpen(!window.matchMedia('(max-width: 768px)').matches);
 	}, [mounted]);
 
 	useEffect(() => {
@@ -641,7 +684,7 @@ export default function FrameViewer({
 							<div className={styles['not-ready-overlay']}><span>Not yet rendered</span></div>
 						) : imgUrl ? (
 							<>
-								<img src={imgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
+								<img src={imgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onMainImgLoad} onError={() => setSettledStripKey(stripKey)} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
 								{fullRes && fullResImgUrl && <img src={fullResImgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass} full resolution`} onLoad={() => markFullResLoaded(fullResImgUrl)} style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
 							</>
 						) : null}
@@ -679,7 +722,7 @@ export default function FrameViewer({
 							<div className={styles['not-ready-overlay']}><span>Not yet rendered</span></div>
 						) : imgUrl ? (
 							<>
-								<img src={imgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onImgLoad} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
+								<img src={imgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass}`} onLoad={onMainImgLoad} onError={() => setSettledStripKey(stripKey)} style={{ opacity: mainFullResLoaded ? 0 : undefined }} />
 								{fullRes && fullResImgUrl && <img src={fullResImgUrl} crossOrigin="use-credentials" alt={`Frame ${currentFrame} — ${selectedPass} full resolution`} onLoad={() => markFullResLoaded(fullResImgUrl)} style={{ opacity: mainFullResLoaded ? 1 : 0, position: 'absolute', inset: 0 }} />}
 							</>
 						) : null}
@@ -734,8 +777,8 @@ export default function FrameViewer({
 						alt={`Frame ${currentFrame} — ${selectedPass}`}
 						className={loading ? styles.loading : undefined}
 						crossOrigin="use-credentials"
-						onLoad={onImgLoad}
-						onError={onImgError}
+						onLoad={onMainImgLoad}
+						onError={onMainImgError}
 					/>
 					{fullRes && fullResImgUrl && (
 						<img
@@ -906,6 +949,21 @@ export default function FrameViewer({
 							</span>
 						</ToggleGroup>
 					)}
+					{frameCount > 1 && (mode === 'frame' || mode === 'compare') && (
+						<Button
+							variant="ghost"
+							size="icon-sm"
+							className={cx('size-7', filmstripOpen === true && 'bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground')}
+							aria-pressed={filmstripOpen === true}
+							aria-expanded={filmstripOpen === true}
+							aria-controls={filmstripOpen === true ? filmstripId : undefined}
+							onClick={toggleFilmstrip}
+							title={filmstripOpen === true ? 'Hide filmstrip' : 'Show filmstrip'}
+							aria-label="Filmstrip"
+						>
+							<Film aria-hidden="true" />
+						</Button>
+					)}
 					{frameCount > 1 && (
 						<Button
 							variant="ghost"
@@ -995,6 +1053,30 @@ export default function FrameViewer({
 					</DropdownMenu>
 				</div>
 			</div>
+			{(mode === 'frame' || mode === 'compare') && frameCount > 1 && viewerWidth > 0 && filmstripOpen === true && (
+				<Filmstrip
+					key={stripKey}
+					id={filmstripId}
+					clipName={clipName}
+					passName={selectedPass}
+					previewRev={previewRev}
+					frameCount={frameCount}
+					currentFrame={clampedFrame}
+					completedFrames={completedFrames}
+					inPoint={inPoint}
+					outPoint={outPoint}
+					viewerWidth={viewerWidth}
+					ready={settledStripKey === stripKey || frameNotReady}
+					onSeek={(frame) => {
+						if (frame === currentFrame) return;
+						const targetNotReady =
+							completedFrames >= 0 && OUTPUT_PASSES.has(selectedPass) && frame >= completedFrames;
+						setCurrentFrame(frame);
+						setLoading(!targetNotReady);
+						setError(false);
+					}}
+				/>
+			)}
 		</div>
 	);
 }
