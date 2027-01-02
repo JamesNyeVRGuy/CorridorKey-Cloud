@@ -343,7 +343,7 @@ export default function ClipDetailPage() {
   async function deleteClip() {
     if (!clip) return;
     try {
-      await api.clips.delete(clip.name);
+      await api.clips.delete(clip.name, clip);
       await refreshClips();
       router.push("/clips");
     } catch (e) {

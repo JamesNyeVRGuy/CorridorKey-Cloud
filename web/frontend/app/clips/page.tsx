@@ -7,7 +7,7 @@ import { LoadError, LoadingState } from '@/components/AsyncState';
 import ClipCard from '@/components/ClipCard';
 import ContextMenu from '@/components/ContextMenu';
 import type { MenuItem } from '@/components/ContextMenu';
-import { api } from '@/lib/api';
+import { api, type ClipSource } from '@/lib/api';
 import type { Clip, JobBatch, Project } from '@/lib/api';
 import { getRetentionText } from '@/lib/retention';
 import { refreshClips, useClips } from '@/lib/stores/clips';
@@ -148,8 +148,8 @@ export default function ClipsPage() {
 		});
 	}
 
-	async function moveClip(clipName: string, project: string, folder?: string) {
-		await api.clips.move(clipName, project, folder);
+	async function moveClip(clipName: string, project: string, folder?: string, from?: ClipSource) {
+		await api.clips.move(clipName, project, folder, from);
 		await reloadAll();
 	}
 
@@ -202,8 +202,8 @@ export default function ClipsPage() {
 					for (const n of names) {
 						try {
 							await api.clips.delete(n);
-						} catch {
-							/* continue */
+						} catch (err) {
+							toast.error(errMsg(err));
 						}
 					}
 					clearSelection();
@@ -249,11 +249,11 @@ export default function ClipsPage() {
 				disabled: project.clip_count === 0,
 				action: async () => {
 					if (!confirm(`Delete all ${project.clip_count} clips in "${project.display_name}"? This cannot be undone.`)) return;
-					for (const name of clipNames) {
+					for (const clip of project.clips) {
 						try {
-							await api.clips.delete(name);
-						} catch {
-							/* continue */
+							await api.clips.delete(clip.name, clip);
+						} catch (err) {
+							toast.error(errMsg(err));
 						}
 					}
 					await loadProjects();
@@ -273,7 +273,7 @@ export default function ClipsPage() {
 		// Move to other projects
 		const moveProjectItems: MenuItem[] = otherProjects.map((p) => ({
 			label: `📁 ${p.display_name}`,
-			action: () => moveClip(clip.name, p.name),
+			action: () => moveClip(clip.name, p.name, undefined, clip).catch((err) => toast.error(errMsg(err))),
 		}));
 
 		// Move to folders within current project
@@ -283,7 +283,7 @@ export default function ClipsPage() {
 		if (clip.folder_name) {
 			moveFolderItems.push({
 				label: '↑ Loose clips (no folder)',
-				action: () => moveClip(clip.name, project.name),
+				action: () => moveClip(clip.name, project.name, undefined, clip).catch((err) => toast.error(errMsg(err))),
 			});
 		}
 
@@ -292,7 +292,7 @@ export default function ClipsPage() {
 			if (f.name === clip.folder_name) continue; // skip current folder
 			moveFolderItems.push({
 				label: `📂 ${f.display_name}`,
-				action: () => moveClip(clip.name, project.name, f.name),
+				action: () => moveClip(clip.name, project.name, f.name, clip).catch((err) => toast.error(errMsg(err))),
 			});
 		}
 
@@ -304,7 +304,7 @@ export default function ClipsPage() {
 				if (!name?.trim()) return;
 				try {
 					const folder = await api.projects.createFolder(project.name, name.trim());
-					await moveClip(clip.name, project.name, folder.name);
+					await moveClip(clip.name, project.name, folder.name, clip);
 				} catch (err) {
 					toast.error(errMsg(err));
 				}
@@ -345,7 +345,11 @@ export default function ClipsPage() {
 				danger: true,
 				action: async () => {
 					if (confirm(`Delete clip "${clip.name}"?`)) {
-						await api.clips.delete(clip.name);
+						try {
+							await api.clips.delete(clip.name, clip);
+						} catch (err) {
+							toast.error(errMsg(err));
+						}
 						await loadProjects();
 					}
 				},
@@ -395,8 +399,9 @@ export default function ClipsPage() {
 	async function dropClipOnProject(e: DragEvent, project: Project): Promise<boolean> {
 		const clipName = e.dataTransfer?.getData('text/clip-name');
 		if (!clipName) return false;
+		const source = e.dataTransfer?.getData('text/clip-source');
 		try {
-			await moveClip(clipName, project.name);
+			await moveClip(clipName, project.name, undefined, source ? JSON.parse(source) : undefined);
 		} catch (err) {
 			toast.error(errMsg(err));
 		}
@@ -463,6 +468,7 @@ export default function ClipsPage() {
 				draggable
 				onDragStart={(e) => {
 					e.dataTransfer.setData('text/clip-name', clip.name);
+					e.dataTransfer.setData('text/clip-source', JSON.stringify(clip));
 					setDraggingClip(true);
 				}}
 				onDragEnd={() => {
@@ -489,7 +495,7 @@ export default function ClipsPage() {
 							const target = e.target.value;
 							if (!target) return;
 							try {
-								await moveClip(clip.name, target);
+								await moveClip(clip.name, target, undefined, clip);
 							} catch (err) {
 								toast.error(errMsg(err));
 							}
