@@ -160,7 +160,7 @@ def _get_clip_age_days(clip_root: str, project_dir: str | None) -> float:
 
 
 def _get_org_tier(org_id: str) -> str | None:
-    """Get the retention tier for an org (based on owner's tier), or None if soft-deleted."""
+    """Get the retention tier for an org (based on owner's tier), or None if soft-deleted or unavailable."""
     try:
         from .orgs import get_org_store
         from .users import get_user_store
@@ -172,8 +172,9 @@ def _get_org_tier(org_id: str) -> str | None:
             return None
         user = get_user_store().get_user(org.owner_id)
         return user.tier if user else "member"
-    except Exception:
-        return "member"
+    except Exception as e:
+        logger.warning("Could not load org %s for retention check: %s", org_id, type(e).__name__)
+        return None
 
 
 def _find_project_dir(clip_root: str) -> str | None:
@@ -227,14 +228,14 @@ class RetentionContext:
     def __init__(self, policy: RetentionPolicy | None, default_org_id: str | None = None):
         self.policy = policy
         self.default_org_id = default_org_id
-        self._tier_cache: dict[str, str] = {}
+        self._tier_cache: dict[str, str | None] = {}
 
     def tier_for_org(self, org_id: str | None) -> str:
         if not org_id:
             return "member"
         if org_id not in self._tier_cache:
             self._tier_cache[org_id] = _get_org_tier(org_id)
-        return self._tier_cache[org_id]
+        return self._tier_cache[org_id] or "member"
 
     def policy_for_org(self, org_id: str | None = None) -> dict | None:
         if self.policy is None:
