@@ -55,3 +55,6 @@ vfms/
 .hypothesis
 dist
 build
+
+# Built documentation site
+site/
