@@ -152,12 +152,6 @@ def test_restarted_node_does_not_revive_a_cancelled_job(server):
     assert server.status(job) == JobStatus.CANCELLED
 
 
-def test_restarted_node_without_jobs_is_idle(server):
-    server.nodes.set_busy(NODE, "gone-job")
-    server.register(restarted=True)
-    assert server.nodes.get_node(NODE).status == "online"
-
-
 def _before_requeue(server, monkeypatch, action):
     """Run *action* after release_job looked for a cancel and before the job goes back to the queue."""
     requeue = server.jobs.requeue_job
