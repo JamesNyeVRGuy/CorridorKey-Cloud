@@ -144,14 +144,19 @@ fi
 
 
 def _run_restore(
-    tmp_path: Path, *args: str, gunzip: str | None = None, content: bytes | None = None
+    tmp_path: Path,
+    *args: str,
+    gunzip: str | None = None,
+    content: bytes | None = None,
+    docker: str = RESTORE_DOCKER,
+    **extra: str,
 ) -> tuple[subprocess.CompletedProcess, str, str]:
     (tmp_path / "scripts").mkdir()
     shutil.copy(DEPLOY / "restore-db.sh", tmp_path / "restore-db.sh")
     shutil.copy(DEPLOY / "scripts" / "env.sh", tmp_path / "scripts" / "env.sh")
     (tmp_path / ".env").write_text("POSTGRES_PASSWORD=secret\n")
     (tmp_path / "b.sql.gz").write_bytes(gzip.compress(DUMP) if content is None else content)
-    _fake_bin(tmp_path, "docker", RESTORE_DOCKER)
+    _fake_bin(tmp_path, "docker", docker)
     if gunzip:
         _fake_bin(tmp_path, "gunzip", gunzip)
     log, sql = tmp_path / "log", tmp_path / "sql"
@@ -161,6 +166,7 @@ def _run_restore(
         "PSQL_INPUT": str(sql),
         "GUNZIP_CALLS": str(tmp_path / "calls"),
         "REAL_GUNZIP": shutil.which("gunzip") or "gunzip",
+        **extra,
     }
     result = subprocess.run(
         ["bash", str(tmp_path / "restore-db.sh"), *args],
@@ -207,6 +213,21 @@ def test_restore_refuses_before_touching_the_database(
     result, log, _ = _run_restore(tmp_path, *args, content=content)
     assert result.returncode != 0
     assert log == ""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="bash scripts")
+def test_restore_does_not_guess_the_database_when_env_is_unreadable(tmp_path: Path) -> None:
+    broken = RESTORE_DOCKER.replace("  printf", "  exit 1; printf", 1)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    result, log, _ = _run_restore(tmp_path / "a", "--yes", "b.sql.gz", docker=broken, POSTGRES_PASSWORD="secret")
+    assert result.returncode != 0
+    assert "POSTGRES_DB" in result.stderr
+    assert log == ""
+    target = {"POSTGRES_PASSWORD": "secret", "POSTGRES_DB": "stage", "CK_DB_CONTAINER": "stage-1"}
+    result, log, _ = _run_restore(tmp_path / "b", "--yes", "b.sql.gz", docker=broken, **target)
+    assert result.returncode == 0, result.stderr
+    assert "stage-1 psql -U supabase_admin -d stage" in log
 
 
 def _has_compose() -> bool:

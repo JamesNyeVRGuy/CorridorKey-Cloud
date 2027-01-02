@@ -3,6 +3,7 @@
 # load_env NAME...: set the named variables the way docker compose reads them:
 # the environment wins over .env, which wins over the older .env.supabase.
 # The files are not run as shell code and no value is printed.
+# ENV_UNREAD is set to 1 when the files could not be read.
 load_env() {
   local files=() f all line name
   for f in .env.supabase .env; do
@@ -12,7 +13,8 @@ load_env() {
   # Compose warnings can quote parts of a password, so they are not shown.
   if ! all="$(echo 'services: {}' | docker compose -f - "${files[@]}" config --environment 2>/dev/null)"; then
     if [ -n "${POSTGRES_PASSWORD:-}" ]; then
-      echo "Warning: docker compose could not read .env. Using only the environment and the defaults." >&2
+      ENV_UNREAD=1
+      echo "Warning: docker compose could not read .env. Using only the environment and the defaults for: $*" >&2
       return 0
     fi
     echo "Error: docker compose could not read .env. Check the file, and that Docker Compose is up to date." >&2

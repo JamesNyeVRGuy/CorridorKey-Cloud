@@ -57,6 +57,11 @@ fi
 
 source scripts/env.sh
 load_env POSTGRES_PASSWORD POSTGRES_DB CK_DB_CONTAINER
+# A restore must not fall back to a default target when .env names another one.
+if [ "${ENV_UNREAD:-}" = 1 ] && { [ -z "${POSTGRES_DB:-}" ] || [ -z "${CK_DB_CONTAINER:-}" ]; }; then
+  echo "Error: Fix .env, or also set POSTGRES_DB and CK_DB_CONTAINER in the environment. Nothing was changed." >&2
+  exit 1
+fi
 
 DB="${POSTGRES_DB:-corridorkey}"
 PW="${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}"
