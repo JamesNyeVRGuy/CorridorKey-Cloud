@@ -214,6 +214,73 @@ def add_consumed(org_id: str, seconds: float) -> None:
     _change(org_id, "used", consumed=seconds)
 
 
+def settle(charge: dict[str, Any]) -> bool:
+    """Apply a job charge once, atomically recording its id in ``ck.credit_settlements``.
+
+    The ledger row, org debit, node credit and their ``usage_daily`` rows share
+    one transaction. Credit rows are updated in sorted org order so concurrent
+    settlements cannot deadlock. Returns True when this call applied the charge,
+    False when the id was already settled.
+    """
+    from .credit_guard import CREDIT_RATIO
+
+    settlement_id = str(charge.get("id") or "")
+    job_id = str(charge.get("job_id") or "")
+    if not settlement_id:
+        raise ValueError("Settlement charge is missing id")
+
+    debit_org = charge.get("debit_org") or None
+    debit_seconds = float(charge.get("debit_seconds") or 0.0)
+    credit_org = charge.get("credit_org") or None
+    credit_seconds = float(charge.get("credit_seconds") or 0.0)
+    if debit_seconds < 0 or credit_seconds < 0:
+        raise ValueError(f"Settlement charge {settlement_id} has negative seconds")
+
+    changes: list[tuple[str, str, float, float]] = []
+    if debit_org and debit_seconds > 0:
+        changes.append((str(debit_org), "used", 0.0, debit_seconds))
+    if credit_org and credit_seconds > 0:
+        changes.append((str(credit_org), "node", credit_seconds, 0.0))
+    changes.sort(key=lambda item: (item[0], item[1]))
+
+    with _pg_conn() as conn:
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO ck.credit_settlements (id, job_id)
+                   VALUES (%s, %s)
+                   ON CONFLICT (id) DO NOTHING
+                   RETURNING id""",
+                (settlement_id, job_id),
+            )
+            won = cur.fetchone() is not None
+            if won:
+                for org_id, kind, contributed, consumed in changes:
+                    _change_with_cursor(cur, org_id, kind, CREDIT_RATIO, contributed=contributed, consumed=consumed)
+        conn.commit()
+        return won
+
+
+def prune_settlements(keep_days: int = 90, exclude_ids: set[str] | None = None) -> int:
+    """Delete settlement ledger rows older than *keep_days*, keeping any id in *exclude_ids*."""
+    with _pg_conn() as conn:
+        with conn.cursor() as cur:
+            if exclude_ids:
+                cur.execute(
+                    """DELETE FROM ck.credit_settlements
+                       WHERE settled_at < NOW() - make_interval(days => %s)
+                         AND NOT (id = ANY(%s))""",
+                    (int(keep_days), list(exclude_ids)),
+                )
+            else:
+                cur.execute(
+                    """DELETE FROM ck.credit_settlements
+                       WHERE settled_at < NOW() - make_interval(days => %s)""",
+                    (int(keep_days),),
+                )
+            return cur.rowcount
+
+
 def get_all_credits() -> list[OrgCredits]:
     """Get credits for all orgs (admin view)."""
     with _pg_conn() as conn:

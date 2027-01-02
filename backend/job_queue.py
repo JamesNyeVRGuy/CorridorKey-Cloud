@@ -241,6 +241,7 @@ class GPUJobQueue:
         self._lock = threading.Lock()
         self._running_jobs: list[GPUJob] = []
         self._history: list[GPUJob] = []  # completed/cancelled/failed jobs for UI display
+        self._settlements: dict[str, dict[str, Any]] = {}  # waiting credit charges keyed by settlement id
         # Callbacks (set by UI or CLI)
         self.on_progress: ProgressCallback | None = None
         self.on_warning: WarningCallback | None = None
@@ -406,7 +407,7 @@ class GPUJobQueue:
                 self._running_jobs.append(job)
             logger.info(f"Job started [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
-    def complete_job(self, job: GPUJob) -> bool:
+    def complete_job(self, job: GPUJob, settlement: dict[str, Any] | None = None) -> bool:
         """Mark a running job as successfully completed. Returns False if not running."""
         with self._lock:
             if job.status != JobStatus.RUNNING or job not in self._running_jobs:
@@ -415,6 +416,8 @@ class GPUJobQueue:
             job.completed_at = time.time()
             self._running_jobs.remove(job)
             self._add_to_history(job)
+            if settlement is not None:
+                self._settlements[settlement["id"]] = dict(settlement)
             logger.info(f"Job completed [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
         # Emit AFTER lock release (Codex: no deadlock risk)
         if self.on_completion:
@@ -476,7 +479,7 @@ class GPUJobQueue:
             self._queue.insert(front, job)
             logger.info(f"Job requeued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
-    def mark_cancelled(self, job: GPUJob) -> bool:
+    def mark_cancelled(self, job: GPUJob, settlement: dict[str, Any] | None = None) -> bool:
         """Mark a running job as cancelled AND remove from running list. Returns False if not running."""
         with self._lock:
             if job.status != JobStatus.RUNNING or job not in self._running_jobs:
@@ -484,8 +487,24 @@ class GPUJobQueue:
             job.status = JobStatus.CANCELLED
             self._running_jobs.remove(job)
             self._add_to_history(job)
+            if settlement is not None:
+                self._settlements[settlement["id"]] = dict(settlement)
             logger.info(f"Job cancelled [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
             return True
+
+    def pending_settlements(self) -> list[dict[str, Any]]:
+        """Return waiting credit charges, oldest first."""
+        with self._lock:
+            items = [dict(v) for v in self._settlements.values()]
+        items.sort(key=lambda s: (float(s.get("created_at") or 0.0), str(s.get("id") or "")))
+        return items
+
+    def remove_settlement(self, settlement_id: str) -> None:
+        """Remove a settled credit charge by id."""
+        if not settlement_id:
+            return
+        with self._lock:
+            self._settlements.pop(settlement_id, None)
 
     def cancel_job(self, job: GPUJob) -> None:
         """Request cancellation of a specific job."""
