@@ -37,6 +37,19 @@ def safe_join(base: str, *parts: str) -> str:
     return resolved
 
 
+def child_dir(base: str, name: str, what: str) -> str:
+    """Path of the folder *name* directly inside *base*, or HTTP 404.
+
+    For names that come from a request: ``..``, slashes and links that leave
+    *base* are answered like a name that does not exist.
+    """
+    plain = bool(name) and not name.startswith(".") and not any(c in name for c in "/\\\0")
+    path = os.path.join(base, name) if plain else ""
+    if not plain or os.path.dirname(os.path.realpath(path)) != os.path.realpath(base):
+        raise HTTPException(status_code=404, detail=f"{what} '{name}' not found")
+    return path
+
+
 _MAX_ZIP_MEMBERS = 50_000  # sane limit for VFX sequences
 _MAX_EXTRACTED_BYTES = 20 * 1024**3  # 20 GB decompressed limit
 

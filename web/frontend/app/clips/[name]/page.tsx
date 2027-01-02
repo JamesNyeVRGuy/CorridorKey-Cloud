@@ -51,6 +51,7 @@ import {
   formatCreditsLeft,
   scaleEstimateMinutes,
 } from "@/lib/credits";
+import { listNeedsReload } from "@/lib/clipRefresh";
 import { getRetentionText } from "@/lib/retention";
 import { refreshClips, useClips } from "@/lib/stores/clips";
 import { useCredits } from "@/lib/stores/credits";
@@ -210,12 +211,14 @@ export default function ClipDetailPage() {
     if (next.frame_count > 0) setCostEstimates(estimates);
   }, []);
 
+  const listSeen = useRef("");
   const loadClip = useCallback(async () => {
     setError(null);
     try {
       const res = await fetchClip();
       applyClip(res.clip, res.estimates);
     } catch (e) {
+      listSeen.current = ""; // the next refresh of the clip list tries again
       setError(errMsg(e));
     } finally {
       setLoading(false);
@@ -252,17 +255,11 @@ export default function ClipDetailPage() {
       .catch(() => {});
   });
 
-  // Refresh when the clips store reports a state or preview revision change.
+  // Refresh when the clips store reports a new state, preview revision or deletion date.
   useEffect(() => {
     if (allClips.length === 0 || loading || !clip) return;
     const updated = allClips.find((c) => c.name === clipName);
-    if (
-      updated &&
-      (updated.state !== clip.state ||
-        (updated.preview_rev ?? "") !== (clip.preview_rev ?? ""))
-    ) {
-      void loadClip();
-    }
+    if (listNeedsReload(listSeen, updated, clip)) void loadClip();
   }, [allClips, loading, clip, clipName, loadClip]);
 
   const outputPasses = useMemo(() => resolveOutputPasses(clip), [clip]);
@@ -343,7 +340,7 @@ export default function ClipDetailPage() {
   async function deleteClip() {
     if (!clip) return;
     try {
-      await api.clips.delete(clip.name);
+      await api.clips.delete(clip.name, clip);
       await refreshClips();
       router.push("/clips");
     } catch (e) {
