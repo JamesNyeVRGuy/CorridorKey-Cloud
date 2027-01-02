@@ -934,12 +934,20 @@ def test_burst_of_alerts_uses_one_thread_and_fails_no_request(env):
 
 
 def test_full_mail_queue_delays_mails_and_logs_once(env, monkeypatch, caplog):
-    release, mails = threading.Event(), []
-    monkeypatch.setattr(email_mod, "send_email", lambda *a: release.wait(20) and (mails.append(a) or True))
+    sending, release, mails = threading.Event(), threading.Event(), []
+
+    def send(*a):
+        sending.set()
+        return release.wait(20) and (mails.append(a) or True)
+
+    monkeypatch.setattr(email_mod, "send_email", send)
     monkeypatch.setattr(node_tokens, "MAX_ALERT_EMAILS_PER_RECIPIENT", 0)  # no limit
     records = [env.new(label=str(i)) for i in range(120)]
     try:
-        for record in records:
+        # Once the thread holds a mail, it takes no more, so the queue fills up only once.
+        _use(env, records[0], HOME, MOVED)
+        assert sending.wait(20)
+        for record in records[1:]:
             _use(env, record, HOME, MOVED)
         assert node_tokens._mail_queue.full()
         assert caplog.text.count("Too many new-address mails are waiting") == 1
