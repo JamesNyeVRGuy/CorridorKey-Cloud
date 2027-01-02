@@ -104,16 +104,16 @@ def projects_root() -> str:
     return root
 
 
-def sanitize_stem(filename: str, max_len: int = 60) -> str:
+def sanitize_stem(filename: str, max_len: int = 60, default: str = "clip") -> str:
     """Clean a filename stem for use in folder names.
 
     Strips extension, replaces non-alphanumeric chars with underscores,
-    collapses runs, and truncates.
+    collapses runs, and truncates. Falls back to *default* when empty.
     """
     stem = os.path.splitext(filename)[0]
     stem = re.sub(r"[^\w\-]", "_", stem)
     stem = re.sub(r"_+", "_", stem).strip("_")
-    return stem[:max_len]
+    return stem[:max_len] or default
 
 
 def create_project(
@@ -372,7 +372,7 @@ def create_folder(project_dir: str, folder_name: str) -> str:
     """Create a named folder inside a project. Returns the folder path."""
     folders_dir = os.path.join(project_dir, "folders")
     os.makedirs(folders_dir, exist_ok=True)
-    clean = sanitize_stem(folder_name)
+    clean = sanitize_stem(folder_name, default="folder")
     folder_path, final_name = _dedupe_path(folders_dir, clean)
     os.makedirs(folder_path, exist_ok=True)
     # Update project.json
