@@ -5,6 +5,11 @@ import torch
 
 from tests._memory_storage import MemoryStorage
 
+# These copy AUTH_ENABLED from web.api.auth when they are first imported. Import them
+# before any test turns sign-in on, or the copy stays on for every later test.
+from web.api import credit_guard, ip_allowlist, org_isolation, storage_quota, tier_guard, tier_limits  # noqa: F401
+from web.api.routes import auth, nodes_mgmt, orgs  # noqa: F401
+
 
 def _has_gpu():
     """Check if any GPU backend (CUDA or MPS) is available."""
