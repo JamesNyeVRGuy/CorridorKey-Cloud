@@ -153,7 +153,7 @@ def test_backup_scripts_keep_their_names_dirs_and_retention(tmp_path: Path) -> N
     _fake_bin(
         tmp_path / "def",
         "mkdir",
-        f"#!/bin/bash\necho \"$*\" >> {mkdir_log}\nexit 1\n",
+        f'#!/bin/bash\necho "$*" >> {mkdir_log}\nexit 1\n',
     )
     res_def, _, _ = _run_backup(tmp_path / "def", "backup.sh", 0, use_env_dir=False)
     assert res_def.returncode != 0
