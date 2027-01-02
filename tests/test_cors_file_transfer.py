@@ -26,7 +26,7 @@ from web.api.app import _add_cors, _resolve_cors_origins
 @pytest.fixture(autouse=True)
 def _clear_cors_env(monkeypatch):
     """Every test starts with a clean env so nothing leaks between cases."""
-    for var in ("CK_CORS_ORIGINS", "CK_SITE_URL", "SITE_URL", "CKWEB_FILE_BASE"):
+    for var in ("CK_CORS_ORIGINS", "CK_SITE_URL", "SITE_URL", "CKWEB_FILE_BASE", "CK_ENVIRONMENT"):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -154,6 +154,63 @@ class TestEndToEnd:
             "http://localhost:3000",
             "http://127.0.0.1:3000",
         ]
+
+
+class TestEnvironmentDefaults:
+    @pytest.mark.parametrize("env", ["production", "prod", " Production "])
+    def test_production_excludes_localhost_for_real_site(self, monkeypatch, env):
+        monkeypatch.setenv("CK_ENVIRONMENT", env)
+        monkeypatch.setenv("CK_SITE_URL", "https://vfx.mystudio.com")
+        assert _resolve_cors_origins() == ["https://vfx.mystudio.com"]
+
+    def test_production_excludes_localhost_with_default_site(self, monkeypatch):
+        monkeypatch.setenv("CK_ENVIRONMENT", "production")
+        assert _resolve_cors_origins() == ["https://corridorkey.cloud"]
+
+    def test_production_excludes_localhost_with_file_base(self, monkeypatch):
+        monkeypatch.setenv("CK_ENVIRONMENT", "production")
+        monkeypatch.setenv("CK_SITE_URL", "https://corridorkey.cloud")
+        monkeypatch.setenv("CKWEB_FILE_BASE", "files.corridorkey.cloud")
+        assert _resolve_cors_origins() == [
+            "https://corridorkey.cloud",
+            "https://files.corridorkey.cloud",
+        ]
+
+    @pytest.mark.parametrize(
+        "site_url, expected",
+        [
+            ("http://localhost:3000", ["http://localhost:3000", "http://127.0.0.1:3000"]),
+            ("http://127.0.0.1:3000", ["http://127.0.0.1:3000", "http://localhost:3000"]),
+            ("http://[::1]:3000", ["http://[::1]:3000", "http://localhost:3000", "http://127.0.0.1:3000"]),
+            ("http://localhost:8080", ["http://localhost:8080", "http://localhost:3000", "http://127.0.0.1:3000"]),
+        ],
+    )
+    def test_production_keeps_localhost_when_site_is_localhost(self, monkeypatch, site_url, expected):
+        monkeypatch.setenv("CK_ENVIRONMENT", "production")
+        monkeypatch.setenv("CK_SITE_URL", site_url)
+        assert _resolve_cors_origins() == expected
+
+    @pytest.mark.parametrize("env", ["development", "staging"])
+    def test_non_production_includes_localhost(self, monkeypatch, env):
+        monkeypatch.setenv("CK_ENVIRONMENT", env)
+        monkeypatch.setenv("CK_SITE_URL", "https://vfx.mystudio.com")
+        assert _resolve_cors_origins() == [
+            "https://vfx.mystudio.com",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ]
+
+    def test_explicit_origins_win_in_production(self, monkeypatch):
+        monkeypatch.setenv("CK_ENVIRONMENT", "production")
+        monkeypatch.setenv("CK_SITE_URL", "https://vfx.mystudio.com")
+        monkeypatch.setenv("CK_CORS_ORIGINS", "https://app.example,http://localhost:3000")
+        assert _resolve_cors_origins() == ["https://app.example", "http://localhost:3000"]
+
+    def test_explicit_origins_win_over_localhost_site(self, monkeypatch):
+        monkeypatch.setenv("CK_ENVIRONMENT", "production")
+        monkeypatch.setenv("CK_SITE_URL", "http://localhost:3000")
+        monkeypatch.setenv("CK_CORS_ORIGINS", "https://app.example")
+        assert _resolve_cors_origins() == ["https://app.example"]
 
 
 class TestCredentials:

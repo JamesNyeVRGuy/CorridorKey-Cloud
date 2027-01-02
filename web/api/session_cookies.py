@@ -210,7 +210,9 @@ def wants_cookies(request: Request) -> bool:
 def origin_allowed(conn: HTTPConnection) -> bool:
     """True if the page that sent this request is ours.
 
-    Compares hosts, not schemes, so a TLS proxy in front cannot break it.
+    Checks host and port, and requires https when the request itself arrived
+    over https (or wss). On plain http the API cannot tell whether a TLS proxy
+    without CK_EDGE_TRUSTED_PROXIES sits in front, so an https origin is kept.
     """
     origin = conn.headers.get("Origin", "").strip().lower()
     try:
@@ -220,7 +222,10 @@ def origin_allowed(conn: HTTPConnection) -> bool:
             return False
         target = urlsplit(f"//{conn.headers.get('Host', '').strip().lower()}")
         if (source.hostname, source.port or default_port) == (target.hostname, target.port or default_port):
-            return True
+            url = getattr(conn, "url", None)
+            request_scheme = (getattr(url, "scheme", "") or "").lower()
+            if request_scheme not in ("https", "wss") or source.scheme == "https":
+                return True
     except ValueError:
         return False
 

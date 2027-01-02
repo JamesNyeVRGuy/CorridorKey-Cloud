@@ -7,6 +7,7 @@ import logging
 import os
 import threading
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
@@ -79,13 +80,30 @@ class _MediaAwareGZipMiddleware(GZipMiddleware):
 _app_start_time = 0.0
 
 
+_LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _is_production() -> bool:
+    return os.environ.get("CK_ENVIRONMENT", "development").strip().lower() in ("production", "prod")
+
+
+def _is_localhost_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOCALHOST_HOSTS
+
+
 def _resolve_cors_origins() -> list[str]:
     """Build the CORS allow_origins list from environment.
 
     Precedence:
       1. CK_CORS_ORIGINS (comma-separated) overrides everything else.
-      2. Otherwise derive from CK_SITE_URL / SITE_URL plus localhost variants,
-         so self-hosters on a custom domain work without extra CORS config.
+      2. Otherwise derive from CK_SITE_URL / SITE_URL. Localhost origins
+         (http://localhost:3000 and http://127.0.0.1:3000) are added only
+         outside production (CK_ENVIRONMENT) or when the site URL itself is
+         localhost.
       3. If CKWEB_FILE_BASE is set, its origin is appended (https:// assumed
          when it is a bare hostname) so cross-origin file-transfer preflights
          to the split host succeed.
@@ -101,7 +119,9 @@ def _resolve_cors_origins() -> list[str]:
             or os.environ.get("SITE_URL", "").strip()
             or "https://corridorkey.cloud"
         ).rstrip("/")
-        candidates = [site_url, "http://localhost:3000", "http://127.0.0.1:3000"]
+        candidates = [site_url]
+        if not _is_production() or _is_localhost_url(site_url):
+            candidates.extend(("http://localhost:3000", "http://127.0.0.1:3000"))
 
     file_base = os.environ.get("CKWEB_FILE_BASE", "").strip().rstrip("/")
     if file_base:
