@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from web.api import gotrue_admin
-from web.api.auth import is_banned
+from web.api.auth import AccountStoreUnavailable, is_banned
 from web.api.gotrue_admin import GoTrueError
 from web.api.routes import admin as admin_routes
 from web.api.routes import auth as auth_routes
@@ -144,7 +144,7 @@ class FakeGoTrue:
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(migrated_postgres, tmp_path, monkeypatch):
     from web.api import rate_limit
 
     auth_routes._resend_cooldowns.clear()
@@ -278,6 +278,29 @@ def test_login_overlays_local_tier(env):
     fake.grants = [_grant("pending")]
     r = client.post("/api/auth/login", json=LOGIN)
     assert r.json()["user"]["app_metadata"]["tier"] == "member"
+
+
+def _tier_unreadable(monkeypatch):
+    """Only the last lookup, the one for the tier, hits an unreachable database."""
+
+    def unavailable(_user_id, _claims):
+        raise AccountStoreUnavailable
+
+    monkeypatch.setattr("web.api.auth.account_state", unavailable)
+
+
+def test_login_and_me_answer_503_when_the_tier_cannot_be_read(env, monkeypatch):
+    """Not "pending": that sends a confirmed member to the confirm-your-email page."""
+    client, fake, store = env
+    store.record_signup(UID, "a@example.com")
+    store.set_tier(UID, "member")
+    fake.grants = [_grant("member")]
+    headers = _as_user(monkeypatch)
+    _tier_unreadable(monkeypatch)
+    login = client.post("/api/auth/login", json=LOGIN)
+    assert login.status_code == 503
+    assert "access_token" not in login.text
+    assert client.get("/api/auth/me", headers=headers).status_code == 503
 
 
 def test_approve_alias_activates_without_overwriting_approval(env):
@@ -1176,6 +1199,27 @@ def test_change_password_rotates_tokens_if_gotrue_invalidates_current_session(en
     assert fake.logout_calls == [("caller-token", "others"), ("fresh-at", "others")]
 
 
+def test_change_password_ends_other_sessions_even_if_the_tier_cannot_be_read(env, monkeypatch):
+    client, fake, store = env
+    store.record_signup(UID, "owner@example.com")
+    headers = _pw_auth(monkeypatch)
+    fake.grants = [
+        {"access_token": "temp-token", "user": {"id": UID}},
+        {"access_token": "fresh-at", "refresh_token": "fresh-rt", "user": {"id": UID, "app_metadata": {}}},
+    ]
+    fake.logout_exc = [GoTrueError(401, '{"msg":"session revoked"}'), None]
+    _tier_unreadable(monkeypatch)
+
+    r = client.put(
+        "/api/auth/password",
+        headers=headers,
+        json={"current_password": "old-password", "password": "new-password-1"},
+    )
+    assert r.status_code == 200
+    assert r.json()["other_sessions_revoked"] is True
+    assert fake.logout_calls == [("caller-token", "others"), ("fresh-at", "others")]
+
+
 def test_change_password_revokes_temp_session_when_update_fails(env, monkeypatch):
     client, fake, store = env
     store.record_signup(UID, "owner@example.com")
@@ -1489,23 +1533,20 @@ def test_password_change_warns_when_the_cutoff_cannot_be_saved(browsers, monkeyp
     assert len(attempts) == 2
 
 
-def test_reset_password_refuses_every_earlier_token(browsers, monkeypatch):
-    import time
-    import types
-
-    from web.api import users
+def test_reset_password_refuses_every_earlier_token(browsers):
+    from web.api.database import get_pg_conn
 
     client, _fake, store, a, b, closed = browsers
-    # Backdate the cut-off, so the later sign-in needs no waiting.
-    past = time.time() - 10
-    monkeypatch.setattr(users, "time", types.SimpleNamespace(time=lambda: past))
     ticket = auth_routes._issue_reset_ticket(UID)
     r = client.post("/api/auth/reset-password", json={"reset_token": ticket, "new_password": "new-pw-1234"})
     assert r.json() == {"status": "ok", "other_sessions_revoked": True}
     assert closed == [((UID, 4001), {"keep_session": ""})]
     for token in (a, b):
         assert client.get("/api/thing", headers=_bearer(token)).json() == REVOKED
-    # Signing in again gives a token from after the cut-off.
+    # Backdate the cut-off so the later sign-in token is not in the future.
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE ck.users SET tokens_valid_after = tokens_valid_after - 10 WHERE user_id = %s", (UID,))
     newer = _access_token("sess-c", iat=int(store.get_user(UID).tokens_valid_after) + 1)
     assert client.get("/api/thing", headers=_bearer(newer)).status_code == 200
 
@@ -1550,16 +1591,19 @@ def test_reset_without_a_local_record_has_nothing_to_warn_about(env):
     assert client.post("/api/auth/reset-password", json=body).json()["other_sessions_revoked"] is True
 
 
-def test_cutoff_never_moves_back(env, monkeypatch):
-    import types
-
-    from web.api import users
+def test_cutoff_never_moves_back(env):
+    from web.api.database import get_pg_conn
 
     _, _fake, store = env
     store.record_signup(UID, "owner@example.com")
-    monkeypatch.setattr(users, "time", types.SimpleNamespace(time=lambda: 1000))
-    store.revoke_tokens(UID, "first")
-    monkeypatch.setattr(users, "time", types.SimpleNamespace(time=lambda: 910))  # a slow replica
+    # Seed a cut-off ahead of Postgres's clock_timestamp(), like a faster replica wrote.
+    future = 4_000_000_000
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ck.users SET tokens_valid_after = %s, kept_session_id = 'first' WHERE user_id = %s",
+                (future, UID),
+            )
     store.revoke_tokens(UID, "second")
     record = store.get_user(UID)
-    assert (record.tokens_valid_after, record.kept_session_id) == (1000, "second")
+    assert (record.tokens_valid_after, record.kept_session_id) == (future, "second")

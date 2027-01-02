@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from web.api import node_tokens
+from web.api import database, node_tokens
 from web.api.auth import UserContext
 from web.api.routes import nodes as nodes_routes
 from web.api.routes import nodes_mgmt as mgmt_routes
@@ -22,8 +20,10 @@ REGISTER = {"name": "n", "host": "h", "gpu_name": "g", "vram_total_gb": 24, "vra
 
 
 @pytest.fixture
-def store(monkeypatch):
-    """The real token store on the in-memory storage backend."""
+def store(migrated_postgres, monkeypatch):
+    """The real token store on a fresh migrated Postgres database."""
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO ck.orgs (org_id, name, owner_id) VALUES ('org-a', 'Org A', 'user-a')")
     store = node_tokens.NodeTokenStore()
     monkeypatch.setattr(node_tokens, "_store", store)
     orgs = SimpleNamespace(get_org=lambda org_id, **_: org_id, list_deleted_orgs=lambda: [])
@@ -83,15 +83,19 @@ def _auth_on(monkeypatch, on=True):
 # --- At rest -------------------------------------------------------------------------------
 
 
-def test_raw_token_is_returned_once_and_never_stored(store, memory_storage):
+def test_raw_token_is_returned_once_and_never_stored(store):
     record = store.generate("org-a", "box", "user-a")
     assert record.to_dict()["token"] == record.token
     assert record.to_dict()["token_preview"] == record.token[:8] + "..."
 
     stored = store.validate(record.token, client_ip="198.51.100.1")
     assert stored.token == ""
-    assert record.token not in json.dumps(memory_storage.settings)
-    assert list(memory_storage.settings["node_tokens"]) == [node_tokens.hash_token(record.token)]
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT token_hash FROM ck.node_tokens")
+        assert cur.fetchall() == [(node_tokens.hash_token(record.token),)]
+        for table in ("node_tokens", "settings"):
+            cur.execute(f"SELECT COALESCE(string_agg(t::text, ' '), '') FROM ck.{table} t")
+            assert record.token not in cur.fetchone()[0]
     for listed in (stored.to_safe_dict(), stored.to_safe_dict(include_ips=True)):
         assert "token" not in listed and "token_hash" not in listed
 
@@ -232,17 +236,17 @@ def test_address_audit_is_limited_to_one_an_hour(store, audit, monkeypatch):
     assert len(audit) == 2
 
 
-def test_concurrent_requests_from_a_new_address_give_one_alert(store, audit, memory_storage, monkeypatch):
+def test_concurrent_requests_from_a_new_address_give_one_alert(store, audit):
     token = store.generate("org-a", "box", "user-a").token
     store.validate(token, client_ip="198.51.100.1")
 
-    def slow_read(key, default=None):
-        value = copy.deepcopy(memory_storage.settings.get(key, default))
-        time.sleep(0.02)
-        return value
+    barrier = threading.Barrier(8)
 
-    monkeypatch.setattr(memory_storage, "get_setting", slow_read)
-    threads = [threading.Thread(target=store.validate, args=(token, "203.0.113.9")) for _ in range(8)]
+    def run():
+        barrier.wait()
+        store.validate(token, "203.0.113.9")
+
+    threads = [threading.Thread(target=run) for _ in range(8)]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -254,9 +258,11 @@ def test_revoke_by_preview_prefers_a_live_token(store, monkeypatch):
     dead = store.generate("org-a", "dead", "user-a")
     live = store.generate("org-a", "live", "user-a")
     store.revoke(dead.token_hash)
-    tokens = store._load()
-    tokens[live.token_hash]["token_preview"] = dead.token_preview
-    store._save(tokens)
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE ck.node_tokens SET token_preview = %s WHERE token_hash = %s",
+            (dead.token_preview, live.token_hash),
+        )
     viewer = UserContext(user_id="u-0", email="p@example.com", tier="platform_admin")
     monkeypatch.setattr(mgmt_routes, "get_current_user", lambda _req: viewer)
     app = FastAPI()
@@ -264,6 +270,25 @@ def test_revoke_by_preview_prefers_a_live_token(store, monkeypatch):
 
     assert TestClient(app).delete(f"/api/farm/tokens/{dead.token_preview}").status_code == 200
     assert store.validate(live.token) is None
+
+
+def test_operations_fail_closed_without_postgres():
+    store = node_tokens.NodeTokenStore()
+    for call in (
+        lambda: store.generate("org-a", "box", "user-a"),
+        lambda: store.mark_used_by_node("h", "n1"),
+        lambda: store.list_for_org("org-a"),
+        store.list_all,
+        lambda: store.list_for_creator("user-a"),
+        lambda: store.reroll("h"),
+        lambda: store.dismiss_alert("h"),
+        lambda: store.defer_alert_email("h", 1.0),
+        lambda: store.revoke("h"),
+        lambda: store.delete("h"),
+    ):
+        with pytest.raises(RuntimeError, match="Postgres"):
+            call()
+    assert store.validate("any-token") is None
 
 
 @pytest.mark.parametrize(("shared", "warned"), [(SHARED, True), ("", False)])

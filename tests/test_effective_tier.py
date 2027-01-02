@@ -90,9 +90,12 @@ class TestEffectiveTier:
     def test_default_pending(self, store):
         assert effective_tier("u1", {}) == "pending"
 
-    def test_store_error_falls_back_to_jwt(self, store):
+    def test_store_error_is_neither_a_tier_nor_a_ban(self, store):
         store.raises = True
-        assert effective_tier("u1", {"app_metadata": {"tier": "platform_admin"}}) == "platform_admin"
+        with pytest.raises(auth.AccountStoreUnavailable):
+            effective_tier("u1", {"app_metadata": {"tier": "platform_admin"}})
+        with pytest.raises(auth.AccountStoreUnavailable):
+            auth.is_banned("u1")
 
 
 @pytest.fixture

@@ -13,7 +13,7 @@ TOKEN = "tok-owner-1"
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(migrated_postgres, tmp_path, monkeypatch):
     from web.api import node_tokens
 
     store = UserStore()
@@ -67,6 +67,21 @@ def test_unbanned_owner_passes_auth(env, method, url, body):
     client, _, record = env
     record.node_id = "n1"  # registered: routes other than /register need a bound token
     assert _call(client, method, url, body).status_code != 403
+
+
+@pytest.mark.parametrize(("method", "url", "body"), CALLS)
+def test_unreadable_account_is_a_503_not_a_ban(env, monkeypatch, method, url, body):
+    """The node drops a finished job's result after a 403, but retries after a 503."""
+    client, store, record = env
+    record.node_id = "n1"
+
+    def unavailable(_user_id):
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(store, "get_user", unavailable)
+    resp = _call(client, method, url, body)
+    assert resp.status_code == 503
+    assert "suspended" not in resp.json()["detail"]
 
 
 def test_next_job_gives_no_job_when_banned(env):

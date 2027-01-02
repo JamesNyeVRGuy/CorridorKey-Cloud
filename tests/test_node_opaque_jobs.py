@@ -196,7 +196,7 @@ def test_job_routes_reject(env, setup, method, path, kwargs):  # noqa: F811
 
 @pytest.mark.parametrize(("method", "path", "kwargs"), _ROUTES)
 def test_job_routes_reject_an_unbound_token(env, method, path, kwargs):  # noqa: F811
-    env.tokens[TOKEN_A].node_id = None
+    env.unbind(TOKEN_A)
     assert _call(env, method, env.job_a.id, path, kwargs).status_code == 403
 
 
@@ -249,7 +249,7 @@ def _write_frames(directory, names):
 
 
 @pytest.fixture
-def farm(tmp_path, monkeypatch):
+def farm(tmp_path, migrated_postgres, monkeypatch):
     """A real server app and a real agent, with every name carrying SECRET."""
     clips_dir = tmp_path / f"{SECRET}Org"
     clip_root = clips_dir / f"{SECRET}Project" / "clips" / f"{SECRET}Shot"

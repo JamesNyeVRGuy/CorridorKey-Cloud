@@ -18,7 +18,7 @@ from web.api.users import UserStore
 
 
 @pytest.fixture
-def store(tmp_path, monkeypatch):
+def store(migrated_postgres, monkeypatch):
 
     s = UserStore()
     monkeypatch.setattr("web.api.users.get_user_store", lambda: s)
@@ -48,9 +48,38 @@ def _member(store, uid, email="x@example.com", tier="member", at=None):
     if tier != "pending":
         store.set_tier(uid, tier, approved_by="admin-0")
     if at is not None:
-        users = store._blob_load()
-        users[uid]["signed_up_at"] = at
-        store._blob_save(users)
+        from web.api.database import get_pg_conn
+
+        with get_pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE ck.users SET signed_up_at = %s WHERE user_id = %s", (at, uid))
+
+
+def _seed_legacy_pg(rows: dict[str, dict]) -> None:
+    import json
+
+    from web.api.database import get_pg_conn
+
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("CREATE SCHEMA IF NOT EXISTS auth")
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS auth.users (
+                    id uuid PRIMARY KEY, email text, raw_app_meta_data jsonb,
+                    raw_user_meta_data jsonb, created_at timestamptz DEFAULT now()
+                )"""
+            )
+            cur.execute(
+                "INSERT INTO ck.settings (key, value) VALUES ('users', %s::jsonb) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                (json.dumps(rows),),
+            )
+            for uid, rec in rows.items():
+                cur.execute(
+                    "INSERT INTO auth.users (id, email, raw_app_meta_data) VALUES (%s, %s, %s::jsonb) "
+                    "ON CONFLICT (id) DO NOTHING",
+                    (uid, rec["email"], json.dumps({"tier": rec.get("tier", "pending")})),
+                )
 
 
 class TestBanStore:
@@ -79,20 +108,20 @@ class TestBanStore:
         _member(store, "u1")
         d = store.ban_user("u1", "admin-1", "why").to_dict()
         assert d["banned"] is True and d["banned_at"] > 0 and d["banned_by"] == "admin-1" and d["ban_reason"] == "why"
-        # to_dict output round-trips through the blob
         assert store.get_user("u1").banned
 
-    def test_legacy_blob_migration_is_one_shot_and_unban_survives(self, store):
-        store._storage.set_setting(
-            "users", {"legacy": {"user_id": "legacy", "email": "old@example.com", "tier": "rejected"}}
-        )
-        migrated = store.get_user("legacy")
+    def test_legacy_migration_is_one_shot_and_unban_survives(self, store):
+        legacy = "00000000-0000-0000-0000-000000000010"
+        new_v2 = "00000000-0000-0000-0000-000000000011"
+        _seed_legacy_pg({legacy: {"user_id": legacy, "email": "old@example.com", "tier": "rejected"}})
+        migrated = store.get_user(legacy)
         assert migrated.tier == "pending" and migrated.banned_by == "migration"
-        store.unban_user("legacy")
-        store.record_signup("new-v2", "new@example.com")
-        store._blob_load()
-        assert not store.get_user("legacy").banned
-        assert "new-v2" not in store._storage.get_setting("users_legacy_approvals", {})
+        store.unban_user(legacy)
+        store.record_signup(new_v2, "new@example.com")
+        store._migrated = False
+        store._ensure_migrated()
+        assert not store.get_user(legacy).banned
+        assert store.get_legacy_approval(new_v2) is None
 
     def test_activate_pending_is_atomic_under_concurrency(self, store, monkeypatch):
         from web.api.users import activate_user
@@ -110,24 +139,6 @@ class TestBanStore:
         assert store.get_user("pending").tier == "member"
 
     def test_legacy_snapshot_retry_excludes_new_v2_signup(self, store):
-        store._storage.set_setting(
-            "users",
-            {
-                "old": {"user_id": "old", "email": "old@example.com", "tier": "pending"},
-                "new": {
-                    "user_id": "new",
-                    "email": "new@example.com",
-                    "tier": "pending",
-                    "auth_v2_signup": True,
-                },
-            },
-        )
-        store._storage.set_setting("auth_v2_migrated", None)
-        store._blob_load()  # Retry after an earlier migration attempt failed before its marker.
-        snapshot = store._storage.get_setting("users_legacy_approvals", {})
-        assert "old" in snapshot
-        assert "new" not in snapshot
-
         class Cursor:
             def execute(self, query, params):
                 self.query, self.params = query, params
@@ -217,7 +228,6 @@ class TestBanStore:
                 raise
 
         monkeypatch.setattr(database, "get_pg_conn", get_conn)
-        store._use_pg = True
         store._ensure_migrated()
         assert not store._migrated and first.rolled_back
         store._ensure_migrated()
@@ -278,52 +288,61 @@ def test_admin_user_page_and_page_size(api, store):
 
 
 class TestLegacyMigration:
+    R1 = "00000000-0000-0000-0000-000000000001"
+    M1 = "00000000-0000-0000-0000-000000000002"
+    P1 = "00000000-0000-0000-0000-000000000003"
+
     def _seed(self, store):
-        store._storage.set_setting(
-            "users",
+        _seed_legacy_pg(
             {
-                "r1": {
-                    "user_id": "r1",
+                self.R1: {
+                    "user_id": self.R1,
                     "email": "r@x.com",
                     "tier": "rejected",
                     "signed_up_at": 5.0,
                     "approved_by": "old",
                 },
-                "m1": {"user_id": "m1", "email": "m@x.com", "tier": "member", "approved_at": 9.0, "approved_by": "adm"},
-                "p1": {"user_id": "p1", "email": "p@x.com", "tier": "pending"},
-            },
+                self.M1: {
+                    "user_id": self.M1,
+                    "email": "m@x.com",
+                    "tier": "member",
+                    "approved_at": 9.0,
+                    "approved_by": "adm",
+                },
+                self.P1: {"user_id": self.P1, "email": "p@x.com", "tier": "pending"},
+            }
         )
 
     def test_rejected_becomes_banned_pending(self, store):
         self._seed(store)
-        r = store.get_user("r1")
+        r = store.get_user(self.R1)
         assert r.tier == "pending" and r.banned and r.banned_by == "migration"
         assert r.ban_reason == "Rejected in legacy approval queue"
         assert r.approved_by == "old"  # approval data is never cleared
 
     def test_idempotent_run_twice(self, store):
         self._seed(store)
-        first = store.get_user("r1")
-        snap1 = store.get_legacy_approval("r1")
+        first = store.get_user(self.R1)
+        snap1 = store.get_legacy_approval(self.R1)
         # Change the live record between runs; the snapshot must not move.
-        store.set_tier("r1", "member", approved_by="someone")
-        again = store.get_user("r1")
+        store.set_tier(self.R1, "member", approved_by="someone")
+        again = store.get_user(self.R1)
         assert again.banned_at == first.banned_at and again.banned_by == "migration"
-        assert store.get_legacy_approval("r1") == snap1
-        assert store.get_legacy_approval("r1")["legacy_tier"] == "rejected"
+        assert store.get_legacy_approval(self.R1) == snap1
+        assert store.get_legacy_approval(self.R1)["legacy_tier"] == "rejected"
 
     def test_snapshot_created(self, store):
         self._seed(store)
         store.list_users()
-        m = store.get_legacy_approval("m1")
+        m = store.get_legacy_approval(self.M1)
         assert m["legacy_tier"] == "member" and m["approved_at"] == 9.0 and m["approved_by"] == "adm"
-        assert store.get_legacy_approval("p1")["legacy_tier"] == "pending"
+        assert store.get_legacy_approval(self.P1)["legacy_tier"] == "pending"
         assert store.get_legacy_approval("nobody") is None
 
     def test_activity_exposes_legacy_approval(self, api):
         client, store, _ = api
         self._seed(store)
-        r = client.get("/api/admin/users/m1/activity")
+        r = client.get(f"/api/admin/users/{self.M1}/activity")
         assert r.status_code == 200
         assert r.json()["legacy_approval"]["approved_by"] == "adm"
 

@@ -10,8 +10,7 @@ that generate / validate / revoke are atomic at the database level.
 Previously this module stored every token inside one JSON blob in
 ck.settings and did a non-atomic load -> mutate -> save on every call,
 which meant a revocation could be silently overwritten by a concurrent
-validate(). When Postgres is unavailable, the module falls back to the
-JSON storage backend (non-atomic, dev/test only).
+validate(). Postgres is required; there is no JSON fallback.
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ import queue
 import secrets
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -40,9 +40,18 @@ MAX_ALERT_EMAILS_PER_RECIPIENT = 5  # per day
 MAX_KNOWN_IPS = 20
 MAX_ALERT_ADDRESSES = 20  # unconfirmed addresses an open alert remembers
 MAX_LISTED_ADDRESSES = 5  # of those, how many the owner is shown
+_PG_REQUIRED = "CorridorKey needs Postgres for node tokens: set CK_DATABASE_URL"
 
-# The JSON fallback has no row locks.
-_json_lock = threading.Lock()
+
+@contextmanager
+def _pg_conn():
+    """Yield a Postgres connection or fail closed when Postgres is unavailable."""
+    from .database import get_pg_conn
+
+    with get_pg_conn() as conn:
+        if conn is None:
+            raise RuntimeError(_PG_REQUIRED)
+        yield conn
 
 
 def hash_token(token: str) -> str:
@@ -92,10 +101,6 @@ class NodeToken:
     # newest first. The last entry is always the one that opened the alert.
     alert: dict[str, Any] | None = None
     alert_emailed_at: float = 0.0
-
-    def _storage_dict(self) -> dict[str, Any]:
-        """Dict for storage. Never includes the raw token."""
-        return {name: getattr(self, name) for name in _COLUMNS}
 
     def _public_dict(self) -> dict[str, Any]:
         return {
@@ -277,41 +282,6 @@ def _email_new_address(record: NodeToken) -> bool:
     )
 
 
-def _last_known_ip(last_ip: str | None, known: dict[str, float]) -> str | None:
-    """Where the token was last used from before an alert. Never an address nobody confirmed."""
-    if last_ip in known:
-        return last_ip
-    return max(known, key=lambda k: known[k])
-
-
-def _track_address(data: dict, ip: str, now: float) -> bool:
-    """JSON fallback for the address part of _VALIDATE_SQL. Returns True for a never-seen address."""
-    key, alert = address_key(ip), data.get("alert")
-    known = data.get("known_ips") or {}
-    addresses = alert["addresses"] if alert else []
-    is_new = bool(known) and key not in known and all(a["key"] != key for a in addresses)
-    if is_new:
-        at = max(now, addresses[0]["at"] + 0.001) if addresses else now
-        addresses = [{"key": key, "ip": ip, "at": at}, *addresses]
-        if len(addresses) > MAX_ALERT_ADDRESSES:
-            del addresses[-2]
-        data["alert"] = {
-            "previous_ip": alert["previous_ip"] if alert else _last_known_ip(data.get("last_ip"), known),
-            "both_active": bool(alert and alert["both_active"]),
-            "mailed": False,
-            "count": (alert["count"] if alert else 0) + 1,
-            "addresses": addresses,
-        }
-    elif key in known or not known:
-        data["known_ips"] = {**known, key: now}
-        if alert:
-            alert["both_active"] = True
-    if data.get("last_ip") and data["last_ip"] != ip:
-        data["last_ip_changed_at"] = now
-    data["last_ip"] = ip
-    return is_new
-
-
 # One statement, so a concurrent revoke() cannot be overwritten and every
 # decision about the address is made under the row lock.
 #
@@ -405,26 +375,7 @@ _DISMISS_SQL = f"""
 
 
 class NodeTokenStore:
-    """Manages per-node authentication tokens."""
-
-    def __init__(self):
-        from .database import get_storage
-
-        self._storage = get_storage()
-
-    # -- JSON fallback helpers -------------------------------------------------
-
-    def _load(self) -> dict[str, dict]:
-        """Tokens keyed by hash."""
-        return self._storage.get_setting("node_tokens", {})
-
-    def _save(self, tokens: dict[str, dict]) -> None:
-        self._storage.set_setting("node_tokens", tokens)
-
-    @staticmethod
-    def _clean(data: dict) -> dict:
-        """Strip non-dataclass fields from stored data."""
-        return {k: v for k, v in data.items() if k in NodeToken.__dataclass_fields__}
+    """Manages per-node authentication tokens in Postgres."""
 
     @staticmethod
     def _new_record(org_id: str, label: str, created_by: str) -> NodeToken:
@@ -443,27 +394,18 @@ class NodeTokenStore:
 
     def generate(self, org_id: str, label: str, created_by: str) -> NodeToken:
         """Generate a new node token for an org."""
-        from .database import get_pg_conn
-
         record = self._new_record(org_id, label, created_by)
 
-        with get_pg_conn() as conn:
-            if conn is not None:
-                cur = conn.cursor()
-                cur.execute(
-                    """INSERT INTO ck.node_tokens
-                       (token_hash, token_preview, org_id, label, created_by, created_at,
-                        last_used_at, node_id, revoked)
-                       VALUES (%s, %s, %s, %s, %s, %s, 0, NULL, FALSE)""",
-                    (record.token_hash, record.token_preview, org_id, label, created_by, record.created_at),
-                )
-                cur.close()
-                return record
-
-        with _json_lock:
-            tokens = self._load()
-            tokens[record.token_hash] = record._storage_dict()
-            self._save(tokens)
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """INSERT INTO ck.node_tokens
+                   (token_hash, token_preview, org_id, label, created_by, created_at,
+                    last_used_at, node_id, revoked)
+                   VALUES (%s, %s, %s, %s, %s, %s, 0, NULL, FALSE)""",
+                (record.token_hash, record.token_preview, org_id, label, created_by, record.created_at),
+            )
+            cur.close()
         return record
 
     def validate(self, token: str, client_ip: str | None = None) -> NodeToken | None:
@@ -493,52 +435,29 @@ class NodeTokenStore:
         can_mail = _can_queue_mail()
 
         with get_pg_conn() as conn:
-            if conn is not None:
-                cur = conn.cursor()
-                cur.execute(
-                    _VALIDATE_SQL,
-                    {
-                        "now": now,
-                        "ip": client_ip,
-                        "key": address_key(client_ip) if client_ip else None,
-                        "hash": token_hash,
-                        "audit_before": audit_before,
-                        "email_before": email_before,
-                        "can_mail": can_mail,
-                        "max_addresses": MAX_ALERT_ADDRESSES,
-                    },
-                )
-                row = cur.fetchone()
-                cur.close()
-                if not row:
-                    return None
-                record = _row_to_token(row[:-3])
-                old_ip, audit_due, email_due = row[-3:]
-            else:
-                with _json_lock:
-                    tokens = self._load()
-                    data = tokens.get(token_hash)
-                    if not data or data.get("revoked"):
-                        return None
-                    from .orgs import get_org_store
-
-                    if get_org_store().get_org(data.get("org_id", "")) is None:
-                        return None
-                    old_ip = data.get("last_ip")
-                    is_new = bool(client_ip) and _track_address(data, client_ip, now)
-                    audit_due = is_new and data.get("ip_reported_at", 0.0) <= audit_before
-                    alert = data.get("alert")
-                    email_due = bool(
-                        can_mail and alert and not alert["mailed"] and data.get("alert_emailed_at", 0.0) <= email_before
-                    )
-                    if audit_due:
-                        data["ip_reported_at"] = now
-                    if email_due:
-                        data["alert_emailed_at"] = now
-                        alert["mailed"] = True
-                    data["last_used_at"] = now
-                    self._save(tokens)
-                    record = NodeToken(**self._clean(data))
+            if conn is None:
+                logger.error("Refusing node token check: %s", _PG_REQUIRED)
+                return None
+            cur = conn.cursor()
+            cur.execute(
+                _VALIDATE_SQL,
+                {
+                    "now": now,
+                    "ip": client_ip,
+                    "key": address_key(client_ip) if client_ip else None,
+                    "hash": token_hash,
+                    "audit_before": audit_before,
+                    "email_before": email_before,
+                    "can_mail": can_mail,
+                    "max_addresses": MAX_ALERT_ADDRESSES,
+                },
+            )
+            row = cur.fetchone()
+            cur.close()
+            if not row:
+                return None
+            record = _row_to_token(row[:-3])
+            old_ip, audit_due, email_due = row[-3:]
 
         # Outside the block above so the audit write does not hold a second connection.
         try:
@@ -552,90 +471,55 @@ class NodeTokenStore:
 
     def mark_used_by_node(self, token_hash: str, node_id: str) -> None:
         """Associate a token with a specific node after registration."""
-        from .database import get_pg_conn
-
-        with get_pg_conn() as conn:
-            if conn is not None:
-                cur = conn.cursor()
-                cur.execute(
-                    """UPDATE ck.node_tokens
-                       SET node_id = %s, last_used_at = %s
-                       WHERE token_hash = %s""",
-                    (node_id, time.time(), token_hash),
-                )
-                cur.close()
-                return
-
-        with _json_lock:
-            tokens = self._load()
-            if token_hash in tokens:
-                tokens[token_hash]["node_id"] = node_id
-                tokens[token_hash]["last_used_at"] = time.time()
-                self._save(tokens)
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """UPDATE ck.node_tokens
+                   SET node_id = %s, last_used_at = %s
+                   WHERE token_hash = %s""",
+                (node_id, time.time(), token_hash),
+            )
+            cur.close()
 
     def list_for_org(self, org_id: str) -> list[NodeToken]:
         """List all tokens for an org."""
-        from .database import get_pg_conn
-
-        with get_pg_conn() as conn:
-            if conn is not None:
-                cur = conn.cursor()
-                cur.execute(
-                    f"""SELECT {_SELECT_COLS} FROM ck.node_tokens
-                        WHERE org_id = %s
-                          AND EXISTS (
-                              SELECT 1 FROM ck.orgs o
-                              WHERE o.org_id = ck.node_tokens.org_id AND o.deleted_at IS NULL
-                          )""",
-                    (org_id,),
-                )
-                rows = cur.fetchall()
-                cur.close()
-                return [_row_to_token(r) for r in rows]
-
-        from .orgs import get_org_store
-
-        if get_org_store().get_org(org_id) is None:
-            return []
-        tokens = self._load()
-        return [NodeToken(**self._clean(v)) for v in tokens.values() if v.get("org_id") == org_id]
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                f"""SELECT {_SELECT_COLS} FROM ck.node_tokens
+                    WHERE org_id = %s
+                      AND EXISTS (
+                          SELECT 1 FROM ck.orgs o
+                          WHERE o.org_id = ck.node_tokens.org_id AND o.deleted_at IS NULL
+                      )""",
+                (org_id,),
+            )
+            rows = cur.fetchall()
+            cur.close()
+            return [_row_to_token(r) for r in rows]
 
     def list_all(self) -> list[NodeToken]:
         """List all tokens (platform admin)."""
-        from .database import get_pg_conn
-
-        with get_pg_conn() as conn:
-            if conn is not None:
-                cur = conn.cursor()
-                cur.execute(f"SELECT {_SELECT_COLS} FROM ck.node_tokens")
-                rows = cur.fetchall()
-                cur.close()
-                return [_row_to_token(r) for r in rows]
-
-        tokens = self._load()
-        return [NodeToken(**self._clean(v)) for v in tokens.values()]
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(f"SELECT {_SELECT_COLS} FROM ck.node_tokens")
+            rows = cur.fetchall()
+            cur.close()
+            return [_row_to_token(r) for r in rows]
 
     def list_for_creator(self, user_id: str, *, open_alerts_only: bool = False) -> list[NodeToken]:
         """Tokens a user created, newest first. The caller checks they still belong to the org."""
-        from .database import get_pg_conn
-
         if not user_id:
             return []
-        with get_pg_conn() as conn:
-            if conn is not None:
-                only = "AND alert IS NOT NULL AND revoked = FALSE" if open_alerts_only else ""
-                with conn.cursor() as cur:
-                    cur.execute(
-                        f"""SELECT {_SELECT_COLS} FROM ck.node_tokens
-                            WHERE created_by = %s {only} ORDER BY created_at DESC, token_hash""",
-                        (user_id,),
-                    )
-                    return [_row_to_token(r) for r in cur.fetchall()]
-
-        tokens = [NodeToken(**self._clean(v)) for v in self._load().values() if v.get("created_by") == user_id]
-        if open_alerts_only:
-            tokens = [t for t in tokens if t.alert and not t.revoked]
-        return sorted(tokens, key=lambda t: t.created_at, reverse=True)
+        with _pg_conn() as conn:
+            only = "AND alert IS NOT NULL AND revoked = FALSE" if open_alerts_only else ""
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""SELECT {_SELECT_COLS} FROM ck.node_tokens
+                        WHERE created_by = %s {only} ORDER BY created_at DESC, token_hash""",
+                    (user_id,),
+                )
+                return [_row_to_token(r) for r in cur.fetchall()]
 
     def reroll(self, token_hash: str) -> NodeToken | None:
         """Revoke a live token and issue its replacement in one step.
@@ -643,44 +527,28 @@ class NodeTokenStore:
         The replacement is not bound to a node. Returns None if the token is
         gone, already revoked (also by a concurrent re-roll) or in a deleted org.
         """
-        from .database import get_pg_conn
-
-        with get_pg_conn() as conn:
-            if conn is not None:
-                record = self._new_record("", "", "")
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """WITH old AS (
-                               UPDATE ck.node_tokens t SET revoked = TRUE
-                               WHERE t.token_hash = %s AND t.revoked = FALSE
-                                 AND EXISTS (
-                                     SELECT 1 FROM ck.orgs o WHERE o.org_id = t.org_id AND o.deleted_at IS NULL
-                                 )
-                               RETURNING t.org_id, t.label, t.created_by
-                           )
-                           INSERT INTO ck.node_tokens
-                               (token_hash, token_preview, org_id, label, created_by, created_at)
-                           SELECT %s, %s, org_id, label, created_by, %s FROM old
-                           RETURNING org_id, label, created_by""",
-                        (token_hash, record.token_hash, record.token_preview, record.created_at),
-                    )
-                    row = cur.fetchone()
-                if row is None:
-                    return None
-                record.org_id, record.label, record.created_by = row
-                return record
-
-        from .orgs import get_org_store
-
-        with _json_lock:
-            tokens = self._load()
-            old = tokens.get(token_hash)
-            if not old or old.get("revoked") or get_org_store().get_org(old.get("org_id", "")) is None:
+        with _pg_conn() as conn:
+            record = self._new_record("", "", "")
+            with conn.cursor() as cur:
+                cur.execute(
+                    """WITH old AS (
+                           UPDATE ck.node_tokens t SET revoked = TRUE
+                           WHERE t.token_hash = %s AND t.revoked = FALSE
+                             AND EXISTS (
+                                 SELECT 1 FROM ck.orgs o WHERE o.org_id = t.org_id AND o.deleted_at IS NULL
+                             )
+                           RETURNING t.org_id, t.label, t.created_by
+                       )
+                       INSERT INTO ck.node_tokens
+                           (token_hash, token_preview, org_id, label, created_by, created_at)
+                       SELECT %s, %s, org_id, label, created_by, %s FROM old
+                       RETURNING org_id, label, created_by""",
+                    (token_hash, record.token_hash, record.token_preview, record.created_at),
+                )
+                row = cur.fetchone()
+            if row is None:
                 return None
-            old["revoked"] = True
-            record = self._new_record(old["org_id"], old["label"], old["created_by"])
-            tokens[record.token_hash] = record._storage_dict()
-            self._save(tokens)
+            record.org_id, record.label, record.created_by = row
             return record
 
     def dismiss_alert(self, token_hash: str, at: float | None = None) -> bool | None:
@@ -690,98 +558,45 @@ class NodeTokenStore:
         added since. Returns False if one was and the alert stays open, and None
         if the token is gone or revoked.
         """
-        from .database import get_pg_conn
-
         now = time.time()
-        with get_pg_conn() as conn:
-            if conn is not None:
-                with conn.cursor() as cur:
-                    cur.execute(_DISMISS_SQL, {"at": at, "now": now, "hash": token_hash})
-                    row = cur.fetchone()
-                    return row[0] if row else None
-
-        with _json_lock:
-            tokens = self._load()
-            data = tokens.get(token_hash)
-            if not data or data.get("revoked"):
-                return None
-            alert = data.get("alert")
-            if alert:
-                if at is not None and alert["addresses"][0]["at"] != at:
-                    return False
-                known = {**data["known_ips"], **{a["key"]: now for a in _listed(alert["addresses"])}}
-                data["known_ips"] = dict(sorted(known.items(), key=lambda kv: kv[1], reverse=True)[:MAX_KNOWN_IPS])
-                data["alert"] = None
-                self._save(tokens)
-            return True
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(_DISMISS_SQL, {"at": at, "now": now, "hash": token_hash})
+                row = cur.fetchone()
+                return row[0] if row else None
 
     def defer_alert_email(self, token_hash: str, claimed_at: float) -> None:
         """Give back a mail that validate() claimed but that was not sent, to be tried again in an hour."""
-        from .database import get_pg_conn
-
         retry = claimed_at - ALERT_EMAIL_INTERVAL_SECONDS + ALERT_EMAIL_RETRY_SECONDS
-        with get_pg_conn() as conn:
-            if conn is not None:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """UPDATE ck.node_tokens
-                           SET alert = alert || '{"mailed": false}', alert_emailed_at = %s
-                           WHERE token_hash = %s AND alert_emailed_at = %s""",
-                        (retry, token_hash, claimed_at),
-                    )
-                return
-
-        with _json_lock:
-            tokens = self._load()
-            data = tokens.get(token_hash)
-            if data and data.get("alert_emailed_at") == claimed_at:
-                data["alert_emailed_at"] = retry
-                if data.get("alert"):
-                    data["alert"]["mailed"] = False
-                self._save(tokens)
+        with _pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE ck.node_tokens
+                       SET alert = alert || '{"mailed": false}', alert_emailed_at = %s
+                       WHERE token_hash = %s AND alert_emailed_at = %s""",
+                    (retry, token_hash, claimed_at),
+                )
 
     def revoke(self, token_hash: str) -> bool:
         """Revoke a token. Returns True if found."""
-        from .database import get_pg_conn
-
-        with get_pg_conn() as conn:
-            if conn is not None:
-                cur = conn.cursor()
-                cur.execute(
-                    "UPDATE ck.node_tokens SET revoked = TRUE WHERE token_hash = %s",
-                    (token_hash,),
-                )
-                found = cur.rowcount > 0
-                cur.close()
-                return found
-
-        with _json_lock:
-            tokens = self._load()
-            if token_hash not in tokens:
-                return False
-            tokens[token_hash]["revoked"] = True
-            self._save(tokens)
-            return True
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE ck.node_tokens SET revoked = TRUE WHERE token_hash = %s",
+                (token_hash,),
+            )
+            found = cur.rowcount > 0
+            cur.close()
+            return found
 
     def delete(self, token_hash: str) -> bool:
         """Delete a token entirely."""
-        from .database import get_pg_conn
-
-        with get_pg_conn() as conn:
-            if conn is not None:
-                cur = conn.cursor()
-                cur.execute("DELETE FROM ck.node_tokens WHERE token_hash = %s", (token_hash,))
-                found = cur.rowcount > 0
-                cur.close()
-                return found
-
-        with _json_lock:
-            tokens = self._load()
-            if token_hash not in tokens:
-                return False
-            del tokens[token_hash]
-            self._save(tokens)
-            return True
+        with _pg_conn() as conn:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM ck.node_tokens WHERE token_hash = %s", (token_hash,))
+            found = cur.rowcount > 0
+            cur.close()
+            return found
 
 
 # Singleton

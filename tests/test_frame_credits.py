@@ -108,6 +108,7 @@ class TestNodePricingAndCharging:
         )
         service = SimpleNamespace(scan_clips=lambda _d: list(clips))
         monkeypatch.setattr(nodes_routes, "_check_node_identity", lambda *_: None)
+        monkeypatch.setattr(nodes_routes, "_get_node_owner_id", lambda *_: None)
         monkeypatch.setattr(nodes_routes, "get_queue", lambda: queue)
         monkeypatch.setattr(nodes_routes, "get_node_state", lambda: node_state)
         monkeypatch.setattr(nodes_routes, "get_service", lambda: service)

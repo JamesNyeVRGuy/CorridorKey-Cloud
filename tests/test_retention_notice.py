@@ -123,7 +123,7 @@ def _make_app(current_user_box: list[auth_mod.UserContext]) -> FastAPI:
 
 def _add_user(user_store: UserStore, user_id: str, tier: str) -> auth_mod.UserContext:
     email = f"{user_id}@example.com"
-    user_store.record_signup(user_id=user_id, email=email)
+    user_store.record_signup(user_id, email)
     if tier != "pending":
         user_store.set_tier(user_id, tier)
     return auth_mod.UserContext(user_id=user_id, email=email, tier=tier)

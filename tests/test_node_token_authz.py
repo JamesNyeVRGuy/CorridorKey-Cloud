@@ -55,10 +55,29 @@ def _clip(root, name):
     return SimpleNamespace(name=name, root_path=str(root / name))
 
 
+def _seed_token(raw_token, org_id, *, created_by, node_id=None, label="", revoked=False):
+    from web.api import database
+    from web.api.node_tokens import PREVIEW_LENGTH, hash_token
+
+    with database.get_pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO ck.orgs (org_id, name, owner_id) VALUES (%s, %s, %s) ON CONFLICT (org_id) DO NOTHING",
+            (org_id, org_id, created_by),
+        )
+        cur.execute(
+            """INSERT INTO ck.node_tokens
+               (token_hash, token_preview, org_id, label, created_by, created_at, last_used_at, node_id, revoked)
+               VALUES (%s, %s, %s, %s, %s, 0, 0, %s, %s)""",
+            (hash_token(raw_token), raw_token[:PREVIEW_LENGTH], org_id, label, created_by, node_id, revoked),
+        )
+
+
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(tmp_path, migrated_postgres, monkeypatch):
     """Two orgs with one clip each; token A belongs to org-a, token B to org-b."""
-    from web.api import node_tokens
+    from web.api import database, node_tokens
+    from web.api import orgs as orgs_mod
+    from web.api.node_tokens import hash_token
 
     for org, clip in (("org-a", "shotA"), ("org-b", "shotB")):
         frames = tmp_path / org / clip / "Frames"
@@ -66,26 +85,25 @@ def env(tmp_path, monkeypatch):
         for i in range(3):
             (frames / f"{i:05d}.png").write_bytes(b"x")
 
-    tokens = {
-        TOKEN_A: SimpleNamespace(
-            token_hash=TOKEN_A, org_id="org-a", created_by="user-a", node_id="node-a", revoked=False, label="a"
-        ),
-        TOKEN_B: SimpleNamespace(
-            token_hash=TOKEN_B, org_id="org-b", created_by="user-b", node_id="node-b", revoked=False, label="b"
-        ),
-    }
-    store = SimpleNamespace(
-        validate=lambda t, client_ip=None: tokens.get(t),
-        list_all=lambda: list(tokens.values()),
-        mark_used_by_node=lambda token_hash, node_id: setattr(tokens[token_hash], "node_id", node_id),
-    )
-    monkeypatch.setattr(node_tokens, "get_node_token_store", lambda: store)
-    fake_orgs = SimpleNamespace(
-        list_deleted_orgs=lambda: [],
-        get_org=lambda oid, **_: SimpleNamespace(org_id=oid, owner_id=oid, personal=False, deleted_at=None),
-    )
-    monkeypatch.setattr("web.api.orgs.get_org_store", lambda: fake_orgs)
-    monkeypatch.setattr("web.api.credit_guard.get_org_store", lambda: fake_orgs)
+    monkeypatch.setattr(orgs_mod, "_org_store", None)
+    monkeypatch.setattr(node_tokens, "_store", None)
+    _seed_token(TOKEN_A, "org-a", created_by="user-a", node_id="node-a", label="a")
+    _seed_token(TOKEN_B, "org-b", created_by="user-b", node_id="node-b", label="b")
+    store = node_tokens.get_node_token_store()
+
+    def unbind(raw_token):
+        with database.get_pg_conn() as conn, conn.cursor() as cur:
+            cur.execute("UPDATE ck.node_tokens SET node_id = NULL WHERE token_hash = %s", (hash_token(raw_token),))
+
+    def revoke(raw_token):
+        assert store.revoke(hash_token(raw_token))
+
+    def node_id_of(raw_token):
+        with database.get_pg_conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT node_id FROM ck.node_tokens WHERE token_hash = %s", (hash_token(raw_token),))
+            row = cur.fetchone()
+            return row[0] if row else None
+
     monkeypatch.setattr(nodes_routes, "_AUTH_TOKEN", "")
     monkeypatch.setattr(nodes_routes, "_is_user_banned", lambda _owner: False)
     monkeypatch.setattr("web.api.auth.is_banned", lambda _owner: False)
@@ -124,7 +142,17 @@ def env(tmp_path, monkeypatch):
     app = FastAPI()
     app.include_router(nodes_routes.router)
     return SimpleNamespace(
-        client=TestClient(app), tokens=tokens, job_a=job_a, job_b=job_b, state=state, root=tmp_path, queue=queue
+        client=TestClient(app),
+        tokens=store,
+        add_token=_seed_token,
+        unbind=unbind,
+        revoke=revoke,
+        node_id=node_id_of,
+        job_a=job_a,
+        job_b=job_b,
+        state=state,
+        root=tmp_path,
+        queue=queue,
     )
 
 
@@ -218,7 +246,7 @@ def test_file_access_rejects_jobs_claimed_by_another_node(env):
     ],
 )
 def test_unbound_token_can_only_register(env, method, path):
-    env.tokens[TOKEN_A].node_id = None
+    env.unbind(TOKEN_A)
     kwargs = {"json": {"vram_free_gb": 1, "status": "idle"}} if method == "post" else {}
     r = getattr(env.client, method)(path, headers=_h(TOKEN_A), **kwargs)
     assert r.status_code == 403
@@ -231,7 +259,7 @@ REGISTER = {"name": "n", "host": "h", "gpu_name": "g", "vram_total_gb": 24, "vra
 
 
 def test_cannot_register_as_a_node_bound_to_another_token(env):
-    env.tokens[TOKEN_A].node_id = None
+    env.unbind(TOKEN_A)
     r = env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "node-b"})
     assert r.status_code == 403
     assert env.state.nodes["node-b"].org_id == "org-b"
@@ -239,8 +267,8 @@ def test_cannot_register_as_a_node_bound_to_another_token(env):
 
 
 def test_cannot_register_as_another_orgs_node_after_its_token_is_revoked(env):
-    env.tokens[TOKEN_B].revoked = True
-    env.tokens[TOKEN_A].node_id = None
+    env.revoke(TOKEN_B)
+    env.unbind(TOKEN_A)
     r = env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "node-b"})
     assert r.status_code == 403
     assert r.json()["detail"] == "This node id belongs to another owner"
@@ -249,7 +277,7 @@ def test_cannot_register_as_another_orgs_node_after_its_token_is_revoked(env):
 def test_cannot_take_over_an_online_legacy_node(env):
     legacy = NodeInfo(node_id="legacy-1", name="l", host="10.0.0.9")
     env.state.nodes["legacy-1"] = legacy
-    env.tokens[TOKEN_A].node_id = None
+    env.unbind(TOKEN_A)
     r = env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "legacy-1"})
     assert r.status_code == 403
     assert r.json()["detail"] == "This node id is in use by another node"
@@ -258,7 +286,7 @@ def test_cannot_take_over_an_online_legacy_node(env):
 def test_offline_legacy_node_can_move_to_a_token(env):
     legacy = NodeInfo(node_id="legacy-1", name="l", host="10.0.0.9", last_heartbeat=0)
     env.state.nodes["legacy-1"] = legacy
-    env.tokens[TOKEN_A].node_id = None
+    env.unbind(TOKEN_A)
     r = env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "legacy-1"})
     assert r.status_code == 200
 
@@ -269,10 +297,10 @@ def test_owner_can_re_register_its_own_node(env):
 
 
 def test_fresh_token_registers_a_new_node_id(env):
-    env.tokens[TOKEN_A].node_id = None
+    env.unbind(TOKEN_A)
     r = env.client.post("/api/nodes/register", headers=_h(TOKEN_A), json={**REGISTER, "node_id": "brand-new"})
     assert r.status_code == 200
-    assert env.tokens[TOKEN_A].node_id == "brand-new"
+    assert env.node_id(TOKEN_A) == "brand-new"
 
 
 # --- Redaction -----------------------------------------------------------------------------
