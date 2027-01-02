@@ -195,12 +195,19 @@ class UserStore:
                     cur.close()
                     return
 
+                # One replica at a time. This must be a session lock taken before
+                # the transaction: inside REPEATABLE READ, waiting for the lock
+                # would already fix the snapshot, so the waiter would still see
+                # the old rows and fail with a serialization error.
+                lock_key = "ck:user-store-migration:v2"
+                cur.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock_key,))
+
                 # Keep the snapshot and completion marker atomic. This pooled
                 # connection normally runs in autocommit mode, so switch to a
                 # real transaction before selecting the isolation level.
-                conn.autocommit = False
-                conn.set_session(isolation_level="REPEATABLE READ")
                 try:
+                    conn.autocommit = False
+                    conn.set_session(isolation_level="REPEATABLE READ")
                     # The legacy approval migration (snapshot + rejected -> banned)
                     # runs exactly once, tracked by a marker in ck.settings.
                     cur.execute("SELECT 1 FROM ck.settings WHERE key = %s", (MIGRATION_MARKER_KEY,))
@@ -408,12 +415,17 @@ class UserStore:
                             (MIGRATION_MARKER_KEY, json.dumps({"at": time.time()})),
                         )
 
-                    cur.close()
                     conn.commit()
                 finally:
-                    conn.rollback()
-                    conn.set_session(isolation_level="DEFAULT")
-                    conn.autocommit = True
+                    try:
+                        conn.rollback()
+                        conn.set_session(isolation_level="DEFAULT")
+                        conn.autocommit = True
+                    finally:
+                        try:
+                            cur.execute("SELECT pg_advisory_unlock(hashtext(%s))", (lock_key,))
+                        finally:
+                            cur.close()
             self._migrated = True
             logger.info("ck.users migration/backfill complete")
         except Exception as e:

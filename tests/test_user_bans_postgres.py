@@ -133,6 +133,86 @@ def test_ensure_migrated_commits_and_releases_user_locks(postgres_dsn, monkeypat
         app_conn.close()
 
 
+def test_concurrent_ensure_migrated_serializes_before_repeatable_read(postgres_dsn):
+    import threading
+
+    setup = psycopg2.connect(postgres_dsn)
+    setup.autocommit = True
+    with setup.cursor() as cur:
+        cur.execute("DROP SCHEMA IF EXISTS ck CASCADE; DROP SCHEMA IF EXISTS auth CASCADE")
+        cur.execute("CREATE SCHEMA ck; CREATE SCHEMA auth")
+        cur.execute(
+            "CREATE TABLE auth.users (id uuid PRIMARY KEY, email text, raw_app_meta_data jsonb, "
+            "raw_user_meta_data jsonb, created_at timestamptz DEFAULT now())"
+        )
+        cur.execute("CREATE TABLE ck.settings (key text PRIMARY KEY, value jsonb)")
+        cur.execute(
+            """CREATE TABLE ck.users (
+                user_id text PRIMARY KEY, email text NOT NULL, tier text NOT NULL DEFAULT 'pending',
+                name text NOT NULL DEFAULT '', company text NOT NULL DEFAULT '', role text NOT NULL DEFAULT '',
+                use_case text NOT NULL DEFAULT '', signed_up_at double precision NOT NULL DEFAULT 0,
+                approved_at double precision NOT NULL DEFAULT 0, approved_by text NOT NULL DEFAULT '',
+                banned_at double precision, banned_by text, ban_reason text
+            )"""
+        )
+        cur.execute(
+            """CREATE TABLE ck.legacy_user_approvals (
+                user_id text PRIMARY KEY, email text, legacy_tier text, signed_up_at double precision,
+                approved_at double precision, approved_by text, migrated_at double precision
+            )"""
+        )
+        cur.execute(
+            "INSERT INTO auth.users(id, email, raw_app_meta_data) VALUES (%s, %s, %s::jsonb)",
+            (str(uuid.uuid4()), "concurrent@example.test", '{"tier":"member"}'),
+        )
+    setup.close()
+
+    barrier = threading.Barrier(2)
+    errors = []
+    local = threading.local()
+
+    @contextmanager
+    def get_thread_conn():
+        yield local.conn
+
+    original_get_pg_conn = database.get_pg_conn
+    database.get_pg_conn = get_thread_conn
+
+    def run_migration():
+        conn = psycopg2.connect(postgres_dsn)
+        conn.autocommit = True
+        local.conn = conn
+        store = UserStore()
+        store._use_pg = True
+        try:
+            barrier.wait(timeout=10)
+            store._ensure_migrated()
+            if not store._migrated:
+                errors.append("migration did not complete")
+        except Exception as exc:
+            errors.append(repr(exc))
+        finally:
+            conn.close()
+
+    threads = [threading.Thread(target=run_migration) for _ in range(2)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+    finally:
+        database.get_pg_conn = original_get_pg_conn
+
+    with psycopg2.connect(postgres_dsn) as observer:
+        with observer.cursor() as cur:
+            cur.execute("SELECT count(*) FROM ck.users")
+            assert cur.fetchone() == (1,)
+            cur.execute("SELECT count(*) FROM ck.settings WHERE key = 'auth_v2_migrated'")
+            assert cur.fetchone() == (1,)
+
+
 def _fresh_schema(conn, *, gotrue_ban_column: bool) -> str:
     banned_until = ", banned_until timestamptz" if gotrue_ban_column else ""
     with conn.cursor() as cur:
