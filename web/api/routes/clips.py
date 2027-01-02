@@ -24,7 +24,7 @@ from backend.frame_numbers import FRAME_EXTS, SUPPORTED_FRAMES_TEXT, is_sidecar_
 from backend.project import compute_clip_preview_rev, is_image_file
 
 from .. import media_sandbox
-from ..clip_retention import load_retention_context
+from ..clip_retention import hold_retention_for_move, load_retention_context
 from ..deps import get_service
 from ..distributed import SharedLock
 from ..org_isolation import resolve_clips_dir, resolve_org_id
@@ -615,6 +615,7 @@ def move_clip(name: str, target_project: str, request: Request, target_folder: s
         raise HTTPException(status_code=403, detail="Path outside projects directory")
 
     try:
+        hold_retention_for_move(clip.root_path)
         # Move the clip directory
         shutil.move(clip.root_path, dest)
         logger.info(f"Moved clip '{name}': {clip.root_path} → {dest}")

@@ -20,7 +20,7 @@ from backend.project import (
     write_project_json,
 )
 
-from ..clip_retention import load_retention_context
+from ..clip_retention import hold_retention_for_move, load_retention_context
 from ..org_isolation import resolve_clips_dir, resolve_org_id
 from ..tier_guard import require_member
 from .clips import _clip_to_schema
@@ -233,6 +233,7 @@ def delete_folder(project_name: str, folder_name: str, request: Request):
     for item in os.listdir(folder_path):
         item_path = os.path.join(folder_path, item)
         if os.path.isdir(item_path) and not item.startswith("."):
+            hold_retention_for_move(item_path)
             move_clip_to_folder(project_dir, item, None)
     # Remove the now-empty folder
     if os.path.isdir(folder_path):
