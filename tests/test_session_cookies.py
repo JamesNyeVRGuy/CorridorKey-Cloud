@@ -370,6 +370,42 @@ def test_origin_allowed(monkeypatch, host, origin, allowed):
     assert session_cookies.origin_allowed(SimpleNamespace(headers={"Host": host, "Origin": origin})) is allowed
 
 
+@pytest.mark.parametrize(
+    "scheme, host, origin, allowed",
+    [
+        ("https", "ck.example", "https://ck.example", True),
+        ("https", "ck.example", "http://ck.example", False),
+        ("wss", "ck.example", "https://ck.example", True),
+        ("wss", "ck.example", "http://ck.example", False),
+        # Behind a TLS proxy without CK_EDGE_TRUSTED_PROXIES the API sees http/ws.
+        ("http", "ck.example", "https://ck.example", True),
+        ("ws", "ck.example", "https://ck.example", True),
+        ("http", "ck.example", "http://ck.example", True),
+        ("http", "localhost:3000", "http://localhost:3000", True),
+    ],
+)
+def test_origin_allowed_scheme(monkeypatch, scheme, host, origin, allowed):
+    monkeypatch.setenv("CK_ENVIRONMENT", "production")
+    monkeypatch.setenv("CK_SITE_URL", SITE)
+    conn = SimpleNamespace(url=SimpleNamespace(scheme=scheme), headers={"Host": host, "Origin": origin})
+    assert session_cookies.origin_allowed(conn) is allowed
+
+
+def test_http_origin_rejected_on_https_cookie_write(env, monkeypatch):
+    monkeypatch.setenv("CK_ENVIRONMENT", "production")
+    client = _signed_in(env)
+    r = client.post("/api/thing", headers={"Origin": "http://ck.example"})
+    assert r.status_code == 403 and r.json()["code"] == "bad_origin"
+
+
+def test_https_origin_allowed_behind_untrusted_proxy(env, monkeypatch):
+    monkeypatch.setenv("CK_ENVIRONMENT", "production")
+    proxy_client = TestClient(env.app, base_url="http://ck.example")
+    proxy_client.cookies.set(ACCESS, _token())
+    r = proxy_client.post("/api/thing", headers={"Origin": SITE})
+    assert r.status_code == 200
+
+
 # ── What a cookie opens ──────────────────────────────────────────────
 
 

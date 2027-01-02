@@ -836,8 +836,9 @@ SITE_URL=https://vfx.mystudio.com
 The compose files pass it to the API as `CK_SITE_URL`. Setting `CK_SITE_URL` in
 `.env` has no effect.
 
-The CORS origin list is derived from `SITE_URL` automatically, plus
-`http://localhost:3000` and `http://127.0.0.1:3000` for local dev. If you
+The CORS origin list is derived from `SITE_URL` automatically.
+`http://localhost:3000` and `http://127.0.0.1:3000` are added only outside
+production (`CK_ENVIRONMENT`) or when `SITE_URL` itself is localhost. If you
 need a different allow-list, set `CK_CORS_ORIGINS` explicitly as a
 comma-separated list; it overrides the derived default. The
 `CKWEB_FILE_BASE` value is always appended if set.
