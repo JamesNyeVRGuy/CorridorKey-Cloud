@@ -507,8 +507,7 @@ class OrgStore:
                         raise OrgRestoreExpired(org_id)
                     if not org.personal and limit is not None:
                         cur.execute(
-                            "SELECT COUNT(*) FROM ck.orgs "
-                            "WHERE owner_id = %s AND NOT personal AND deleted_at IS NULL",
+                            "SELECT COUNT(*) FROM ck.orgs WHERE owner_id = %s AND NOT personal AND deleted_at IS NULL",
                             (org.owner_id,),
                         )
                         if cur.fetchone()[0] >= limit:
