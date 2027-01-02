@@ -39,7 +39,7 @@ trap 'rm -f "$PARTIAL"' EXIT
 # Dump the ck schema (app data) and auth schema (user accounts)
 PGPASSWORD="$PW" docker exec -e PGPASSWORD "$CONTAINER" \
   pg_dump -U supabase_admin -d "$DB" \
-  --schema=ck --schema=auth \
+  --strict-names --schema=ck --schema=auth \
   --no-owner --no-privileges \
   | gzip > "$PARTIAL"
 mv "$PARTIAL" "$BACKUP_FILE"

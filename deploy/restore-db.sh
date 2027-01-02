@@ -26,7 +26,10 @@ for arg in "$@"; do
   case "$arg" in
     --yes) ASSUME_YES=1 ;;
     -*) echo "$USAGE" >&2; exit 1 ;;
-    *) BACKUP_FILE="$arg" ;;
+    *)
+      [ -z "$BACKUP_FILE" ] || { echo "Give one backup file only. $USAGE" >&2; exit 1; }
+      BACKUP_FILE="$arg"
+      ;;
   esac
 done
 [ -n "$BACKUP_FILE" ] || { echo "$USAGE" >&2; exit 1; }
@@ -77,15 +80,18 @@ echo "[$(date)] Restoring from $BACKUP_FILE..."
 
 # One explicit transaction: COMMIT is the last line, so a stream that is cut
 # short changes nothing. (psql -1 would commit whatever had arrived.)
+# set -e does not apply inside this function, because it is called from an
+# "if": every step needs its own "|| return 1", or COMMIT is sent after a
+# failed read.
 restore_sql() {
-  cat <<'SQL'
+  cat <<'SQL' || return 1
 BEGIN;
 SET LOCAL client_min_messages = warning;
 DROP SCHEMA IF EXISTS ck CASCADE;
 -- Set the live sign-in tables aside, so the backup can load its own copy.
 ALTER SCHEMA auth RENAME TO auth_live;
 SQL
-  gunzip -c "$BACKUP_FILE"
+  gunzip -c "$BACKUP_FILE" || return 1
   cat <<'SQL'
 -- Move the rows from the loaded copy into the live tables. Their owners,
 -- grants and links from other schemas stay as they are.

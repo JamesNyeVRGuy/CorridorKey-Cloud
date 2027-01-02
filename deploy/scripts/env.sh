@@ -11,6 +11,10 @@ load_env() {
   [ "${#files[@]}" -gt 0 ] || return 0
   # Compose warnings can quote parts of a password, so they are not shown.
   if ! all="$(echo 'services: {}' | docker compose -f - "${files[@]}" config --environment 2>/dev/null)"; then
+    if [ -n "${POSTGRES_PASSWORD:-}" ]; then
+      echo "Warning: docker compose could not read .env. Using only the environment and the defaults." >&2
+      return 0
+    fi
     echo "Error: docker compose could not read .env. Check the file, and that Docker Compose is up to date." >&2
     return 1
   fi
