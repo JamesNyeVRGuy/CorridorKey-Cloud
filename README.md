@@ -4,7 +4,7 @@
 
 **Free AI green screen keying, powered by GPUs the community shares.**
 
-[**corridorkey.cloud**](https://corridorkey.cloud) · [Free credits](#free-credits) · [Share your GPU](#share-your-gpu) · [Self-host](#self-host) · [Discord](https://discord.gg/nzz5ecPwCM)
+[**corridorkey.cloud**](https://corridorkey.cloud) · [Discord](https://discord.gg/nzz5ecPwCM)
 
 ![Status](https://corridorkey.cloud/api/status/badge)
 
@@ -14,7 +14,7 @@
 
 CorridorKey Cloud runs [CorridorKey](https://github.com/nikopueringer/CorridorKey2.0) in your browser. Upload a green screen shot, and a GPU in the community network keys it and returns EXR files that are ready for compositing. You don't need a GPU or an installation.
 
-CorridorKey is the open keying model by Niko Pueringer and [Corridor Crew](https://www.youtube.com/@CorridorCrew). It started with the [original CorridorKey](https://github.com/nikopueringer/CorridorKey), and version 2.0 was designed and trained by Zachary Harris together with Corridor Digital. They give the model away for free. This project adds a shared GPU network, so artists can use it without paying each other for computing time.
+CorridorKey is the open keying model by [Corridor Crew](https://www.youtube.com/@CorridorCrew). It started with the [original CorridorKey](https://github.com/nikopueringer/CorridorKey), and version 2.0 was designed and trained by Zachary Harris together with Corridor Digital. They give the model away for free. This project adds a shared GPU network, so artists can use it without paying each other for computing time.
 
 [corridorkey.cloud](https://corridorkey.cloud) is the public site that runs this code. You can also [host your own](#self-host). This is a community project, not an official Corridor Digital product.
 
