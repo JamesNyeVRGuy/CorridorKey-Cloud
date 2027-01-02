@@ -36,7 +36,7 @@ sh scripts/generate-keys.sh --update-env
 #    docker compose -f docker-compose.dev.yml --env-file .env up -d --build
 
 # 5. Create the first admin user
-./create-admin.sh admin@example.com
+./create-admin.sh admin@example.com '<password>'
 ```
 
 ## Environment Configuration
@@ -471,10 +471,10 @@ You need ANON_KEY and SERVICE_ROLE_KEY. Generate them using the JWT_SECRET:
 After the stack is up:
 
 ```bash
-./create-admin.sh
+./create-admin.sh <email> <password>
 ```
 
-This creates the first `platform_admin` user via GoTrue's admin API, bypassing GoTrue's disabled public signup.
+This creates the first `platform_admin` user via GoTrue's admin API, bypassing GoTrue's disabled public signup. If you omit the password in a terminal, the script prompts for it twice without echo; non-interactive runs must pass it.
 
 ### 3. Invite Users
 
@@ -1220,9 +1220,9 @@ networks:
 docker compose -f docker-compose.dev.yml -f docker-compose.monitoring.yml --env-file .env up -d
 ```
 
-Set `CK_METRICS_ENABLED=true` and `CK_API_INTERNAL_BIND=0.0.0.0` in `.env` (keep port `3001` unpublished so only Prometheus on the internal network can scrape it). Access:
+Set `CK_METRICS_ENABLED=true`, `CK_API_INTERNAL_BIND=0.0.0.0` and `GF_ADMIN_PASSWORD` in `.env` before starting monitoring. `GF_ADMIN_PASSWORD` is required. Grafana (3001), Prometheus (9090) and Loki (3100) bind to `127.0.0.1` by default; set `MONITORING_BIND_ADDR` only for a trusted network. Existing `grafana-data` volumes keep their stored password; reset it with `docker exec <grafana-container> grafana cli admin reset-admin-password <new-password>`. Access:
 
-- Grafana: `http://localhost:3001` (admin/admin — change in `.env`)
+- Grafana: `http://127.0.0.1:3001` (user `GF_ADMIN_USER`, default `admin`; password `GF_ADMIN_PASSWORD`)
 - Prometheus: `http://localhost:9090`
 
 ### With an external Prometheus

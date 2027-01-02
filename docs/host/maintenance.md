@@ -37,7 +37,9 @@ Back up three things:
 `./prod-up.sh --with-monitoring` adds Prometheus, Grafana and Loki. Before you use it:
 
 - set `CK_METRICS_ENABLED=true` and `CK_API_INTERNAL_BIND=0.0.0.0` in `.env`
-- change the Grafana password, which is `admin` by default, with `GF_ADMIN_PASSWORD`
-- keep ports 3001, 9090 and 3100 closed to the outside
+- set `GF_ADMIN_PASSWORD` in `.env`; it is required to start monitoring
+- ports 3001, 9090 and 3100 bind to `127.0.0.1` by default
+
+Grafana keeps its password in the `grafana-data` volume after its first start. To change it on an existing install, run `docker exec <grafana-container> grafana cli admin reset-admin-password <new-password>`.
 
 See [monitoring setup](https://github.com/JamesNyeVRGuy/CorridorKey-Cloud/blob/main/deploy/DEPLOY.md#monitoring-setup).

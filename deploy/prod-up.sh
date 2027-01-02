@@ -111,4 +111,4 @@ $COMPOSE up -d
 echo ""
 echo "CorridorKey:  http://localhost:${CK_PORT:-3000}"
 echo ""
-echo "First time? Run: ./create-admin.sh"
+echo "First time? Run: ./create-admin.sh <email> <password>"
