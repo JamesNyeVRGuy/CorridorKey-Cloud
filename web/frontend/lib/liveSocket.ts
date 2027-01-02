@@ -53,10 +53,10 @@ export interface SocketLike {
 
 export interface LiveSocketDeps {
 	createSocket(): SocketLike;
-	/** Token for the auth message; null when there is none (auth disabled). */
+	/** Token for the auth message; null to use the session cookie. */
 	getToken(): Promise<string | null>;
-	/** The server refused the token. Resolve true if reconnecting is worthwhile. */
-	recoverAuth(): Promise<boolean>;
+	/** The server refused the sign-in. Renew it. */
+	recoverAuth(): Promise<'ok' | 'later' | 'over'>;
 	/** The session is over: send the user to login. */
 	expireSession(): void;
 	isHidden(): boolean;
@@ -152,14 +152,17 @@ export function createLiveSocket(deps: LiveSocketDeps) {
 
 	async function handleAuthClose() {
 		halted = true;
+		// Refused right after a renewal. API requests decide whether the session is over.
+		if (authRetried) return;
 		const started = generation;
-		const retry = !authRetried && (await deps.recoverAuth());
+		const state = await deps.recoverAuth();
 		if (started !== generation) return;
-		if (!retry) {
+		if (state === 'over') {
 			deps.expireSession();
 			return;
 		}
-		authRetried = true;
+		// `later` says nothing about the session, so keep trying.
+		authRetried = state === 'ok';
 		halted = false;
 		scheduleReconnect();
 	}

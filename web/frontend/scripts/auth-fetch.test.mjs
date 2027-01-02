@@ -25,25 +25,30 @@ registerHooks({
 	},
 });
 
-const { authFetch } = await import('../lib/api.ts');
+const { api, authFetch } = await import('../lib/api.ts');
 const { adminFetch } = await import('../app/admin/adminFetch.ts');
 const { loadUserOrgs, useOrgs } = await import('../lib/stores/orgs.ts');
 const { refreshCredits, useCredits } = await import('../lib/stores/credits.ts');
 
 let calls;
-let refreshOk;
+/** What the browser does with cookies: whether it holds an access cookie the server accepts. */
+let cookieOk;
+/** Status of a refresh. */
+let refreshStatus;
 let storage;
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
 
-/** Server where only the `fresh` access token is accepted. */
+/** Server that accepts the session cookie or the `old` access token. */
 async function server(url, init = {}) {
 	calls.push({ url, init });
 	if (url === '/api/auth/refresh') {
-		return refreshOk ? json({ access_token: 'fresh', refresh_token: 'r2', user: { id: 'u1' } }) : json({}, 401);
+		if (refreshStatus !== 200) return json({}, refreshStatus);
+		cookieOk = true;
+		return json({ expires_in: 3600, expires_at: 1, user: { id: 'u1' } });
 	}
-	if (url.includes('/api/auth/media-cookie')) return json({});
-	if (init.headers?.Authorization !== 'Bearer fresh') return json({ detail: 'Token expired' }, 401);
+	const bearer = init.headers?.Authorization;
+	if (bearer ? bearer !== 'Bearer old' : !cookieOk) return json({ detail: 'Token expired' }, 401);
 	if (url === '/api/orgs') return json({ orgs: [{ org_id: 'o1', name: 'One', personal: true }] });
 	if (url.endsWith('/credits')) return json({ available_seconds: 60 });
 	return json({ ok: true });
@@ -51,10 +56,12 @@ async function server(url, init = {}) {
 
 test.beforeEach(() => {
 	calls = [];
-	refreshOk = true;
+	cookieOk = false;
+	refreshStatus = 200;
 	const data = new Map([
-		['ck:auth_token', 'stale'],
-		['ck:refresh_token', 'r1'],
+		// The server refuses the cookie although the page expects it to last.
+		['ck:session_expires', String(Date.now() + 3_600_000)],
+		['ck:auth_user', '{"id":"u1"}'],
 		['ck:active_org', 'o1'],
 	]);
 	storage = {
@@ -69,13 +76,14 @@ test.beforeEach(() => {
 
 const callsTo = (url) => calls.filter((c) => c.url === url);
 
-test('authFetch sends the sign-in and org headers and keeps the caller\'s request', async () => {
-	storage.setItem('ck:auth_token', 'fresh');
+test('authFetch sends cookies and the org header and keeps the caller\'s request', async () => {
+	cookieOk = true;
 	const { signal } = new AbortController();
 	const res = await authFetch('/api/thing', { method: 'PUT', body: 'x', signal, headers: { 'Content-Type': 'text/plain' } });
 	assert.equal(res.status, 200);
 	const [{ init }] = callsTo('/api/thing');
-	assert.deepEqual(init.headers, { 'Content-Type': 'text/plain', Authorization: 'Bearer fresh', 'X-Org-Id': 'o1' });
+	assert.deepEqual(init.headers, { 'Content-Type': 'text/plain', 'X-Org-Id': 'o1' });
+	assert.equal(init.credentials, 'include');
 	assert.equal(init.signal, signal);
 	assert.equal(init.body, 'x');
 });
@@ -86,53 +94,86 @@ test('authFetch renews an expired sign-in and retries with the same signal and b
 	assert.equal(res.status, 200);
 	const sent = callsTo('/api/thing');
 	assert.equal(sent.length, 2);
-	assert.equal(sent[1].init.headers.Authorization, 'Bearer fresh');
 	assert.equal(sent[1].init.signal, signal);
 	assert.equal(sent[1].init.body, 'x');
+	assert.equal(sent[1].init.credentials, 'include');
 });
 
 test('authFetch adds no sign-in header when there is no session', async () => {
-	storage.removeItem('ck:auth_token');
+	storage.removeItem('ck:session_expires');
+	storage.removeItem('ck:auth_user');
 	storage.removeItem('ck:active_org');
-	globalThis.fetch = async (url, init) => { calls.push({ url, init }); return json({}); };
+	cookieOk = true;
 	await authFetch('/api/thing');
+	assert.equal(calls.length, 1);
 	assert.deepEqual(calls[0].init.headers, {});
 });
 
 test('admin pages, orgs and credits renew an expired sign-in', async () => {
 	assert.deepEqual(await adminFetch('/api/admin/stats'), { ok: true });
 
-	storage.setItem('ck:auth_token', 'stale');
+	cookieOk = false;
 	await loadUserOrgs();
 	assert.equal(useOrgs.getState().userOrgs[0]?.org_id, 'o1');
 
-	storage.setItem('ck:auth_token', 'stale');
+	cookieOk = false;
 	await refreshCredits();
 	assert.equal(useCredits.getState().availableSeconds, 60);
-});
-
-test('a sign-in that cannot be renewed signs out and keeps the server message', async () => {
-	refreshOk = false;
-	await assert.rejects(adminFetch('/api/admin/stats'), { message: 'Token expired' });
-	assert.equal(storage.getItem('ck:auth_token'), null);
-	assert.equal(window.location.href, '/login');
-});
-
-test('only lib/auth.ts reads the stored token', () => {
-	const found = ['app', 'components', 'lib'].flatMap((dir) =>
-		readdirSync(new URL(`${dir}/`, root), { recursive: true })
-			.filter((file) => /\.tsx?$/.test(file))
-			.map((file) => `${dir}/${file}`)
-			.filter((file) => readFileSync(new URL(file, root), 'utf8').includes('ck:auth_token')));
-	assert.deepEqual(found, ['lib/auth.ts']);
 });
 
 test('requests that expire together share one refresh', async () => {
 	const results = await Promise.all(['/api/a', '/api/b', '/api/c'].map((path) => authFetch(path)));
 	assert.deepEqual(results.map((res) => res.status), [200, 200, 200]);
-	assert.equal(calls.filter((call) => call.url === '/api/auth/refresh').length, 1);
+	assert.equal(callsTo('/api/auth/refresh').length, 1);
 	// A later expiry refreshes again.
-	storage.setItem('ck:auth_token', 'stale');
+	cookieOk = false;
 	assert.equal((await authFetch('/api/a')).status, 200);
-	assert.equal(calls.filter((call) => call.url === '/api/auth/refresh').length, 2);
+	assert.equal(callsTo('/api/auth/refresh').length, 2);
+});
+
+test('a sign-in that cannot be renewed leads to login and keeps the server message', async () => {
+	refreshStatus = 401;
+	await assert.rejects(adminFetch('/api/admin/stats'), { message: 'Token expired' });
+	assert.equal(storage.getItem('ck:session_expires'), null);
+	assert.equal(window.location.href, '/login');
+});
+
+test('a login service that is down signs nobody out', async () => {
+	refreshStatus = 502;
+	assert.equal((await authFetch('/api/thing')).status, 401);
+	await assert.rejects(api.clips.list(), /Could not renew your sign-in/);
+	assert.equal(window.location.href, '/jobs');
+	assert.ok(storage.getItem('ck:session_expires'));
+	assert.ok(storage.getItem('ck:auth_user'));
+});
+
+test('a session that could not move to cookies yet keeps using its old token', async () => {
+	storage.setItem('ck:auth_token', 'old');
+	storage.setItem('ck:refresh_token', 'r1');
+	refreshStatus = 502;
+	const realNow = Date.now;
+	const now = realNow();
+	// Past the pause after the failure in the test before this one.
+	Date.now = () => now + 10_000;
+	try {
+		assert.equal((await authFetch('/api/thing')).status, 200);
+		assert.equal(callsTo('/api/thing')[0].init.headers.Authorization, 'Bearer old');
+		refreshStatus = 200;
+		Date.now = () => now + 20_000;
+		assert.equal((await authFetch('/api/thing')).status, 200);
+		assert.equal(callsTo('/api/thing')[1].init.headers.Authorization, undefined);
+		assert.equal(storage.getItem('ck:auth_token'), null);
+	} finally {
+		Date.now = realNow;
+	}
+});
+
+test('only lib/auth.ts knows the old tokens, and nothing names the cookies', () => {
+	const found = (pattern) => ['app', 'components', 'lib'].flatMap((dir) =>
+		readdirSync(new URL(`${dir}/`, root), { recursive: true })
+			.filter((file) => /\.tsx?$/.test(file))
+			.map((file) => `${dir}/${file}`)
+			.filter((file) => pattern.test(readFileSync(new URL(file, root), 'utf8'))));
+	assert.deepEqual(found(/ck:(auth|refresh)_token/), ['lib/auth.ts']);
+	assert.deepEqual(found(/ck_(access|refresh)/), []);
 });

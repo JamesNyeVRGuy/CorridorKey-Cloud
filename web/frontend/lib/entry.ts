@@ -1,4 +1,4 @@
-import { getStoredUser, getToken, hasSession } from './auth';
+import { ensureSession, getStoredUser, hasSession } from './auth';
 
 export const AFTER_AUTH_KEY = 'ck:after_auth';
 export const AFTER_AUTH_TTL_MS = 24 * 60 * 60 * 1000;
@@ -63,12 +63,12 @@ export function consumeAfterAuthPath(now = Date.now()): string {
 /**
  * Where a signed-in visitor belongs, or null when signed out.
  *
- * getToken() renews an expired token and clears the session if the server rejects it. A session
+ * ensureSession() renews an expired sign-in and clears the session if the server rejects it. A session
  * that is still stored afterwards counts as signed in, so a network error doesn't sign anyone out.
  */
 export async function appEntryPath(): Promise<string | null> {
 	if (!hasSession()) return null;
-	await getToken();
+	await ensureSession();
 	if (!hasSession()) return null;
 	const user = getStoredUser();
 	return user?.tier === 'pending' ? `/pending?email=${encodeURIComponent(user.email)}` : DEFAULT_AFTER_AUTH_PATH;

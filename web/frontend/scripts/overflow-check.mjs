@@ -88,11 +88,9 @@ try {
 		await page.getByRole('button', { name: 'Sign In' }).click();
 		await page.waitForURL(/\/clips(?:\?|$)/, { timeout: 15000, waitUntil: 'domcontentloaded' });
 		const details = await page.evaluate(async () => {
-			const token = localStorage.getItem('ck:auth_token');
-			const headers = token ? { authorization: `Bearer ${token}` } : {};
 			const [clips, orgs] = await Promise.all([
-				fetch('/api/clips', { headers }).then((res) => res.json()).catch(() => ({})),
-				fetch('/api/orgs', { headers }).then((res) => res.json()).catch(() => ({})),
+				fetch('/api/clips').then((res) => res.json()).catch(() => ({})),
+				fetch('/api/orgs').then((res) => res.json()).catch(() => ({})),
 			]);
 			return { clip: clips.clips?.[0]?.name, org: orgs.orgs?.[0]?.org_id };
 		});

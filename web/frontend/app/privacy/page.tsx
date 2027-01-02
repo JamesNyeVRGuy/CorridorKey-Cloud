@@ -113,12 +113,13 @@ export default function PrivacyPage() {
 
 			<h2>7. Cookies & Local Storage</h2>
 			<p>
-				We use browser localStorage to store your authentication token and
-				general UI preferences, and a single first-party functional cookie
+				We keep your sign-in in first-party HttpOnly cookies, which scripts on
+				the page cannot read. They last up to 30 days without a visit. We use
+				browser localStorage for your name, your email address and general UI
+				preferences. A first-party functional cookie
 				(<code>ck_inspector_state</code>, expiring 7 days after your last
-				visit or change) to remember your clip-inspector section layout and last
-				selected preset. We also use an HttpOnly first-party cookie for authenticated
-				media previews. No third-party tracking cookies are used.
+				visit or change) remembers your clip-inspector section layout and last
+				selected preset. No third-party tracking cookies are used.
 			</p>
 
 			<h2>8. Changes</h2>

@@ -585,21 +585,20 @@ The origin sends its own `Cache-Control`; a CDN should follow it.
   `Cache-Control: private` and must never be stored on a shared cache.
   Bypassing `/api/*` at the edge guarantees this even if an origin header is
   wrong or changes later.
-- Previews and downloads (`/api/preview/*`) authenticate with the `ck_media`
-  cookie: a short-lived (15 minutes by default, `CK_MEDIA_COOKIE_TTL_SECONDS`),
-  HttpOnly, `SameSite=Lax` token scoped to `Path=/api/preview`, issued by
-  `POST /api/auth/media-cookie`. The URL itself carries no credential, so a
+- The web app signs in with HttpOnly cookies (see
+  [Session cookies](#session-cookies)), also for previews and downloads
+  (`/api/preview/*`). The URL itself carries no credential, so a
   cache that keys only on the URL would serve one user's clip to anyone who
   requests the same path, including users in other orgs. Never enable
   **Cache Everything** on `/api/preview/*`, and never strip cookies or ignore
   the query string on any `/api` rule.
-- WebSocket connections (`/ws`) send the session token as their first message,
-  so it is not part of the URL.
+- WebSocket connections (`/ws`) use the session cookie too. Scripts send their
+  token as the first message, so it is never part of the URL.
 
 ### Redact `token` from logs
 
-Current releases do not put session tokens in URLs: `/ws` authenticates with
-its first message, and preview and download URLs use the `ck_media` cookie.
+Current releases do not put session tokens in URLs: `/ws`, previews and
+downloads use the session cookie.
 Log files written by older releases may still contain credentials. When
 reviewing, sharing or archiving logs:
 
@@ -659,11 +658,16 @@ same-origin.
   host.
 - CORS is handled automatically at startup: the file origin is appended
   to `allow_origins` so preflights succeed without extra config.
-- Uploads send a Bearer token in the `Authorization` header. Previews and
-  downloads use the `ck_media` cookie, which the browser gets from the file
-  host itself. The cookie is `SameSite=Lax`, so the file host must be on the
-  same registrable domain as the main site (`files.example.com` for
-  `example.com`).
+- Uploads, previews and downloads on the file host use the access cookie that
+  the browser got when signing in on the main site. The cookie's domain must
+  therefore cover both hosts. That is automatic when the file host is a
+  subdomain of the site (`files.example.com` for `example.com`); otherwise set
+  `CK_COOKIE_DOMAIN`. See [Session cookies](#session-cookies).
+- Open the site on its own address (`SITE_URL`). On another one, such as a LAN
+  address, sign-in works, but the cookie does not reach the file host, so
+  uploads and previews fail.
+- The `/api/auth/media-cookie` paths are only used by browser tabs that were
+  opened before the site was updated.
 
 ### WAF / bot-rule caveat
 
@@ -850,7 +854,8 @@ so previews on a separate file host stop loading. The API logs a warning.
 The API supports two sign-in styles:
 
 - **Cookies**, for browsers. A client that sends `X-CK-Session: cookie` gets its
-  session in HttpOnly cookies, and no token in the response body.
+  session in HttpOnly cookies, and no token in the response body. The web app
+  signs in this way.
 - **Bearer tokens**, for scripts. Without that header, `/api/auth/login` returns
   the tokens in the body and sets no cookie.
 
@@ -876,7 +881,12 @@ The API supports two sign-in styles:
   at startup when no domain covers both hosts, or when `CK_COOKIE_DOMAIN` does
   not contain the site.
 - On a host outside the domain, such as a LAN address, the cookies are limited
-  to that host, so sign-in still works there.
+  to that host, so sign-in still works there. With a separate file host, uploads
+  and previews do not.
+- Do not set `CK_COOKIE_SECURE=true` if people open the site on plain http. The
+  browser drops the cookies, and signing in leads back to the login page.
+- Behind another HTTPS proxy, such as Traefik, set `CK_EDGE_TRUSTED_PROXIES`.
+  Without it the API sees plain http and sets the cookies without `Secure`.
 - A request that changes something and uses a cookie must come from the site
   itself or from an origin in the CORS list. Otherwise the API answers 403
   `bad_origin`. If every such request fails, a proxy is changing the `Host`

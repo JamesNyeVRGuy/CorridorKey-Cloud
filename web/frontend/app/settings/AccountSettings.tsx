@@ -3,7 +3,15 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { authFetch } from '@/lib/api';
-import { getStoredUser, storeTokens, type AuthUser } from '@/lib/auth';
+import {
+	ensureSession,
+	getStoredUser,
+	oldToken,
+	SESSION_HEADERS,
+	storeSession,
+	withSessionLock,
+	type AuthUser,
+} from '@/lib/auth';
 import { hasTeamOrg } from '@/lib/orgAccess';
 import { loadUserOrgs } from '@/lib/stores/orgs';
 import { toast } from '@/lib/stores/toasts';
@@ -112,23 +120,27 @@ export default function AccountSettings() {
 
 		setChangingPassword(true);
 		try {
-			// Password change via server proxy
-			const res = await authFetch('/api/auth/password', {
-				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					current_password: currentPassword,
-					password: newPassword,
-				}),
+			// Plain fetch inside the lock: authFetch could take the lock again and wait forever.
+			await ensureSession();
+			const data = await withSessionLock(async () => {
+				const token = oldToken();
+				const res = await fetch('/api/auth/password', {
+					method: 'PUT',
+					headers: { ...SESSION_HEADERS, ...(token && { Authorization: `Bearer ${token}` }) },
+					body: JSON.stringify({
+						current_password: currentPassword,
+						password: newPassword,
+					}),
+					signal: AbortSignal.timeout(30_000),
+				});
+				const body = await res.json().catch(() => ({}));
+				if (!res.ok) {
+					throw new Error(body.detail || body.error_description || body.msg || 'Failed to change password');
+				}
+				// Only there if the change started a new session.
+				if (body.expires_at) storeSession(body);
+				return body;
 			});
-			if (!res.ok) {
-				const err = await res.json().catch(() => ({}));
-				throw new Error(err.detail || err.error_description || err.msg || 'Failed to change password');
-			}
-			const data = await res.json().catch(() => ({}));
-			if (data?.access_token && data?.refresh_token) {
-				storeTokens(data.access_token, data.refresh_token);
-			}
 			setPasswordSuccess('Password changed successfully');
 			if (data?.other_sessions_revoked === false) {
 				setPasswordWarning(
