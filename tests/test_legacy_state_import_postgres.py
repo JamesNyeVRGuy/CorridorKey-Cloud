@@ -8,10 +8,8 @@ import os
 import time
 from pathlib import Path
 
-import psycopg2
 import pytest
 
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import database
 from web.api.legacy_state_import import (
     IMPORTED_MARKER,
@@ -21,25 +19,13 @@ from web.api.legacy_state_import import (
     import_legacy_state,
     main,
 )
-from web.api.migrate import run_migrations
 from web.api.node_tokens import hash_token
 
 
 @pytest.fixture
-def backend(postgres_dsn, monkeypatch):  # noqa: F811
-    """A migrated ck schema behind a real PostgresBackend."""
-    conn = psycopg2.connect(postgres_dsn)
-    conn.autocommit = True
-    with conn.cursor() as cur:
-        cur.execute("DROP SCHEMA IF EXISTS ck CASCADE; DROP SCHEMA IF EXISTS auth CASCADE")
-        cur.execute("CREATE SCHEMA ck")  # deploy/scripts/db/init-db.sql does this in production
-    conn.close()
-    monkeypatch.setenv("CK_MIGRATION_URL", postgres_dsn)
-    assert run_migrations()
-    pg = database.PostgresBackend(postgres_dsn)
-    monkeypatch.setattr(database, "_backend", pg)
-    yield pg
-    pg._pool.closeall()
+def backend(migrated_postgres):
+    """Use the shared fresh, migrated PostgreSQL fixture."""
+    return migrated_postgres
 
 
 def downgrade_to(revision: str) -> None:

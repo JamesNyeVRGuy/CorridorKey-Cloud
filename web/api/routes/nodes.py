@@ -17,8 +17,9 @@ from pydantic import BaseModel
 
 from backend.frame_numbers import resolve_frame_numbers, unique_trailing_numbers
 from backend.frame_ranges import inclusive_frame_slice
-from backend.job_queue import GPUJob, JobStatus, normalize_job_types
+from backend.job_queue import GPUJob, JobStatus, JobType, normalize_job_types
 from backend.natural_sort import natsorted
+from backend.project import stamp_retention
 
 from .. import result_verification as verification
 from ..deps import get_node_state, get_queue, get_service
@@ -424,7 +425,7 @@ def _check_node_auth(request: Request) -> None:
         if node_token:
             # A banned owner cannot run nodes. The ban is read live on every
             # request, so unbanning restores the same token without re-issue.
-            if node_token.created_by and server_auth.is_banned(node_token.created_by):
+            if node_token.created_by and _is_user_banned(node_token.created_by):
                 raise HTTPException(
                     status_code=403,
                     detail="Node token owner is suspended",
@@ -522,9 +523,13 @@ def _reject_node_takeover(request: Request, node_id: str) -> None:
 
 
 def _is_user_banned(owner_id: str) -> bool:
-    from ..auth import is_banned
+    from ..auth import AccountStoreUnavailable, is_banned
 
-    return is_banned(owner_id)
+    try:
+        return is_banned(owner_id)
+    except AccountStoreUnavailable as e:
+        # Nodes retry after a 503. After a 403 they drop the result of a finished job.
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable. Please try again.") from e
 
 
 def _get_node_owner_id(request: Request, node_id: str) -> str | None:
@@ -1371,6 +1376,10 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
             else:
                 max_frames = received
 
+    # Saved while the job still counts as running, so no cleanup can slip in between.
+    if effective_status == "completed" and job.job_type == JobType.INFERENCE and clip is not None:
+        stamp_retention(clip.root_path)
+
     if effective_status in ("completed", "cancelled"):
         finished = queue.complete_job(job) if effective_status == "completed" else queue.mark_cancelled(job)
         if finished is False:
@@ -1476,9 +1485,20 @@ def _finish_verification(node_id, node, job, req: JobResultRequest, elapsed: flo
         # Same rule as charge_job: nothing for your own jobs, or if the node changed org since the claim.
         if claim and not claim.own_gpu and node and node.org_id and node.org_id == claim.node_org and frames > 0:
             from ..credit_guard import job_price
-            from ..gpu_credits import add_contributed
 
-            add_contributed(node.org_id, job_price(verification.public_job_type(job), frames))
+            amount = job_price(verification.public_job_type(job), frames)
+            try:
+                from ..gpu_credits import add_contributed
+
+                add_contributed(node.org_id, amount)
+            except Exception:
+                logger.exception(
+                    "Failed to credit %.1fs for verification job %s (node %s -> org %s)",
+                    amount,
+                    job.id,
+                    node_id,
+                    node.org_id,
+                )
         from ..node_reputation import record_job_completed
 
         record_job_completed(

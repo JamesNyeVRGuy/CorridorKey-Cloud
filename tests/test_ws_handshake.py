@@ -43,6 +43,7 @@ def auth_on(monkeypatch):
     monkeypatch.setattr(auth, "AUTH_ENABLED", True)
     monkeypatch.setattr(auth, "JWT_SECRET", SECRET)
     monkeypatch.setattr(auth, "account_state", lambda *_: ("member", False))
+    monkeypatch.setattr("web.api.orgs.get_org_store", lambda: type("_O", (), {"list_user_orgs": lambda self, _: []})())
 
 
 def _close_of(sock) -> tuple[int, str]:

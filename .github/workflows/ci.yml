@@ -40,6 +40,20 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ck-test-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CK_TEST_PG_DSN: postgresql://postgres:ck-test-password@127.0.0.1:5432/postgres
     strategy:
       matrix:
         python-version: ["3.11", "3.13"]

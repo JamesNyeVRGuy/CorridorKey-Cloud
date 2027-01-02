@@ -26,11 +26,16 @@ _REQUEST = SimpleNamespace(state=SimpleNamespace())
 
 
 @pytest.fixture
-def org_env(monkeypatch):
+def org_env(migrated_postgres, monkeypatch):
     monkeypatch.setattr(orgs_mod, "_org_store", None)
     monkeypatch.setattr(credit_guard, "AUTH_ENABLED", True)
     monkeypatch.setattr(credit_guard, "CREDIT_RATIO", 2.0)
     monkeypatch.setattr(credit_guard, "CREDIT_GRACE", 3600.0)
+    monkeypatch.setattr(
+        credit_guard,
+        "get_credits_for",
+        lambda org_ids: [credit_guard.OrgCredits(org_id=oid) for oid in org_ids],
+    )
     queue = GPUJobQueue()
     monkeypatch.setattr("web.api.deps.get_queue", lambda: queue)
     yield orgs_mod.get_org_store(), queue
@@ -103,6 +108,7 @@ class TestNodePricingAndCharging:
         )
         service = SimpleNamespace(scan_clips=lambda _d: list(clips))
         monkeypatch.setattr(nodes_routes, "_check_node_identity", lambda *_: None)
+        monkeypatch.setattr(nodes_routes, "_get_node_owner_id", lambda *_: None)
         monkeypatch.setattr(nodes_routes, "get_queue", lambda: queue)
         monkeypatch.setattr(nodes_routes, "get_node_state", lambda: node_state)
         monkeypatch.setattr(nodes_routes, "get_service", lambda: service)
@@ -118,6 +124,7 @@ class TestNodePricingAndCharging:
         monkeypatch.setattr("web.api.node_reputation.record_job_failed", lambda *a, **k: None)
         monkeypatch.setattr("web.api.usage_log.record_failed_job", lambda *a, **k: failed_logged.append(a))
         monkeypatch.setattr("web.api.worker._chain_next_pipeline_step", lambda *a, **k: None)
+        monkeypatch.setattr("web.api.credit_guard.is_own_gpu", lambda *_: False)
         return consumed, contributed, rep_completed, failed_logged
 
     def test_same_price_for_fast_and_slow_node_and_reputation_uses_elapsed(self, monkeypatch):

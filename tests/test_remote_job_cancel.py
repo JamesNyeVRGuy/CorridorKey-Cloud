@@ -58,6 +58,7 @@ def server(request, monkeypatch):
 
     app = FastAPI()
     app.include_router(nodes_routes.router)
+    app.dependency_overrides[nodes_routes._check_node_auth] = lambda: None
     http = TestClient(app)
 
     def start_job(claimer=NODE) -> GPUJob:

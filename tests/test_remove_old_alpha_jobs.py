@@ -210,6 +210,7 @@ def test_old_node_registers_heartbeats_and_claims_via_http(monkeypatch):
 
     app = FastAPI()
     app.include_router(nodes_routes.router)
+    app.dependency_overrides[nodes_routes._check_node_auth] = lambda: None
     client = TestClient(app)
 
     reg = client.post(

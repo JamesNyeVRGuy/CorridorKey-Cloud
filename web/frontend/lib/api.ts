@@ -90,6 +90,14 @@ export class ApiError extends Error {
 	}
 }
 
+export type ClipSource = Pick<Clip, 'root_path'>;
+
+function clipSourceQuery(from?: ClipSource): URLSearchParams {
+	const qs = new URLSearchParams();
+	if (from) qs.set('source_path', from.root_path);
+	return qs;
+}
+
 async function request<T>(method: string, path: string, body?: unknown, noContent?: boolean): Promise<T> {
 	const headers: Record<string, string> = { 'Content-Type': 'application/json' };
 	await attachAuth(headers);
@@ -362,9 +370,12 @@ export const api = {
 	clips: {
 		list: () => request<ClipListResponse>('GET', '/api/clips'),
 		get: (name: string) => request<Clip>('GET', `/api/clips/${encodeURIComponent(name)}`),
-		delete: (name: string) => request<unknown>('DELETE', `/api/clips/${encodeURIComponent(name)}`),
-		move: (name: string, targetProject: string, targetFolder?: string) => {
-			const qs = new URLSearchParams({ target_project: targetProject });
+		// `from` says which clip is meant when several have the same name.
+		delete: (name: string, from?: ClipSource) =>
+			request<unknown>('DELETE', `/api/clips/${encodeURIComponent(name)}?${clipSourceQuery(from)}`),
+		move: (name: string, targetProject: string, targetFolder?: string, from?: ClipSource) => {
+			const qs = clipSourceQuery(from);
+			qs.set('target_project', targetProject);
 			if (targetFolder) qs.set('target_folder', targetFolder);
 			return request<unknown>('POST', `/api/clips/${encodeURIComponent(name)}/move?${qs}`);
 		}
