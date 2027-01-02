@@ -459,7 +459,7 @@ export const api = {
 		},
 		alphaHint: async (clipName: string, file: File, onProgress?: UploadProgressFn): Promise<AlphaHintInfo> => {
 			const form = new FormData(); form.append('file', file);
-			return uploadRequest(`/api/clips/${encodeURIComponent(clipName)}/alpha-hint`, form, onProgress);
+			return uploadRequest(`/api/upload/alpha-hint/${encodeURIComponent(clipName)}`, form, onProgress);
 		}
 	},
 	alphaHints: {
