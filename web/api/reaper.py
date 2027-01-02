@@ -42,10 +42,10 @@ def release_job(queue: JobState, job: GPUJob) -> JobStatus | None:
 
     Returns None, and changes nothing, if the job finished or changed hands in the meantime.
     """
-    requeued = not queue.is_cancel_requested(job) and queue.requeue_job(job)
-    if not requeued:
-        # Ask again: requeue_job also refuses a job whose cancel came in after the first look.
-        if not queue.is_cancel_requested(job) or queue.mark_cancelled(job) is False:
+    cancelled = queue.is_cancel_requested(job)
+    if cancelled or not queue.requeue_job(job):
+        # requeue_job also refuses a job whose cancel came in after the first look, so look again.
+        if not (cancelled or queue.is_cancel_requested(job)) or queue.mark_cancelled(job) is False:
             return None
         if job.org_id:
             from .credit_guard import charge_job

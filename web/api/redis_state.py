@@ -201,6 +201,7 @@ local expected_claimer = ARGV[2]
 local claimer_is_null = ARGV[3] == "1"
 local new_job_json = ARGV[4]
 local score = tonumber(ARGV[5])
+local expected_started = tonumber(ARGV[6]) or 0
 local existing_json = redis.call('GET', job_key)
 if not existing_json then return "missing" end
 local existing = cjson.decode(existing_json)
@@ -211,6 +212,9 @@ if existing.status ~= "running" or current_is_null ~= claimer_is_null
     or (not claimer_is_null and current_claimer ~= expected_claimer) then
     return "stale"
 end
+-- The same node may have claimed the job again since it was read.
+-- Times are compared to the millisecond, because cjson can shorten them.
+if math.abs((tonumber(existing.started_at) or 0) - expected_started) > 0.001 then return "stale" end
 -- Preserve a cancellation that arrived after the caller's initial check.
 if redis.call('EXISTS', cancel_key) == 1 then return "cancel_requested" end
 redis.call('SREM', running_key, job_id)
@@ -741,6 +745,7 @@ class RedisJobState:
                 "1" if previous.claimed_by is None else "0",
                 _save_job(candidate),
                 str(score),
+                repr(float(previous.started_at or 0)),
             ],
         )
         if result != "ok":
