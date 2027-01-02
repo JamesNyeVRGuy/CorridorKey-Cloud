@@ -136,3 +136,14 @@ test('requests that expire together share one refresh', async () => {
 	assert.equal((await authFetch('/api/a')).status, 200);
 	assert.equal(calls.filter((call) => call.url === '/api/auth/refresh').length, 2);
 });
+
+test('deleting and moving a clip say which directory is meant', async () => {
+	storage.setItem('ck:auth_token', 'fresh');
+	const { api } = await import('../lib/api.ts');
+	const from = { root_path: '/srv/p/folders/f/a' };
+	await api.clips.delete('a', from);
+	await api.clips.move('a', 'q', 'g', from);
+	const sent = calls.filter((c) => c.url.includes('/clips/')).map((c) => new URL(c.url, 'http://x').searchParams);
+	assert.deepEqual(sent.map((q) => q.get('source_path')), [from.root_path, from.root_path]);
+	assert.equal(sent[1].get('target_folder'), 'g');
+});

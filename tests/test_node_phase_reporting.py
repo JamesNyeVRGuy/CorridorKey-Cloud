@@ -51,6 +51,7 @@ def test_report_job_progress_accepts_downloading_and_indeterminate_bytes(monkeyp
 
     app = FastAPI()
     app.include_router(nodes_routes.router)
+    app.dependency_overrides[nodes_routes._check_node_auth] = lambda: None
     monkeypatch.setattr(nodes_routes, "get_queue", lambda: queue)
     monkeypatch.setattr(nodes_routes, "_check_node_identity", lambda request, node_id: None)
     monkeypatch.setattr(

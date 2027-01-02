@@ -16,13 +16,10 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from backend.job_queue import GPUJob, JobStatus, JobType
-from tests.test_legacy_state_import_postgres import backend  # noqa: F401  (fixture)
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import database, node_tokens, rate_limit
 from web.api import email as email_mod
 from web.api import orgs as orgs_mod
 from web.api.auth import UserContext
-from web.api.migrate import run_migrations
 from web.api.node_config_store import load_node_config, save_node_config
 from web.api.reaper import _reap_once
 from web.api.routes import admin as admin_routes
@@ -39,12 +36,9 @@ NOT_ADMIN = ("member", "former", "outsider")
 REAL_SEND_EMAIL = email_mod.send_email
 
 
-@pytest.fixture(params=["json", "postgres"])
-def env(request, monkeypatch):
-    """One team org with every kind of user, on the JSON fallback and on Postgres."""
-    if request.param == "postgres":
-        request.getfixturevalue("backend")
-        run_migrations()
+@pytest.fixture
+def env(migrated_postgres, monkeypatch):
+    """One team org with every kind of user, on Postgres."""
     monkeypatch.setattr(orgs_mod, "_org_store", None)
     monkeypatch.setattr(node_tokens, "_store", None)
     monkeypatch.setattr("web.api.auth.AUTH_ENABLED", True)
@@ -519,37 +513,6 @@ def test_losing_a_reroll_race_gives_404(env, monkeypatch):
     assert env.call("POST", f"/tokens/{record.token_preview}/reroll", "creator").status_code == 404
 
 
-@pytest.mark.parametrize("change", ["revoke", "delete", "generate", "mark_used_by_node"])
-def test_json_changes_survive_a_request_in_progress(env, memory_storage, monkeypatch, change):
-    if isinstance(database._backend, database.PostgresBackend):
-        pytest.skip("JSON fallback only")
-    record = env.new()
-    reading, go_on, real = threading.Event(), threading.Event(), memory_storage.get_setting
-
-    def slow_read(key, default=None):
-        value = real(key, default)
-        if key == "node_tokens" and not reading.is_set():
-            reading.set()
-            go_on.wait(0.3)
-        return value
-
-    monkeypatch.setattr(memory_storage, "get_setting", slow_read)
-    args = {"generate": (env.org.org_id, "new", "creator"), "mark_used_by_node": (record.token_hash, "rig")}
-    with ThreadPoolExecutor(1) as pool:
-        request = pool.submit(env.tokens.validate, record.token)
-        assert reading.wait(5)
-        getattr(env.tokens, change)(*args.get(change, (record.token_hash,)))
-        go_on.set()
-        request.result()
-    tokens = {t.token_hash: t for t in env.tokens.list_all()}
-    if change == "revoke":
-        assert tokens[record.token_hash].revoked
-    elif change == "mark_used_by_node":
-        assert tokens[record.token_hash].node_id == "rig"
-    else:
-        assert len(tokens) == {"delete": 0, "generate": 2}[change]
-
-
 # --- Alerts -------------------------------------------------------------------------------
 
 
@@ -619,8 +582,6 @@ def test_dismiss_with_an_address_is_refused(env):
 
 def test_dismiss_decides_on_the_latest_alert(env):
     """The alert moves to a newer address while the dismiss is already waiting for the row."""
-    if not isinstance(database._backend, database.PostgresBackend):
-        pytest.skip("Postgres only")
     record = env.new()
     _use(env, record, HOME, MOVED)
     blocker, watcher = (psycopg2.connect(database._backend._url) for _ in range(2))
@@ -789,8 +750,6 @@ def test_one_mail_for_many_concurrent_requests(env):
 
 def test_overlapping_requests_decide_on_the_latest_row(env):
     """Every request reads the row before the first one commits, as with several API replicas."""
-    if not isinstance(database._backend, database.PostgresBackend):
-        pytest.skip("Postgres only")
     record = env.new()
     _use(env, record, HOME)
     blocker, watcher = (psycopg2.connect(database._backend._url) for _ in range(2))
@@ -1021,8 +980,6 @@ def test_without_smtp_nothing_is_sent(env, monkeypatch, caplog):
 
 
 def test_normal_request_is_a_single_statement(env, monkeypatch):
-    if not isinstance(database._backend, database.PostgresBackend):
-        pytest.skip("Postgres only")
     record = env.new()
     _use(env, record, HOME)
     used = []

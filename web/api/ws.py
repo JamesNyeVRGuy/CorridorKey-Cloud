@@ -609,7 +609,6 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             return
         expires_at = claims.get("exp", 0)
         session_id = claims.get("session_id", "")
-        app_metadata = claims.get("app_metadata", {})
         try:
             tier, banned = account_state(user_id, claims)
         except TokenRevoked:
@@ -627,8 +626,10 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             from .orgs import get_org_store
 
             org_ids = [o.org_id for o in get_org_store().list_user_orgs(user_id)]
-        except Exception:
-            org_ids = app_metadata.get("org_ids", [])
+        except Exception as e:
+            logger.warning("Org store unavailable for WebSocket auth: %s", type(e).__name__)
+            await ws.close(code=1013, reason="Try again later")  # clients reconnect
+            return
 
     is_admin = (tier == "platform_admin") if AUTH_ENABLED else True
     if not await manager.connect(

@@ -17,8 +17,9 @@ from pydantic import BaseModel
 
 from backend.frame_numbers import resolve_frame_numbers, unique_trailing_numbers
 from backend.frame_ranges import inclusive_frame_slice
-from backend.job_queue import GPUJob, JobStatus, normalize_job_types
+from backend.job_queue import GPUJob, JobStatus, JobType, normalize_job_types
 from backend.natural_sort import natsorted
+from backend.project import stamp_retention
 
 from .. import result_verification as verification
 from ..deps import get_node_state, get_queue, get_service
@@ -424,7 +425,7 @@ def _check_node_auth(request: Request) -> None:
         if node_token:
             # A banned owner cannot run nodes. The ban is read live on every
             # request, so unbanning restores the same token without re-issue.
-            if node_token.created_by and server_auth.is_banned(node_token.created_by):
+            if node_token.created_by and _is_user_banned(node_token.created_by):
                 raise HTTPException(
                     status_code=403,
                     detail="Node token owner is suspended",
@@ -522,9 +523,13 @@ def _reject_node_takeover(request: Request, node_id: str) -> None:
 
 
 def _is_user_banned(owner_id: str) -> bool:
-    from ..auth import is_banned
+    from ..auth import AccountStoreUnavailable, is_banned
 
-    return is_banned(owner_id)
+    try:
+        return is_banned(owner_id)
+    except AccountStoreUnavailable as e:
+        # Nodes retry after a 503. After a 403 they drop the result of a finished job.
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable. Please try again.") from e
 
 
 def _get_node_owner_id(request: Request, node_id: str) -> str | None:
@@ -742,7 +747,8 @@ def _release_jobs_of_restarted_node(node_id: str) -> None:
     for job in list(queue.running_jobs):
         if job.status == JobStatus.RUNNING and job.claimed_by == node_id:
             outcome = release_job(queue, job)
-            logger.warning("Node %s restarted while running job %s; job is now %s", node_id, job.id, outcome.value)
+            if outcome is not None:
+                logger.warning("Node %s restarted while running job %s; job is now %s", node_id, job.id, outcome.value)
     get_node_state().set_idle(node_id)
 
 
@@ -1339,7 +1345,7 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
     clip_frame_count: int | None = None
     max_frames: int | None = None
     if effective_status == "completed":
-        from ..credit_guard import _effective_billable_frames, charge_job, job_price
+        from ..credit_guard import _effective_billable_frames, job_price
 
         claim_info = _get_claim_info(job)
         if claim_info is not None:
@@ -1371,21 +1377,19 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
             else:
                 max_frames = received
 
-    if effective_status in ("completed", "cancelled"):
-        finished = queue.complete_job(job) if effective_status == "completed" else queue.mark_cancelled(job)
-        if finished is False:
-            return _ignore_lost_claim(node_id, job)
-        status_val = JobStatus.COMPLETED.value if effective_status == "completed" else JobStatus.CANCELLED.value
-        manager.send_job_status(job.id, status_val, org_id=oid, clip_name=job.clip_name)
+    # Saved while the job still counts as running, so no cleanup can slip in between.
+    if effective_status == "completed" and job.job_type == JobType.INFERENCE and clip is not None:
+        stamp_retention(clip.root_path)
 
-        from ..credit_guard import charge_job
+    if effective_status in ("completed", "cancelled"):
+        from ..credit_guard import decide_charge, settle_charge
 
         if effective_status == "cancelled" and job.billable_frames is None:
             clip = _lookup_clip()
             input_asset = getattr(clip, "input_asset", None) if clip else None
             if input_asset:
                 clip_frame_count = int(input_asset.frame_count or 0)
-        charge_job(
+        settlement = decide_charge(
             job,
             status=effective_status,
             node=node,
@@ -1393,6 +1397,17 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
             clip_frame_count=clip_frame_count,
             max_frames=max_frames,
         )
+        finished = (
+            queue.complete_job(job, settlement=settlement)
+            if effective_status == "completed"
+            else queue.mark_cancelled(job, settlement=settlement)
+        )
+        if finished is False:
+            return _ignore_lost_claim(node_id, job)
+        status_val = JobStatus.COMPLETED.value if effective_status == "completed" else JobStatus.CANCELLED.value
+        manager.send_job_status(job.id, status_val, org_id=oid, clip_name=job.clip_name)
+
+        settle_charge(queue, settlement)
         clear_uploaded_frames(job)
 
         if effective_status == "completed":
@@ -1460,8 +1475,20 @@ def _start_verification(job: GPUJob, node_id: str, owner_id: str | None, node_or
 def _finish_verification(node_id, node, job, req: JobResultRequest, elapsed: float, background: BackgroundTasks):
     """A check finished: pay the node, compare in the background, never bill or notify the job's org."""
     queue = get_queue()
+    settlement = None
     if req.status == "completed":
-        finished = queue.complete_job(job)
+        claim = _get_claim_info(job)
+        frames = _count_uploaded_frames(job, _enabled_output_passes(job), claim.frames if claim else None)
+        if job.billable_frames is not None:
+            frames = min(frames, job.billable_frames)
+        # Same rule as decide_charge: nothing for your own jobs, or if the node changed org since the claim.
+        if claim and not claim.own_gpu and node and node.org_id and node.org_id == claim.node_org and frames > 0:
+            from ..credit_guard import job_price, make_settlement
+
+            amount = job_price(verification.public_job_type(job), frames)
+            if amount > 0:
+                settlement = make_settlement(job.id, credit_org=node.org_id, credit_seconds=amount)
+        finished = queue.complete_job(job, settlement=settlement)
     elif req.status == "cancelled":
         finished = queue.mark_cancelled(job)
     else:
@@ -1469,16 +1496,10 @@ def _finish_verification(node_id, node, job, req: JobResultRequest, elapsed: flo
     if finished is False:
         return _ignore_lost_claim(node_id, job)
     if req.status == "completed":
-        claim = _get_claim_info(job)
-        frames = _count_uploaded_frames(job, _enabled_output_passes(job), claim.frames if claim else None)
-        if job.billable_frames is not None:
-            frames = min(frames, job.billable_frames)
-        # Same rule as charge_job: nothing for your own jobs, or if the node changed org since the claim.
-        if claim and not claim.own_gpu and node and node.org_id and node.org_id == claim.node_org and frames > 0:
-            from ..credit_guard import job_price
-            from ..gpu_credits import add_contributed
+        if settlement:
+            from ..credit_guard import settle_charge
 
-            add_contributed(node.org_id, job_price(verification.public_job_type(job), frames))
+            settle_charge(queue, settlement)
         from ..node_reputation import record_job_completed
 
         record_job_completed(

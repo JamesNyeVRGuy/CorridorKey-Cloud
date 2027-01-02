@@ -554,6 +554,7 @@ def test_cleanup_loop_takes_retention_sizes_from_sweep(env, monkeypatch, delete_
     monkeypatch.setattr(preview_cache, "_scan_cache", lambda *a: scans.append(1) or real_scan(*a))
     stop = threading.Event()
     monkeypatch.setattr(stop, "wait", lambda _timeout: None)
+    monkeypatch.setattr(clip_retention, "enforce_deleted_org_stops", lambda *a, **k: None)
     monkeypatch.setattr(clip_retention, "purge_deleted_orgs", lambda *a, **k: stop.set())
 
     clip_retention.cleanup_loop(str(base), stop)

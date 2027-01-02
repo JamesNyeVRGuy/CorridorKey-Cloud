@@ -142,8 +142,9 @@ def get_user_concurrent_limit(user_id: str | None = None, request: Request | Non
 
     Looks up the user from `request` if provided, otherwise resolves from
     `user_id` via the user store. Returns 0 (meaning "no cap") when auth is
-    disabled, the user is a platform admin, or the lookup fails — callers
-    should treat 0 as "do not apply a tier-based cap".
+    disabled or the user is a platform admin — callers should treat 0 as "do
+    not apply a tier-based cap". Store failures propagate instead of returning
+    unlimited.
     """
     if not AUTH_ENABLED:
         return 0
@@ -151,20 +152,17 @@ def get_user_concurrent_limit(user_id: str | None = None, request: Request | Non
     if request is not None:
         user = get_current_user(request)
     elif user_id:
-        try:
-            from .users import get_user_store
+        from .users import get_user_store
 
-            u = get_user_store().get_user(user_id)
-            if u:
-                # UserContext-like shim: tier_limits only needs .tier and .is_admin
-                class _U:
-                    pass
+        u = get_user_store().get_user(user_id)
+        if u:
+            # UserContext-like shim: tier_limits only needs .tier and .is_admin
+            class _U:
+                pass
 
-                user = _U()
-                user.tier = u.tier
-                user.is_admin = u.tier == "platform_admin"
-        except Exception:
-            return 0
+            user = _U()
+            user.tier = u.tier
+            user.is_admin = u.tier == "platform_admin"
     if user is None or getattr(user, "is_admin", False):
         return 0
     limits = TIER_LIMITS.get(user.tier, TIER_LIMITS["pending"])

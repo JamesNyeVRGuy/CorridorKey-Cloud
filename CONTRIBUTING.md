@@ -49,6 +49,8 @@ uv run pytest -m "not gpu" # skip tests that need a CUDA GPU
 uv run pytest --cov        # show test coverage (sources and branch mode configured in pyproject.toml)
 ```
 
+PostgreSQL tests use one local Docker container automatically when Docker is available. To use an existing PostgreSQL server instead, set `CK_TEST_PG_DSN` to its connection string before running pytest; CI supplies this setting with its PostgreSQL service.
+
 Most tests run in a few seconds and don't need a GPU or model weights. Tests that require CUDA are marked with `@pytest.mark.gpu` and will be skipped automatically if no GPU is available.
 
 ### Apple Silicon (Mac) Notes

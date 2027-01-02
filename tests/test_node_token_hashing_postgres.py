@@ -11,7 +11,6 @@ import pytest
 from alembic import command
 from alembic.config import Config
 
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import database, node_tokens
 
 OLD_TOKEN = "fake-old-token-0123456789abcdefghijklmnop"

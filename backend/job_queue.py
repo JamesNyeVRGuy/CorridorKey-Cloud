@@ -112,6 +112,7 @@ class GPUJob:
     started_at: float = 0  # timestamp when job started running
     completed_at: float = 0  # timestamp when job finished (for duration calc)
     priority: int = 0  # higher = processed first
+    queued_at: float = field(default_factory=time.time)  # when first submitted; 0 = unknown
     shard_group: str | None = None  # links shards of the same job
     shard_index: int = 0  # which shard this is (0-based)
     shard_total: int = 1  # total number of shards
@@ -155,6 +156,7 @@ class GPUJob:
             "started_at": self.started_at,
             "completed_at": self.completed_at,
             "priority": self.priority,
+            "queued_at": self.queued_at,
             "shard_group": self.shard_group,
             "shard_index": self.shard_index,
             "shard_total": self.shard_total,
@@ -186,6 +188,7 @@ class GPUJob:
         job.started_at = d.get("started_at", 0)
         job.completed_at = d.get("completed_at", 0)
         job.priority = d.get("priority", 0)
+        job.queued_at = d.get("queued_at", 0)
         job.shard_group = d.get("shard_group")
         job.shard_index = d.get("shard_index", 0)
         job.shard_total = d.get("shard_total", 1)
@@ -241,6 +244,7 @@ class GPUJobQueue:
         self._lock = threading.Lock()
         self._running_jobs: list[GPUJob] = []
         self._history: list[GPUJob] = []  # completed/cancelled/failed jobs for UI display
+        self._settlements: dict[str, dict[str, Any]] = {}  # waiting credit charges keyed by settlement id
         # Callbacks (set by UI or CLI)
         self.on_progress: ProgressCallback | None = None
         self.on_warning: WarningCallback | None = None
@@ -406,7 +410,7 @@ class GPUJobQueue:
                 self._running_jobs.append(job)
             logger.info(f"Job started [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
 
-    def complete_job(self, job: GPUJob) -> bool:
+    def complete_job(self, job: GPUJob, settlement: dict[str, Any] | None = None) -> bool:
         """Mark a running job as successfully completed. Returns False if not running."""
         with self._lock:
             if job.status != JobStatus.RUNNING or job not in self._running_jobs:
@@ -415,6 +419,8 @@ class GPUJobQueue:
             job.completed_at = time.time()
             self._running_jobs.remove(job)
             self._add_to_history(job)
+            if settlement is not None:
+                self._settlements[settlement["id"]] = dict(settlement)
             logger.info(f"Job completed [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
         # Emit AFTER lock release (Codex: no deadlock risk)
         if self.on_completion:
@@ -459,9 +465,18 @@ class GPUJobQueue:
             self._insert_by_priority(job)
             return True
 
-    def requeue_job(self, job: GPUJob) -> None:
-        """Return a running job to the front of its priority group (e.g. orphan reaper)."""
+    def requeue_job(self, job: GPUJob) -> bool:
+        """Return a running job to the front of its priority group (e.g. orphan reaper).
+
+        Returns False, and changes nothing, if the job no longer runs for the same claimer or is being cancelled.
+        """
         with self._lock:
+            current = next((running for running in self._running_jobs if running.id == job.id), None)
+            if current is None or current.status != JobStatus.RUNNING or current.is_cancelled:
+                return False
+            if (current.claimed_by, current.started_at) != (job.claimed_by, job.started_at):
+                return False
+            snapshot, job = job, current
             job.status = JobStatus.QUEUED
             job.claimed_by = None
             job.current_frame = 0
@@ -474,9 +489,12 @@ class GPUJobQueue:
                 self._running_jobs.remove(job)
             front = next((i for i, other in enumerate(self._queue) if other.priority <= job.priority), len(self._queue))
             self._queue.insert(front, job)
+            if snapshot is not job:  # the caller reads the new state from the job it passed
+                vars(snapshot).update(vars(job))
             logger.info(f"Job requeued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
+            return True
 
-    def mark_cancelled(self, job: GPUJob) -> bool:
+    def mark_cancelled(self, job: GPUJob, settlement: dict[str, Any] | None = None) -> bool:
         """Mark a running job as cancelled AND remove from running list. Returns False if not running."""
         with self._lock:
             if job.status != JobStatus.RUNNING or job not in self._running_jobs:
@@ -484,8 +502,24 @@ class GPUJobQueue:
             job.status = JobStatus.CANCELLED
             self._running_jobs.remove(job)
             self._add_to_history(job)
+            if settlement is not None:
+                self._settlements[settlement["id"]] = dict(settlement)
             logger.info(f"Job cancelled [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
             return True
+
+    def pending_settlements(self) -> list[dict[str, Any]]:
+        """Return waiting credit charges, oldest first."""
+        with self._lock:
+            items = [dict(v) for v in self._settlements.values()]
+        items.sort(key=lambda s: (float(s.get("created_at") or 0.0), str(s.get("id") or "")))
+        return items
+
+    def remove_settlement(self, settlement_id: str) -> None:
+        """Remove a settled credit charge by id."""
+        if not settlement_id:
+            return
+        with self._lock:
+            self._settlements.pop(settlement_id, None)
 
     def cancel_job(self, job: GPUJob) -> None:
         """Request cancellation of a specific job."""

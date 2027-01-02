@@ -21,7 +21,6 @@ from starlette.requests import Request
 from backend.job_queue import GPUJob, JobStatus, JobType
 from backend.service import CorridorKeyService
 from tests.test_legacy_state_import_postgres import backend  # noqa: F401
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401
 from web.api import credit_guard as cg
 from web.api import database, distributed, redis_state, worker
 from web.api import gpu_credits as gc
@@ -62,8 +61,15 @@ def env(request, monkeypatch, tmp_path):
     # One org on both sides keeps the setup small; test_own_gpu.py covers that own jobs are free.
     monkeypatch.setattr("web.api.credit_guard.is_own_gpu", lambda *_: False)
     con, ctr = [], []
-    monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda o, s: con.append((o, s)))
-    monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda o, s, **k: ctr.append((o, s)))
+
+    def _fake_settle(charge):
+        if charge["debit_org"] and charge["debit_seconds"] > 0:
+            con.append((charge["debit_org"], charge["debit_seconds"]))
+        if charge["credit_org"] and charge["credit_seconds"] > 0:
+            ctr.append((charge["credit_org"], charge["credit_seconds"]))
+        return True
+
+    monkeypatch.setattr("web.api.gpu_credits.settle", _fake_settle)
     node = NodeInfo(
         node_id="n1",
         name="n1",
@@ -423,6 +429,50 @@ def test_fix5_chain_lock_failure_warns_without_failing_completed_job(monkeypatch
 # --- 6. Missing clip fails at claim and multi-GPU pool path checks clip ---
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_job_the_gpu_pool_cannot_take_is_not_left_running(monkeypatch, tmp_path, cancelled):
+    import web.api.gpu_pool as gp
+
+    q = InMemoryJobState()
+    q.submit(GPUJob(JobType.INFERENCE, "shot"))
+    stop = threading.Event()
+
+    class BusyPool:
+        gpu_count = 2
+
+        def set_callbacks(self, **_k):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def has_idle_gpu(self):
+            return True
+
+        def submit(self, job, _clips_dir):
+            if cancelled:
+                q.cancel_job(job)
+            stop.set()
+            return False
+
+    monkeypatch.setattr(gp, "GPUWorkerPool", BusyPool)
+    monkeypatch.setattr(worker, "local_gpu_capable", lambda force=False: (True, None))
+    monkeypatch.setattr(worker, "local_gpu_allowed", lambda: True)
+    monkeypatch.setattr(worker, "_local_gpu_enabled", True)
+    monkeypatch.setattr(worker.gpu_sandbox, "enabled", lambda: False)
+    monkeypatch.setattr(worker, "is_draining", lambda: False)
+    monkeypatch.setattr(worker, "verify_clip_frame_count", lambda *_a: None)
+    monkeypatch.setattr(worker, "_find_clip", lambda *_a: None)
+
+    worker.worker_loop(SimpleNamespace(), q, str(tmp_path), stop, 2, 1)
+    assert q.running_jobs == []
+    jobs = q.history_snapshot if cancelled else q.queue_snapshot
+    assert [j.status for j in jobs] == [JobStatus.CANCELLED if cancelled else JobStatus.QUEUED]
+
+
 @pytest.mark.parametrize("read_error", [False, True])
 def test_fix6_missing_clip_fails_at_claim_and_pool_checks_clip(monkeypatch, tmp_path, read_error):
     j = GPUJob(JobType.INFERENCE, "shot", billable_frames=1, params={"_clip_frame_count": 1})
@@ -539,34 +589,26 @@ def test_fix8_migration_019_downgrade_preserves_available_hours(backend, postgre
     assert after == before
 
 
-# --- 9. JSON settle keeps owner's granted_seconds ---
+# --- 9. Settle keeps owner's granted_seconds ---
 
 
-def test_fix9_json_settle_keeps_granted_seconds():
-    blob = {
-        "gpu_credits": {
-            "home": {"contributed_seconds": 7200, "consumed_seconds": 0, "free_seconds": 0, "granted_seconds": 7200},
-            "team": {"contributed_seconds": 0, "consumed_seconds": 0, "free_seconds": 0, "granted_seconds": 0},
-        }
-    }
-    st = SimpleNamespace(
-        get_setting=lambda k, d: json.loads(json.dumps(blob.get(k, d))),
-        set_setting=lambda k, v: blob.__setitem__(k, v),
-    )
-    assert gc._from_blob("home", blob["gpu_credits"]["home"]).own_allowance(2.0) == 7200.0
-    gc._settle_in_storage(st, "team", "home", 2.0)
-    assert blob["gpu_credits"]["home"]["granted_seconds"] == 7200
-    assert gc._from_blob("home", blob["gpu_credits"]["home"]).own_allowance(2.0) == 7200.0
+def test_fix9_settle_keeps_granted_seconds(migrated_postgres):
+    gc.add_contributed("home", 7200, kind="admin")
+    assert gc.get_org_credits("home").own_allowance(2.0) == 7200.0
+    gc.add_contributed("team", 3600, kind="monthly")
+    assert gc.settle_deleted_org("team", "home", 2.0) is True
+    home = gc.get_org_credits("home")
+    assert home.granted_seconds == 7200.0
+    assert home.own_allowance(2.0) == 7200.0
+    assert home.free_seconds == 3600.0
 
 
 # --- 10. Failed charge is logged with job id and amount and does not abort ---
 
 
 def test_fix10_failed_charge_logs_and_continues(monkeypatch, caplog):
-    monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda *a: (_ for _ in ()).throw(RuntimeError("db down")))
-    monkeypatch.setattr(
-        "web.api.gpu_credits.add_contributed", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down"))
-    )
+    monkeypatch.setattr("web.api.credit_guard.is_own_gpu", lambda *_: False)
+    monkeypatch.setattr("web.api.gpu_credits.settle", lambda *a: (_ for _ in ()).throw(RuntimeError("db down")))
     job = GPUJob(JobType.INFERENCE, "shot", id="job123", org_id="org", billable_frames=10, status=JobStatus.COMPLETED)
     node = NodeInfo(node_id="n1", name="n1", host="x", org_id="node-org", visibility="shared")
     with caplog.at_level(logging.ERROR, logger="web.api.credit_guard"):

@@ -373,6 +373,11 @@ async def lifespan(app: FastAPI):
 
     start_grant_scheduler(stop_event)
 
+    # Start credit settlement retry daemon (CKC-148)
+    from .credit_settlement import start_settlement_scheduler
+
+    start_settlement_scheduler(queue, stop_event)
+
     app.state.clips_dir = clips_dir
     app.state.worker_thread = worker_thread
     app.state.reaper_thread = reaper_thread

@@ -416,7 +416,7 @@ def test_node_result_that_loses_its_claim_midway_has_no_side_effects(two_replica
     monkeypatch.setattr(nodes_routes, "_check_node_identity", lambda *_: None)
     monkeypatch.setattr(nodes_routes, "get_queue", lambda: env.jobs)
     monkeypatch.setattr(nodes_routes, "get_node_state", lambda: env.nodes)
-    monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda *a: charged.append(a))
+    monkeypatch.setattr("web.api.gpu_credits.settle", lambda *a: charged.append(a))
     monkeypatch.setattr(worker, "_chain_next_pipeline_step", lambda *a: chained.append(a))
 
     request = nodes_routes.JobResultRequest(job_id=claimed.id, status=status, error_message="boom")

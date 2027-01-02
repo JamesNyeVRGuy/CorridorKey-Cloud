@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from tests.test_legacy_state_import_postgres import backend, downgrade_to  # noqa: F401
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401
 from web.api import clip_retention, credit_guard, database, gpu_credits
 from web.api import orgs as orgs_mod
 from web.api.gpu_credits import add_consumed, add_contributed, get_org_credits
@@ -14,10 +13,8 @@ from web.api.migrate import run_migrations
 HOUR = 3600.0
 
 
-@pytest.fixture(params=["json", "postgres"])
-def store(request, monkeypatch):
-    if request.param == "postgres":
-        request.getfixturevalue("backend")
+@pytest.fixture
+def store(migrated_postgres, monkeypatch):
     monkeypatch.setattr(orgs_mod, "_org_store", None)
     monkeypatch.setattr(credit_guard, "CREDIT_RATIO", 2.0)
     monkeypatch.setattr(credit_guard, "CREDIT_GRACE", HOUR)
@@ -106,13 +103,6 @@ class TestOneToOneGrants:
         owner_credits = get_org_credits(home.org_id)
         assert owner_credits.granted_seconds == 0.0
         assert owner_credits.consumed_seconds == 0.5 * HOUR
-
-    def test_json_missing_granted_seconds_defaults_to_zero(self, store):
-        if database.get_storage() is None:
-            pytest.skip("JSON-only")
-        c = gpu_credits._from_blob("legacy", {"contributed_seconds": HOUR, "consumed_seconds": 0, "free_seconds": 0})
-        assert c.granted_seconds == 0.0
-        assert c.earned == HOUR
 
 
 def test_migration_019_preserves_available_hours(backend, postgres_dsn):  # noqa: F811

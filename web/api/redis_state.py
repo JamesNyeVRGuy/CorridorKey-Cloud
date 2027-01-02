@@ -13,6 +13,7 @@ Key schema:
     ck:jobs:running       — SET of running job IDs
     ck:jobs:history       — SORTED SET of history job IDs (score = completion_time)
     ck:job:{id}:cancel    — cancel flag for running jobs
+    ck:settlements        — HASH of waiting credit charges (id -> JSON)
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ CompletionCallback = Callable[[str], None]
 ErrorCallback = Callable[[str, str], None]
 
 _MAX_HISTORY = 1000
+_SETTLEMENTS_KEY = "ck:settlements"
 _HEARTBEAT_TTL = 60  # seconds
 _PROGRESS_DEBOUNCE_FRAMES = 5  # only write to Redis every N frames
 
@@ -163,10 +165,13 @@ local job_key = KEYS[1]
 local running_key = KEYS[2]
 local history_key = KEYS[3]
 local cancel_key = KEYS[4]
+local settlements_key = KEYS[5]
 local job_id = ARGV[1]
 local expected_claimer = ARGV[2]
 local new_job_json = ARGV[3]
 local score = tonumber(ARGV[4])
+local settlement_id = ARGV[5] or ""
+local settlement_json = ARGV[6] or ""
 
 local existing_json = redis.call('GET', job_key)
 if not existing_json then
@@ -186,6 +191,42 @@ end
 
 redis.call('SREM', running_key, job_id)
 redis.call('ZADD', history_key, score, job_id)
+redis.call('SET', job_key, new_job_json)
+redis.call('DEL', cancel_key)
+if settlement_id ~= "" and settlement_json ~= "" then
+    redis.call('HSET', settlements_key, settlement_id, settlement_json)
+end
+return "ok"
+"""
+
+_LUA_REQUEUE_JOB = """\
+local job_key = KEYS[1]
+local running_key = KEYS[2]
+local queue_key = KEYS[3]
+local cancel_key = KEYS[4]
+local job_id = ARGV[1]
+local expected_claimer = ARGV[2]
+local claimer_is_null = ARGV[3] == "1"
+local new_job_json = ARGV[4]
+local score = tonumber(ARGV[5])
+local expected_started = tonumber(ARGV[6]) or 0
+local existing_json = redis.call('GET', job_key)
+if not existing_json then return "missing" end
+local existing = cjson.decode(existing_json)
+local current_is_null = existing.claimed_by == nil or existing.claimed_by == cjson.null
+local current_claimer = ""
+if not current_is_null then current_claimer = tostring(existing.claimed_by) end
+if existing.status ~= "running" or current_is_null ~= claimer_is_null
+    or (not claimer_is_null and current_claimer ~= expected_claimer) then
+    return "stale"
+end
+-- The same node may have claimed the job again since it was read.
+-- Times are compared to the millisecond, because cjson can shorten them.
+if math.abs((tonumber(existing.started_at) or 0) - expected_started) > 0.001 then return "stale" end
+-- Preserve a cancellation that arrived after the caller's initial check.
+if redis.call('EXISTS', cancel_key) == 1 then return "cancel_requested" end
+redis.call('SREM', running_key, job_id)
+redis.call('ZADD', queue_key, score, job_id)
 redis.call('SET', job_key, new_job_json)
 redis.call('DEL', cancel_key)
 return "ok"
@@ -608,6 +649,7 @@ class RedisJobState:
         completed_at: float | None = None,
         error: str | None = None,
         score: float,
+        settlement: dict[str, Any] | None = None,
     ) -> bool:
         expected_claimer = job.claimed_by or ""
         candidate = GPUJob.from_dict(job.to_dict())
@@ -616,11 +658,13 @@ class RedisJobState:
             candidate.completed_at = completed_at
         if error is not None:
             candidate.error_message = error
+        settlement_id = str(settlement["id"]) if settlement else ""
+        settlement_json = json.dumps(settlement) if settlement else ""
         result = run_script(
             "finish_job",
             _LUA_FINISH_JOB,
-            keys=[_job_key(job.id), "ck:jobs:running", "ck:jobs:history", _cancel_key(job.id)],
-            args=[job.id, expected_claimer, _save_job(candidate), str(score)],
+            keys=[_job_key(job.id), "ck:jobs:running", "ck:jobs:history", _cancel_key(job.id), _SETTLEMENTS_KEY],
+            args=[job.id, expected_claimer, _save_job(candidate), str(score), settlement_id, settlement_json],
         )
         if result != "ok":
             logger.warning(
@@ -641,9 +685,9 @@ class RedisJobState:
         self._progress_counters.pop(job.id, None)
         return True
 
-    def complete_job(self, job: GPUJob) -> bool:
+    def complete_job(self, job: GPUJob, settlement: dict[str, Any] | None = None) -> bool:
         now = time.time()
-        if not self._finish_job(job, JobStatus.COMPLETED, completed_at=now, score=now):
+        if not self._finish_job(job, JobStatus.COMPLETED, completed_at=now, score=now, settlement=settlement):
             return False
         logger.info(f"Job completed [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
         if self.on_completion:
@@ -690,23 +734,41 @@ class RedisJobState:
         )
         return int(changed) == 1
 
-    def requeue_job(self, job: GPUJob) -> None:
-        r = get_redis()
+    def requeue_job(self, job: GPUJob) -> bool:
         previous = GPUJob.from_dict(job.to_dict())
-        job.status = JobStatus.QUEUED
-        job.claimed_by = None
-        job.current_frame = 0
-        job.total_frames = 0
-        job.phase = ""
-        job.phase_current = 0
-        job.phase_total = 0
-        score = _queue_score(job.priority, front=True)
-        pipe = r.pipeline()
-        pipe.srem("ck:jobs:running", job.id)
-        pipe.zadd("ck:queue", {job.id: score})
-        pipe.set(_job_key(job.id), _save_job(job))
-        pipe.delete(_cancel_key(job.id))
-        pipe.execute()
+        candidate = GPUJob.from_dict(job.to_dict())
+        candidate.status = JobStatus.QUEUED
+        candidate.claimed_by = None
+        candidate.current_frame = 0
+        candidate.total_frames = 0
+        candidate.phase = ""
+        candidate.phase_current = 0
+        candidate.phase_total = 0
+        candidate.last_progress_at = 0
+        score = _queue_score(candidate.priority, front=True)
+        result = run_script(
+            "requeue_job",
+            _LUA_REQUEUE_JOB,
+            keys=[_job_key(job.id), "ck:jobs:running", "ck:queue", _cancel_key(job.id)],
+            args=[
+                job.id,
+                previous.claimed_by or "",
+                "1" if previous.claimed_by is None else "0",
+                _save_job(candidate),
+                str(score),
+                repr(float(previous.started_at or 0)),
+            ],
+        )
+        if result != "ok":
+            return False
+        job.status = candidate.status
+        job.claimed_by = candidate.claimed_by
+        job.current_frame = candidate.current_frame
+        job.total_frames = candidate.total_frames
+        job.phase = candidate.phase
+        job.phase_current = candidate.phase_current
+        job.phase_total = candidate.phase_total
+        job.last_progress_at = candidate.last_progress_at
         try:
             from .routes.nodes import clear_uploaded_frames
 
@@ -715,12 +777,34 @@ class RedisJobState:
             logger.debug("Failed to clear uploaded frame tracking on requeue", exc_info=True)
         self._progress_counters.pop(job.id, None)
         logger.info(f"Job requeued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
+        return True
 
-    def mark_cancelled(self, job: GPUJob) -> bool:
-        if not self._finish_job(job, JobStatus.CANCELLED, score=time.time()):
+    def mark_cancelled(self, job: GPUJob, settlement: dict[str, Any] | None = None) -> bool:
+        if not self._finish_job(job, JobStatus.CANCELLED, score=time.time(), settlement=settlement):
             return False
         logger.info(f"Job cancelled [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
         return True
+
+    def pending_settlements(self) -> list[dict[str, Any]]:
+        raw = get_redis().hgetall(_SETTLEMENTS_KEY)
+        if not raw:
+            return []
+        items: list[dict[str, Any]] = []
+        for sid, payload in raw.items():
+            try:
+                data = json.loads(payload)
+            except Exception:
+                logger.error("Corrupt credit settlement entry %s in %s; skipping", sid, _SETTLEMENTS_KEY)
+                continue
+            if isinstance(data, dict):
+                data.setdefault("id", sid)
+                items.append(data)
+        items.sort(key=lambda s: (float(s.get("created_at") or 0.0), str(s.get("id") or "")))
+        return items
+
+    def remove_settlement(self, settlement_id: str) -> None:
+        if settlement_id:
+            get_redis().hdel(_SETTLEMENTS_KEY, settlement_id)
 
     def cancel_job(self, job: GPUJob) -> None:
         r = get_redis()

@@ -15,8 +15,8 @@ from web.api.gpu_credits import (
 
 
 @pytest.fixture
-def credits_store(tmp_path):
-    """Initialize storage for credit tests."""
+def credits_store(migrated_postgres):
+    """Initialize Postgres storage for credit tests."""
 
     yield
 
@@ -202,3 +202,110 @@ class TestMonthlyGrant:
         # Balances didn't double.
         assert get_org_credits("org-x").contributed_seconds == 1800
         assert get_org_credits("org-y").contributed_seconds == 1800
+
+
+class TestWithoutPostgres:
+    """Credit operations fail closed without Postgres, without breaking no-login or finished jobs."""
+
+    def test_credit_functions_raise_without_postgres(self, monkeypatch):
+        from web.api import gpu_credits
+
+        monkeypatch.setattr(gpu_credits, "monthly_grant_orgs", lambda: (["org-1"], 0))
+        for call in (
+            lambda: gpu_credits.get_credits_for(["org-1"]),
+            lambda: gpu_credits.get_org_credits("org-1"),
+            lambda: gpu_credits.add_contributed("org-1", 60),
+            lambda: gpu_credits.add_consumed("org-1", 60),
+            lambda: gpu_credits.get_all_credits(),
+            lambda: gpu_credits.settle_deleted_org("team", "home", 2.0),
+            lambda: gpu_credits.grant_monthly_credits("org-1", "2027-01", 3600),
+            lambda: gpu_credits.run_monthly_grant_cycle(seconds=3600, period="2027-01"),
+        ):
+            with pytest.raises(RuntimeError, match="needs Postgres for GPU credits"):
+                call()
+
+    def test_try_purge_org_raises_without_postgres_before_cleanup(self):
+        from web.api.orgs import OrgStore
+
+        cleaned = []
+        with pytest.raises(RuntimeError, match="needs Postgres for GPU credits"):
+            OrgStore().try_purge_org("team", 0.0, before_delete=lambda org: cleaned.append(org))
+        assert cleaned == []
+
+    def test_no_login_mode_starts_and_runs_job_without_postgres(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from backend.job_queue import GPUJob, JobStatus, JobType
+        from web.api import credit_guard, worker
+        from web.api.routes import jobs as jobs_routes
+        from web.api.state import InMemoryJobState
+
+        monkeypatch.setattr(credit_guard, "AUTH_ENABLED", False)
+        req = MagicMock()
+        req.state.user = None
+        job = GPUJob(JobType.INFERENCE, "clip", billable_frames=10)
+        stamped = jobs_routes._stamp_job(job, req, estimated_seconds=99999, frame_count=10)
+        assert stamped.org_id is None
+
+        queue = InMemoryJobState()
+        queue.submit(job)
+        claimed = queue.claim_job("local")
+        monkeypatch.setattr(worker, "_execute_gpu_job", lambda *a, **k: 10)
+        monkeypatch.setattr(worker, "_chain_next_pipeline_step", lambda *a, **k: None)
+        worker._run_job_inner(MagicMock(), claimed, queue, "/tmp")
+        assert claimed.status == JobStatus.COMPLETED
+
+    def test_finish_verification_completes_when_credit_fails(self, monkeypatch, caplog):
+        import logging
+
+        from fastapi import BackgroundTasks
+
+        from backend.job_queue import GPUJob, JobStatus, JobType
+        from web.api.nodes import NodeInfo
+        from web.api.routes import nodes as nodes_routes
+        from web.api.state import InMemoryJobState
+
+        queue = InMemoryJobState()
+        job = GPUJob(JobType.INFERENCE, "shot", id="verif1", org_id="job-org", billable_frames=10)
+        queue.submit(job)
+        claimed = queue.claim_job("n1")
+        node = NodeInfo(node_id="n1", name="n1", host="h", org_id="node-org", visibility="shared")
+
+        events: list[str] = []
+        monkeypatch.setattr(nodes_routes, "get_queue", lambda: queue)
+        monkeypatch.setattr(
+            nodes_routes,
+            "get_node_state",
+            lambda: SimpleNamespace(set_idle=lambda nid: events.append(f"idle:{nid}")),
+        )
+        monkeypatch.setattr(
+            nodes_routes,
+            "_get_claim_info",
+            lambda _j: SimpleNamespace(own_gpu=False, node_org="node-org", frames=None),
+        )
+        monkeypatch.setattr(nodes_routes, "_count_uploaded_frames", lambda *a, **k: 10)
+        monkeypatch.setattr(nodes_routes, "_enabled_output_passes", lambda _j: [])
+        monkeypatch.setattr(nodes_routes, "clear_uploaded_frames", lambda _j: events.append("cleared"))
+        monkeypatch.setattr(nodes_routes.verification, "public_job_type", lambda _j: "inference")
+        monkeypatch.setattr(nodes_routes.verification, "finish", lambda *a: events.append("finish"))
+        monkeypatch.setattr(
+            "web.api.node_reputation.record_job_completed",
+            lambda *a, **k: events.append("reputation"),
+        )
+        monkeypatch.setattr(
+            "web.api.gpu_credits.settle",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("CorridorKey needs Postgres for GPU credits")),
+        )
+
+        bg = BackgroundTasks()
+        req = nodes_routes.JobResultRequest(job_id=claimed.id, status="completed")
+        with caplog.at_level(logging.ERROR, logger="web.api.credit_guard"):
+            result = nodes_routes._finish_verification("n1", node, claimed, req, 1.0, bg)
+
+        assert result == {"status": "ok"}
+        assert claimed.status == JobStatus.COMPLETED
+        assert len(queue.pending_settlements()) == 1
+        assert events == ["reputation", "cleared", "idle:n1"]
+        assert any(task.func is nodes_routes.verification.finish for task in bg.tasks)
+        text = "\n".join(r.message for r in caplog.records)
+        assert "verif1" in text and "15.0" in text

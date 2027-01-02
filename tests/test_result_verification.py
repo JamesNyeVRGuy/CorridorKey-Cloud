@@ -42,9 +42,7 @@ def queue(request, monkeypatch):
 @pytest.fixture
 def farm(env, queue, monkeypatch):  # noqa: F811
     """org-a owns the clip. node-b and node-c are other people's shared nodes."""
-    env.tokens[TOKEN_C] = SimpleNamespace(
-        token_hash=TOKEN_C, org_id="org-c", created_by="user-c", node_id="node-c", revoked=False, label="c"
-    )
+    env.add_token(TOKEN_C, "org-c", created_by="user-c", node_id="node-c", label="c")
     env.state.nodes["node-c"] = NodeInfo(
         node_id="node-c", name="c", host="h", org_id="org-c", owner_user_id="user-c", visibility="shared"
     )
@@ -62,8 +60,15 @@ def farm(env, queue, monkeypatch):  # noqa: F811
     monkeypatch.setattr(rv, "VERIFY_PERCENT", 100)
     monkeypatch.setenv("CK_MEDIA_SANDBOX", "off")
     consumed, contributed, events, records = [], [], [], {}
-    monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda org, s: consumed.append((org, s)))
-    monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda org, s: contributed.append((org, s)))
+
+    def _fake_settle(charge):
+        if charge["debit_org"] and charge["debit_seconds"] > 0:
+            consumed.append((charge["debit_org"], charge["debit_seconds"]))
+        if charge["credit_org"] and charge["credit_seconds"] > 0:
+            contributed.append((charge["credit_org"], charge["credit_seconds"]))
+        return True
+
+    monkeypatch.setattr("web.api.gpu_credits.settle", _fake_settle)
     monkeypatch.setattr("web.api.node_reputation.record_job_completed", lambda *_a, **_k: None)
     for name in ("send_job_status", "send_job_progress", "send_upload_progress", "send_job_warning"):
         monkeypatch.setattr(nodes_routes.manager, name, lambda job_id, *_a, **_k: events.append(job_id))

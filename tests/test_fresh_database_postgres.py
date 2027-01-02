@@ -8,7 +8,6 @@ import psycopg2
 import pytest
 from psycopg2.extensions import make_dsn, parse_dsn
 
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api.migrate import run_migrations
 
 

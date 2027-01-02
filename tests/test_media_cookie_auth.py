@@ -53,6 +53,7 @@ def media_client(monkeypatch, tmp_path):
             return [SimpleNamespace(org_id="org-a")]
 
     monkeypatch.setattr(org_isolation, "get_org_store", lambda: OrgStore())
+    monkeypatch.setattr("web.api.users.get_user_store", lambda: SimpleNamespace(get_user=lambda _uid: None))
     app = FastAPI()
     app.add_middleware(AuthMiddleware)
     app.include_router(routes_auth.router)

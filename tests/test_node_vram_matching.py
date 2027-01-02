@@ -31,8 +31,10 @@ def _make_app(monkeypatch):
     monkeypatch.setattr("web.api.routes.nodes._restore_node_config", lambda *a, **k: None)
     monkeypatch.setattr("web.api.node_reputation.record_security_warning", lambda *a, **k: None)
     monkeypatch.setattr("web.api.routes.nodes._is_user_banned", lambda *a, **k: False)
+    monkeypatch.setattr("web.api.routes.nodes._get_node_owner_id", lambda *a, **k: None)
     app = FastAPI()
     app.include_router(nodes_routes.router)
+    app.dependency_overrides[nodes_routes._check_node_auth] = lambda: None
     return TestClient(app), backend
 
 

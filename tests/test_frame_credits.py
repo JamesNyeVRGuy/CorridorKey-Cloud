@@ -26,11 +26,16 @@ _REQUEST = SimpleNamespace(state=SimpleNamespace())
 
 
 @pytest.fixture
-def org_env(monkeypatch):
+def org_env(migrated_postgres, monkeypatch):
     monkeypatch.setattr(orgs_mod, "_org_store", None)
     monkeypatch.setattr(credit_guard, "AUTH_ENABLED", True)
     monkeypatch.setattr(credit_guard, "CREDIT_RATIO", 2.0)
     monkeypatch.setattr(credit_guard, "CREDIT_GRACE", 3600.0)
+    monkeypatch.setattr(
+        credit_guard,
+        "get_credits_for",
+        lambda org_ids: [credit_guard.OrgCredits(org_id=oid) for oid in org_ids],
+    )
     queue = GPUJobQueue()
     monkeypatch.setattr("web.api.deps.get_queue", lambda: queue)
     yield orgs_mod.get_org_store(), queue
@@ -103,14 +108,22 @@ class TestNodePricingAndCharging:
         )
         service = SimpleNamespace(scan_clips=lambda _d: list(clips))
         monkeypatch.setattr(nodes_routes, "_check_node_identity", lambda *_: None)
+        monkeypatch.setattr(nodes_routes, "_get_node_owner_id", lambda *_: None)
         monkeypatch.setattr(nodes_routes, "get_queue", lambda: queue)
         monkeypatch.setattr(nodes_routes, "get_node_state", lambda: node_state)
         monkeypatch.setattr(nodes_routes, "get_service", lambda: service)
         monkeypatch.setattr(nodes_routes, "_node_clips_dir", lambda *a, **k: "/tmp")
         monkeypatch.setattr(nodes_routes.manager, "send_job_status", lambda *a, **k: None)
         monkeypatch.setattr(nodes_routes.manager, "send_job_progress", lambda *a, **k: None)
-        monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda org, s: consumed.append((org, s)))
-        monkeypatch.setattr("web.api.gpu_credits.add_contributed", lambda org, s: contributed.append((org, s)))
+
+        def _fake_settle(charge):
+            if charge["debit_org"] and charge["debit_seconds"] > 0:
+                consumed.append((charge["debit_org"], charge["debit_seconds"]))
+            if charge["credit_org"] and charge["credit_seconds"] > 0:
+                contributed.append((charge["credit_org"], charge["credit_seconds"]))
+            return True
+
+        monkeypatch.setattr("web.api.gpu_credits.settle", _fake_settle)
         monkeypatch.setattr(
             "web.api.node_reputation.record_job_completed",
             lambda *a, **k: rep_completed.append(a),
@@ -118,6 +131,7 @@ class TestNodePricingAndCharging:
         monkeypatch.setattr("web.api.node_reputation.record_job_failed", lambda *a, **k: None)
         monkeypatch.setattr("web.api.usage_log.record_failed_job", lambda *a, **k: failed_logged.append(a))
         monkeypatch.setattr("web.api.worker._chain_next_pipeline_step", lambda *a, **k: None)
+        monkeypatch.setattr("web.api.credit_guard.is_own_gpu", lambda *_: False)
         return consumed, contributed, rep_completed, failed_logged
 
     def test_same_price_for_fast_and_slow_node_and_reputation_uses_elapsed(self, monkeypatch):
@@ -371,7 +385,13 @@ class TestNodePricingAndCharging:
 
     def test_finding4_local_completion_charges_exact_finished_job(self, monkeypatch):
         consumed = []
-        monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda org, s: consumed.append((org, s)))
+
+        def _fake_settle(charge):
+            if charge["debit_org"] and charge["debit_seconds"] > 0:
+                consumed.append((charge["debit_org"], charge["debit_seconds"]))
+            return True
+
+        monkeypatch.setattr("web.api.gpu_credits.settle", _fake_settle)
         monkeypatch.setattr("web.api.app._save_history_snapshot", lambda q: None)
         monkeypatch.setattr(worker.manager, "send_job_status", lambda *a, **k: None)
         monkeypatch.setattr(worker, "_execute_gpu_job", lambda *a, **k: 20)
@@ -388,8 +408,8 @@ class TestNodePricingAndCharging:
         # worker charges c_big itself (never history[-1]).
         orig_complete = queue.complete_job
 
-        def _complete_and_append_other(j):
-            res = orig_complete(j)
+        def _complete_and_append_other(j, settlement=None):
+            res = orig_complete(j, settlement=settlement)
             if j is c_big:
                 queue._queue._history.append(c_small)
             return res
@@ -443,7 +463,13 @@ class TestNodePricingAndCharging:
 
     def test_finding11_reaper_charges_cancelled_job(self, monkeypatch):
         consumed = []
-        monkeypatch.setattr("web.api.gpu_credits.add_consumed", lambda org, s: consumed.append((org, s)))
+
+        def _fake_settle(charge):
+            if charge["debit_org"] and charge["debit_seconds"] > 0:
+                consumed.append((charge["debit_org"], charge["debit_seconds"]))
+            return True
+
+        monkeypatch.setattr("web.api.gpu_credits.settle", _fake_settle)
         monkeypatch.setattr(reaper.manager, "send_job_status", lambda *a, **k: None)
 
         queue = InMemoryJobState()

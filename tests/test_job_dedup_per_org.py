@@ -217,7 +217,7 @@ class TestPreviewReprocessPerOrg:
 
 
 class TestInferenceRoutePerOrg:
-    def test_two_orgs_submit_same_clip_no_409(self, queue, tmp_path, monkeypatch):
+    def test_two_orgs_submit_same_clip_no_409(self, migrated_postgres, queue, tmp_path, monkeypatch):
         import web.api.org_isolation as iso_mod
         import web.api.orgs as orgs_mod
         import web.api.routes.jobs as jobs_mod
@@ -276,7 +276,7 @@ class TestInferenceRoutePerOrg:
         finally:
             orgs_mod._org_store = None
 
-    def test_two_users_without_orgs_get_separate_personal_orgs(self, queue, tmp_path, monkeypatch):
+    def test_two_users_without_orgs_get_separate_personal_orgs(self, migrated_postgres, queue, tmp_path, monkeypatch):
         import web.api.org_isolation as iso_mod
         import web.api.orgs as orgs_mod
         import web.api.routes.jobs as jobs_mod

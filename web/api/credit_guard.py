@@ -26,7 +26,10 @@ from __future__ import annotations
 import logging
 import math
 import os
+import time
+import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from fastapi import HTTPException, Request
 
@@ -233,6 +236,136 @@ def restrict_to_own_nodes(job, org_id: str | None) -> bool:
     return False
 
 
+def make_settlement(
+    job_id: str,
+    *,
+    debit_org: str | None = None,
+    debit_seconds: float = 0.0,
+    credit_org: str | None = None,
+    credit_seconds: float = 0.0,
+    created_at: float | None = None,
+) -> dict[str, Any]:
+    """Build an immutable charge dict with a fresh uuid (never keyed by the 8-char job id)."""
+    return {
+        "id": uuid.uuid4().hex,
+        "job_id": job_id,
+        "debit_org": debit_org or None,
+        "debit_seconds": float(debit_seconds) if debit_org and debit_seconds > 0 else 0.0,
+        "credit_org": credit_org or None,
+        "credit_seconds": float(credit_seconds) if credit_org and credit_seconds > 0 else 0.0,
+        "created_at": time.time() if created_at is None else float(created_at),
+    }
+
+
+def decide_charge(
+    job,
+    *,
+    status: str | None = None,
+    node=None,
+    node_id: str | None = None,
+    clip_frame_count: int | None = None,
+    max_frames: int | None = None,
+) -> dict[str, Any] | None:
+    """Decide a job's org debit and node credit without changing any balance.
+
+    Running your own jobs on your own GPU is free and earns nothing: credits come from helping others.
+    Returns None when nothing should be charged or earned.
+    """
+    effective_status = status if status is not None else job.status.value
+    if effective_status not in ("completed", "cancelled"):
+        return None
+    amount = job_price_for_job(
+        job,
+        status=effective_status,
+        clip_frame_count=clip_frame_count,
+        max_frames=max_frames,
+    )
+    if amount <= 0:
+        return None
+    claim = None
+    try:
+        from .routes.nodes import _get_claim_info
+
+        # As it was at the claim: the node may be gone by now, or registered again by another account.
+        claim = _get_claim_info(job)
+        own = claim.own_gpu if claim else is_own_gpu(job, node)
+    except Exception:
+        logger.warning(
+            "Could not tell whose node ran job %s (%.1fs); not charging it",
+            job.id,
+            amount,
+            exc_info=True,
+        )
+        return None
+    if own or (getattr(job, "params", None) or {}).get(OWN_NODES_ONLY):
+        logger.info("Credit: job %s ran on its owner's own node, nothing charged or earned", job.id)
+        return None
+    if claim and node and node.org_id != claim.node_org:
+        logger.warning("Credit: node %s changed org during job %s, not paying it", node_id, job.id)
+        node = None
+    debit_org = job.org_id or None
+    debit_seconds = amount if debit_org else 0.0
+    credit_org = None
+    credit_seconds = 0.0
+    if node and node.org_id and (not job.org_id or job.org_id == node.org_id or node.visibility == "shared"):
+        credit_org = node.org_id
+        credit_seconds = amount
+    if not debit_org and not credit_org:
+        return None
+    return make_settlement(
+        job.id,
+        debit_org=debit_org,
+        debit_seconds=debit_seconds,
+        credit_org=credit_org,
+        credit_seconds=credit_seconds,
+    )
+
+
+def settle_charge(queue, charge: dict[str, Any] | None) -> bool:
+    """Settle a pending charge once and remove it from *queue* after commit.
+
+    Never raises: a failure leaves the charge waiting in *queue* for the
+    background recovery loop.
+    """
+    if not charge:
+        return True
+    from .gpu_credits import settle
+
+    debit_org = charge.get("debit_org")
+    debit_seconds = float(charge.get("debit_seconds") or 0.0)
+    credit_org = charge.get("credit_org")
+    credit_seconds = float(charge.get("credit_seconds") or 0.0)
+    try:
+        won = settle(charge)
+    except Exception:
+        logger.exception(
+            "Failed to settle credit charge %s for job %s (debit=%s %.1fs, credit=%s %.1fs); leaving pending",
+            charge.get("id"),
+            charge.get("job_id"),
+            debit_org,
+            debit_seconds,
+            credit_org,
+            credit_seconds,
+        )
+        return False
+    if won:
+        if debit_org and debit_seconds > 0:
+            logger.info("Credit: %.1fs consumed by org %s (job %s)", debit_seconds, debit_org, charge.get("job_id"))
+        if credit_org and credit_seconds > 0:
+            logger.info("Credit: +%.1fs -> org %s (job %s)", credit_seconds, credit_org, charge.get("job_id"))
+    if queue is not None:
+        try:
+            queue.remove_settlement(charge["id"])
+        except Exception:
+            logger.exception(
+                "Settled credit charge %s for job %s but failed to remove it from queue",
+                charge.get("id"),
+                charge.get("job_id"),
+            )
+            return False
+    return True
+
+
 def charge_job(
     job,
     *,
@@ -244,60 +377,21 @@ def charge_job(
 ) -> float:
     """Charge a job's org at the fixed per-frame rate and credit the node's org the same amount.
 
-    Running your own jobs on your own GPU is free and earns nothing: credits come from helping others.
+    Completion paths call ``decide_charge`` before finishing the job and
+    ``settle_charge`` after, so a database failure or crash cannot lose a charge.
     """
-    effective_status = status if status is not None else job.status.value
-    if effective_status not in ("completed", "cancelled"):
-        return 0.0
-    amount = job_price_for_job(
+    charge = decide_charge(
         job,
-        status=effective_status,
+        status=status,
+        node=node,
+        node_id=node_id,
         clip_frame_count=clip_frame_count,
         max_frames=max_frames,
     )
-    if amount <= 0:
+    if not charge:
         return 0.0
-    claim = None
-    try:
-        from .routes.nodes import _get_claim_info
-
-        # As it was at the claim: the node may be gone by now, or registered again by another account.
-        claim = _get_claim_info(job)
-        own = claim.own_gpu if claim else is_own_gpu(job, node)
-    except Exception:
-        logger.exception("Could not tell whose node ran job %s; charging it", job.id)
-        own = False
-    if own or (getattr(job, "params", None) or {}).get(OWN_NODES_ONLY):
-        logger.info("Credit: job %s ran on its owner's own node, nothing charged or earned", job.id)
-        return 0.0
-    if claim and node and node.org_id != claim.node_org:
-        logger.warning("Credit: node %s changed org during job %s, not paying it", node_id, job.id)
-        node = None
-    if job.org_id:
-        try:
-            from .gpu_credits import add_consumed
-
-            add_consumed(job.org_id, amount)
-            logger.info("Credit: %.1fs consumed by org %s (job %s, %s)", amount, job.org_id, job.id, effective_status)
-        except Exception:
-            logger.exception("Failed to charge %.1fs for job %s (org %s)", amount, job.id, job.org_id)
-    if node and node.org_id:
-        if not job.org_id or job.org_id == node.org_id or node.visibility == "shared":
-            node_ref = node_id or getattr(node, "node_id", "?")
-            try:
-                from .gpu_credits import add_contributed
-
-                add_contributed(node.org_id, amount)
-                logger.info("Credit: +%.1fs by node %s -> org %s (job %s)", amount, node_ref, node.org_id, job.id)
-            except Exception:
-                logger.exception(
-                    "Failed to credit %.1fs for job %s (node %s -> org %s)",
-                    amount,
-                    job.id,
-                    node_ref,
-                    node.org_id,
-                )
-    return amount
+    settle_charge(None, charge)
+    return float(charge["debit_seconds"] or charge["credit_seconds"] or 0.0)
 
 
 @dataclass

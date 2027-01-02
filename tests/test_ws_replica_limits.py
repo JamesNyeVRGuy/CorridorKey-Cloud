@@ -174,6 +174,7 @@ class TestSharedUserConnectionCap:
         monkeypatch.setattr(ws, "_validate_ws_token", lambda _t: {"sub": "u1", "exp": 0, "app_metadata": {}})
         states = iter([("member", False), ("member", True)])
         monkeypatch.setattr(auth, "account_state", lambda *_: next(states))
+        monkeypatch.setattr("web.api.orgs.get_org_store", lambda: SimpleNamespace(list_user_orgs=lambda _uid: []))
 
         sock = _FakeWS(token="tok")
         asyncio.run(ws.websocket_endpoint(sock))
@@ -291,7 +292,7 @@ class TestCloseUserPubSub:
         assert json.loads(msg["data"]) == {"user_id": "u1", "code": 4003}
         pubsub.close()
 
-    def test_ban_user_by_admin_publishes_close_user(self, monkeypatch):
+    def test_ban_user_by_admin_publishes_close_user(self, migrated_postgres, monkeypatch):
         server = fakeredis.FakeServer()
         pub_client = fakeredis.FakeRedis(server=server, decode_responses=True)
         sub_client = fakeredis.FakeRedis(server=server, decode_responses=True)
@@ -397,6 +398,7 @@ class TestPasswordChangeClosesSockets:
         claims = {"sub": "u1", "iat": 100, "exp": time.time() + 60, "session_id": "old", "app_metadata": {}}
         monkeypatch.setattr(ws, "_validate_ws_token", lambda _t: claims)
         monkeypatch.setattr(users, "get_user_store", lambda: SimpleNamespace(get_user=lambda _uid: record))
+        monkeypatch.setattr("web.api.orgs.get_org_store", lambda: SimpleNamespace(list_user_orgs=lambda _uid: []))
         return mgr
 
     def _record(self, **changes):
