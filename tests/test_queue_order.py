@@ -10,7 +10,7 @@ import fakeredis
 import pytest
 from fastapi import HTTPException
 
-from backend.job_queue import GPUJob, JobType
+from backend.job_queue import GPUJob, JobStatus, JobType
 from web.api import redis_state
 from web.api.routes import jobs as jobs_routes
 from web.api.state import InMemoryJobState
@@ -86,6 +86,28 @@ def test_requeued_job_goes_first_in_its_priority(queue, clock):
     _add(queue, "urgent", 1)
     queue.requeue_job(job)
     assert _claim_all(queue) == ["urgent", "a", "b"]
+
+
+def test_requeue_rejects_snapshot_after_finish(queue):
+    job = _add(queue, "a")
+    claimed = queue.claim_job("n1")
+    stale = GPUJob.from_dict(claimed.to_dict())
+    assert queue.complete_job(claimed)
+    assert queue.requeue_job(stale) is False
+    current = queue.find_job_by_id(job.id)
+    assert current.status == JobStatus.COMPLETED
+    assert queue.queue_snapshot == []
+
+
+def test_requeue_rejects_snapshot_after_claim_changes(queue):
+    job = _add(queue, "a")
+    claimed = queue.claim_job("n1")
+    stale = GPUJob.from_dict(claimed.to_dict())
+    assert queue.requeue_job(claimed)
+    latest = queue.claim_job("n2")
+    assert queue.requeue_job(stale) is False
+    assert latest.claimed_by == "n2"
+    assert queue.find_job_by_id(job.id).status == JobStatus.RUNNING
 
 
 def test_changing_the_priority_reorders(queue):

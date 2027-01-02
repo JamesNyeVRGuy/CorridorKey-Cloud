@@ -37,17 +37,28 @@ _REAP_INTERVAL = 30  # seconds
 _STALL_TIMEOUT = int(os.environ.get("CK_STALL_TIMEOUT", "600"))
 
 
-def release_job(queue: JobState, job: GPUJob) -> JobStatus:
+def release_job(queue: JobState, job: GPUJob) -> JobStatus | None:
     """Take a running job away from its node: back to the queue, or cancelled if the user asked."""
     if queue.is_cancel_requested(job):
         if queue.mark_cancelled(job) is False:
-            return job.status
+            return None
+        if job.org_id:
+            from .credit_guard import charge_job
+
+            charge_job(job, status=JobStatus.CANCELLED.value)
+    elif queue.requeue_job(job):
+        pass
+    elif queue.is_cancel_requested(job):
+        # The atomic requeue check found a cancellation requested after the
+        # initial check. Leave the flag intact and finish cancellation now.
+        if not queue.mark_cancelled(job):
+            return None
         if job.org_id:
             from .credit_guard import charge_job
 
             charge_job(job, status=JobStatus.CANCELLED.value)
     else:
-        queue.requeue_job(job)
+        return None
     if not is_verification(job):
         manager.send_job_status(job.id, job.status.value, org_id=job.org_id, clip_name=job.clip_name)
     elif job.status == JobStatus.CANCELLED:
@@ -83,6 +94,8 @@ def _reap_once(queue: JobState, nodes: NodeState) -> None:
                 continue
             if not alive:
                 outcome = release_job(queue, job)
+                if outcome is None:
+                    continue
                 logger.warning(
                     f"Reaped orphan local job [{job.id}]: replica '{instance_id}' is dead, job is now {outcome.value}"
                 )
@@ -94,6 +107,8 @@ def _reap_once(queue: JobState, nodes: NodeState) -> None:
         if node is None or not node.is_alive:
             node_id = job.claimed_by  # requeueing clears it
             outcome = release_job(queue, job)
+            if outcome is None:
+                continue
             logger.warning(f"Reaped orphan job [{job.id}]: node '{node_id}' is dead, job is now {outcome.value}")
             from .node_reputation import record_job_failed
 
@@ -108,6 +123,8 @@ def _reap_once(queue: JobState, nodes: NodeState) -> None:
             if stall_duration > _STALL_TIMEOUT:
                 node_id = job.claimed_by  # requeueing clears it
                 outcome = release_job(queue, job)
+                if outcome is None:
+                    continue
                 logger.warning(
                     f"Reaped stalled job [{job.id}]: no progress for {stall_duration:.0f}s "
                     f"(node '{node_id}' is alive), job is now {outcome.value}"

@@ -191,6 +191,35 @@ redis.call('DEL', cancel_key)
 return "ok"
 """
 
+_LUA_REQUEUE_JOB = """\
+local job_key = KEYS[1]
+local running_key = KEYS[2]
+local queue_key = KEYS[3]
+local cancel_key = KEYS[4]
+local job_id = ARGV[1]
+local expected_claimer = ARGV[2]
+local claimer_is_null = ARGV[3] == "1"
+local new_job_json = ARGV[4]
+local score = tonumber(ARGV[5])
+local existing_json = redis.call('GET', job_key)
+if not existing_json then return "missing" end
+local existing = cjson.decode(existing_json)
+local current_is_null = existing.claimed_by == nil or existing.claimed_by == cjson.null
+local current_claimer = ""
+if not current_is_null then current_claimer = tostring(existing.claimed_by) end
+if existing.status ~= "running" or current_is_null ~= claimer_is_null
+    or (not claimer_is_null and current_claimer ~= expected_claimer) then
+    return "stale"
+end
+-- Preserve a cancellation that arrived after the caller's initial check.
+if redis.call('EXISTS', cancel_key) == 1 then return "cancel_requested" end
+redis.call('SREM', running_key, job_id)
+redis.call('ZADD', queue_key, score, job_id)
+redis.call('SET', job_key, new_job_json)
+redis.call('DEL', cancel_key)
+return "ok"
+"""
+
 _LUA_UPDATE_JOB = """\
 local job_key = KEYS[1]
 local expected_claimer = ARGV[1]
@@ -690,23 +719,40 @@ class RedisJobState:
         )
         return int(changed) == 1
 
-    def requeue_job(self, job: GPUJob) -> None:
-        r = get_redis()
+    def requeue_job(self, job: GPUJob) -> bool:
         previous = GPUJob.from_dict(job.to_dict())
-        job.status = JobStatus.QUEUED
-        job.claimed_by = None
-        job.current_frame = 0
-        job.total_frames = 0
-        job.phase = ""
-        job.phase_current = 0
-        job.phase_total = 0
-        score = _queue_score(job.priority, front=True)
-        pipe = r.pipeline()
-        pipe.srem("ck:jobs:running", job.id)
-        pipe.zadd("ck:queue", {job.id: score})
-        pipe.set(_job_key(job.id), _save_job(job))
-        pipe.delete(_cancel_key(job.id))
-        pipe.execute()
+        candidate = GPUJob.from_dict(job.to_dict())
+        candidate.status = JobStatus.QUEUED
+        candidate.claimed_by = None
+        candidate.current_frame = 0
+        candidate.total_frames = 0
+        candidate.phase = ""
+        candidate.phase_current = 0
+        candidate.phase_total = 0
+        candidate.last_progress_at = 0
+        score = _queue_score(candidate.priority, front=True)
+        result = run_script(
+            "requeue_job",
+            _LUA_REQUEUE_JOB,
+            keys=[_job_key(job.id), "ck:jobs:running", "ck:queue", _cancel_key(job.id)],
+            args=[
+                job.id,
+                previous.claimed_by or "",
+                "1" if previous.claimed_by is None else "0",
+                _save_job(candidate),
+                str(score),
+            ],
+        )
+        if result != "ok":
+            return False
+        job.status = candidate.status
+        job.claimed_by = candidate.claimed_by
+        job.current_frame = candidate.current_frame
+        job.total_frames = candidate.total_frames
+        job.phase = candidate.phase
+        job.phase_current = candidate.phase_current
+        job.phase_total = candidate.phase_total
+        job.last_progress_at = candidate.last_progress_at
         try:
             from .routes.nodes import clear_uploaded_frames
 
@@ -715,6 +761,7 @@ class RedisJobState:
             logger.debug("Failed to clear uploaded frame tracking on requeue", exc_info=True)
         self._progress_counters.pop(job.id, None)
         logger.info(f"Job requeued [{job.id}]: {job.job_type.value} for '{job.clip_name}'")
+        return True
 
     def mark_cancelled(self, job: GPUJob) -> bool:
         if not self._finish_job(job, JobStatus.CANCELLED, score=time.time()):
