@@ -15,7 +15,6 @@ from fastapi import BackgroundTasks, HTTPException
 
 from backend.job_queue import GPUJob, GPUJobQueue, JobStatus, JobType
 from tests.test_legacy_state_import_postgres import _rows, backend, downgrade_to  # noqa: F401  (fixture)
-from tests.test_user_bans_postgres import postgres_dsn  # noqa: F401  (fixture)
 from web.api import (
     clip_retention,
     credit_guard,

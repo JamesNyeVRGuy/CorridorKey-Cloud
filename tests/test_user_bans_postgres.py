@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import importlib
-import os
-import shutil
-import subprocess
 import time
 import uuid
 from contextlib import contextmanager
@@ -13,52 +10,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import psycopg2
-import pytest
 
 from web.api import database
 from web.api.users import UserStore
-
-
-@pytest.fixture(scope="module")
-def postgres_dsn():
-    configured = os.environ.get("CK_TEST_PG_DSN")
-    if configured:
-        yield configured
-        return
-    if not shutil.which("docker"):
-        pytest.skip("set CK_TEST_PG_DSN or install Docker for the PostgreSQL migration test")
-
-    container_id = subprocess.check_output(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-d",
-            "-e",
-            "POSTGRES_PASSWORD=ck-test-password",
-            "-p",
-            "127.0.0.1::5432",
-            "postgres:17",
-        ],
-        text=True,
-    ).strip()
-    try:
-        mapping = subprocess.check_output(["docker", "port", container_id, "5432/tcp"], text=True).strip()
-        port = mapping.rsplit(":", 1)[1]
-        dsn = f"postgresql://postgres:ck-test-password@127.0.0.1:{port}/postgres"
-        deadline = time.monotonic() + 45
-        while True:
-            try:
-                conn = psycopg2.connect(dsn)
-                conn.close()
-                break
-            except psycopg2.OperationalError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.25)
-        yield dsn
-    finally:
-        subprocess.run(["docker", "rm", "-f", container_id], check=False, capture_output=True)
 
 
 def test_ensure_migrated_commits_and_releases_user_locks(postgres_dsn, monkeypatch):
