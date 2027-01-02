@@ -2,10 +2,7 @@
 
 Settings are environment variables. Most go in `deploy/.env`. [`.env.example`](https://github.com/JamesNyeVRGuy/CorridorKey-Cloud/blob/main/deploy/.env.example) describes them.
 
-!!! warning "Not every variable is passed on"
-    The production server only gets the variables listed under `environment:` for `corridorkey-api` in `deploy/docker-compose.web.yml`. The ones marked * below are not in that list. To change one, add a line such as `- CK_STARTER_CREDITS=${CK_STARTER_CREDITS:-7200}` there, and set the value in `.env`.
-
-Run `./prod-up.sh` again after a change.
+Run `./prod-up.sh` again after a change. Add the same options as before, such as `--no-gpu` or `--with-tls`.
 
 ## Basics
 
@@ -24,19 +21,19 @@ The free credits of corridorkey.cloud are only defaults. You decide what your us
 
 | Variable | Default | Description |
 |---|---|---|
-| `CK_STARTER_CREDITS` * | `7200` | GPU-seconds for a new account, once. `0` turns it off. |
-| `CK_MONTHLY_CREDITS` * | `7200` | GPU-seconds per account each month. `0` turns it off. |
-| `CK_CREDIT_RATIO` * | `2.0` | How much a user can spend for each second their node earns. `0` turns off all credit limits. |
-| `CK_CREDIT_GRACE` * | `3600` | GPU-seconds an account can use before limits apply |
-| `CK_CREDIT_SECONDS_PER_FRAME_INFERENCE` * | `1.5` | Price of one frame |
+| `CK_STARTER_CREDITS` | `7200` | GPU-seconds for a new account, once. `0` turns it off. |
+| `CK_MONTHLY_CREDITS` | `7200` | GPU-seconds per account each month. `0` turns it off. |
+| `CK_CREDIT_RATIO` | `2.0` | How much a user can spend for each second their node earns. `0` turns off all credit limits. |
+| `CK_CREDIT_GRACE` | `3600` | GPU-seconds an account can use before limits apply |
+| `CK_CREDIT_SECONDS_PER_FRAME_INFERENCE` | `1.5` | Price of one frame |
 
 ## Storage and retention
 
 | Variable | Default | Description |
 |---|---|---|
-| `CK_QUOTA_PERSONAL_GB` * | `50` | Space per personal workspace |
-| `CK_QUOTA_TEAM_GB` * | `200` | Space for all team organizations of one owner |
-| `CK_ORG_DELETE_GRACE_DAYS` * | `7` | Days a deleted organization can be restored |
+| `CK_QUOTA_PERSONAL_GB` | `50` | Space per personal workspace |
+| `CK_QUOTA_TEAM_GB` | `200` | Space for all team organizations of one owner |
+| `CK_ORG_DELETE_GRACE_DAYS` | `7` | Days a deleted organization can be restored |
 
 Set how long clips are kept on the site, under **Admin** > **Storage**. You can turn it off, delete only the results or the whole clip, and set the days per account type.
 

@@ -1,0 +1,14 @@
+# For a server without an NVIDIA GPU: nodes do all the keying.
+#
+# Use ./prod-up.sh --no-gpu, or add this file after docker-compose.web.yml:
+#   docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml \
+#     -f docker-compose.no-gpu.yml --env-file .env up -d
+
+services:
+  corridorkey-api:
+    deploy:
+      resources:
+        reservations:
+          devices: !reset []
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=void

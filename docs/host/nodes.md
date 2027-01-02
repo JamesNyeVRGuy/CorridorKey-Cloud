@@ -12,6 +12,6 @@ The Compose file that your site shows already points at your server.
 - With sign-in on, every node needs its own token. A shared secret is not accepted.
 - Nodes download the model files from Hugging Face, or from your server if they cannot reach it.
 - A new node is **Private**. Set it to **Shared** to let it work for other organizations.
-- `CK_MIN_NODE_VRAM_GB` sets the smallest GPU that may register. The default is 4. It is not in the production Compose list, see [Settings](settings.md).
+- `CK_MIN_NODE_VRAM_GB` sets the smallest GPU that may register. The default is 4. Set it in `.env`, see [Settings](settings.md).
 
 A node on a shared network drive can skip file transfers with `CK_SHARED_STORAGE`. [`docker-compose.node.yml`](https://github.com/JamesNyeVRGuy/CorridorKey-Cloud/blob/main/deploy/docker-compose.node.yml) is an example.
