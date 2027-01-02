@@ -228,6 +228,13 @@ class TestRequiresPostgres:
         assert result == {}
         assert stats["bytes_freed"] == 0
 
+    def test_no_deletion_notice_when_the_tier_is_unknown(self, tmp_path):
+        from web.api.clip_retention import RetentionContext, RetentionPolicy
+
+        context = RetentionContext(RetentionPolicy(enabled=True), default_org_id="org-1")
+        assert context.policy_for_org() is None
+        assert context.for_clip(str(tmp_path)) is None
+
     def test_ws_closes_1013_instead_of_using_stale_jwt_orgs(self, monkeypatch):
         import asyncio
         from unittest.mock import AsyncMock

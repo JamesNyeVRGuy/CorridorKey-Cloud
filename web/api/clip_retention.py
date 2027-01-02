@@ -230,17 +230,19 @@ class RetentionContext:
         self.default_org_id = default_org_id
         self._tier_cache: dict[str, str | None] = {}
 
-    def tier_for_org(self, org_id: str | None) -> str:
+    def tier_for_org(self, org_id: str | None) -> str | None:
+        """None when the org is deleted or its tier cannot be read: then there is no notice to give."""
         if not org_id:
             return "member"
         if org_id not in self._tier_cache:
             self._tier_cache[org_id] = _get_org_tier(org_id)
-        return self._tier_cache[org_id] or "member"
+        return self._tier_cache[org_id]
 
     def policy_for_org(self, org_id: str | None = None) -> dict | None:
         if self.policy is None:
             return None
-        return retention_policy_for_tier(self.tier_for_org(org_id or self.default_org_id), self.policy)
+        tier = self.tier_for_org(org_id or self.default_org_id)
+        return retention_policy_for_tier(tier, self.policy) if tier is not None else None
 
     def for_clip(
         self,
@@ -252,10 +254,12 @@ class RetentionContext:
     ) -> dict | None:
         if self.policy is None:
             return None
-        target_org = org_id or self.default_org_id
+        tier = self.tier_for_org(org_id or self.default_org_id)
+        if tier is None:
+            return None
         return get_clip_retention(
             clip_root,
-            self.tier_for_org(target_org),
+            tier,
             self.policy,
             project_dir=project_dir,
             project_data=project_data,
