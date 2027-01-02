@@ -25,6 +25,7 @@ from ..deps import get_queue, get_service
 from ..org_isolation import resolve_clips_dir, resolve_org_id
 from ..path_security import safe_extract_zip
 from ..routes import clips as _clips_mod
+from ..schemas import AlphaHintInfo
 from ..storage_quota import check_storage_quota, finish_upload
 from ..tier_guard import require_member
 
@@ -415,6 +416,17 @@ def upload_alpha_hint_legacy(clip_name: str, file: UploadFile, request: Request)
         "clip": _clip_to_schema(clip, retention=retention_ctx.for_clip(clip.root_path)),
         "alpha_frames": info.frames,
     }
+
+
+@router.post("/alpha-hint/{clip_name}", response_model=AlphaHintInfo, summary="Upload an alpha hint")
+def upload_alpha_hint(clip_name: str, file: UploadFile, request: Request):
+    """Same as ``POST /api/clips/{name}/alpha-hint``.
+
+    A separate file host only forwards ``/api/upload/*``, so the web app sends hints here.
+    """
+    from .clips import upload_alpha_hint as save_alpha_hint
+
+    return save_alpha_hint(clip_name, request, file)
 
 
 @router.post("/mask/{clip_name}", summary="Upload mask frames")
