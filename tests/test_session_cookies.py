@@ -416,6 +416,7 @@ def test_cookie_never_authenticates_a_node_call(env, monkeypatch):
     node = SimpleNamespace(org_id="o1", created_by=None, node_id="n1", token="node-token", token_hash="h")
     accept = lambda _self, token, **_kw: node if token == "node-token" else None  # noqa: E731
     monkeypatch.setattr(node_tokens.NodeTokenStore, "validate", accept)
+    monkeypatch.setattr(node_tokens.NodeTokenStore, "list_all", lambda _self: [node])
     agent = client.post(url, json={}, headers={"Authorization": "Bearer node-token"})
     assert agent.status_code not in (401, 403)
 
