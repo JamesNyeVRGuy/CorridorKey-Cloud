@@ -17,13 +17,14 @@ from backend.project import (
     is_image_file,
     is_video_file,
     sanitize_stem,
+    stamp_retention,
 )
 
 from .. import media_sandbox
 from ..clip_retention import load_retention_context
 from ..deps import get_queue, get_service
 from ..org_isolation import resolve_clips_dir, resolve_org_id
-from ..path_security import safe_extract_zip
+from ..path_security import child_dir, safe_extract_zip
 from ..routes import clips as _clips_mod
 from ..storage_quota import check_storage_quota, finish_upload
 from ..tier_guard import require_member
@@ -138,9 +139,11 @@ async def upload_video(
                 clips_dir = resolve_clips_dir(request)
                 if project:
                     # Add to existing project
-                    project_dir = os.path.join(clips_dir, project)
+                    project_dir = child_dir(clips_dir, project, "Project")
                     if not os.path.isdir(project_dir):
                         raise HTTPException(status_code=404, detail=f"Project '{project}' not found")
+                    if folder:
+                        child_dir(os.path.join(project_dir, "folders"), folder, "Folder")
                     from backend.project import add_clips_to_project
 
                     add_clips_to_project(project_dir, [tmp_path], copy_source=True, folder_name=folder)
@@ -249,6 +252,7 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
             clip_dir, clip_name = _dedupe_path(clips_dir, clip_name)
             frames_dir = os.path.join(clip_dir, "Frames")
             os.makedirs(frames_dir, exist_ok=True)
+            stamp_retention(clip_dir)  # before the copy, so a cleanup cannot take a half-uploaded clip
 
             for fname in sorted(image_files):
                 src = os.path.join(frame_dir, fname)
@@ -332,7 +336,7 @@ async def upload_images(
 
             if project:
                 # Add to existing project
-                project_dir = os.path.join(root, project)
+                project_dir = child_dir(root, project, "Project")
                 if not os.path.isdir(project_dir):
                     raise HTTPException(status_code=404, detail=f"Project '{project}' not found")
 
@@ -340,10 +344,13 @@ async def upload_images(
 
                 first_name = name or os.path.splitext(saved_files[0])[0]
                 clip_name = sanitize_stem(first_name)
-                parent = os.path.join(project_dir, "folders", folder) if folder else os.path.join(project_dir, "clips")
+                parent = os.path.join(project_dir, "clips")
+                if folder:
+                    parent = child_dir(os.path.join(project_dir, "folders"), folder, "Folder")
                 clip_dir, clip_name = _dedupe_path(parent, clip_name)
                 frames_dir = os.path.join(clip_dir, "Frames")
                 os.makedirs(frames_dir, exist_ok=True)
+                stamp_retention(clip_dir)  # before the copy, as above
 
                 for fname in sorted(saved_files):
                     shutil.copy2(os.path.join(tmpdir, fname), os.path.join(frames_dir, fname))
@@ -366,6 +373,7 @@ async def upload_images(
                 clip_dir, clip_name = _dedupe_path(clips_subdir, clip_name)
                 frames_dir = os.path.join(clip_dir, "Frames")
                 os.makedirs(frames_dir, exist_ok=True)
+                stamp_retention(clip_dir)  # before the copy, as above
 
                 for fname in sorted(saved_files):
                     shutil.copy2(os.path.join(tmpdir, fname), os.path.join(frames_dir, fname))

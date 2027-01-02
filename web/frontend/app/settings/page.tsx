@@ -22,9 +22,9 @@ const subscribeNoop = () => () => {};
 const SHORTCUTS = [
 	['?', 'Show keyboard shortcuts'],
 	['← →', 'Previous / next frame'],
-	['Space', 'Play / pause video preview'],
+	['Space', 'Play / pause the video preview, after you click it'],
 	['W', 'Toggle wipe comparison mode'],
-	['1-5', 'Switch output pass'],
+	['1 2 4', 'Zoom fit / 200% / 400%'],
 ];
 
 function Settings() {

@@ -20,14 +20,19 @@ Legacy v1 format (no clips/ dir) is still supported for backward compat.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
+import stat
 import sys
+import tempfile
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from datetime import datetime
@@ -102,6 +107,57 @@ def projects_root() -> str:
         root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Projects")
     os.makedirs(root, exist_ok=True)
     return root
+
+
+# Per-clip date (unix seconds) that automatic cleanup counts from: when the clip
+# was added or last keyed. Only the server writes it.
+RETENTION_STAMP_FILE = ".ck-retention"
+
+
+def read_retention_stamp(clip_root: str) -> float | None:
+    """Return the clip's cleanup date, or None if it has none.
+
+    A damaged or future value counts as the time the file was written, so it
+    can neither shorten the wait nor keep the files forever.
+    """
+    path = os.path.join(clip_root, RETENTION_STAMP_FILE)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    written = min(st.st_mtime, time.time())
+    try:
+        with open(path, "rb") as f:
+            value = float(f.read(64))
+    except (OSError, ValueError):
+        return written
+    return value if math.isfinite(value) and value <= written else written
+
+
+def stamp_retention(clip_root: str, when: float | None = None) -> bool:
+    """Raise the clip's cleanup date to *when* (default: now). Returns False if it could not be saved."""
+    when = time.time() if when is None else when
+    current = read_retention_stamp(clip_root)
+    if current is not None:
+        when = max(when, current)
+    try:
+        # Clips without a project date are aged by folder mtime, which this write must not move.
+        before = os.stat(clip_root)
+        fd, tmp_path = tempfile.mkstemp(dir=clip_root, prefix=RETENTION_STAMP_FILE + ".")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(repr(float(when)))
+            os.replace(tmp_path, os.path.join(clip_root, RETENTION_STAMP_FILE))
+        finally:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        os.utime(clip_root, ns=(before.st_atime_ns, before.st_mtime_ns))
+    except OSError:
+        logger.warning("Failed to save the cleanup date for %s", clip_root, exc_info=True)
+        return False
+    return True
 
 
 def sanitize_stem(filename: str, max_len: int = 60) -> str:
@@ -321,6 +377,8 @@ def _create_clip_folder(
 
     source_dir = os.path.join(clip_dir, "Source")
     os.makedirs(source_dir, exist_ok=True)
+    # Before the copy: a cleanup during a long upload must not see an old, undated clip.
+    stamp_retention(clip_dir)
 
     if copy_source:
         target = os.path.join(source_dir, filename)
@@ -368,6 +426,20 @@ def is_v2_project(project_dir: str) -> bool:
     return os.path.isdir(os.path.join(project_dir, "clips"))
 
 
+def loose_clip_project(clip_root: str) -> str | None:
+    """The project of a clip that sits in <project>/clips/, else None.
+
+    A folder may itself be called "clips": <project>/folders/clips/<clip> is not loose.
+    """
+    parent = os.path.dirname(clip_root)
+    project_dir = os.path.dirname(parent)
+    if os.path.basename(parent) != "clips":
+        return None
+    if os.path.basename(project_dir) == "folders" and is_v2_project(os.path.dirname(project_dir)):
+        return None
+    return project_dir
+
+
 def create_folder(project_dir: str, folder_name: str) -> str:
     """Create a named folder inside a project. Returns the folder path."""
     folders_dir = os.path.join(project_dir, "folders")
@@ -398,46 +470,108 @@ def get_folder_dirs(project_dir: str) -> list[str]:
     )
 
 
-def move_clip_to_folder(project_dir: str, clip_name: str, target_folder: str | None) -> str:
+class AmbiguousClipError(Exception):
+    """Several clips have the asked-for name and the caller did not say which."""
+
+
+def is_plain_name(name: str) -> bool:
+    """True if *name* is one visible path component (no slash, no ``..``)."""
+    return bool(name) and not name.startswith(".") and not any(c in name for c in ("/", "\\", "\0"))
+
+
+def clip_places(project_dir: str, clip_name: str) -> list[str]:
+    """Where a clip of this name is: "" for loose clips/, else the folder name."""
+    places = [""] if os.path.isdir(os.path.join(project_dir, "clips", clip_name)) else []
+    for folder in get_folder_dirs(project_dir):
+        if os.path.isdir(os.path.join(folder, clip_name)):
+            places.append(os.path.basename(folder))
+    return places
+
+
+def move_clip_dir(src: str, dest: str) -> None:
+    """Move a clip directory. Never overwrites *dest* or puts the clip inside it."""
+    if os.path.lexists(dest):
+        raise FileExistsError(errno.EEXIST, "Something with this name already exists", dest)
+    try:
+        # rename is all or nothing, and fails on a directory that holds anything
+        os.rename(src, dest)
+    except OSError as e:
+        if e.errno in (errno.EEXIST, errno.ENOTEMPTY):
+            raise FileExistsError(e.errno, "Something with this name already exists", dest) from e
+        if e.errno != errno.EXDEV:
+            raise
+        # Another disk: keep the original until the copy is complete.
+        try:
+            shutil.copytree(src, dest, symlinks=True)
+        except FileExistsError:
+            raise
+        except Exception:
+            shutil.rmtree(dest, ignore_errors=True)
+            raise
+        shutil.rmtree(src)
+
+
+def has_visible_entries(path: str) -> bool:
+    """True if the directory holds anything but hidden junk."""
+    return any(not name.startswith(".") for name in os.listdir(path))
+
+
+def project_has_content(project_dir: str) -> bool:
+    """True if clips/ or folders/ still hold something a user could lose."""
+    clips_dir = os.path.join(project_dir, "clips")
+    if os.path.isdir(clips_dir) and has_visible_entries(clips_dir):
+        return True
+    folders_dir = os.path.join(project_dir, "folders")
+    if not os.path.isdir(folders_dir):
+        return False
+    for name in os.listdir(folders_dir):
+        path = os.path.join(folders_dir, name)
+        if name.startswith("."):
+            continue
+        if os.path.islink(path) or not os.path.isdir(path) or has_visible_entries(path):
+            return True
+    return False
+
+
+def move_clip_to_folder(
+    project_dir: str, clip_name: str, target_folder: str | None, source_folder: str | None = None
+) -> str:
     """Move a clip to a folder (or to loose clips/ if target_folder is None).
+
+    *source_folder* says which clip is meant ("" for loose clips/). Without it
+    the name must be unique in the project.
 
     Returns the new clip path.
     """
-    # Find current location
-    clips_dir = os.path.join(project_dir, "clips")
-    current_path = os.path.join(clips_dir, clip_name)
-    if not os.path.isdir(current_path):
-        # Check inside folders/
-        folders_dir = os.path.join(project_dir, "folders")
-        if os.path.isdir(folders_dir):
-            for fname in os.listdir(folders_dir):
-                candidate = os.path.join(folders_dir, fname, clip_name)
-                if os.path.isdir(candidate):
-                    current_path = candidate
-                    break
+    if not is_plain_name(clip_name) or any(f and not is_plain_name(f) for f in (target_folder, source_folder)):
+        raise ValueError("Not a valid clip or folder name")
 
-    if not os.path.isdir(current_path):
+    places = clip_places(project_dir, clip_name)
+    if source_folder is not None:
+        places = [p for p in places if p == source_folder]
+    if not places:
         raise FileNotFoundError(f"Clip '{clip_name}' not found in project")
+    if len(places) > 1:
+        raise AmbiguousClipError(f"More than one clip is named '{clip_name}'")
 
-    # Determine target
-    if target_folder:
-        target_parent = os.path.join(project_dir, "folders", target_folder)
-        os.makedirs(target_parent, exist_ok=True)
-    else:
-        target_parent = clips_dir
+    clips_dir = os.path.join(project_dir, "clips")
+    folders_dir = os.path.join(project_dir, "folders")
+    old_parent = os.path.join(folders_dir, places[0]) if places[0] else clips_dir
+    current_path = os.path.join(old_parent, clip_name)
 
+    target_parent = os.path.join(folders_dir, target_folder) if target_folder else clips_dir
+    if os.path.islink(target_parent):
+        raise ValueError("Not a valid folder")
     new_path = os.path.join(target_parent, clip_name)
     if new_path == current_path:
         return current_path
 
-    shutil.move(current_path, new_path)
+    os.makedirs(target_parent, exist_ok=True)
+    move_clip_dir(current_path, new_path)
 
     # Clean up empty source folder directory
-    old_parent = os.path.dirname(current_path)
-    if old_parent != clips_dir and os.path.isdir(old_parent):
-        remaining = [d for d in os.listdir(old_parent) if not d.startswith(".")]
-        if not remaining:
-            shutil.rmtree(old_parent)
+    if old_parent != clips_dir and os.path.isdir(old_parent) and not has_visible_entries(old_parent):
+        shutil.rmtree(old_parent, ignore_errors=True)
 
     logger.info(f"Moved clip '{clip_name}' to {'folder ' + target_folder if target_folder else 'loose clips'}")
     return new_path
