@@ -1,6 +1,6 @@
-# Contributing to CorridorKey
+# Contributing to CorridorKey Cloud
 
-Thanks for your interest in improving CorridorKey! Whether you're a VFX artist, a pipeline TD, or a machine learning researcher, contributions of all kinds are welcome — bug reports, feature ideas, documentation fixes, and code.
+Thanks for your interest in improving CorridorKey Cloud! Whether you're a VFX artist, a pipeline TD, or a machine learning researcher, contributions of all kinds are welcome — bug reports, feature ideas, documentation fixes, and code.
 
 ## Legal Agreement
 
@@ -12,22 +12,23 @@ By submitting a Pull Request, you specifically acknowledge and agree to the term
 
 ### Prerequisites
 
-- Python 3.10 or newer
+- Python 3.11 to 3.13
+- Node.js 20 or newer, for the web UI
 - [uv](https://docs.astral.sh/uv/) for dependency management
 
 ### Dev Setup
 
 ```bash
-git clone https://github.com/nikopueringer/CorridorKey.git
-cd CorridorKey
-uv sync --group dev    # installs all dependencies + dev tools (pytest, ruff)
+git clone https://github.com/JamesNyeVRGuy/CorridorKey-Cloud.git
+cd CorridorKey-Cloud
+uv sync --group dev --extra web    # installs all dependencies + dev tools (pytest, ruff)
 ```
 
 That's it. No manual virtualenv creation, no `pip install` — uv handles everything.
 
 ### Running the Web Stack
 
-The root `docker-compose.yml` only defines the `gpu`, `cpu`, and `node` profiles and has no `web` profile. Use the compose files under `deploy/` instead (Postgres is required):
+Use the compose files under `deploy/` (Postgres is required), or the hot-reload stack in [`develop/`](develop/README.md):
 
 ```bash
 # Full development stack (builds from source, includes Supabase and Postgres)
@@ -60,19 +61,6 @@ If you are contributing on an Apple Silicon Mac, there are a few extra things to
 git restore uv.lock
 ```
 
-**Selecting the compute backend:** CorridorKey auto-detects MPS on Apple Silicon. To test with the MLX backend or force CPU, set the environment variable before running:
-
-```bash
-export CORRIDORKEY_BACKEND=mlx   # use native MLX on Apple Silicon
-export CORRIDORKEY_DEVICE=cpu    # force CPU (useful for isolating device bugs)
-```
-
-**MPS operator fallback:** If PyTorch raises an error about an unsupported MPS operator, enable CPU fallback for those ops:
-
-```bash
-export PYTORCH_ENABLE_MPS_FALLBACK=1
-```
-
 ### Linting and Formatting
 
 ```bash
@@ -90,14 +78,14 @@ CI runs both checks on every pull request. Running them locally before pushing s
 1. Fork the repo and create a branch for your change
 2. Make your changes
 3. Run `uv run pytest` and `uv run ruff check` to make sure everything passes
-4. Open a pull request against `main`
+4. Open a pull request against `develop`
 
 In your PR description, focus on **why** you made the change, not just what changed. If you're fixing a bug, describe the symptoms. If you're adding a feature, explain the use case. A couple of sentences is plenty.
 
 ### What Makes a Good Contribution
 
 - **Bug fixes** — especially for edge cases in EXR/linear workflows, color space handling, or platform-specific issues
-- **Tests** — more test coverage is always welcome, particularly for `clip_manager.py` and `inference_engine.py`
+- **Tests** — more test coverage is always welcome, particularly for `backend/` and `web/node/`
 - **Documentation** — better explanations, usage examples, or clarifying comments in tricky code
 - **Performance** — reducing GPU memory usage, speeding up frame processing, or optimizing I/O
 
@@ -106,11 +94,11 @@ In your PR description, focus on **why** you made the change, not just what chan
 - The project uses [ruff](https://docs.astral.sh/ruff/) for both linting and formatting
 - Lint rules: `E, F, W, I, B` (basic style, unused imports, import sorting, common bug patterns)
 - Line length: 120 characters
-- Third-party code in `gvm_core/` and `VideoMaMaInferenceModule/` is excluded from lint enforcement — those are derived from research repos and we try to keep them close to upstream
+- `corridorkey/` (the CorridorKey 2.0 model) and `third_party/` come from [upstream](https://github.com/nikopueringer/CorridorKey2.0) and are not linted. Keep changes there small, so that new upstream versions are easy to take over
 
 ### Model Weights
 
-The model checkpoint (`CorridorKey_v1.0.pth`) and optional GVM/VideoMaMa weights are **not** in the git repo. Most tests don't need them. If you're working on inference code and need the weights, follow the download instructions in the [README](README.md).
+The weights are **not** in the git repo, and the tests don't need them. Nodes download them on first start. To fetch them by hand, run `uv run python scripts/download_weights.py`.
 
 ## Questions?
 

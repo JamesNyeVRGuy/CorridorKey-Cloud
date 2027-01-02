@@ -5,14 +5,11 @@ import coreWebVitals from 'eslint-config-next/core-web-vitals';
 import typescript from 'eslint-config-next/typescript';
 
 const config = [
-	// Ignore build output, static assets, and the legacy SvelteKit sources
-	// (removed once the Next.js migration is verified).
+	// Ignore build output and static assets.
 	{
 		ignores: [
 			'.next/**',
 			'build/**',
-			'src/**',
-			'static/**',
 			'public/**',
 		],
 	},

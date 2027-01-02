@@ -1,54 +1,17 @@
-# sv
+# Web UI
 
-Everything you need to build a Svelte project, powered by [`sv`](https://github.com/sveltejs/cli).
+The CorridorKey Cloud site: Next.js 16 (App Router), React 19 and TypeScript.
 
-## Creating a project
-
-If you're seeing this, you've probably already done this step. Congrats!
-
-```sh
-# create a new project
-npx sv create my-app
-```
-
-To recreate this project with the same configuration:
-
-```sh
-# recreate this project
-npx sv@0.12.7 create --template minimal --types ts --no-install frontend
-```
-
-## Developing
-
-Once you've created a project and installed dependencies with `npm install` (or `pnpm install` or `yarn`), start a development server:
-
-```sh
-npm run dev
-
-# or start the server and open the app in a new browser tab
-npm run dev -- --open
-```
-
-## Building
-
-To create a production version of your app:
-
-```sh
+```bash
+npm ci
+npm run dev          # development server
+npm test             # unit tests
+npm run lint
+npm run typecheck
 npm run build
 ```
 
-You can preview the production build with `npm run preview`.
+Pages are in `app/`, shared components in `components/`, and API and state code in `lib/`.
 
-> To deploy your app, you may need to install an [adapter](https://svelte.dev/docs/kit/adapters) for your target environment.
-
-## Mobile overflow check
-
-Run the Playwright overflow sweep against a running frontend (`npm run dev` or `npm start`) at widths 320, 375, 414, and 768px:
-
-```sh
-OVERFLOW_BASE_URL=http://localhost:3300 \
-OVERFLOW_EMAIL='account@example.com' OVERFLOW_PASSWORD='your-password' \
-node scripts/overflow-check.mjs /path/to/node_modules/playwright
-```
-
-The script checks both `document.body.scrollWidth` and every visible or positioned element's horizontal bounding rectangle on public and authenticated routes. Credentials are supplied through environment variables and are never stored by the script.
+The site needs the API behind the same address. [`develop/`](../../develop/README.md) starts
+everything together, with hot reload.

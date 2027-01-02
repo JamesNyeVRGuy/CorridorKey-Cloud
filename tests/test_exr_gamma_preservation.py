@@ -1,23 +1,9 @@
-"""Preservation property tests for EXR gamma correction bugfix.
-
-These tests verify that non-buggy code paths remain unchanged after the fix.
-They MUST PASS on the current UNFIXED code — they establish the baseline
-behavior that must be preserved.
-
-**Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.5**
-
-3.1: Linear EXR path (input_is_linear=True) passes data through unchanged.
-3.2: Standard image path (PNG/JPG/TIFF) reads uint8 normalized to [0,1] float32.
-3.3: Video path continues to decode frames as sRGB regardless of input_is_linear.
-3.4: read_image_frame() with gamma_correct_exr=False returns raw linear EXR data.
-3.5: Linear EXR inputs with input_is_linear=True produce byte-exact identical output.
-"""
+"""read_image_frame returns linear EXR data unchanged by default, and PNGs as floats in [0, 1]."""
 
 from __future__ import annotations
 
 import os
 import tempfile
-from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
@@ -208,113 +194,3 @@ class TestPreservationStandardImageRead:
             assert result.dtype == np.float32, f"Expected float32 dtype, got {result.dtype}"
             assert result.min() >= 0.0, "Result contains negative values"
             assert result.max() <= 1.0, "Result contains values > 1.0"
-
-
-# ---------------------------------------------------------------------------
-# 3.1, 3.5: Linear EXR with input_is_linear=True in run_inference
-# ---------------------------------------------------------------------------
-
-
-class TestPreservationLinearEXRInference:
-    """**Validates: Requirements 3.1, 3.5**
-
-    When input is an EXR image sequence with input_is_linear=True,
-    the data passes through without gamma correction and process_frame()
-    receives input_is_linear=True with raw linear data.
-    """
-
-    @given(data=linear_pixel_arrays)
-    @settings(max_examples=30, deadline=None)
-    def test_linear_exr_passes_through_unchanged(self, data: np.ndarray) -> None:
-        """For all linear EXR inputs with input_is_linear=True, the data
-        reaching process_frame() is byte-exact identical to the raw EXR
-        read — no gamma correction applied.
-
-        **Validates: Requirements 3.1, 3.5**
-        """
-        with tempfile.TemporaryDirectory() as tmpdir:
-            input_dir = os.path.join(tmpdir, "Input")
-            alpha_dir = os.path.join(tmpdir, "AlphaHint")
-            os.makedirs(input_dir)
-            os.makedirs(alpha_dir)
-
-            h, w = data.shape[:2]
-
-            # Write EXR input frame
-            exr_path = os.path.join(input_dir, "frame_00000.exr")
-            _write_exr(exr_path, data)
-
-            # Write a matching alpha mask
-            mask = np.full((h, w), 128, dtype=np.uint8)
-            cv2.imwrite(os.path.join(alpha_dir, "frame_00000.png"), mask)
-
-            # Read what the raw EXR data looks like after cv2 round-trip
-            raw = cv2.imread(exr_path, cv2.IMREAD_UNCHANGED)
-            if raw.ndim == 3 and raw.shape[2] == 4:
-                raw = raw[:, :, :3]
-            raw_rgb = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
-            expected_linear = np.maximum(raw_rgb, 0.0).astype(np.float32)
-
-            # Capture what process_frame actually receives
-            captured_args = {}
-
-            def mock_process_frame(image, mask_linear, *, input_is_linear=False, **kwargs):
-                captured_args["image"] = image.copy()
-                captured_args["input_is_linear"] = input_is_linear
-                h_img, w_img = image.shape[:2]
-                return {
-                    "alpha": np.zeros((h_img, w_img, 1), dtype=np.float32),
-                    "fg": np.zeros((h_img, w_img, 3), dtype=np.float32),
-                    "comp": np.zeros((h_img, w_img, 3), dtype=np.float32),
-                    "processed": np.zeros((h_img, w_img, 4), dtype=np.float32),
-                }
-
-            mock_clip = MagicMock()
-            mock_clip.name = "test_clip"
-            mock_clip.root_path = tmpdir
-            mock_clip.input_asset.type = "sequence"
-            mock_clip.input_asset.path = input_dir
-            mock_clip.input_asset.frame_count = 1
-            mock_clip.alpha_asset.type = "sequence"
-            mock_clip.alpha_asset.path = alpha_dir
-            mock_clip.alpha_asset.frame_count = 1
-
-            # input_is_linear=True — user confirmed linear EXR
-            mock_settings = MagicMock()
-            mock_settings.input_is_linear = True
-            mock_settings.despill_strength = 1.0
-            mock_settings.auto_despeckle = False
-            mock_settings.despeckle_size = 400
-            mock_settings.refiner_scale = 1.0
-
-            mock_engine = MagicMock()
-            mock_engine.process_frame = mock_process_frame
-
-            with patch("CorridorKeyModule.backend.create_engine", return_value=mock_engine):
-                from clip_manager import run_inference
-
-                run_inference(
-                    [mock_clip],
-                    device="cpu",
-                    max_frames=1,
-                    settings=mock_settings,
-                )
-
-            assert "image" in captured_args, "process_frame was never called"
-
-            # The frame should be raw linear data — no gamma correction
-            np.testing.assert_allclose(
-                captured_args["image"],
-                expected_linear,
-                atol=1e-6,
-                err_msg=(
-                    "With input_is_linear=True, the EXR data reaching "
-                    "process_frame() should be raw linear — identical to "
-                    "cv2.imread output. No gamma correction should be applied."
-                ),
-            )
-
-            # input_is_linear should be True
-            assert captured_args["input_is_linear"] is True, (
-                f"process_frame received input_is_linear={captured_args['input_is_linear']}, expected True"
-            )
