@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from urllib.parse import urlsplit, urlunsplit
@@ -140,3 +141,9 @@ def memory_storage(monkeypatch):
     storage = MemoryStorage()
     monkeypatch.setattr(database, "_backend", storage)
     return storage
+
+
+@pytest.fixture(autouse=True)
+def not_shutting_down(monkeypatch):
+    """Leaving an app's lifespan marks the process as shutting down: keep that out of later tests."""
+    monkeypatch.setattr("web.api.shutdown._draining", threading.Event())
