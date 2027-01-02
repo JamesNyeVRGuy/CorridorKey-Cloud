@@ -19,7 +19,7 @@ import { refreshCredits, useCredits } from '@/lib/stores/credits';
 import { formatCreditsLeft } from '@/lib/credits';
 import { canShowOrgsNav, hasTeamOrg } from '@/lib/orgAccess';
 import { toast } from '@/lib/stores/toasts';
-import { logout, getStoredUser, hasSession, initAuth, syncMediaCookie } from '@/lib/auth';
+import { ensureSession, finishSignOut, logout, getStoredUser, hasSession, initAuth } from '@/lib/auth';
 import GuidedTour from '@/components/GuidedTour';
 import AddressAlertPopup from '@/components/AddressAlertPopup';
 import VramMeter from '@/components/VramMeter';
@@ -165,20 +165,28 @@ export default function AppShell({ children }: { children: ReactNode }) {
 	// `mounted` to avoid a hydration mismatch.
 	useEffect(() => {
 		setMounted(true);
+		void finishSignOut();
 	}, []);
 
-	const tokenPresent = mounted && hasSession();
+	const signedIn = mounted && hasSession();
 	const user = mounted ? getStoredUser() : null;
 
 	const isPublicPage =
 		pathname === '/' || publicPaths.some((p) => pathname.startsWith(p));
 
 	useEffect(() => {
-		if (!mounted || isPublicPage || !tokenPresent) return;
-		void syncMediaCookie();
-		const timer = window.setInterval(() => { void syncMediaCookie(); }, 10 * 60 * 1000);
-		return () => window.clearInterval(timer);
-	}, [mounted, isPublicPage, tokenPresent]);
+		if (!mounted || isPublicPage || !signedIn) return;
+		// Images and video cannot renew the sign-in themselves, so do it well before it ends.
+		const renew = () => { void ensureSession(15 * 60_000); };
+		const renewIfVisible = () => { if (!pageVisibility.isHidden()) renew(); };
+		renew();
+		const timer = window.setInterval(renew, 10 * 60_000);
+		const stopListening = pageVisibility.onVisibilityChange(renewIfVisible);
+		return () => {
+			window.clearInterval(timer);
+			stopListening();
+		};
+	}, [mounted, isPublicPage, signedIn]);
 
 	const navItems: NavItem[] = [
 		{ href: '/clips', label: 'Clips', icon: 'film' },

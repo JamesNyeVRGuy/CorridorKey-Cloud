@@ -54,7 +54,7 @@ class FakeSocket {
 }
 
 /** A socket client on fake timers; `random` is pinned just under 1. */
-function setup(t, { token = "jwt", recover = true, hidden = false } = {}) {
+function setup(t, { token = "jwt", recover = "ok", hidden = false } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const env = { sockets: [], expired: 0, recoveries: 0, hidden, listener: null };
   env.client = createLiveSocket({
@@ -230,7 +230,7 @@ test("hiding cancels a pending reconnect once the delay passes", (t) => {
   assert.equal(env.sockets.length, 1);
 });
 
-test("an auth close refreshes once, then ends the session", async (t) => {
+test("a socket refused again after a renewal stops without signing out", async (t) => {
   const env = setup(t);
   env.client.acquire();
   env.last().drop(4001);
@@ -242,11 +242,26 @@ test("an auth close refreshes once, then ends the session", async (t) => {
   env.tick(BACKOFF_CAP_MS);
   assert.equal(env.sockets.length, 2);
   assert.equal(env.recoveries, 1);
-  assert.equal(env.expired, 1);
+  assert.equal(env.expired, 0);
 });
 
-test("an unrecoverable auth close stops retrying", async (t) => {
-  const env = setup(t, { recover: false });
+test("a sign-in that cannot be renewed yet keeps reconnecting", async (t) => {
+  const env = setup(t, { recover: "later" });
+  env.client.acquire();
+  for (let i = 1; i <= 5; i++) {
+    env.last().drop(4001);
+    await flush();
+    env.tick(BACKOFF_CAP_MS);
+    assert.equal(env.sockets.length, i + 1);
+  }
+  assert.equal(env.recoveries, 5);
+  assert.equal(env.expired, 0);
+  env.last().ready();
+  assert.equal(env.client.getStatus().connected, true);
+});
+
+test("a session that is over ends the socket and signs out", async (t) => {
+  const env = setup(t, { recover: "over" });
   env.client.acquire();
   env.last().drop(4001);
   await flush();
@@ -328,8 +343,9 @@ test("a repeated ready frame does not renew the auth retry budget", async (t) =>
   env.sockets[0].message({ type: "ready", data: {} });
   env.last().drop(4001);
   await flush();
+  env.tick(BACKOFF_CAP_MS);
   assert.equal(env.recoveries, 1);
-  assert.equal(env.expired, 1);
+  assert.equal(env.sockets.length, 2);
 });
 
 test("subscribes to the union of what consumers want", async (t) => {
@@ -444,7 +460,7 @@ test("the restart spread is uniform from zero", (t) => {
     const client = createLiveSocket({
       createSocket: () => sockets[sockets.push(new FakeSocket()) - 1],
       getToken: async () => null,
-      recoverAuth: async () => false,
+      recoverAuth: async () => "over",
       expireSession() {},
       isHidden: () => false,
       onVisibilityChange: () => () => {},

@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { storeTokens } from '@/lib/auth';
+import { SESSION_HEADERS, storeSession, withSessionLock } from '@/lib/auth';
 import { consumeAfterAuthPath } from '@/lib/entry';
 import ResetPasswordForm from './ResetPasswordForm';
 import AuthLayout from '@/components/auth/AuthLayout';
@@ -45,12 +45,17 @@ function ConfirmView() {
 				return;
 			}
 			try {
-				const res = await fetch('/api/auth/verify', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ token_hash: tokenHash, type }),
+				const { res, data } = await withSessionLock(async () => {
+					const res = await fetch('/api/auth/verify', {
+						method: 'POST',
+						headers: SESSION_HEADERS,
+						body: JSON.stringify({ token_hash: tokenHash, type }),
+						signal: AbortSignal.timeout(30_000),
+					});
+					const data = await res.json().catch(() => ({}));
+					if (res.ok && type === 'signup') storeSession(data);
+					return { res, data };
 				});
-				const data = await res.json().catch(() => ({}));
 				if (!res.ok) {
 					fail(data.code ?? '', data.detail ?? 'We could not verify this link.');
 					return;
@@ -60,7 +65,6 @@ function ConfirmView() {
 					setMode('recovery');
 					return;
 				}
-				storeTokens(data.access_token, data.refresh_token, data.user);
 				router.replace(consumeAfterAuthPath());
 			} catch {
 				fail('', 'We could not verify this link. Please try again.');

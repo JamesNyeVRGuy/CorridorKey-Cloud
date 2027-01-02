@@ -4,7 +4,7 @@ import { Suspense, useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { authFetch } from '@/lib/api';
-import { getStoredUser, hasSession, logout, refreshToken } from '@/lib/auth';
+import { getStoredUser, hasSession, logout, refreshSession } from '@/lib/auth';
 import { consumeAfterAuthPath } from '@/lib/entry';
 import AuthLayout from '@/components/auth/AuthLayout';
 import { Button } from '@/components/ui/button';
@@ -41,9 +41,8 @@ function PendingView() {
 
 		async function checkTier() {
 			try {
-				// Refresh the token first to get updated app_metadata
-				const session = await refreshToken();
-				if (!session) return;
+				// Refresh first to get updated app_metadata
+				if ((await refreshSession()) !== 'ok') return;
 
 				const res = await authFetch('/api/auth/me');
 

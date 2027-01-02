@@ -1,6 +1,6 @@
 /** Typed fetch wrappers for the CorridorKey API. */
 
-import { getToken, refreshToken, logout, getActiveOrgId } from './auth';
+import { cookieExpired, ensureSession, getActiveOrgId, oldToken, refreshSession, type SessionState } from './auth';
 import { withReloadsHeld } from './chunkRecovery';
 import { getFileTransferBase } from './fileTransfer';
 export { getFileTransferBase } from './fileTransfer';
@@ -34,9 +34,12 @@ function buildPreviewUrl(clipName: string, passName: string, resource: string, p
 	return qs ? `${base}?${qs}` : base;
 }
 
-/** Attach auth + org headers to a request. */
-async function attachAuth(headers: Record<string, string>): Promise<void> {
-	const token = await getToken();
+const RENEW_FAILED = 'Could not renew your sign-in. Try again in a moment.';
+
+/** Renew the sign-in if needed and attach the org header. Cookies carry the sign-in itself. */
+async function attachAuth(headers: Record<string, string>): Promise<SessionState> {
+	const state = await ensureSession();
+	const token = oldToken();
 	if (token) {
 		headers['Authorization'] = `Bearer ${token}`;
 	}
@@ -44,14 +47,15 @@ async function attachAuth(headers: Record<string, string>): Promise<void> {
 	if (orgId) {
 		headers['X-Org-Id'] = orgId;
 	}
+	return state;
 }
 
-/** Handle 401: try one token refresh + retry, otherwise redirect to login. */
+/** Handle 401: renew the sign-in and retry once. Redirects to login only if the session is over. */
 let _redirecting = false;
-async function handle401(method: string, path: string, opts: RequestInit): Promise<Response | null> {
-	const session = await refreshToken();
-	if (!session) {
-		await logout();
+async function handle401(path: string, opts: RequestInit): Promise<Response | 'later' | 'over'> {
+	const state = await refreshSession();
+	if (state === 'later') return state;
+	if (state === 'over') {
 		// Only redirect once — prevent loop from multiple concurrent 401s.
 		// Reset after 5s so future 401s aren't permanently suppressed.
 		if (!_redirecting && !window.location.pathname.startsWith('/login')) {
@@ -60,11 +64,11 @@ async function handle401(method: string, path: string, opts: RequestInit): Promi
 			// eslint-disable-next-line @next/next/no-location-assign-relative-destination -- intentional hard redirect from a plain lib function (no router access); clears all client state on auth failure
 			window.location.href = '/login';
 		}
-		return null;
+		return state;
 	}
-	// Retry with new token
 	const retryHeaders = { ...(opts.headers as Record<string, string>) };
-	retryHeaders['Authorization'] = `Bearer ${session.access_token}`;
+	delete retryHeaders['Authorization'];
+	await attachAuth(retryHeaders);
 	return fetch(`${BASE}${path}`, { ...opts, headers: retryHeaders });
 }
 
@@ -72,11 +76,13 @@ async function handle401(method: string, path: string, opts: RequestInit): Promi
 export async function authFetch(path: string, init: RequestInit = {}): Promise<Response> {
 	const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
 	await attachAuth(headers);
-	const opts: RequestInit = { ...init, headers };
+	// `include`: the file host is another origin.
+	const opts: RequestInit = { credentials: 'include', ...init, headers };
 	const res = await fetch(`${BASE}${path}`, opts);
 	if (res.status !== 401) return res;
 	// If sign-in can't be renewed, callers still get the 401 and its message.
-	return (await handle401(opts.method ?? 'GET', path, opts)) ?? res;
+	const retry = await handle401(path, opts);
+	return typeof retry === 'string' ? res : retry;
 }
 
 /** Request failure that keeps the HTTP status and any Retry-After (seconds). */
@@ -100,10 +106,10 @@ async function request<T>(method: string, path: string, body?: unknown, noConten
 	}
 	let res = await fetch(`${BASE}${path}`, opts);
 
-	// On 401, try refreshing the token once
 	if (res.status === 401) {
-		const retry = await handle401(method, path, opts);
-		if (!retry) throw new Error('Session expired');
+		const retry = await handle401(path, opts);
+		if (retry === 'later') throw new Error(RENEW_FAILED);
+		if (retry === 'over') throw new Error('Session expired');
 		res = retry;
 	}
 
@@ -126,13 +132,15 @@ async function uploadRequest<T>(path: string, form: FormData, onProgress?: Uploa
 
 async function sendUpload<T>(path: string, form: FormData, onProgress?: UploadProgressFn): Promise<T> {
 	const headers: Record<string, string> = {};
-	await attachAuth(headers);
+	// The server would refuse the upload, so do not send gigabytes first.
+	if ((await attachAuth(headers)) === 'later' && cookieExpired()) throw new Error(RENEW_FAILED);
 	const base = getFileTransferBase();
 
 	// Use XMLHttpRequest for progress tracking
 	return new Promise<T>((resolve, reject) => {
 		const xhr = new XMLHttpRequest();
 		xhr.open('POST', `${base}${path}`);
+		xhr.withCredentials = true;
 		for (const [k, v] of Object.entries(headers)) {
 			xhr.setRequestHeader(k, v);
 		}

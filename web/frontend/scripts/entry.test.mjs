@@ -4,7 +4,6 @@ import test from 'node:test';
 
 const authState = {
 	hasSession: false,
-	token: null,
 	user: null,
 	refreshClearsSession: false,
 };
@@ -27,12 +26,12 @@ function createMemoryStorage() {
 
 const mockAuthUrl = 'data:text/javascript,' + encodeURIComponent(`
 	export function hasSession() { return globalThis.__mockAuth.hasSession; }
-	export async function getToken() {
+	export async function ensureSession() {
 		if (globalThis.__mockAuth.refreshClearsSession) {
 			globalThis.__mockAuth.hasSession = false;
-			return null;
+			return 'over';
 		}
-		return globalThis.__mockAuth.token;
+		return 'ok';
 	}
 	export function getStoredUser() { return globalThis.__mockAuth.user; }
 `);
@@ -60,7 +59,6 @@ const {
 test.beforeEach(() => {
 	globalThis.localStorage = createMemoryStorage();
 	authState.hasSession = false;
-	authState.token = null;
 	authState.user = null;
 	authState.refreshClearsSession = false;
 });
@@ -69,7 +67,7 @@ test('appEntryPath returns null when signed out', async () => {
 	assert.equal(await appEntryPath(), null);
 });
 
-test('appEntryPath returns null when getToken clears an invalid session', async () => {
+test('appEntryPath returns null when ensureSession clears an invalid session', async () => {
 	authState.hasSession = true;
 	authState.refreshClearsSession = true;
 	assert.equal(await appEntryPath(), null);
@@ -77,14 +75,12 @@ test('appEntryPath returns null when getToken clears an invalid session', async 
 
 test('appEntryPath returns /clips when signed in', async () => {
 	authState.hasSession = true;
-	authState.token = 'tok';
 	authState.user = { id: 'u1', email: 'artist@example.com', name: 'Artist', tier: 'member', org_ids: [] };
 	assert.equal(await appEntryPath(), '/clips');
 });
 
 test('appEntryPath returns /pending with email for unconfirmed users', async () => {
 	authState.hasSession = true;
-	authState.token = 'tok';
 	authState.user = { id: 'u1', email: 'new+user@example.com', name: '', tier: 'pending', org_ids: [] };
 	assert.equal(await appEntryPath(), '/pending?email=new%2Buser%40example.com');
 });
