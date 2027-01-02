@@ -17,4 +17,4 @@ if [[ "$BACKUP_DIR" != /* ]]; then
 fi
 
 CK_BACKUP_RETAIN_DAYS="${CK_BACKUP_RETAIN_DAYS:-7}" \
-  exec "$(dirname "$0")/backup-db.sh" --prefix corridorkey "$BACKUP_DIR"
+  exec bash "$(dirname "$0")/backup-db.sh" --prefix corridorkey "$BACKUP_DIR"
