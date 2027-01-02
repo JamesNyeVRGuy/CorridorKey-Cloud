@@ -13,7 +13,11 @@ from pydantic import BaseModel
 from backend.clip_state import scan_project_clips
 from backend.project import (
     _dedupe_path,
+    has_visible_entries,
+    is_plain_name,
     is_v2_project,
+    move_clip_dir,
+    move_clip_to_folder,
     projects_root,
     read_project_json,
     set_display_name,
@@ -23,7 +27,7 @@ from backend.project import (
 from ..clip_retention import load_retention_context
 from ..org_isolation import resolve_clips_dir, resolve_org_id
 from ..tier_guard import require_member
-from .clips import _clip_to_schema
+from .clips import _clip_to_schema, is_processing
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/projects", tags=["projects"], dependencies=[Depends(require_member)])
@@ -219,16 +223,63 @@ def create_folder_endpoint(project_name: str, req: CreateFolderRequest, request:
     return {"name": folder_name, "display_name": folder_name.replace("_", " "), "clips": []}
 
 
+def _check_folder_can_be_emptied(request: Request, project_dir: str, folder_path: str) -> None:
+    """Refuse before anything moves, so a folder delete is all or nothing."""
+    with os.scandir(folder_path) as entries:
+        for entry in sorted(entries, key=lambda e: e.name):
+            if entry.name.startswith("."):
+                continue
+            if entry.is_symlink() or not entry.is_dir():
+                problem = f"'{entry.name}' in this folder is not a clip."
+            elif os.path.lexists(os.path.join(project_dir, "clips", entry.name)):
+                problem = f"A clip named '{entry.name}' is already outside this folder. Move or delete one first."
+            elif is_processing(request, entry.name):
+                problem = f"'{entry.name}' is being processed. Try again when the job is done."
+            else:
+                continue
+            raise HTTPException(status_code=409, detail=f"{problem} The folder was not deleted.")
+
+
+def _folder_emptier(folder_name: str):
+    """Like move_clip_to_folder for clips of this folder. A failure puts the moved clips back."""
+    moved: list[tuple[str, str]] = []
+
+    def move(project_dir: str, clip_name: str, target_folder: str | None) -> None:
+        try:
+            new_path = move_clip_to_folder(project_dir, clip_name, target_folder, source_folder=folder_name)
+        except (OSError, ValueError) as e:
+            logger.error(f"Could not move '{clip_name}' out of folder '{folder_name}': {e}")
+            for path, old_path in reversed(moved):
+                try:
+                    os.makedirs(os.path.dirname(old_path), exist_ok=True)
+                    move_clip_dir(path, old_path)
+                except OSError:
+                    logger.error(f"Could not move {path} back to {old_path}", exc_info=True)
+            raise HTTPException(
+                status_code=500, detail=f"Could not move '{clip_name}'. The folder was not deleted."
+            ) from e
+        moved.append((new_path, os.path.join(project_dir, "folders", folder_name, clip_name)))
+
+    return move
+
+
 @router.delete("/{project_name}/folders/{folder_name}")
 def delete_folder(project_name: str, folder_name: str, request: Request):
     """Delete a folder. Clips inside are moved to loose clips/."""
-    from backend.project import move_clip_to_folder
-
     root = resolve_clips_dir(request)
     project_dir = os.path.join(root, project_name)
     folder_path = os.path.join(project_dir, "folders", folder_name)
-    if not os.path.isdir(folder_path):
+    if not (
+        is_plain_name(project_name)
+        and is_plain_name(folder_name)
+        and os.path.isdir(folder_path)
+        and not os.path.islink(folder_path)
+        and os.path.realpath(folder_path).startswith(os.path.realpath(root) + os.sep)
+    ):
         raise HTTPException(status_code=404, detail=f"Folder '{folder_name}' not found")
+    _check_folder_can_be_emptied(request, project_dir, folder_path)
+    # In this function the move takes the clip from this folder and can be undone.
+    move_clip_to_folder = _folder_emptier(folder_name)
     # Move all clips inside to loose clips/ first
     for item in os.listdir(folder_path):
         item_path = os.path.join(folder_path, item)
@@ -236,5 +287,7 @@ def delete_folder(project_name: str, folder_name: str, request: Request):
             move_clip_to_folder(project_dir, item, None)
     # Remove the now-empty folder
     if os.path.isdir(folder_path):
+        if has_visible_entries(folder_path):
+            raise HTTPException(status_code=409, detail="The folder is not empty, so it was not deleted.")
         shutil.rmtree(folder_path)
     return {"status": "deleted"}
