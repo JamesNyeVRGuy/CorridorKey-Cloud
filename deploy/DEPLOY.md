@@ -440,7 +440,7 @@ The address is only the node's real one when the API can see client addresses (t
 
 `corridorkey-web` now runs Next.js standalone on internal port 3000 (pages only), and `corridorkey-edge` (`caddy-edge`) owns all public ports, static assets, and API/WebSocket proxying. Upgrade an existing split deployment like this:
 
-1. Back up: `deploy/backup.sh` and `deploy/backup-db.sh`.
+1. Back up the database: `deploy/backup-db.sh` (or `deploy/backup.sh`, which writes the same format).
 2. Update your compose files to the current `deploy/docker-compose.web.yml` (and `deploy/docker-compose.caddy.yml` if using public TLS). Remove any `ports:` published by `corridorkey-web` and remove the old `caddy` service / `ck-edge` network.
 3. Update `.env` from `deploy/.env.example`: remove `CK_API_PROXY`, `CK_TRUSTED_PROXIES`, `CK_API_PROXY_TIMEOUT_MS`, `CK_PROXY_TIMEOUT_MS`, `CK_REQUEST_TIMEOUT_MS`, `CK_HEADERS_TIMEOUT_MS`, `CK_CADDY_IP`, `CK_WEB_EDGE_IP`, `CK_API_WEB_IP`, `CK_EDGE_SUBNET`, `CK_API_UPSTREAM`, `FORWARDED_ALLOW_IPS`, `CK_EDGE_API_IP`, `CK_API_PROXY_SUBNET`, and `CK_API_PROXY_IP_RANGE`. Set `CK_EDGE_TRUSTED_PROXIES` only if an outer proxy (e.g. Traefik) sits in front of `caddy-edge`. Generate edge mTLS certs with `./scripts/gen-edge-certs.sh` (or let `prod-up.sh` create them on first start).
 4. Pull all three images: `docker compose -f docker-compose.supabase.yml -f docker-compose.web.yml --env-file .env pull`.

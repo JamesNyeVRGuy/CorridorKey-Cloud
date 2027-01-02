@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -54,33 +55,48 @@ fi
 
 def _fake_bin(tmp_path: Path, name: str, text: str) -> None:
     program = tmp_path / "bin" / name
-    program.parent.mkdir(exist_ok=True)
+    program.parent.mkdir(parents=True, exist_ok=True)
     program.write_text(text)
     program.chmod(0o755)
 
 
 def _run_backup(
-    tmp_path: Path, script: str, exit_code: int, **extra: str
+    tmp_path: Path,
+    script: str,
+    exit_code: int,
+    *,
+    args: tuple[str, ...] = (),
+    cwd: Path | None = None,
+    use_env_dir: bool = True,
+    **extra: str,
 ) -> tuple[subprocess.CompletedProcess, Path, str]:
-    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts").mkdir(parents=True, exist_ok=True)
     shutil.copy(DEPLOY / script, tmp_path / script)
+    if script == "backup.sh":
+        shutil.copy(DEPLOY / "backup-db.sh", tmp_path / "backup-db.sh")
     shutil.copy(DEPLOY / "scripts" / "env.sh", tmp_path / "scripts" / "env.sh")
     (tmp_path / ".env").write_text("POSTGRES_PASSWORD=secret\n")
     _fake_bin(tmp_path, "docker", FAKE_DOCKER)
     backups = tmp_path / "backups"
-    backups.mkdir()
+    backups.mkdir(exist_ok=True)
     old = backups / ("ck_backup_old.sql.gz" if script == "backup-db.sh" else "corridorkey_old.sql.gz")
     old.write_bytes(b"old")
     os.utime(old, (0, 0))
     log = tmp_path / "log"
     env = {
         "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}",
-        "CK_BACKUP_DIR": str(backups),
         "FAKE_LOG": str(log),
         "FAKE_EXIT": str(exit_code),
+        **({"CK_BACKUP_DIR": str(backups)} if use_env_dir else {}),
         **extra,
     }
-    result = subprocess.run(["bash", str(tmp_path / script)], env=env, capture_output=True, text=True)
+    result = subprocess.run(
+        ["bash", str(tmp_path / script), *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     return result, backups, log.read_text() if log.exists() else ""
 
 
@@ -91,9 +107,78 @@ def test_backup_reads_env(tmp_path: Path, script: str) -> None:
     assert result.returncode == 0, result.stderr
     assert "mydb-1 pg_dump -U supabase_admin -d mydb" in log
     # Without this, pg_dump leaves out a missing schema and still succeeds.
-    assert ("--strict-names" in log) == (script == "backup-db.sh")
+    assert "--strict-names" in log
     assert "secret" not in log + result.stdout + result.stderr
     assert len(list(backups.iterdir())) == 1  # the new file; the old one is pruned
+
+
+@pytest.mark.skipif(os.name == "nt", reason="bash scripts")
+def test_both_backup_scripts_use_the_same_pg_dump_command(tmp_path: Path) -> None:
+    res_db, backups_db, log_db = _run_backup(tmp_path / "db", "backup-db.sh", 0)
+    res_sh, backups_sh, log_sh = _run_backup(tmp_path / "sh", "backup.sh", 0)
+    assert res_db.returncode == 0, res_db.stderr
+    assert res_sh.returncode == 0, res_sh.stderr
+    assert log_sh == log_db
+    assert list(backups_db.glob("ck_backup_*.sql.gz"))
+    assert list(backups_sh.glob("corridorkey_*.sql.gz"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="bash scripts")
+def test_backup_scripts_keep_their_names_dirs_and_retention(tmp_path: Path) -> None:
+    now = time.time()
+    # backup.sh: 7-day default, relative CK_BACKUP_DIR resolved against caller cwd, ignores args.
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    rel_dir = caller / "rel_backups"
+    rel_dir.mkdir()
+    sh_9d = rel_dir / "corridorkey_9d.sql.gz"
+    sh_9d.write_bytes(b"9d")
+    os.utime(sh_9d, (now - 9 * 86400, now - 9 * 86400))
+    res, _, _ = _run_backup(
+        tmp_path / "sh",
+        "backup.sh",
+        0,
+        args=(str(tmp_path / "ignored"),),
+        cwd=caller,
+        use_env_dir=False,
+        CK_BACKUP_DIR="rel_backups",
+    )
+    assert res.returncode == 0, res.stderr
+    assert not sh_9d.exists()
+    assert len(list(rel_dir.glob("corridorkey_*.sql.gz"))) == 1
+    assert not (tmp_path / "sh" / "rel_backups").exists()
+
+    # backup.sh default dir is /var/backups/corridorkey when CK_BACKUP_DIR is unset.
+    mkdir_log = tmp_path / "mkdir.log"
+    _fake_bin(
+        tmp_path / "def",
+        "mkdir",
+        f"#!/bin/bash\necho \"$*\" >> {mkdir_log}\nexit 1\n",
+    )
+    res_def, _, _ = _run_backup(tmp_path / "def", "backup.sh", 0, use_env_dir=False)
+    assert res_def.returncode != 0
+    assert mkdir_log.read_text().strip() == "-p /var/backups/corridorkey"
+
+    # backup-db.sh: 30-day default, directory argument.
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    db_9d = custom / "ck_backup_9d.sql.gz"
+    db_32d = custom / "ck_backup_32d.sql.gz"
+    db_9d.write_bytes(b"9d")
+    db_32d.write_bytes(b"32d")
+    os.utime(db_9d, (now - 9 * 86400, now - 9 * 86400))
+    os.utime(db_32d, (now - 32 * 86400, now - 32 * 86400))
+    res_db, _, _ = _run_backup(
+        tmp_path / "db",
+        "backup-db.sh",
+        0,
+        args=(str(custom),),
+        use_env_dir=False,
+    )
+    assert res_db.returncode == 0, res_db.stderr
+    assert db_9d.exists()
+    assert not db_32d.exists()
+    assert len(list(custom.glob("ck_backup_*.sql.gz"))) == 2
 
 
 @pytest.mark.skipif(os.name == "nt", reason="bash scripts")
@@ -213,6 +298,19 @@ def test_restore_refuses_before_touching_the_database(
     result, log, _ = _run_restore(tmp_path, *args, content=content)
     assert result.returncode != 0
     assert log == ""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="bash scripts")
+def test_restore_refuses_old_full_backup_and_explains_options(tmp_path: Path) -> None:
+    full_dump = b"CREATE SCHEMA storage;\n" + DUMP
+    result, log, _ = _run_restore(tmp_path, "--yes", "b.sql.gz", content=gzip.compress(full_dump))
+    assert result.returncode != 0
+    assert log == ""
+    assert "Nothing was changed" in result.stderr
+    assert "new backup" in result.stderr
+    assert "empty database" in result.stderr
+    assert "CREATE DATABASE" in result.stderr
+    assert "psql" in result.stderr
 
 
 @pytest.mark.skipif(os.name == "nt", reason="bash scripts")

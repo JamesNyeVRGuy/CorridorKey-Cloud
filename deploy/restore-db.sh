@@ -1,7 +1,7 @@
 #!/bin/bash
 # CorridorKey database restore script (CRKY-29).
 #
-# Restores a backup created by backup-db.sh.
+# Restores a backup created by backup-db.sh or backup.sh.
 #
 # WARNING: This replaces the application data (ck schema) and all user
 # accounts (auth schema) with what is in the backup. Stop the API first.
@@ -46,12 +46,16 @@ fi
 MARKS="$(gunzip -c "$BACKUP_FILE" | grep -E '^(CREATE SCHEMA [a-z_]+;|-- PostgreSQL database dump complete)' || true)"
 for mark in 'CREATE SCHEMA auth;' 'CREATE SCHEMA ck;' '-- PostgreSQL database dump complete'; do
   if ! grep -qxF -- "$mark" <<<"$MARKS"; then
-    echo "Error: This is not a complete backup-db.sh backup. Nothing was changed." >&2
+    echo "Error: This is not a complete backup from backup-db.sh or backup.sh. Nothing was changed." >&2
     exit 1
   fi
 done
 if grep -qxF 'CREATE SCHEMA storage;' <<<"$MARKS"; then
-  echo "Error: This is a full backup from backup.sh. This script only restores backup-db.sh files." >&2
+  echo "Error: This is an old full backup. Nothing was changed." >&2
+  echo "Make a new backup with ./backup-db.sh or ./backup.sh, or restore this old file by hand into an empty database:" >&2
+  echo "  PGPASSWORD=<password> docker exec -e PGPASSWORD <container> psql -U supabase_admin -d postgres -c 'CREATE DATABASE ck_restore;'" >&2
+  echo "  gunzip -c '$BACKUP_FILE' | PGPASSWORD=<password> docker exec -i -e PGPASSWORD <container> psql -U supabase_admin -d ck_restore" >&2
+  echo "Expect errors from Supabase extensions (pgsodium, vault, graphql_public, pg_net); check ck and auth afterwards." >&2
   exit 1
 fi
 

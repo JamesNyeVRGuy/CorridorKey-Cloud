@@ -1,7 +1,7 @@
 #!/bin/bash
 # CorridorKey database backup script (CRKY-29).
 #
-# Dumps the ck schema and Supabase auth.users table to a compressed
+# Dumps the ck schema and Supabase auth schema to a compressed
 # file. Run manually or via cron for scheduled backups.
 #
 # Usage:
@@ -19,13 +19,20 @@ cd "$(dirname "$0")"
 source scripts/env.sh
 load_env POSTGRES_PASSWORD POSTGRES_DB CK_DB_CONTAINER
 
+# Optional internal override used by backup.sh.
+PREFIX="ck_backup"
+if [ "${1:-}" = "--prefix" ]; then
+  PREFIX="${2:?--prefix needs a value}"
+  shift 2
+fi
+
 BACKUP_DIR="${1:-./backups}"
 RETAIN_DAYS="${CK_BACKUP_RETAIN_DAYS:-30}"
 DB="${POSTGRES_DB:-corridorkey}"
 PW="${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}"
 CONTAINER="${CK_DB_CONTAINER:-deploy-supabase-db-1}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-BACKUP_FILE="${BACKUP_DIR}/ck_backup_${TIMESTAMP}.sql.gz"
+BACKUP_FILE="${BACKUP_DIR}/${PREFIX}_${TIMESTAMP}.sql.gz"
 
 mkdir -p "$BACKUP_DIR"
 
@@ -49,10 +56,10 @@ echo "[$(date)] Backup complete: $BACKUP_FILE ($SIZE)"
 
 # Prune old backups
 PRUNED=0
-find "$BACKUP_DIR" -name "ck_backup_*.sql.gz" -mtime "+${RETAIN_DAYS}" -delete -print | while read -r f; do
+find "$BACKUP_DIR" -name "${PREFIX}_*.sql.gz" -mtime "+${RETAIN_DAYS}" -delete -print | while read -r f; do
   echo "[$(date)] Pruned old backup: $f"
   PRUNED=$((PRUNED + 1))
 done
 
-TOTAL=$(find "$BACKUP_DIR" -name "ck_backup_*.sql.gz" | wc -l)
+TOTAL=$(find "$BACKUP_DIR" -name "${PREFIX}_*.sql.gz" | wc -l)
 echo "[$(date)] Retained backups: $TOTAL (retention: ${RETAIN_DAYS} days)"
