@@ -41,10 +41,7 @@ test('formats outputs retention more than 3 days out with and without outputs', 
 		hasOutputs: false,
 		...OPTS,
 	});
-	assert.deepEqual(withoutOutputs.notice, {
-		text: 'Keyed results are kept until Jan 30.',
-		urgent: false,
-	});
+	assert.equal(withoutOutputs.notice, null);
 	assert.equal(withoutOutputs.badge, null);
 });
 
@@ -89,10 +86,7 @@ test('formats urgent notices (3, 2, 1, 0 days and past) and controls badge visib
 		hasOutputs: false,
 		...OPTS,
 	});
-	assert.deepEqual(in2DaysNoOutputs.notice, {
-		text: 'Keyed results are deleted in 2 days.',
-		urgent: true,
-	});
+	assert.equal(in2DaysNoOutputs.notice, null);
 	assert.equal(in2DaysNoOutputs.badge, null);
 
 	const tomorrowWholeClip = getRetentionText({
@@ -177,4 +171,11 @@ test('formats upload policy hints for plural, singular, zero days, and invalid i
 		'Clips are deleted soon after upload or the last keying, whichever is later.',
 	);
 	assert.equal(getRetentionText({ policy: { deletes: 'clip', days: -1 }, ...OPTS }).policyHint, null);
+});
+
+test('shows no dated notice for a clip without results unless the clip itself goes', () => {
+	for (const delete_at of ['2026-01-09T12:00:00Z', '2026-01-30T12:00:00Z']) {
+		const input = { retention: { deletes: 'outputs', delete_at: utc(delete_at) }, hasOutputs: false, ...OPTS };
+		assert.equal(getRetentionText(input).notice, null);
+	}
 });

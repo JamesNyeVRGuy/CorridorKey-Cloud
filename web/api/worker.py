@@ -529,6 +529,10 @@ def _execute_gpu_job(service: CorridorKeyService, job: GPUJob, clips_dir: str, q
     except Exception:
         pass
 
+    # Saved while the job still counts as running, so no cleanup can slip in between.
+    if job.job_type == JobType.INFERENCE:
+        stamp_retention(clip.root_path)
+
     manager.send_clip_state_changed(job.clip_name, state, org_id=job.org_id)
     return clip_frames
 
@@ -766,7 +770,6 @@ def _run_job_inner(service: CorridorKeyService, job: GPUJob, queue: JobState, cl
 
         if queue.complete_job(job) is False:
             return
-        _record_keyed(service, job, job_clips_dir)
         if job.org_id:
             from .credit_guard import charge_job
 
@@ -917,9 +920,9 @@ def worker_loop(
             job = queue.find_job_by_id(job_id)
             if job:
                 oid = job.org_id
+                _record_keyed(service, job, clips_dir)  # before the job counts as finished
                 if queue.complete_job(job) is False:
                     return
-                _record_keyed(service, job, clips_dir)
                 if oid:
                     from .credit_guard import charge_job
 

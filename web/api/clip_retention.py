@@ -38,6 +38,9 @@ _SETTINGS_KEY = "clip_retention_policy"
 _LOCK_TTL_MS = 55000
 # Stands in for the Redis lock on single-instance deployments.
 _local_lock = threading.Lock()
+# A job keeps its clip's files this long at most. The reaper ends stuck running jobs
+# much sooner, but a job that no node can take stays queued.
+_JOB_HOLD_SECONDS = 7 * 86400
 
 _DEFAULT_RETENTION = {
     "pending": 7,
@@ -246,8 +249,37 @@ def get_clip_retention(
     }
 
 
-def _is_due(clip_root: str, tier: str, policy: RetentionPolicy, project_dir: str | None) -> bool:
-    """Read the date again right before deleting: a keying may have finished during the sweep."""
+def _has_job(org_id: str, clip_name: str) -> bool:
+    """True while a queued or running job may use the clip's files, or if that cannot be read."""
+    try:
+        from backend.job_queue import JobStatus
+
+        from .deps import get_queue
+
+        queue = get_queue()
+        # Queued is read twice: a job can move between queued and running in between.
+        jobs = [*queue.queue_snapshot, *queue.running_jobs, *queue.queue_snapshot]
+    except Exception:
+        logger.warning("Cannot read the job queue; keeping '%s' for now", clip_name, exc_info=True)
+        return True
+    oldest = time.time() - _JOB_HOLD_SECONDS
+    for job in jobs:
+        # Without logins, jobs carry no org.
+        if job.clip_name != clip_name or job.org_id not in (org_id, None, ""):
+            continue
+        since = job.started_at if job.status == JobStatus.RUNNING else job.queued_at
+        if not since or since > oldest:
+            return True
+    return False
+
+
+def _is_due(
+    clip_root: str, org_id: str, clip_name: str, tier: str, policy: RetentionPolicy, project_dir: str | None
+) -> bool:
+    """Check again right before deleting: a job may have started or finished during the sweep."""
+    # Jobs first: a keying saves its date before it stops counting as running.
+    if _has_job(org_id, clip_name):
+        return False
     decision = get_clip_retention(clip_root, tier, policy, project_dir=project_dir)
     return decision is not None and time.time() > decision["delete_at"]
 
@@ -339,9 +371,14 @@ def _delete_clip_full(clip_root: str, *, still_due: Callable[[], bool] | None = 
     # Clean up empty project folder
     parent = os.path.dirname(clip_root)
     if os.path.basename(parent) == "clips" and os.path.isdir(parent):
+        project_dir = os.path.dirname(parent)
         remaining = [d for d in os.listdir(parent) if not d.startswith(".")]
+        folders = os.path.join(project_dir, "folders")
+        if os.path.isdir(folders):  # clips in folders keep the project too
+            remaining += [
+                c for f in os.scandir(folders) if f.is_dir() for c in os.listdir(f.path) if not c.startswith(".")
+            ]
         if not remaining:
-            project_dir = os.path.dirname(parent)
             shutil.rmtree(project_dir)
             logger.info(f"Removed empty project: {project_dir}")
 
@@ -503,12 +540,12 @@ def cleanup_once(
             decision = get_clip_retention(clip.root_path, tier, policy, project_dir=project_dir)
             now = time.time()
 
-            if decision is None or now <= decision["delete_at"]:
+            if decision is None or now <= decision["delete_at"] or _has_job(org_id, clip.name):
                 continue
             if should_stop():
                 break
 
-            still_due = partial(_is_due, clip.root_path, tier, policy, project_dir)
+            still_due = partial(_is_due, clip.root_path, org_id, clip.name, tier, policy, project_dir)
 
             try:
                 if decision["deletes"] == "clip" or os.path.isdir(os.path.join(clip.root_path, "Output")):

@@ -1372,12 +1372,14 @@ def report_job_result(node_id: str, req: JobResultRequest, request: Request, bac
             else:
                 max_frames = received
 
+    # Saved while the job still counts as running, so no cleanup can slip in between.
+    if effective_status == "completed" and job.job_type == JobType.INFERENCE and clip is not None:
+        stamp_retention(clip.root_path)
+
     if effective_status in ("completed", "cancelled"):
         finished = queue.complete_job(job) if effective_status == "completed" else queue.mark_cancelled(job)
         if finished is False:
             return _ignore_lost_claim(node_id, job)
-        if effective_status == "completed" and job.job_type == JobType.INFERENCE and clip is not None:
-            stamp_retention(clip.root_path)  # restarts the retention days
         status_val = JobStatus.COMPLETED.value if effective_status == "completed" else JobStatus.CANCELLED.value
         manager.send_job_status(job.id, status_val, org_id=oid, clip_name=job.clip_name)
 

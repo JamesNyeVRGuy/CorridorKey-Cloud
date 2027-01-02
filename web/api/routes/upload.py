@@ -250,6 +250,7 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
             clip_dir, clip_name = _dedupe_path(clips_dir, clip_name)
             frames_dir = os.path.join(clip_dir, "Frames")
             os.makedirs(frames_dir, exist_ok=True)
+            stamp_retention(clip_dir)  # before the copy, so a cleanup cannot take a half-uploaded clip
 
             for fname in sorted(image_files):
                 src = os.path.join(frame_dir, fname)
@@ -257,7 +258,6 @@ async def upload_frames(file: UploadFile, request: Request, name: str | None = N
                 shutil.copy2(src, dst)
 
             write_clip_json(clip_dir, {"source": {"type": "uploaded_frames", "original_filename": safe_name}})
-            stamp_retention(clip_dir)
             write_project_json(
                 project_dir,
                 {
@@ -346,13 +346,13 @@ async def upload_images(
                 clip_dir, clip_name = _dedupe_path(parent, clip_name)
                 frames_dir = os.path.join(clip_dir, "Frames")
                 os.makedirs(frames_dir, exist_ok=True)
+                stamp_retention(clip_dir)  # before the copy, as above
 
                 for fname in sorted(saved_files):
                     shutil.copy2(os.path.join(tmpdir, fname), os.path.join(frames_dir, fname))
 
                 source_type = "uploaded_image" if len(saved_files) == 1 else "uploaded_frames"
                 write_clip_json(clip_dir, {"source": {"type": source_type, "file_count": len(saved_files)}})
-                stamp_retention(clip_dir)
             else:
                 # Create new project
                 from datetime import datetime
@@ -369,13 +369,13 @@ async def upload_images(
                 clip_dir, clip_name = _dedupe_path(clips_subdir, clip_name)
                 frames_dir = os.path.join(clip_dir, "Frames")
                 os.makedirs(frames_dir, exist_ok=True)
+                stamp_retention(clip_dir)  # before the copy, as above
 
                 for fname in sorted(saved_files):
                     shutil.copy2(os.path.join(tmpdir, fname), os.path.join(frames_dir, fname))
 
                 source_type = "uploaded_image" if len(saved_files) == 1 else "uploaded_frames"
                 write_clip_json(clip_dir, {"source": {"type": source_type, "file_count": len(saved_files)}})
-                stamp_retention(clip_dir)
                 write_project_json(
                     project_dir,
                     {

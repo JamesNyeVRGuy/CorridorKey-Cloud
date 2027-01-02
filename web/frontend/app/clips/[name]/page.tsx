@@ -252,14 +252,15 @@ export default function ClipDetailPage() {
       .catch(() => {});
   });
 
-  // Refresh when the clips store reports a state or preview revision change.
+  // Refresh when the clips store reports a new state, preview revision or deletion date.
   useEffect(() => {
     if (allClips.length === 0 || loading || !clip) return;
     const updated = allClips.find((c) => c.name === clipName);
     if (
       updated &&
       (updated.state !== clip.state ||
-        (updated.preview_rev ?? "") !== (clip.preview_rev ?? ""))
+        (updated.preview_rev ?? "") !== (clip.preview_rev ?? "") ||
+        updated.retention?.delete_at !== clip.retention?.delete_at)
     ) {
       void loadClip();
     }

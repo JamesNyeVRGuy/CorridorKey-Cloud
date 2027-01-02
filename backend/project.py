@@ -376,6 +376,8 @@ def _create_clip_folder(
 
     source_dir = os.path.join(clip_dir, "Source")
     os.makedirs(source_dir, exist_ok=True)
+    # Before the copy: a cleanup during a long upload must not see an old, undated clip.
+    stamp_retention(clip_dir)
 
     if copy_source:
         target = os.path.join(source_dir, filename)
@@ -397,7 +399,6 @@ def _create_clip_folder(
             },
         },
     )
-    stamp_retention(clip_dir)
 
     return clip_name
 

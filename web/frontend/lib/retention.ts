@@ -78,6 +78,8 @@ export function getRetentionText({
 	if (
 		retention &&
 		isValidDeletes(retention.deletes) &&
+		// Without results there is nothing to lose, and a keying starts the days again.
+		(hasOutputs || retention.deletes === 'clip') &&
 		Number.isFinite(retention.delete_at) &&
 		Number.isFinite(now)
 	) {
@@ -106,22 +108,16 @@ export function getRetentionText({
 				: '';
 			const text =
 				retention.deletes === 'outputs'
-					? hasOutputs
-						? `Keyed results are deleted ${when}.${downloadTail} Your source clip stays.`
-						: `Keyed results are deleted ${when}.`
+					? `Keyed results are deleted ${when}.${downloadTail} Your source clip stays.`
 					: `This clip and its results are deleted ${when}.${downloadTail}`;
 			notice = { text, urgent: true };
-			if (retention.deletes === 'clip' || hasOutputs) {
-				badge = `Deletes ${when}`;
-			}
+			badge = `Deletes ${when}`;
 		} else {
 			const includeYear = targetParts.year !== nowParts.year;
 			const dateLabel = formatDate(retention.delete_at, includeYear, locale, timeZone);
 			const text =
 				retention.deletes === 'outputs'
-					? hasOutputs
-						? `Keyed results are deleted on ${dateLabel}. Your source clip stays.`
-						: `Keyed results are kept until ${dateLabel}.`
+					? `Keyed results are deleted on ${dateLabel}. Your source clip stays.`
 					: `This clip and its results are deleted on ${dateLabel}.`;
 			notice = { text, urgent: false };
 		}

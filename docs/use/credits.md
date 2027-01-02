@@ -61,4 +61,6 @@ The days count from when you added the clip, and start again each time a keying 
 
 A clip that was added before the site started to keep these dates counts from when its **project** was created, or for a clip in a folder, from when the folder of the clip last changed. Key it again to start the days again.
 
-The clip page shows the date. Check it, and download what you need.
+The site does not clear a clip while a job for it is waiting or running. A job that has waited or run for 7 days no longer counts.
+
+The clip page shows the date once there are results. Check it, and download what you need.
