@@ -49,4 +49,4 @@ When a token is used from a network address that the site has not seen for it, y
 
 ## Updates
 
-A node that shows **Outdated** gets no jobs until you update it. See [Windows](windows.md#updates) or [Docker](docker.md#updates).
+**Outdated** means that a newer version is available. The node keeps working, unless it is too old for the site's current model. Then it gets no jobs until you update it. See [Windows](windows.md#updates) or [Docker](docker.md#updates).
