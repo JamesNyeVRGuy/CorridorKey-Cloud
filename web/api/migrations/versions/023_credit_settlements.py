@@ -7,6 +7,10 @@ Create Date: 2027-01-02
 One row per settled charge id (a fresh uuid, never the 8-character job id).
 Inserting the row and updating ck.gpu_credits and ck.usage_daily share one
 transaction so a retried settlement can never charge an org or pay a node twice.
+
+WARNING: ck:settlements in Redis must be empty before downgrading to 022.
+Otherwise a charge that already settled in Postgres but was not yet removed
+from Redis could be applied a second time after upgrading back to 023.
 """
 
 from alembic import op

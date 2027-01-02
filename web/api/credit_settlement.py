@@ -86,15 +86,18 @@ def settlement_loop(queue, stop_event: threading.Event) -> None:
     """Background thread: retry waiting credit settlements on interval."""
     logger.info("Credit settlement daemon started (interval=%ds)", _SETTLEMENT_INTERVAL)
     stop_event.wait(_SETTLEMENT_STARTUP_DELAY)
+    last_prune = time.monotonic() - _PRUNE_INTERVAL
     while not stop_event.is_set():
         try:
             run_once_per_interval("credit-settlement", _SETTLEMENT_INTERVAL, lambda: sweep_pending_settlements(queue))
         except Exception:
             logger.exception("Credit settlement sweep failed")
-        try:
-            run_once_per_interval("credit-settlement-prune", _PRUNE_INTERVAL, lambda: prune_old_settlements(queue))
-        except Exception:
-            logger.exception("Credit settlement cleanup failed")
+        if time.monotonic() - last_prune >= _PRUNE_INTERVAL:
+            try:
+                run_once_per_interval("credit-settlement-prune", _PRUNE_INTERVAL, lambda: prune_old_settlements(queue))
+                last_prune = time.monotonic()
+            except Exception:
+                logger.exception("Credit settlement cleanup failed")
         stop_event.wait(_SETTLEMENT_INTERVAL)
 
 

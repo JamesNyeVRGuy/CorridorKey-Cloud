@@ -563,6 +563,7 @@ def test_fix9_settle_keeps_granted_seconds(migrated_postgres):
 
 
 def test_fix10_failed_charge_logs_and_continues(monkeypatch, caplog):
+    monkeypatch.setattr("web.api.credit_guard.is_own_gpu", lambda *_: False)
     monkeypatch.setattr("web.api.gpu_credits.settle", lambda *a: (_ for _ in ()).throw(RuntimeError("db down")))
     job = GPUJob(JobType.INFERENCE, "shot", id="job123", org_id="org", billable_frames=10, status=JobStatus.COMPLETED)
     node = NodeInfo(node_id="n1", name="n1", host="x", org_id="node-org", visibility="shared")

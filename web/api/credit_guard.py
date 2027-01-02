@@ -290,8 +290,13 @@ def decide_charge(
         claim = _get_claim_info(job)
         own = claim.own_gpu if claim else is_own_gpu(job, node)
     except Exception:
-        logger.exception("Could not tell whose node ran job %s; charging it", job.id)
-        own = False
+        logger.warning(
+            "Could not tell whose node ran job %s (%.1fs); not charging it",
+            job.id,
+            amount,
+            exc_info=True,
+        )
+        return None
     if own or (getattr(job, "params", None) or {}).get(OWN_NODES_ONLY):
         logger.info("Credit: job %s ran on its owner's own node, nothing charged or earned", job.id)
         return None
