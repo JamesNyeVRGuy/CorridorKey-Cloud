@@ -47,6 +47,34 @@ def _run_entrypoint(
     )
 
 
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, "http://files.disabled.invalid"),
+        ({"CKWEB_FILE_BASE": "files.example.com"}, "files.example.com"),
+        ({"CKWEB_FILE_BASE": "files.example.com", "CK_FILE_SITE_ADDRESS": ""}, "files.example.com"),
+        (
+            {"CKWEB_FILE_BASE": "files.example.com", "CK_FILE_SITE_ADDRESS": "http://files.example.com"},
+            "http://files.example.com",
+        ),
+    ],
+)
+@pytest.mark.parametrize("static", ["true", "false"])
+def test_file_host_address_falls_back_to_the_old_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: dict[str, str], expected: str, static: str
+) -> None:
+    monkeypatch.delenv("CKWEB_FILE_BASE", raising=False)
+    monkeypatch.delenv("CK_FILE_SITE_ADDRESS", raising=False)
+    result = _run_entrypoint(
+        tmp_path / "src",
+        tmp_path / "dest",
+        {**env, "CK_EDGE_STATIC": static},
+        cmd=["sh", "-c", 'printf "%s" "$CK_FILE_SITE_ADDRESS"'],
+    )
+    assert result.returncode == 0
+    assert result.stdout == expected
+
+
 def test_copies_assets_refreshes_mtime_and_execs_command(tmp_path: Path) -> None:
     src = tmp_path / "src"
     dest = tmp_path / "dest"

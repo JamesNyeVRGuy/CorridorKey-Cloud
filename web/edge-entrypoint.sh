@@ -8,6 +8,11 @@ log() {
     printf 'edge-entrypoint: %s\n' "$*" >&2
 }
 
+# Compose files from before CK_FILE_SITE_ADDRESS only pass CKWEB_FILE_BASE.
+if [ -z "${CK_FILE_SITE_ADDRESS:-}" ]; then
+    export CK_FILE_SITE_ADDRESS="${CKWEB_FILE_BASE:-http://files.disabled.invalid}"
+fi
+
 if [ "${CK_EDGE_STATIC:-true}" = "false" ]; then
     exec "$@"
 fi

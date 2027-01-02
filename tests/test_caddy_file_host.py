@@ -64,6 +64,9 @@ def _render_compose(
 
 
 def _adapt_caddyfile(env_vars: dict[str, str]) -> dict:
+    have_image = subprocess.run(["docker", "image", "inspect", CADDY_IMAGE], capture_output=True).returncode == 0
+    if not have_image and subprocess.run(["docker", "pull", "-q", CADDY_IMAGE], capture_output=True).returncode:
+        pytest.skip("The Caddy image could not be downloaded")
     cmd = ["docker", "run", "--rm"]
     for key, value in env_vars.items():
         cmd.extend(["-e", f"{key}={value}"])
@@ -169,12 +172,7 @@ def test_caddyfile_adapts_plain_http_for_outer_proxy() -> None:
     route = _host_route(by_port[":80"], "files.example.com")
     assert route is not None
     subroutes = route["handle"][0]["routes"]
-    matched_paths = {
-        path
-        for sub in subroutes
-        for matcher in sub.get("match", [])
-        for path in matcher.get("path", [])
-    }
+    matched_paths = {path for sub in subroutes for matcher in sub.get("match", []) for path in matcher.get("path", [])}
     assert "/api/upload/*" in matched_paths
     assert "/api/preview/*" in matched_paths
     assert "/api/auth/media-cookie" in matched_paths
